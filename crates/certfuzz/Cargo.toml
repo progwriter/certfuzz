@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "certfuzz"
+description = "Generator and differential tester for X.509 implementations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = ["cli"]
+# Gates the `cli` module and the binary; will pull in clap and anyhow once a
+# subcommand exists. Other features (crypto families, host transports, serde)
+# are deferred until the code that uses them lands.
+cli = []
+
+[[bin]]
+name = "certfuzz"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
