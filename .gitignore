@@ -1,0 +1,15 @@
+target/
+PLAN.md
+docs/design/
+
+# Fetched corpora; only the fetch manifest is tracked
+corpora/*
+!corpora/fetch.toml
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
