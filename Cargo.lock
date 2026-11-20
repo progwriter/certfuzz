@@ -9,3 +9,7 @@ version = "0.0.0"
 [[package]]
 name = "certfuzz-target"
 version = "0.0.0"
+
+[[package]]
+name = "xtask"
+version = "0.0.0"
