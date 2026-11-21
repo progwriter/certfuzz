@@ -109,7 +109,9 @@ fn steps(nextest: bool) -> Vec<Step> {
         name: "check-layers".to_owned(),
         action: Action::Layers,
     });
-    v.push(cargo(
+    // rustup >= 1.28 honors RUSTUP_AUTO_INSTALL; `0` makes a missing toolchain
+    // an error instead of a silent download.
+    v.push(cargo_env(
         &format!("msrv ({MSRV_TOOLCHAIN})"),
         &[
             &format!("+{MSRV_TOOLCHAIN}"),
@@ -117,12 +119,37 @@ fn steps(nextest: bool) -> Vec<Step> {
             "--workspace",
             "--all-features",
         ],
+        &[("RUSTUP_AUTO_INSTALL", "0")],
     ));
     v.push(Step {
         name: "release-check".to_owned(),
         action: Action::ReleaseCheck,
     });
     v
+}
+
+/// Whether `rustup toolchain list` output names the toolchain that
+/// `cargo +<version>` resolves to: `<version>-<host>`. An installed
+/// `1.98.1-<host>` does not satisfy `+1.98`.
+fn toolchain_listed(list: &str, version: &str) -> bool {
+    list.lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .any(|name| {
+            name.strip_prefix(version)
+                .is_some_and(|rest| rest.starts_with('-'))
+        })
+}
+
+/// Probes with `rustup toolchain list` because `cargo +<version>` would
+/// install a missing toolchain.
+fn toolchain_installed(version: &str) -> bool {
+    Command::new("rustup")
+        .args(["toolchain", "list"])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && toolchain_listed(&String::from_utf8_lossy(&o.stdout), version)
+        })
 }
 
 /// Returns an install hint when the step's required tool is missing.
@@ -138,7 +165,7 @@ fn missing_tool_hint(step: &Step) -> Option<String> {
     if args
         .first()
         .is_some_and(|a| a == &format!("+{MSRV_TOOLCHAIN}"))
-        && !succeeds("cargo", &[&format!("+{MSRV_TOOLCHAIN}"), "--version"])
+        && !toolchain_installed(MSRV_TOOLCHAIN)
     {
         return Some(format!(
             "toolchain {MSRV_TOOLCHAIN} is not installed; run `rustup toolchain install {MSRV_TOOLCHAIN} --profile minimal`"
@@ -230,6 +257,45 @@ mod tests {
                 assert!(args.iter().any(|a| a == "--all-features"), "{}", step.name);
             }
         }
+    }
+
+    const LIST: &str = "stable-x86_64-unknown-linux-gnu (default)\n1.97.1-x86_64-unknown-linux-gnu\n1.100.0-x86_64-unknown-linux-gnu (active)\n";
+
+    #[test]
+    fn toolchain_listed_absent() {
+        assert!(!toolchain_listed(LIST, "1.98"));
+        assert!(!toolchain_listed("", "1.98"));
+    }
+
+    #[test]
+    fn toolchain_listed_present() {
+        let bare = format!("{LIST}1.98-x86_64-unknown-linux-gnu\n");
+        assert!(toolchain_listed(&bare, "1.98"));
+    }
+
+    #[test]
+    fn toolchain_listed_rejects_patch_release_and_bare_name() {
+        let patch = format!("{LIST}1.98.1-x86_64-unknown-linux-gnu (override)\n");
+        assert!(!toolchain_listed(&patch, "1.98"));
+        assert!(!toolchain_listed("1.98\n", "1.98"));
+    }
+
+    #[test]
+    fn toolchain_listed_rejects_longer_version() {
+        let list = format!("{LIST}1.980-x86_64-unknown-linux-gnu\n1.981.0\n");
+        assert!(!toolchain_listed(&list, "1.98"));
+    }
+
+    #[test]
+    fn msrv_step_disables_rustup_auto_install() {
+        let step = steps(false)
+            .into_iter()
+            .find(|s| s.name.starts_with("msrv"))
+            .unwrap();
+        let Action::Cargo { env, .. } = step.action else {
+            panic!("msrv step must be a cargo invocation");
+        };
+        assert!(env.contains(&("RUSTUP_AUTO_INSTALL", "0")));
     }
 
     #[test]
