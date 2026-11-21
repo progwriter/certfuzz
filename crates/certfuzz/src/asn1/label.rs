@@ -89,9 +89,9 @@ const DECLARED_MISMATCH: Label = Label {
     clause: "X.690 8.1.3.3",
     kind: LabelKind::InvalidBer,
 };
-/// Reported by the encoder, not by [`Encoding::labels`], when children are
-/// emitted in an order that differs from DER order.
-pub const ORDER_AS_GIVEN: Label = Label {
+/// Reported by `collect_labels`, not by [`Encoding::labels`], when children
+/// are emitted in an order that differs from DER order.
+pub(super) const ORDER_AS_GIVEN: Label = Label {
     id: "asn1.order.as-given",
     clause: "X.690 10.3, 11.6",
     kind: LabelKind::BerNotDer,
@@ -102,9 +102,10 @@ impl Encoding {
     /// constructed bit, length). DER framing yields none.
     ///
     /// Only deviations that the encoding itself guarantees in the emitted
-    /// bytes are reported. The order label ([`ORDER_AS_GIVEN`]) is not: whether
-    /// the output differs from DER order depends on the children, so the
-    /// encoder (increment 2) reports it only when the emitted order differs.
+    /// bytes are reported. The order label (`asn1.order.as-given`) is not: whether
+    /// the output differs from DER order depends on the children, so
+    /// [`collect_labels`](super::collect_labels) reports it only when the
+    /// emitted order differs.
     pub fn labels(&self, ctx: &FrameContext) -> Vec<Label> {
         let mut labels = Vec::new();
 

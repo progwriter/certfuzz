@@ -71,17 +71,23 @@ pub fn encode_into(
     limits: &EncodeLimits,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    let Measured { metas, orders } = measure(root, limits)?;
-    let total = metas.first().map_or(0, |m| m.total);
+    let Layout { sizes, orders } = measure(root, limits)?;
+    let total = sizes.first().map_or(0, |m| m.total);
     out.try_reserve_exact(total)
         .map_err(|_| EncodeError::Allocation)?;
-    write_subtree(root, 0, &metas, &orders, out);
+    write_subtree(root, 0, &sizes, &orders, out);
     Ok(())
 }
 
-/// Sizes of one node, stored in pre-order.
+/// Sizes of one node, computed by the size pass.
+///
+/// The size pass stores one `NodeSizes` per node in a flat `Vec`, in pre-order
+/// (a parent before its children, children left to right). A node's position
+/// in that walk is its *pre-order index*. The flat layout lets both passes run
+/// with an explicit stack instead of recursion, and lets the write pass find a
+/// node's sizes, and skip its whole subtree via `end`, by index alone.
 #[derive(Clone, Copy, Debug, Default)]
-struct Meta {
+struct NodeSizes {
     /// Octets between the header and the end-of-contents octets.
     contents: usize,
     /// Octets of the whole encoding of the node.
@@ -90,11 +96,17 @@ struct Meta {
     end: usize,
 }
 
-/// One child of a reordered node: its position among the children and its
-/// pre-order index.
+/// One child of a SET or SET OF whose DER order differs from the order given.
+///
+/// The write pass emits such children in sorted order, so for each one it needs
+/// both the child `Node` to emit (`child`, its position in the parent's
+/// children) and where that child's sizes live in the pre-order `NodeSizes`
+/// array (`index`); after sorting, the two no longer line up.
 #[derive(Clone, Copy, Debug)]
 struct Slot {
+    /// Position of the child among its parent's children, as given.
     child: usize,
+    /// Pre-order index of the child (see [`NodeSizes`]).
     index: usize,
 }
 
@@ -102,15 +114,42 @@ struct Slot {
 /// the order given, by pre-order index.
 type Orders = BTreeMap<usize, Vec<Slot>>;
 
-struct Measured {
-    metas: Vec<Meta>,
+/// The result of the size pass.
+pub(super) struct Layout {
+    sizes: Vec<NodeSizes>,
     orders: Orders,
 }
 
-fn meta(metas: &[Meta], index: usize) -> Meta {
-    // Every index comes from the pre-order numbering built by `measure`, so
-    // the fallback is unreachable; it only avoids an indexing panic.
-    metas.get(index).copied().unwrap_or_default()
+impl Layout {
+    /// Contents octets of the node at pre-order `index`, excluding any
+    /// end-of-contents octets.
+    pub(super) fn contents_len(&self, index: usize) -> u64 {
+        u64::try_from(sizes_at(&self.sizes, index).contents).unwrap_or(u64::MAX)
+    }
+
+    /// Whether the DER order of the children of `node` (at pre-order
+    /// `index`) differs from the order given.
+    pub(super) fn der_order_differs(&self, node: &Node, index: usize) -> bool {
+        der_permutation(node, index, &self.sizes, &self.orders).is_some()
+    }
+}
+
+/// Sizes the tree without a limit; `None` only if a size overflows.
+pub(super) fn layout(root: &Node) -> Option<Layout> {
+    let unlimited = EncodeLimits {
+        max_output: usize::MAX,
+    };
+    measure(root, &unlimited).ok()
+}
+
+/// Sizes of the node at pre-order `index`.
+///
+/// Indices always come from the numbering `measure` builds, so the entry
+/// exists. `get` is used instead of `sizes[index]` because library code must
+/// not panic on indexing (AGENTS.md §3.1); a missing entry would yield zero
+/// sizes rather than a panic.
+fn sizes_at(sizes: &[NodeSizes], index: usize) -> NodeSizes {
+    sizes.get(index).copied().unwrap_or_default()
 }
 
 fn children_of(node: &Node) -> &[Node] {
@@ -141,16 +180,24 @@ fn total_len(node: &Node, contents: usize) -> Result<usize, EncodeError> {
         .ok_or(EncodeError::SizeOverflow)
 }
 
+/// One entry of the size pass's explicit stack: a node whose children are
+/// still being sized.
 struct SizeFrame<'a> {
+    /// The node being sized.
     node: &'a Node,
+    /// Its pre-order index (see [`NodeSizes`]).
     index: usize,
+    /// Its children (empty for primitive and raw nodes).
     children: &'a [Node],
+    /// Position of the next child to size.
     next: usize,
+    /// Contents octets accumulated so far: the body length for a leaf, the sum
+    /// of the children's total lengths for a constructed node.
     contents: usize,
 }
 
-fn measure(root: &Node, limits: &EncodeLimits) -> Result<Measured, EncodeError> {
-    let mut metas = vec![Meta::default()];
+fn measure(root: &Node, limits: &EncodeLimits) -> Result<Layout, EncodeError> {
+    let mut sizes = vec![NodeSizes::default()];
     let mut orders = Orders::new();
     let mut stack = vec![SizeFrame {
         node: root,
@@ -162,8 +209,8 @@ fn measure(root: &Node, limits: &EncodeLimits) -> Result<Measured, EncodeError> 
     while let Some(top) = stack.last_mut() {
         if let Some(child) = top.children.get(top.next) {
             top.next += 1;
-            let index = metas.len();
-            metas.push(Meta::default());
+            let index = sizes.len();
+            sizes.push(NodeSizes::default());
             stack.push(SizeFrame {
                 node: child,
                 index,
@@ -180,16 +227,16 @@ fn measure(root: &Node, limits: &EncodeLimits) -> Result<Measured, EncodeError> 
                 limit: limits.max_output,
             });
         }
-        let end = metas.len();
-        if let Some(slot) = metas.get_mut(done.index) {
-            *slot = Meta {
+        let end = sizes.len();
+        if let Some(entry) = sizes.get_mut(done.index) {
+            *entry = NodeSizes {
                 contents: done.contents,
                 total,
                 end,
             };
         }
         if done.node.encoding.order == Order::Der
-            && let Some(slots) = der_permutation(done.node, done.index, &metas, &orders)
+            && let Some(slots) = der_permutation(done.node, done.index, &sizes, &orders)
         {
             orders.insert(done.index, slots);
         }
@@ -200,11 +247,11 @@ fn measure(root: &Node, limits: &EncodeLimits) -> Result<Measured, EncodeError> 
                 .ok_or(EncodeError::SizeOverflow)?;
         }
     }
-    Ok(Measured { metas, orders })
+    Ok(Layout { sizes, orders })
 }
 
 /// The DER emission order of `node`'s children when it differs from the
-/// order given. `index` is the node's pre-order index; the metas and orders
+/// order given. `index` is the node's pre-order index; the sizes and orders
 /// of its descendants must be final.
 ///
 /// SET components sort by tag (X.690 10.3), SET OF elements by encoding
@@ -214,7 +261,7 @@ fn measure(root: &Node, limits: &EncodeLimits) -> Result<Measured, EncodeError> 
 fn der_permutation(
     node: &Node,
     index: usize,
-    metas: &[Meta],
+    sizes: &[NodeSizes],
     orders: &Orders,
 ) -> Option<Vec<Slot>> {
     let children = children_of(node);
@@ -225,7 +272,7 @@ fn der_permutation(
     let mut next = index + 1;
     for child in 0..children.len() {
         slots.push(Slot { child, index: next });
-        next = meta(metas, next).end;
+        next = sizes_at(sizes, next).end;
     }
     match node.set_kind {
         SetKind::Plain => return None,
@@ -235,12 +282,12 @@ fn der_permutation(
                 .map(|c| (c.tag.class.bits(), c.tag.number))
         }),
         SetKind::SetOf => {
-            let mut scratch = Vec::with_capacity(meta(metas, index).contents);
+            let mut scratch = Vec::with_capacity(sizes_at(sizes, index).contents);
             let mut ranges = Vec::with_capacity(slots.len());
             for slot in &slots {
                 let from = scratch.len();
                 if let Some(child) = children.get(slot.child) {
-                    write_subtree(child, slot.index, metas, orders, &mut scratch);
+                    write_subtree(child, slot.index, sizes, orders, &mut scratch);
                 }
                 ranges.push(from..scratch.len());
             }
@@ -283,10 +330,16 @@ struct WriteFrame<'a> {
 }
 
 /// Appends the encoding of the subtree rooted at pre-order `index` of
-/// `metas`.
-fn write_subtree(root: &Node, index: usize, metas: &[Meta], orders: &Orders, out: &mut Vec<u8>) {
+/// `sizes`.
+fn write_subtree(
+    root: &Node,
+    index: usize,
+    sizes: &[NodeSizes],
+    orders: &Orders,
+    out: &mut Vec<u8>,
+) {
     let mut stack = Vec::new();
-    open(root, index, metas, orders, out, &mut stack);
+    open(root, index, sizes, orders, out, &mut stack);
     while let Some(top) = stack.last_mut() {
         let step = match top.order {
             Some(order) => order
@@ -296,8 +349,8 @@ fn write_subtree(root: &Node, index: usize, metas: &[Meta], orders: &Orders, out
         };
         if let Some((child, child_index)) = step {
             top.next += 1;
-            top.next_index = meta(metas, child_index).end;
-            open(child, child_index, metas, orders, out, &mut stack);
+            top.next_index = sizes_at(sizes, child_index).end;
+            open(child, child_index, sizes, orders, out, &mut stack);
             continue;
         }
         if let Some(done) = stack.pop() {
@@ -311,7 +364,7 @@ fn write_subtree(root: &Node, index: usize, metas: &[Meta], orders: &Orders, out
 fn open<'a>(
     node: &'a Node,
     index: usize,
-    metas: &[Meta],
+    sizes: &[NodeSizes],
     orders: &'a Orders,
     out: &mut Vec<u8>,
     stack: &mut Vec<WriteFrame<'a>>,
@@ -319,12 +372,12 @@ fn open<'a>(
     match &node.body {
         Body::Raw(bytes) => out.extend_from_slice(bytes),
         Body::Primitive(bytes) => {
-            write_header(node, meta(metas, index).contents, out);
+            write_header(node, sizes_at(sizes, index).contents, out);
             out.extend_from_slice(bytes);
             node.encoding.write_trailer(out);
         }
         Body::Constructed(children) => {
-            write_header(node, meta(metas, index).contents, out);
+            write_header(node, sizes_at(sizes, index).contents, out);
             stack.push(WriteFrame {
                 node,
                 children,
