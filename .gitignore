@@ -2,6 +2,9 @@ target/
 PLAN.md
 docs/design/
 
+# Maintainer-local pattern list for `cargo xtask release-check`
+.release-check-patterns
+
 # Fetched corpora; only the fetch manifest is tracked
 corpora/*
 !corpora/fetch.toml
