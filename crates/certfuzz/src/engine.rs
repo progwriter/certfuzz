@@ -22,7 +22,10 @@
 //! - the on-disk choice format v1, binary and text, with strict bounded
 //!   decoders ([`encode_binary`], [`decode_binary`], [`encode_text`],
 //!   [`parse_text`]);
-//! - the shrinker ([`shrink()`]) with its cache and budgets.
+//! - the shrinker ([`shrink()`]) with its cache and budgets;
+//! - the runner ([`run`]): replay stored cases, generate from a seed,
+//!   shrink the first failure, report it, with panics in the property
+//!   caught and a time budget that only caps the number of cases.
 //!
 //! Must not contain ASN.1 or X.509 knowledge. May not use any other
 //! certfuzz module.
@@ -31,6 +34,7 @@ mod choice;
 mod format;
 mod generator;
 mod rng;
+mod runner;
 mod shrink;
 mod span;
 mod test_case;
@@ -43,6 +47,10 @@ pub use format::{
 pub use generator::{
     Generator, MAX_RECURSION_DEPTH, bind, booleans, bytes, filter, integers, just, labeled, map,
     one_of, option, recursive, signed, vec, weighted,
+};
+pub use runner::{
+    CaseRecord, CaseSource, FailedCase, Failure, Phases, Report, RunConfig, ShrinkStats,
+    StopReason, run,
 };
 pub use shrink::{ShrinkBudget, Shrunk, shrink};
 pub use span::{Span, SpanLabel};

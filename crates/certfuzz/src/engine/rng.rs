@@ -5,17 +5,35 @@
 //! it. Both are implemented here so the stream a seed produces is pinned by
 //! the format version rather than by a dependency release.
 
+const SPLITMIX_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
 /// SplitMix64 (Vigna, <https://prng.di.unimi.it/splitmix64.c>).
 struct SplitMix64(u64);
 
 impl SplitMix64 {
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.0 = self.0.wrapping_add(SPLITMIX_STEP);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
+}
+
+/// The seed of case `index` of a run seeded with `seed`: the `index`th
+/// output (from 0) of SplitMix64 started at `seed`.
+///
+/// Distinct indices give distinct seeds (the counter is stepped by an odd
+/// constant and the output function is a bijection), so no two cases of a
+/// run repeat, and a case needs only this number to be replayed.
+///
+/// The runs of two seeds overlap if the seeds are a multiple of the step
+/// apart: `mix(s, i) == mix(s + STEP, i - 1)`, where STEP is SplitMix64's
+/// constant 0x9e3779b97f4a7c15, so run seeds that differ by it share their
+/// cases, shifted by one. Seeds that are not chosen to differ by it (small
+/// numbers, hashes) do not meet this in any run of realistic length.
+pub(super) fn mix(seed: u64, index: u64) -> u64 {
+    SplitMix64(seed.wrapping_add(index.wrapping_mul(SPLITMIX_STEP))).next_u64()
 }
 
 /// xoshiro256** (Blackman and Vigna, <https://prng.di.unimi.it/xoshiro256starstar.c>).
@@ -107,6 +125,28 @@ fn split(m: u128) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mix_is_the_indexth_splitmix_output_and_never_repeats() {
+        let mut sm = SplitMix64(42);
+        let seeds: Vec<u64> = (0..1000).map(|_| sm.next_u64()).collect();
+        for (i, want) in seeds.iter().enumerate() {
+            assert_eq!(mix(42, u64::try_from(i).unwrap()), *want);
+        }
+        let distinct: std::collections::BTreeSet<_> = seeds.iter().collect();
+        assert_eq!(distinct.len(), seeds.len());
+        assert_ne!(mix(1, 0), mix(2, 0));
+    }
+
+    #[test]
+    fn runs_with_seeds_one_step_apart_share_shifted_cases() {
+        for index in 1..100 {
+            assert_eq!(
+                mix(7, index),
+                mix(7_u64.wrapping_add(SPLITMIX_STEP), index - 1)
+            );
+        }
+    }
 
     /// First outputs of the reference implementations, as published in the
     /// `rand_xoshiro` test suite (rust-random/rngs, `splitmix64.rs` and
