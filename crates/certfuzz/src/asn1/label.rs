@@ -15,6 +15,10 @@ pub enum LabelKind {
     BerNotDer,
     /// Not valid BER either.
     InvalidBer,
+    /// Outside the model, no encoding rule broken: the bytes may be valid
+    /// DER but the model cannot represent them (a tag number beyond
+    /// `u32`). Checks for DER conformance must ignore these labels.
+    Unrepresentable,
 }
 
 /// A named deviation from DER and the rule it breaks.
@@ -22,7 +26,8 @@ pub enum LabelKind {
 pub struct Label {
     /// Stable identifier, e.g. `asn1.length.non-minimal`.
     pub id: &'static str,
-    /// The violated clause, e.g. `X.690 10.1`.
+    /// The violated clause, e.g. `X.690 10.1`; empty for
+    /// [`LabelKind::Unrepresentable`], where no rule is broken.
     pub clause: &'static str,
     /// Whether the result is still valid BER.
     pub kind: LabelKind,

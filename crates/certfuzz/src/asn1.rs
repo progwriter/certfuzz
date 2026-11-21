@@ -3,8 +3,8 @@
 //!
 //! Owns the TLV tree, canonical DER, deviation hooks (BER indefinite
 //! length, non-minimal length/INTEGER, BOOLEAN other than 0xFF, SET OF
-//! order, string tag, constructed forms, OID arcs, trailing bytes), the
-//! tolerant reader. So far it contains the framing layer: tags, the
+//! order, string tag, constructed forms, OID arcs, trailing bytes) and the
+//! tolerant reader. It contains the framing layer: tags, the
 //! [`Encoding`] of identifier and length octets, pure functions that size
 //! and write them, the framing [`Label`]s an encoding implies, the raw
 //! tree ([`Node`], [`Body`]), its encoder ([`encode`]), addressing of
@@ -13,6 +13,13 @@
 //! and so on; each deviation records a [`Label`] on the node). Tag number 0
 //! as an ordinary tag, tag numbers beyond `u32` and lengths of length above
 //! 127 are not constructors: build them with [`Body::Raw`].
+//!
+//! The reader ([`parse`]) frames bytes into an arena of [`ParsedNode`]s that
+//! record how each node was encoded, reports every framing deviation as a
+//! fact, and converts back to a [`Node`] tree that encodes to the same
+//! bytes ([`Parsed::to_nodes`]). Only input that cannot be framed, or that
+//! exceeds a [`Limits`] bound, is a [`ParseError`]. Checkers and value
+//! decoders are not part of it yet.
 //!
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
@@ -26,6 +33,7 @@ mod length;
 mod node;
 mod path;
 mod primitive;
+mod reader;
 mod string;
 mod tag;
 mod time;
@@ -45,6 +53,7 @@ pub use primitive::{
     deviate_null_as, deviate_oid, deviate_oid_as, integer_bytes, integer_i64, integer_u64,
     integer_with, null, null_with, oid, oid_der, oid_with,
 };
+pub use reader::{Limits, ParseError, Parsed, ParsedKind, ParsedNode, parse};
 pub use string::{
     StringDeviation, StringKind, bmp, deviate_string, deviate_string_as, ia5, numeric,
     octet_string, printable, string_with, teletex, universal, utf8, visible,
