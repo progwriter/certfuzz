@@ -1295,4 +1295,297 @@ mod tests {
             ]
         );
     }
+
+    /// Shrink-quality tests: each shrinks a generated failure and asserts
+    /// the exact minimum.
+    mod quality {
+        use super::*;
+        use crate::engine::generator::{bind, map, one_of};
+
+        /// The choices of every case from `seeds` that satisfies `fails`;
+        /// never empty, so a test that loops over them cannot pass by
+        /// finding nothing to check.
+        fn failing<T>(
+            g: &impl Generator<T>,
+            fails: impl Fn(&T) -> bool,
+            seeds: std::ops::Range<u64>,
+        ) -> Vec<Vec<Choice>> {
+            let cases: Vec<Vec<Choice>> = seeds
+                .filter_map(|seed| {
+                    let mut tc = TestCase::random(seed, Budget::default());
+                    let value = g.draw(&mut tc).ok()?;
+                    fails(&value).then(|| tc.choices().to_vec())
+                })
+                .collect();
+            assert!(!cases.is_empty());
+            cases
+        }
+
+        fn value_of<T>(g: &impl Generator<T>, choices: Vec<Choice>) -> T {
+            let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+            g.draw(&mut tc).unwrap()
+        }
+
+        fn shrink_value<T>(
+            g: &impl Generator<T>,
+            initial: Vec<Choice>,
+            fails: impl Fn(&T) -> bool,
+        ) -> (T, Vec<Choice>) {
+            let out = run(initial, ShrinkBudget::default(), g, |v| {
+                fails(v).then_some(0)
+            });
+            assert_eq!(out.origin, Some(0));
+            (value_of(g, out.choices.clone()), out.choices)
+        }
+
+        fn sum_g() -> impl Generator<Vec<u64>> {
+            vec(0..=20, integers(0..=2000))
+        }
+
+        #[expect(clippy::ptr_arg, reason = "passed where `Fn(&Vec<u64>)` is wanted")]
+        fn over_1000(v: &Vec<u64>) -> bool {
+            v.iter().sum::<u64>() > 1000
+        }
+
+        #[test]
+        fn a_vec_whose_sum_exceeds_1000_shrinks_to_1001_when_one_element_can_carry_it() {
+            let g = sum_g();
+            let initial = flags(&[Some(3), Some(1500), Some(7), Some(40)]);
+            let (value, choices) = shrink_value(&g, initial, over_1000);
+            assert_eq!(value, [1001]);
+            assert_eq!(choices, flags(&[Some(1001)]));
+        }
+
+        #[test]
+        fn a_sum_that_no_single_element_can_carry_stalls_until_pairs_are_lowered_together() {
+            // No element exceeds 1000 here, so the sum cannot be moved into
+            // one element without lowering one integer while raising
+            // another; that is pass 7 (increment 4). Passes 1-5 reach a
+            // local minimum: neither element can drop without the sum
+            // falling to 1000.
+            let g = sum_g();
+            let initial = flags(&[Some(600), Some(700)]);
+            let (value, _) = shrink_value(&g, initial, over_1000);
+            assert_eq!(value, [301, 700]);
+        }
+
+        #[test]
+        fn every_sum_failure_shrinks_to_elements_adding_up_to_exactly_1001() {
+            let g = sum_g();
+            let cases = failing(&g, over_1000, 0..300);
+            assert!(cases.len() > 100);
+            for initial in cases {
+                let (value, _) = shrink_value(&g, initial.clone(), over_1000);
+                assert_eq!(value.iter().sum::<u64>(), 1001, "{value:?}");
+                assert!(value.len() <= 3, "{value:?}");
+                assert!(value.iter().all(|&x| x > 0), "{value:?}");
+            }
+        }
+
+        #[test]
+        fn two_equal_integers_stay_put_without_the_duplicate_pass() {
+            // Lowering either integer alone makes them differ, so passes
+            // 1-5 cannot take (500, 500) to (10, 10); that is
+            // minimize_duplicates (pass 6, increment 4).
+            let g = bind(integers(0..=1000), |a| {
+                map(integers(0..=1000), move |b| (a, b))
+            });
+            let (value, choices) = shrink_value(&g, ints(&[500, 500]), |&(a, b)| a == b && a >= 10);
+            assert_eq!(value, (500, 500));
+            assert_eq!(choices, ints(&[500, 500]));
+        }
+
+        fn dependent() -> impl Generator<Vec<u64>> {
+            bind(integers(1..=8), |n| {
+                let n = usize::try_from(n).unwrap();
+                vec(n..=n, integers(0..=99))
+            })
+        }
+
+        #[test]
+        fn a_count_and_the_list_it_sizes_shrink_together() {
+            let g = dependent();
+            let big = |v: &Vec<u64>| v.iter().any(|&x| x >= 50);
+            let cases = failing(&g, big, 0..200);
+            assert!(cases.len() > 100);
+            for initial in cases {
+                let (value, choices) = shrink_value(&g, initial, big);
+                assert_eq!(value, [50]);
+                // The count, then the one element's "more?" (forced, so
+                // simplest) and its value.
+                assert_eq!(
+                    choices,
+                    vec![
+                        Choice::Integer(1),
+                        Choice::Boolean(false),
+                        Choice::Integer(50)
+                    ]
+                );
+            }
+        }
+
+        fn depth(t: &Tree) -> usize {
+            match t {
+                Tree::Leaf(_) => 0,
+                Tree::Node(kids) => 1 + kids.iter().map(depth).max().unwrap_or(0),
+            }
+        }
+
+        #[test]
+        fn a_tree_that_fails_on_its_depth_shrinks_to_the_minimal_depth() {
+            let g = tree();
+            let deep = |t: &Tree| depth(t) >= 3;
+            let cases = failing(&g, deep, 0..400);
+            assert!(cases.len() > 20);
+            let t = Choice::Boolean(true);
+            let f = Choice::Boolean(false);
+            // Node [Node [Node []]]: three branches and, in each, a "more?"
+            // that is true for the child (not for the innermost) and then
+            // false to end the list.
+            let minimal = vec![
+                t.clone(),
+                t.clone(),
+                t.clone(),
+                t.clone(),
+                t,
+                f.clone(),
+                f.clone(),
+                f,
+            ];
+            for initial in cases {
+                let (value, choices) = shrink_value(&g, initial, deep);
+                assert_eq!(
+                    value,
+                    Tree::Node(vec![Tree::Node(vec![Tree::Node(vec![])])])
+                );
+                assert_eq!(choices, minimal);
+            }
+        }
+
+        #[test]
+        fn a_failing_leaf_at_any_level_is_passed_up_to_the_root() {
+            let g = tree();
+            let has5 = |t: &Tree| has_leaf(t, 5);
+            let cases = failing(&g, has5, 0..400);
+            assert!(cases.len() > 5);
+            // Every level, the bottom one included, draws a "branch?"
+            // boolean before a leaf, so a copy of the leaf fits anywhere.
+            assert!(cases.iter().any(|c| c.len() > 10));
+            for initial in cases {
+                let (value, choices) = shrink_value(&g, initial, has5);
+                assert_eq!(value, Tree::Leaf(5));
+                assert_eq!(choices, vec![Choice::Boolean(false), Choice::Integer(5)]);
+            }
+        }
+
+        #[test]
+        fn a_byte_string_shrinks_to_the_shortest_length_and_smallest_bytes() {
+            let g = crate::engine::generator::bytes(0..=16);
+            let fails = |b: &Vec<u8>| b.len() >= 3 && b[1] >= 100;
+            let cases = failing(&g, fails, 0..300);
+            assert!(cases.len() > 20);
+            for initial in cases {
+                let (value, choices) = shrink_value(&g, initial, fails);
+                assert_eq!(value, [0, 100, 0]);
+                assert_eq!(choices, vec![Choice::Bytes(vec![0, 100, 0])]);
+            }
+        }
+
+        #[test]
+        fn a_one_of_failure_shrinks_to_the_earliest_alternative_that_fails() {
+            let a = just_pair(0);
+            let b = map(integers(0..=100), |x| (1_u8, x));
+            let c = map(integers(0..=100), |x| (2_u8, x));
+            let alts: [&dyn Generator<(u8, u64)>; 3] = [&a, &b, &c];
+            let g = one_of(&alts);
+            let fails = |v: &(u8, u64)| v.0 >= 1;
+            let (value, choices) = shrink_value(&g, ints(&[2, 77]), fails);
+            assert_eq!(value, (1, 0));
+            assert_eq!(choices, ints(&[1, 0]));
+            for initial in failing(&g, fails, 0..50) {
+                let (value, _) = shrink_value(&g, initial, fails);
+                assert_eq!(value, (1, 0));
+            }
+        }
+
+        fn just_pair(x: u64) -> impl Generator<(u8, u64)> {
+            crate::engine::generator::just((0_u8, x))
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        enum Kind {
+            Big,
+            Small,
+        }
+
+        #[test]
+        fn the_shrink_keeps_the_origin_of_the_first_failure() {
+            let classify = |x: u64| {
+                if x >= 100 {
+                    Some(Kind::Big)
+                } else if x >= 10 {
+                    Some(Kind::Small)
+                } else {
+                    None
+                }
+            };
+            let test = |tc: &mut TestCase| classify(tc.draw_integer(0, 1000, 0).ok()?);
+            let out = shrink_with(ints(&[500]), ShrinkBudget::default(), test);
+            assert_eq!(out.origin, Some(Kind::Big));
+            assert_eq!(out.choices, ints(&[100]));
+            // Started as the other kind, it shrinks to that kind's minimum.
+            let out = shrink_with(ints(&[50]), ShrinkBudget::default(), test);
+            assert_eq!(out.origin, Some(Kind::Small));
+            assert_eq!(out.choices, ints(&[10]));
+        }
+
+        fn as_seq<T>(g: &impl Generator<T>, choices: &[Choice]) -> Seq {
+            let (seq, _) = replay(
+                &mut |tc: &mut TestCase| g.draw(tc).ok().map(|_| 0),
+                choices.to_vec(),
+                limits_of(choices),
+            );
+            seq
+        }
+
+        #[test]
+        fn the_result_is_never_larger_than_the_input_and_the_shrink_is_deterministic() {
+            fn check<T>(g: &impl Generator<T>, fails: impl Fn(&T) -> bool + Copy, seeds: u64) {
+                for initial in failing(g, fails, 0..seeds) {
+                    let go = || {
+                        shrink_with(initial.clone(), ShrinkBudget::default(), |tc| {
+                            fails(&g.draw(tc).ok()?).then_some(0)
+                        })
+                    };
+                    let (first, again) = (go(), go());
+                    assert_eq!(first, again);
+                    assert_ne!(
+                        shortlex_cmp(&as_seq(g, &first.choices), &as_seq(g, &initial)),
+                        Ordering::Greater
+                    );
+                    assert!(first.choices.len() <= initial.len());
+                }
+            }
+            check(&sum_g(), over_1000, 100);
+            check(&dependent(), |v: &Vec<u64>| v.iter().any(|&x| x >= 50), 100);
+            check(&tree(), |t: &Tree| depth(t) >= 3, 300);
+        }
+
+        #[test]
+        fn a_small_budget_still_gives_a_failing_input_no_larger_than_the_start() {
+            let g = sum_g();
+            for initial in failing(&g, over_1000, 0..30) {
+                for max_shrink_calls in [1, 2, 5, 20] {
+                    let budget = ShrinkBudget {
+                        max_shrink_calls,
+                        ..ShrinkBudget::default()
+                    };
+                    let out = run(initial.clone(), budget, &g, |v| over_1000(v).then_some(0));
+                    assert!(out.calls <= max_shrink_calls);
+                    assert!(over_1000(&value_of(&g, out.choices.clone())));
+                    assert!(out.choices.len() <= initial.len());
+                }
+            }
+        }
+    }
 }
