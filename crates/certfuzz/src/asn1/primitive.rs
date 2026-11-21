@@ -217,6 +217,10 @@ pub enum BitStringDeviation {
     /// segments of at most `max_segment` octets (at least one), and the
     /// unused bits belong to the last segment. Not applicable if the
     /// unused-bits octet is above 7, or is non-zero with no data octets.
+    /// Content labels recorded earlier (non-zero padding) describe the
+    /// unused bits and move to the last segment; the reader reports them
+    /// there. Segmenting is final: a constructed node accepts no further
+    /// content deviation, so no label is added after it.
     Constructed {
         /// Largest segment, in data octets; 0 is treated as 1.
         max_segment: usize,
@@ -578,7 +582,7 @@ fn apply_bit_string(node: &mut Node, deviation: BitStringDeviation) -> Result<()
             }
             let size = max_segment.max(1);
             let count = data.chunks(size).count();
-            let segments = data
+            let mut segments: Vec<Node> = data
                 .chunks(size)
                 .enumerate()
                 .map(|(index, chunk)| {
@@ -588,6 +592,9 @@ fn apply_bit_string(node: &mut Node, deviation: BitStringDeviation) -> Result<()
                     primitive(number::BIT_STRING, contents)
                 })
                 .collect();
+            if let Some(last) = segments.last_mut() {
+                last.content_labels = std::mem::take(&mut node.content_labels);
+            }
             segment(node, segments, deviation.label());
             Ok(())
         }
@@ -875,6 +882,27 @@ mod tests {
         assert_eq!(node.content_labels, [BIT_STRING_CONSTRUCTED]);
         assert_eq!(BIT_STRING_CONSTRUCTED.kind, LabelKind::BerNotDer);
         assert_eq!(node.tag.class, Class::Universal);
+    }
+
+    #[test]
+    fn segmenting_moves_padding_label_to_the_last_segment() {
+        let mut node = bit_string(&[0xAA, 0xF0], 4);
+        deviate_bit_string(&mut node, BitStringDeviation::NonZeroPadding).unwrap();
+        deviate_bit_string(
+            &mut node,
+            BitStringDeviation::Constructed { max_segment: 1 },
+        )
+        .unwrap();
+        assert_eq!(node.content_labels, [BIT_STRING_CONSTRUCTED]);
+        let Body::Constructed(segments) = &node.body else {
+            panic!("constructed");
+        };
+        assert!(segments[0].content_labels.is_empty());
+        assert_eq!(segments[1].content_labels, [BIT_STRING_NON_ZERO_PADDING]);
+        assert_eq!(
+            deviate_bit_string(&mut node, BitStringDeviation::NonZeroPadding),
+            Err(DeviationError::WrongType)
+        );
     }
 
     const ALL_BIT_STRING_DEVIATIONS: [BitStringDeviation; 5] = [

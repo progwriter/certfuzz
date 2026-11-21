@@ -132,7 +132,10 @@ pub(super) fn rewrite_contents(
 }
 
 /// Turns a primitive node into a constructed one made of the given segments
-/// and records the label.
+/// and records the label. Labels already on the node stay on it, which is
+/// right for labels of the whole string (the reader joins the segments to
+/// check it); callers move labels that describe one segment. The node is
+/// constructed afterwards, so later deviations fail with `WrongType`.
 pub(super) fn segment(node: &mut Node, segments: Vec<Node>, label: Label) {
     node.tag.constructed = true;
     node.body = Body::Constructed(segments);

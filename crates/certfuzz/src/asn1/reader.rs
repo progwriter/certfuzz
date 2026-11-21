@@ -3140,10 +3140,7 @@ mod tests {
             BitStringDeviation::Constructed { max_segment: 1 },
         )
         .expect("applies");
-        // The built tree keeps the padding label on the outer node; the
-        // reader sees the padding in the last segment, so the Bytes
-        // invariant does not hold here (one label is unmatched).
-        assert_eq!(uncovered_bytes_labels(&node, &enc(&node)).len(), 1);
+        assert_bytes_labels_covered(&node);
         let input = enc(&node);
         let parsed = parse_ok(&input);
         let last = parsed.nodes().last().expect("segments");
