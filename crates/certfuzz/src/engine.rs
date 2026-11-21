@@ -39,7 +39,8 @@ pub use format::{
     encode_binary, encode_text, parse_text,
 };
 pub use generator::{
-    Generator, bind, booleans, bytes, filter, integers, just, map, one_of, option, signed, weighted,
+    Generator, MAX_RECURSION_DEPTH, bind, booleans, bytes, filter, integers, just, labeled, map,
+    one_of, option, recursive, signed, vec, weighted,
 };
 pub use span::{Span, SpanLabel};
 pub use test_case::{Budget, Stop, Tail, TestCase};
