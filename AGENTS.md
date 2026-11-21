@@ -14,7 +14,9 @@ commit.
   and maintained by the maintainer; design decisions are recorded there, not re-litigated in code. [review]
 - Check that the toolchain you are about to use exists: `rustup toolchain list`. Never run `cargo +<version>` for a
   version that is not installed — rustup installs it silently. rustup installing the toolchain pinned in
-  `rust-toolchain.toml` on first use is expected and is the only automatic install allowed. [review]
+  `rust-toolchain.toml` on first use is expected and is the only automatic install allowed. `cargo xtask ci` never
+  installs anything: it detects the MSRV toolchain with `rustup toolchain list` and runs the MSRV step with
+  `RUSTUP_AUTO_INSTALL=0`. [review; enforced: ci for the MSRV toolchain]
 - Do not install, upgrade or uninstall tools or toolchains unless the task says so. [review]
 - Agents never modify git configuration, push, add remotes, amend, rebase, reset or force anything. History is only
   rewritten by the maintainer (§5.2). [review]
@@ -26,7 +28,7 @@ commit.
 - Every tracked `.toml` file starts with `# SPDX-License-Identifier: Apache-2.0`. [review]
 - No per-file copyright lines; copyright is in `NOTICE`. [review]
 - Markdown: wrap prose at 120 columns (code blocks and tables may be longer). No emoji. No marketing language. [review]
-- `Cargo.lock` is committed and in sync with the manifests. [review]
+- `Cargo.lock` is committed and in sync with the manifests. [enforced: ci `--locked`]
 
 ## 3. Style
 
@@ -44,7 +46,7 @@ commit.
 - No `todo!()`/`unimplemented!()` outside tests. [review]
 - Library code never prints. `xtask` writes diagnostics to stderr and results to stdout. [review]
 - Integer conversions are explicit (`u32::try_from(x)?`, not `x as u32`). [enforced: clippy —
-  `cast_possible_truncation`, `cast_sign_loss`, `cast_lossless`; `cast_possible_wrap` is not enabled yet]
+  `cast_possible_truncation`, `cast_sign_loss`, `cast_lossless`, `cast_possible_wrap`]
 - Suppress a lint with `#[expect(lint, reason = "...")]`, not `#[allow]`, so stale suppressions surface. [review]
 - `unsafe` is denied workspace-wide and every `unsafe` block has a `// SAFETY:` comment. [enforced: clippy —
   `unsafe_code`, `undocumented_unsafe_blocks`] FFI and shared-memory code lives in small `ffi`/`shm` submodules with a
@@ -65,6 +67,12 @@ commit.
 
 - `crates/certfuzz` modules may only use each other along the edges in `MODULE_RULES` (`xtask/src/layers.rs`); a new
   top-level module requires adding it to that table. [enforced: check-layers]
+- check-layers guards against accidental layering violations, not deliberate evasion (macro-built paths, `include!`,
+  aliases of `crate`/`super`, raw identifiers and root re-exports can still hide an edge; review catches those). It
+  forbids, in every file of `crates/certfuzz` (including `lib.rs`): a
+  `use`/`pub use` that renames a layered module or `certfuzz_target` (`pub use pki as p;`; re-exporting items such as
+  `pub use pki::Case;` is allowed), `extern crate … as …`, and `#[path = "…"]` modules. A Cargo rename of the
+  `certfuzz-target` dependency (`foo = { package = "certfuzz-target", … }`) is forbidden too. [enforced: check-layers]
 - `certfuzz-target` has no certfuzz dependencies; its non-dev dependencies are limited to `thiserror` and optional
   `serde`. [enforced: check-layers]
 - No crate under `crates/` has a path dependency into `adapters/`. [enforced: check-layers]
@@ -72,8 +80,9 @@ commit.
   `adapters/` and never appears in the core workspace's dependency graph. [enforced: deny — for the crates listed in
   `deny.toml` `[bans]`, which is the authoritative list; extend it, never weaken it]
 - certfuzz's own encoding never uses another ASN.1/DER codec. [review] `deny.toml` bans `der`, `spki`, `pkcs1`, `pkcs8`
-  and `sec1` except through the signer crates and each other (`[bans] wrappers`). [enforced: deny] Other RustCrypto PKI
-  crates (e.g. `pkcs5`, `pkcs7`, `pkcs12`, `cms`, `x509-ocsp`) are not banned yet. [review]
+  and `sec1` except through the signer crates and each other (`[bans] wrappers`), and bans `pkcs5`, `pkcs7`, `pkcs12`,
+  `cms`, `x509-ocsp`, `x509-tsp`, `crmf` and `cmpv2` outright. `const-oid` stays allowed because the signer crates
+  depend on it and it defines no encoding. [enforced: deny]
 
 ### 3.3 Dependencies
 
@@ -165,9 +174,9 @@ cargo xtask release-check # also scans for patterns from an untracked local .rel
 
 | Enforced by `cargo xtask ci` | Review only |
 |---|---|
-| rustfmt; SPDX header on `.rs`; MSRV build; docs build | SPDX on `.toml`; no per-file copyright; Markdown style |
-| clippy: cast lints (not `cast_possible_wrap`), `unsafe_code`, `undocumented_unsafe_blocks`, `missing_docs` (library crates) | error style; no panics on input; no `todo!()`; no printing; `#[expect]` over `#[allow]`; `ffi`/`shm` placement and sign-off |
-| check-layers: module edges, unknown modules, `certfuzz-target` dependencies, no path deps into `adapters/` | no placeholders; no hand-rolled parsers; comments explain why |
-| deny: listed bans and wrappers, license allowlist, sources, advisories | dependency justification; `[workspace.dependencies]` policy; unbanned PKI crates |
+| rustfmt; SPDX header on `.rs`; MSRV build (never installs a toolchain); docs build; `Cargo.lock` in sync (`--locked`) | SPDX on `.toml`; no per-file copyright; Markdown style |
+| clippy: cast lints (including `cast_possible_wrap`), `unsafe_code`, `undocumented_unsafe_blocks`, `missing_docs` (library crates) | error style; no panics on input; no `todo!()`; no printing; `#[expect]` over `#[allow]`; `ffi`/`shm` placement and sign-off |
+| check-layers: module edges, unknown modules, module/crate `use` aliases, `extern crate` renames, `#[path]` modules, renamed or non-allowlisted `certfuzz-target` dependencies, no path deps into `adapters/` | no placeholders; no hand-rolled parsers; comments explain why |
+| deny: listed bans and wrappers (including the RustCrypto PKI codecs), license allowlist, sources, advisories | dependency justification; `[workspace.dependencies]` policy |
 | release-check: forbidden patterns (with the local patterns file) | determinism; encoding and signing order; test and checker rules |
-| tests with all features | commit format; every commit passes CI; fixup workflow; branch naming; `Cargo.lock` in sync |
+| tests with all features | commit format; every commit passes CI; fixup workflow; branch naming |
