@@ -817,3 +817,256 @@ mod tests {
         assert_eq!(failure.message, format!("{origin} {want}"));
     }
 }
+
+/// The engine, tested by itself through the runner: its own properties over
+/// choice sequences and backends (0003 §9).
+#[cfg(test)]
+mod self_tests {
+    use super::*;
+    use crate::engine::format::{
+        DecodeLimits, decode_binary, encode_binary, encode_text, parse_text,
+    };
+    use crate::engine::generator::{bind, bytes, integers, one_of, option, vec};
+    use crate::engine::{Constraint, Probability};
+    use std::cmp::Ordering;
+
+    /// Runs `prop` on `cases` cases of `generator` and expects it to hold.
+    fn holds<T>(
+        cases: u64,
+        generator: &impl Generator<T>,
+        prop: impl FnMut(&T) -> Result<(), Failure>,
+    ) {
+        let report = run(
+            &RunConfig {
+                max_cases: cases,
+                ..RunConfig::default()
+            },
+            generator,
+            prop,
+        );
+        assert_eq!(report.failure, None);
+        assert_eq!(report.stop_reason, StopReason::Completed);
+        assert_eq!(report.cases_run, cases);
+        assert_eq!(report.invalid + report.overrun, 0);
+    }
+
+    fn check(ok: bool, what: impl FnOnce() -> String) -> Result<(), Failure> {
+        if ok {
+            Ok(())
+        } else {
+            Err(Failure {
+                message: what(),
+                origin: "self-test".to_owned(),
+            })
+        }
+    }
+
+    /// A generator for choice sequences, mixing small and full-range
+    /// integers.
+    fn choice_sequences() -> impl Generator<Vec<Choice>> {
+        let choice = |tc: &mut TestCase| match tc.draw_integer(0, 3, 0)? {
+            0 => tc.draw_integer(0, 300, 0).map(Choice::Integer),
+            1 => tc.draw_integer(0, u64::MAX, 0).map(Choice::Integer),
+            2 => tc.draw_boolean(Probability::HALF).map(Choice::Boolean),
+            _ => tc.draw_bytes(0, 8).map(Choice::Bytes),
+        };
+        vec(0..=30, choice)
+    }
+
+    #[test]
+    #[should_panic(expected = "Some(FailedCase")]
+    fn a_property_that_does_not_hold_fails_the_self_test() {
+        // The harness must be able to fail, or none of the tests below
+        // would show anything.
+        holds(300, &choice_sequences(), |s| {
+            check(s.len() < 5, || format!("{} choices", s.len()))
+        });
+    }
+
+    #[test]
+    fn decoding_an_encoding_gives_back_the_sequence() {
+        let limits = DecodeLimits::default();
+        holds(300, &choice_sequences(), |s| {
+            let binary = decode_binary(&encode_binary(s), &limits);
+            let text = parse_text(&encode_text(s), &limits);
+            check(binary.as_ref() == Ok(s), || format!("binary: {binary:?}"))?;
+            check(text.as_ref() == Ok(s), || format!("text: {text:?}"))
+        });
+    }
+
+    /// A generator for values with dependent parts, paired with the choices
+    /// that drew each value.
+    fn with_choices<T>(g: impl Generator<T>) -> impl Generator<(Vec<Choice>, T)> {
+        move |tc: &mut TestCase| {
+            let v = g.draw(tc)?;
+            Ok((tc.choices().to_vec(), v))
+        }
+    }
+
+    fn mixed() -> impl Generator<Vec<(Option<Vec<u8>>, Vec<u8>)>> {
+        let sized = bind(integers(0..=3), |n| {
+            let n = usize::try_from(n).unwrap_or(0);
+            bytes(n..=n)
+        });
+        let pair = move |tc: &mut TestCase| Ok((option(bytes(0..=4)).draw(tc)?, sized.draw(tc)?));
+        vec(0..=8, pair)
+    }
+
+    /// A generator for values whose layout depends on earlier draws: each
+    /// element is a `one_of` of one or two integers plus a `bind`-sized run
+    /// of integers, so a shrink that changes a pick or a size shifts what
+    /// follows.
+    fn dependent() -> impl Generator<Vec<u64>> {
+        let one = integers(0..=100);
+        let two = |tc: &mut TestCase| Ok(integers(0..=100).draw(tc)? + integers(0..=100).draw(tc)?);
+        let run = bind(integers(0..=3), |n| {
+            let n = usize::try_from(n).unwrap_or(0);
+            vec(n..=n, integers(0..=100))
+        });
+        let element = move |tc: &mut TestCase| {
+            let picked = one_of(&[&one, &two]).draw(tc)?;
+            Ok(picked + run.draw(tc)?.iter().sum::<u64>())
+        };
+        vec(0..=8, element)
+    }
+
+    /// Whether `a` is no larger than `b` in shortlex order, as the shrinker
+    /// compares them: fewer choices first, then the first choice that
+    /// differs by the simplicity order of its constraint.
+    fn shortlex_at_most(a: (&[Choice], &[Constraint]), b: (&[Choice], &[Constraint])) -> bool {
+        if a.0.len() != b.0.len() {
+            return a.0.len() < b.0.len();
+        }
+        for (i, (x, y)) in a.0.iter().zip(b.0).enumerate() {
+            if x != y {
+                let order = [a.1.get(i), b.1.get(i)]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|c| c.simplicity_cmp(x, y));
+                return order != Some(Ordering::Greater);
+            }
+        }
+        true
+    }
+
+    /// Failures of different shapes: one that needs a total, one that holds
+    /// for nearly every case, and one that needs a single large element.
+    type Failing = fn(&[u64]) -> bool;
+
+    const FAILURES: [(&str, Failing); 3] = [
+        ("sum", |v| v.iter().sum::<u64>() > 300),
+        ("nonzero", |v| v.iter().any(|&x| x > 0)),
+        ("big", |v| v.iter().any(|&x| x > 150)),
+    ];
+
+    #[test]
+    fn shrinking_never_returns_a_larger_sequence_and_keeps_the_failure() {
+        let g = dependent();
+        let traced = |tc: &mut TestCase| {
+            let v = g.draw(tc)?;
+            Ok((tc.choices().to_vec(), tc.constraints().to_vec(), v))
+        };
+        let mut shrunk_cases = 0;
+        holds(300, &traced, |(choices, constraints, value)| {
+            // The small budgets stop a shrink part of the way: what it
+            // returns then must still be no larger than anything it saw.
+            let budgets = [10, 40, 150, 2_000].map(|max_shrink_calls| ShrinkBudget {
+                max_shrink_calls,
+                ..ShrinkBudget::default()
+            });
+            for ((name, over), budget) in FAILURES.into_iter().flat_map(|f| budgets.map(|b| (f, b)))
+            {
+                if !over(value) {
+                    continue;
+                }
+                shrunk_cases += 1;
+                // The smallest failing sequence any replay realized, the
+                // input's included: the result cannot be larger than it.
+                let mut smallest: Option<(Vec<Choice>, Vec<Constraint>)> = None;
+                let out = shrink(choices.clone(), &Budget::default(), budget, |tc| {
+                    if !over(&g.draw(tc).ok()?) {
+                        return None;
+                    }
+                    let seen = (tc.choices().to_vec(), tc.constraints().to_vec());
+                    let keep = smallest
+                        .as_ref()
+                        .is_none_or(|(c, k)| shortlex_at_most((&seen.0, &seen.1), (c, k)));
+                    if keep {
+                        smallest = Some(seen);
+                    }
+                    Some(())
+                });
+                let mut tc =
+                    TestCase::replay(out.choices.clone(), Tail::Simplest, Budget::default());
+                let shrunk = g.draw(&mut tc);
+                check(out.origin.is_some(), || format!("{name}: lost the failure"))?;
+                check(shrunk.as_ref().is_ok_and(|v| over(v)), || {
+                    format!("{name}: shrunk case passes: {shrunk:?}")
+                })?;
+                check(tc.choices() == out.choices, || {
+                    format!("{name}: the shrunk sequence is not what its replay realizes")
+                })?;
+                let input = (choices.as_slice(), constraints.as_slice());
+                let result = (tc.choices(), tc.constraints());
+                check(shortlex_at_most(result, input), || {
+                    format!("{name}: {:?} is larger than {choices:?}", out.choices)
+                })?;
+                if let Some((c, k)) = &smallest {
+                    check(shortlex_at_most(result, (c, k)), || {
+                        format!(
+                            "{name}: {:?} is larger than a failure it replayed",
+                            out.choices
+                        )
+                    })?;
+                }
+            }
+            Ok(())
+        });
+        assert!(shrunk_cases > 100, "only {shrunk_cases} cases failed");
+    }
+
+    #[test]
+    fn replay_is_deterministic_and_reproduces_the_case() {
+        holds(300, &with_choices(mixed()), |(choices, value)| {
+            let again = |tail| {
+                let mut tc = TestCase::replay(choices.clone(), tail, Budget::default());
+                let v = mixed().draw(&mut tc);
+                (v, tc.choices().to_vec())
+            };
+            let (first, second) = (again(Tail::Simplest), again(Tail::Simplest));
+            check(first == second, || "two replays differ".into())?;
+            check(first == (Ok(value.clone()), choices.clone()), || {
+                format!("replay changed the case: {first:?}")
+            })
+        });
+    }
+
+    #[test]
+    fn a_seed_gives_the_same_case_every_time() {
+        holds(100, &integers(0..=u64::MAX), |&seed| {
+            let draw = || {
+                let mut tc = TestCase::random(seed, Budget::default());
+                let v = mixed().draw(&mut tc);
+                (v, tc.choices().to_vec(), tc.spans().to_vec())
+            };
+            check(draw() == draw(), || format!("seed {seed} is not stable"))
+        });
+    }
+
+    #[test]
+    fn the_byte_backend_is_total_and_its_cases_replay() {
+        holds(300, &bytes(0..=200), |data| {
+            let mut tc = TestCase::from_bytes(data, Budget::default());
+            let value = mixed().draw(&mut tc);
+            tc.finish();
+            check(value.is_ok() && tc.stopped().is_none(), || {
+                format!("input {data:?} stopped the case: {:?}", tc.stopped())
+            })?;
+            let mut again =
+                TestCase::replay(tc.choices().to_vec(), Tail::Simplest, Budget::default());
+            check(mixed().draw(&mut again) == value, || {
+                "the recorded choices do not replay".into()
+            })
+        });
+    }
+}
