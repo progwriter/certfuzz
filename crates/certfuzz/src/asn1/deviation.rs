@@ -29,8 +29,17 @@ pub(super) mod number {
     pub const BOOLEAN: u32 = 1;
     pub const INTEGER: u32 = 2;
     pub const BIT_STRING: u32 = 3;
+    pub const OCTET_STRING: u32 = 4;
     pub const NULL: u32 = 5;
     pub const OBJECT_IDENTIFIER: u32 = 6;
+    pub const UTF8_STRING: u32 = 12;
+    pub const NUMERIC_STRING: u32 = 18;
+    pub const PRINTABLE_STRING: u32 = 19;
+    pub const TELETEX_STRING: u32 = 20;
+    pub const IA5_STRING: u32 = 22;
+    pub const VISIBLE_STRING: u32 = 26;
+    pub const UNIVERSAL_STRING: u32 = 28;
+    pub const BMP_STRING: u32 = 30;
 }
 
 pub(super) fn universal(number: u32, constructed: bool) -> Tag {

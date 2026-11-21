@@ -25,6 +25,7 @@ mod length;
 mod node;
 mod path;
 mod primitive;
+mod string;
 mod tag;
 
 pub use deviation::DeviationError;
@@ -40,5 +41,9 @@ pub use primitive::{
     deviate_boolean, deviate_boolean_as, deviate_integer, deviate_integer_as, deviate_null,
     deviate_null_as, deviate_oid, deviate_oid_as, integer_bytes, integer_i64, integer_u64,
     integer_with, null, null_with, oid, oid_der, oid_with,
+};
+pub use string::{
+    StringDeviation, StringKind, bmp, deviate_string, deviate_string_as, ia5, numeric,
+    octet_string, printable, string_with, teletex, universal, utf8, visible,
 };
 pub use tag::{Class, Tag, TagForm};
