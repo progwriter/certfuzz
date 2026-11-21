@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Deviation labels and the framing labels an [`Encoding`] implies.
+//!
+//! Clause numbers refer to ITU-T X.690 (02/2021) and were checked against
+//! its text.
+
+use super::encoding::Encoding;
+use super::length::LengthForm;
+use super::tag::{Tag, TagForm};
+
+/// Whether a deviation is still valid BER.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LabelKind {
+    /// Valid BER that DER forbids.
+    BerNotDer,
+    /// Not valid BER either.
+    InvalidBer,
+}
+
+/// A named deviation from DER and the rule it breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Label {
+    /// Stable identifier, e.g. `asn1.length.non-minimal`.
+    pub id: &'static str,
+    /// The violated clause, e.g. `X.690 10.1`.
+    pub clause: &'static str,
+    /// Whether the result is still valid BER.
+    pub kind: LabelKind,
+}
+
+/// Facts about a node that decide which framing labels apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameContext {
+    /// The node's tag.
+    pub tag: Tag,
+    /// Whether the body is constructed (children) rather than primitive.
+    pub body_constructed: bool,
+    /// Actual number of contents octets (excluding end-of-contents).
+    pub contents_len: u64,
+}
+
+const HIGH_FORM_LOW_NUMBER: Label = Label {
+    id: "asn1.tag.high-form-low-number",
+    clause: "X.690 8.1.2.2",
+    kind: LabelKind::InvalidBer,
+};
+const LEADING_0X80: Label = Label {
+    id: "asn1.tag.leading-0x80",
+    clause: "X.690 8.1.2.4.2 c)",
+    kind: LabelKind::InvalidBer,
+};
+const CONSTRUCTED_BIT_MISMATCH: Label = Label {
+    id: "asn1.constructed-bit.mismatch",
+    clause: "X.690 8.1.2.5",
+    kind: LabelKind::InvalidBer,
+};
+const LONG_FORM_SHORT: Label = Label {
+    id: "asn1.length.long-form-short",
+    clause: "X.690 10.1",
+    kind: LabelKind::BerNotDer,
+};
+const NON_MINIMAL: Label = Label {
+    id: "asn1.length.non-minimal",
+    clause: "X.690 10.1",
+    kind: LabelKind::BerNotDer,
+};
+const RESERVED_0XFF: Label = Label {
+    id: "asn1.length.reserved-0xff",
+    clause: "X.690 8.1.3.5 c)",
+    kind: LabelKind::InvalidBer,
+};
+const INDEFINITE: Label = Label {
+    id: "asn1.length.indefinite",
+    clause: "X.690 10.1",
+    kind: LabelKind::BerNotDer,
+};
+const INDEFINITE_PRIMITIVE: Label = Label {
+    id: "asn1.length.indefinite-primitive",
+    clause: "X.690 8.1.3.2 a)",
+    kind: LabelKind::InvalidBer,
+};
+const MISSING_EOC: Label = Label {
+    id: "asn1.length.missing-eoc",
+    clause: "X.690 8.1.3.6.2",
+    kind: LabelKind::InvalidBer,
+};
+const DECLARED_MISMATCH: Label = Label {
+    id: "asn1.length.declared-mismatch",
+    clause: "X.690 8.1.3.3",
+    kind: LabelKind::InvalidBer,
+};
+/// Reported by the encoder, not by [`Encoding::labels`], when children are
+/// emitted in an order that differs from DER order.
+pub const ORDER_AS_GIVEN: Label = Label {
+    id: "asn1.order.as-given",
+    clause: "X.690 10.3, 11.6",
+    kind: LabelKind::BerNotDer,
+};
+
+impl Encoding {
+    /// Framing labels this encoding implies in `ctx`, in a fixed order (tag,
+    /// constructed bit, length). DER framing yields none.
+    ///
+    /// Only deviations that the encoding itself guarantees in the emitted
+    /// bytes are reported. The order label ([`ORDER_AS_GIVEN`]) is not: whether
+    /// the output differs from DER order depends on the children, so the
+    /// encoder (increment 2) reports it only when the emitted order differs.
+    pub fn labels(&self, ctx: &FrameContext) -> Vec<Label> {
+        let mut labels = Vec::new();
+
+        if let TagForm::HighForm { padding } = self.tag_form {
+            if ctx.tag.number < 31 {
+                labels.push(HIGH_FORM_LOW_NUMBER);
+            }
+            // Tag number 0 in high form is a single 0x00 group, whose bits
+            // 7-1 are all zero, which 8.1.2.4.2 c) forbids like padding does.
+            if padding > 0 || ctx.tag.number == 0 {
+                labels.push(LEADING_0X80);
+            }
+        }
+
+        if self.resolved_constructed_bit(&ctx.tag) != ctx.body_constructed {
+            labels.push(CONSTRUCTED_BIT_MISMATCH);
+        }
+
+        match self.length {
+            LengthForm::Minimal => {}
+            LengthForm::Long { .. } => {
+                let used = self.length_len(ctx.contents_len) - 1;
+                if ctx.contents_len < 128 {
+                    labels.push(LONG_FORM_SHORT);
+                } else if used > LengthForm::Minimal.len(ctx.contents_len) - 1 {
+                    labels.push(NON_MINIMAL);
+                }
+                if used == 127 {
+                    labels.push(RESERVED_0XFF);
+                }
+            }
+            LengthForm::Indefinite { eoc } => {
+                // 8.1.3.2 a) keys primitive vs constructed on the bit written.
+                labels.push(if self.resolved_constructed_bit(&ctx.tag) {
+                    INDEFINITE
+                } else {
+                    INDEFINITE_PRIMITIVE
+                });
+                if !eoc {
+                    labels.push(MISSING_EOC);
+                }
+            }
+            LengthForm::Declared(n) => {
+                if n != ctx.contents_len {
+                    labels.push(DECLARED_MISMATCH);
+                }
+            }
+        }
+        labels
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::length::LengthForm;
+    use super::super::tag::Class;
+    use super::*;
+    use crate::asn1::{ConstructedBit, Order};
+
+    fn ctx(number: u32, body_constructed: bool, contents_len: u64) -> FrameContext {
+        FrameContext {
+            tag: Tag {
+                class: Class::Universal,
+                constructed: body_constructed,
+                number,
+            },
+            body_constructed,
+            contents_len,
+        }
+    }
+
+    fn ids(enc: &Encoding, ctx: &FrameContext) -> Vec<&'static str> {
+        enc.labels(ctx).iter().map(|l| l.id).collect()
+    }
+
+    fn with_length(length: LengthForm) -> Encoding {
+        Encoding {
+            length,
+            ..Encoding::default()
+        }
+    }
+
+    #[test]
+    fn der_framing_has_no_labels() {
+        let enc = Encoding::default();
+        for c in [
+            ctx(2, false, 0),
+            ctx(2, false, 127),
+            ctx(16, true, 128),
+            ctx(31, true, 70000),
+        ] {
+            assert!(enc.labels(&c).is_empty());
+        }
+    }
+
+    #[test]
+    fn long_length_matching_der_has_no_labels() {
+        let enc = with_length(LengthForm::Long { octets: 2 });
+        assert!(enc.labels(&ctx(2, false, 256)).is_empty());
+        let enc = with_length(LengthForm::Long { octets: 1 });
+        assert!(enc.labels(&ctx(2, false, 128)).is_empty());
+        let enc = with_length(LengthForm::Declared(7));
+        assert!(enc.labels(&ctx(2, false, 7)).is_empty());
+    }
+
+    #[test]
+    fn high_form_on_low_number_is_invalid_ber() {
+        let enc = Encoding {
+            tag_form: TagForm::HighForm { padding: 0 },
+            ..Encoding::default()
+        };
+        assert_eq!(
+            ids(&enc, &ctx(5, false, 0)),
+            ["asn1.tag.high-form-low-number"]
+        );
+        assert_eq!(
+            ids(&enc, &ctx(30, false, 0)),
+            ["asn1.tag.high-form-low-number"]
+        );
+        assert!(enc.labels(&ctx(31, false, 0)).is_empty());
+        assert!(enc.labels(&ctx(u32::MAX, false, 0)).is_empty());
+    }
+
+    #[test]
+    fn high_form_padding_is_invalid_ber() {
+        let enc = Encoding {
+            tag_form: TagForm::HighForm { padding: 1 },
+            ..Encoding::default()
+        };
+        assert_eq!(ids(&enc, &ctx(31, false, 0)), ["asn1.tag.leading-0x80"]);
+        assert_eq!(
+            ids(&enc, &ctx(5, false, 0)),
+            ["asn1.tag.high-form-low-number", "asn1.tag.leading-0x80"]
+        );
+        assert_eq!(
+            enc.labels(&ctx(31, false, 0))[0].kind,
+            LabelKind::InvalidBer
+        );
+    }
+
+    #[test]
+    fn high_form_on_tag_zero_has_a_zero_group_even_without_padding() {
+        let enc = Encoding {
+            tag_form: TagForm::HighForm { padding: 0 },
+            ..Encoding::default()
+        };
+        assert_eq!(
+            ids(&enc, &ctx(0, false, 0)),
+            ["asn1.tag.high-form-low-number", "asn1.tag.leading-0x80"]
+        );
+        assert_eq!(
+            ids(&enc, &ctx(1, false, 0)),
+            ["asn1.tag.high-form-low-number"]
+        );
+    }
+
+    #[test]
+    fn constructed_bit_mismatch_follows_the_body() {
+        let set = Encoding {
+            constructed_bit: ConstructedBit::Set,
+            ..Encoding::default()
+        };
+        let clear = Encoding {
+            constructed_bit: ConstructedBit::Clear,
+            ..Encoding::default()
+        };
+        assert_eq!(
+            ids(&set, &ctx(2, false, 0)),
+            ["asn1.constructed-bit.mismatch"]
+        );
+        assert!(set.labels(&ctx(16, true, 0)).is_empty());
+        assert_eq!(
+            ids(&clear, &ctx(16, true, 0)),
+            ["asn1.constructed-bit.mismatch"]
+        );
+        assert!(clear.labels(&ctx(2, false, 0)).is_empty());
+    }
+
+    #[test]
+    fn constructed_bit_from_tag_disagreeing_with_body_is_a_mismatch() {
+        let mut c = ctx(16, true, 0);
+        c.tag.constructed = false;
+        assert_eq!(
+            ids(&Encoding::default(), &c),
+            ["asn1.constructed-bit.mismatch"]
+        );
+    }
+
+    #[test]
+    fn long_form_for_short_length_is_ber_not_der() {
+        let enc = with_length(LengthForm::Long { octets: 1 });
+        let labels = enc.labels(&ctx(2, false, 5));
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].id, "asn1.length.long-form-short");
+        assert_eq!(labels[0].kind, LabelKind::BerNotDer);
+        assert_eq!(
+            ids(
+                &with_length(LengthForm::Long { octets: 0 }),
+                &ctx(2, false, 127)
+            ),
+            ["asn1.length.long-form-short"]
+        );
+        assert_eq!(
+            ids(
+                &with_length(LengthForm::Long { octets: 0 }),
+                &ctx(2, false, 0)
+            ),
+            ["asn1.length.long-form-short"]
+        );
+    }
+
+    #[test]
+    fn padded_long_length_is_ber_not_der() {
+        let enc = with_length(LengthForm::Long { octets: 3 });
+        assert_eq!(ids(&enc, &ctx(2, false, 128)), ["asn1.length.non-minimal"]);
+        assert_eq!(ids(&enc, &ctx(2, false, 255)), ["asn1.length.non-minimal"]);
+        assert!(enc.labels(&ctx(2, false, 65536)).is_empty());
+    }
+
+    #[test]
+    fn clamped_127_octet_length_is_reserved_0xff() {
+        for octets in [127u8, 200, 255] {
+            let enc = with_length(LengthForm::Long { octets });
+            assert_eq!(
+                ids(&enc, &ctx(2, false, 300)),
+                ["asn1.length.non-minimal", "asn1.length.reserved-0xff"]
+            );
+        }
+        let enc = with_length(LengthForm::Long { octets: 126 });
+        assert_eq!(ids(&enc, &ctx(2, false, 300)), ["asn1.length.non-minimal"]);
+        let label = with_length(LengthForm::Long { octets: 127 }).labels(&ctx(2, false, 300))[1];
+        assert_eq!(label.kind, LabelKind::InvalidBer);
+        assert_eq!(label.clause, "X.690 8.1.3.5 c)");
+    }
+
+    #[test]
+    fn indefinite_length_on_primitive_is_invalid_ber() {
+        let enc = with_length(LengthForm::Indefinite { eoc: true });
+        assert_eq!(ids(&enc, &ctx(16, true, 10)), ["asn1.length.indefinite"]);
+        assert_eq!(enc.labels(&ctx(16, true, 10))[0].kind, LabelKind::BerNotDer);
+        assert_eq!(
+            ids(&enc, &ctx(2, false, 10)),
+            ["asn1.length.indefinite-primitive"]
+        );
+        assert_eq!(
+            enc.labels(&ctx(2, false, 10))[0].kind,
+            LabelKind::InvalidBer
+        );
+    }
+
+    #[test]
+    fn indefinite_length_follows_the_written_constructed_bit() {
+        let enc = |constructed_bit| Encoding {
+            length: LengthForm::Indefinite { eoc: true },
+            constructed_bit,
+            ..Encoding::default()
+        };
+        assert_eq!(
+            ids(&enc(ConstructedBit::Clear), &ctx(16, true, 10)),
+            [
+                "asn1.constructed-bit.mismatch",
+                "asn1.length.indefinite-primitive"
+            ]
+        );
+        assert_eq!(
+            ids(&enc(ConstructedBit::Set), &ctx(2, false, 10)),
+            ["asn1.constructed-bit.mismatch", "asn1.length.indefinite"]
+        );
+    }
+
+    #[test]
+    fn indefinite_without_eoc_is_invalid_ber() {
+        let enc = with_length(LengthForm::Indefinite { eoc: false });
+        assert_eq!(
+            ids(&enc, &ctx(16, true, 10)),
+            ["asn1.length.indefinite", "asn1.length.missing-eoc"]
+        );
+        assert_eq!(
+            ids(&enc, &ctx(2, false, 10)),
+            [
+                "asn1.length.indefinite-primitive",
+                "asn1.length.missing-eoc"
+            ]
+        );
+    }
+
+    #[test]
+    fn declared_length_labels_only_a_lie() {
+        let enc = with_length(LengthForm::Declared(6));
+        assert_eq!(
+            ids(&enc, &ctx(2, false, 5)),
+            ["asn1.length.declared-mismatch"]
+        );
+        assert_eq!(enc.labels(&ctx(2, false, 5))[0].kind, LabelKind::InvalidBer);
+        assert!(enc.labels(&ctx(2, false, 6)).is_empty());
+        let enc = with_length(LengthForm::Declared(u64::MAX));
+        assert_eq!(
+            ids(&enc, &ctx(2, false, 0)),
+            ["asn1.length.declared-mismatch"]
+        );
+    }
+
+    #[test]
+    fn order_is_never_reported_by_framing_labels() {
+        let enc = Encoding {
+            order: Order::AsGiven,
+            ..Encoding::default()
+        };
+        assert!(enc.labels(&ctx(17, true, 0)).is_empty());
+        assert_eq!(ORDER_AS_GIVEN.kind, LabelKind::BerNotDer);
+    }
+
+    #[test]
+    fn labels_come_in_fixed_order() {
+        let enc = Encoding {
+            tag_form: TagForm::HighForm { padding: 1 },
+            length: LengthForm::Indefinite { eoc: false },
+            constructed_bit: ConstructedBit::Clear,
+            order: Order::AsGiven,
+        };
+        assert_eq!(
+            ids(&enc, &ctx(5, true, 0)),
+            [
+                "asn1.tag.high-form-low-number",
+                "asn1.tag.leading-0x80",
+                "asn1.constructed-bit.mismatch",
+                "asn1.length.indefinite-primitive",
+                "asn1.length.missing-eoc",
+            ]
+        );
+    }
+
+    #[test]
+    fn every_label_cites_a_clause_under_the_asn1_namespace() {
+        for l in [
+            HIGH_FORM_LOW_NUMBER,
+            LEADING_0X80,
+            CONSTRUCTED_BIT_MISMATCH,
+            LONG_FORM_SHORT,
+            NON_MINIMAL,
+            RESERVED_0XFF,
+            INDEFINITE,
+            INDEFINITE_PRIMITIVE,
+            MISSING_EOC,
+            DECLARED_MISMATCH,
+            ORDER_AS_GIVEN,
+        ] {
+            assert!(l.id.starts_with("asn1."));
+            assert!(l.clause.starts_with("X.690 "));
+        }
+    }
+}
