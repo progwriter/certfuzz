@@ -49,21 +49,82 @@ struct Frame<'a> {
 /// Framing and order labels need the node sizes; if a size overflows
 /// `usize` (unreachable on 64-bit targets) only content labels are listed.
 ///
+/// Memory is O(nodes) for the traversal plus the output, where every
+/// label owns a copy of its path: O(labels x depth) in the worst case. A
+/// chain of 100,000 nodes that all carry a label therefore needs about
+/// 40 GB of paths; use [`collect_label_indices`] for trees like that.
+///
 /// [`Encoding::labels`]: super::Encoding::labels
 pub fn collect_labels(root: &Node) -> Vec<(Path, Label)> {
-    let layout = layout(root);
     let mut labels = Vec::new();
+    walk(root, &mut |_, path, label| {
+        labels.push((Path(path.to_vec()), label));
+    });
+    labels
+}
+
+/// Like [`collect_labels`], but locates each label by the pre-order index
+/// of its node (the root is 0, then each node before its children, the
+/// same numbering as [`Parsed::nodes`]) instead of a path.
+///
+/// Memory is O(nodes + labels) whatever the depth. Turn an index into a
+/// [`Path`] with [`path_of_index`].
+///
+/// [`Parsed::nodes`]: super::Parsed::nodes
+pub fn collect_label_indices(root: &Node) -> Vec<(usize, Label)> {
+    let mut labels = Vec::new();
+    walk(root, &mut |index, _, label| labels.push((index, label)));
+    labels
+}
+
+/// The path of the node with pre-order `index` (see
+/// [`collect_label_indices`]), or `None` if the tree has fewer nodes.
+/// Iterative, O(nodes).
+pub fn path_of_index(root: &Node, index: usize) -> Option<Path> {
+    let mut found = None;
+    let mut counter = 0;
+    let mut path = Vec::new();
+    let mut stack = Vec::new();
+    if index == 0 {
+        return Some(Path(path));
+    }
+    push_children(root, &mut stack);
+    counter += 1;
+    while let Some(top) = stack.last_mut() {
+        let Some(child) = top.children.get(top.next) else {
+            stack.pop();
+            path.pop();
+            continue;
+        };
+        path.push(top.next);
+        top.next += 1;
+        if counter == index {
+            found = Some(Path(path));
+            break;
+        }
+        counter += 1;
+        let depth = stack.len();
+        push_children(child, &mut stack);
+        if stack.len() == depth {
+            path.pop();
+        }
+    }
+    found
+}
+
+fn push_children<'a>(node: &'a Node, stack: &mut Vec<Frame<'a>>) {
+    if let Body::Constructed(children) = &node.body {
+        stack.push(Frame { children, next: 0 });
+    }
+}
+
+fn walk(root: &Node, emit: &mut dyn FnMut(usize, &[usize], Label)) {
+    let layout = layout(root);
     let mut path = Vec::new();
     let mut stack = Vec::new();
     let mut counter = 0;
-    visit(
-        root,
-        &mut counter,
-        layout.as_ref(),
-        &path,
-        &mut labels,
-        &mut stack,
-    );
+    visit(root, &mut counter, layout.as_ref(), &path, emit);
+    push_children(root, &mut stack);
     while let Some(top) = stack.last_mut() {
         let Some(child) = top.children.get(top.next) else {
             stack.pop();
@@ -73,50 +134,40 @@ pub fn collect_labels(root: &Node) -> Vec<(Path, Label)> {
         path.push(top.next);
         top.next += 1;
         let depth = stack.len();
-        visit(
-            child,
-            &mut counter,
-            layout.as_ref(),
-            &path,
-            &mut labels,
-            &mut stack,
-        );
+        visit(child, &mut counter, layout.as_ref(), &path, emit);
+        push_children(child, &mut stack);
         if stack.len() == depth {
             path.pop();
         }
     }
-    labels
 }
 
-fn visit<'a>(
-    node: &'a Node,
+fn visit(
+    node: &Node,
     counter: &mut usize,
     layout: Option<&Layout>,
     path: &[usize],
-    labels: &mut Vec<(Path, Label)>,
-    stack: &mut Vec<Frame<'a>>,
+    emit: &mut dyn FnMut(usize, &[usize], Label),
 ) {
     let index = *counter;
     *counter += 1;
-    let mut found = Vec::new();
     if let Some(layout) = layout {
-        let constructed = matches!(node.body, Body::Constructed(_));
         if !matches!(node.body, Body::Raw(_)) {
             let ctx = FrameContext {
                 tag: node.tag,
-                body_constructed: constructed,
+                body_constructed: matches!(node.body, Body::Constructed(_)),
                 contents_len: layout.contents_len(index),
             };
-            found.extend(node.encoding.labels(&ctx));
+            for label in node.encoding.labels(&ctx) {
+                emit(index, path, label);
+            }
         }
         if node.encoding.order == Order::AsGiven && layout.der_order_differs(node, index) {
-            found.push(ORDER_AS_GIVEN);
+            emit(index, path, ORDER_AS_GIVEN);
         }
     }
-    found.extend_from_slice(&node.content_labels);
-    labels.extend(found.into_iter().map(|label| (Path(path.to_vec()), label)));
-    if let Body::Constructed(children) = &node.body {
-        stack.push(Frame { children, next: 0 });
+    for label in &node.content_labels {
+        emit(index, path, *label);
     }
 }
 
@@ -397,5 +448,74 @@ mod tests {
         assert_eq!(labels.len(), 1);
         assert_eq!(labels[0].0.0.len(), DEPTH);
         assert!(labels[0].0.0.iter().all(|i| *i == 0));
+    }
+
+    #[test]
+    fn label_indices_are_pre_order_and_resolve_to_paths() {
+        let mut leaf = prim(5, &[]);
+        leaf.content_labels.push(CONTENT);
+        let mut mid = seq(vec![prim(2, &[1]), leaf.clone()]);
+        mid.encoding.length = LengthForm::Indefinite { eoc: true };
+        let tree = seq(vec![mid, leaf]);
+        let indices: Vec<_> = collect_label_indices(&tree)
+            .into_iter()
+            .map(|(i, l)| (i, l.id))
+            .collect();
+        assert_eq!(
+            indices,
+            [
+                (1, "asn1.length.indefinite"),
+                (3, "test.content"),
+                (4, "test.content")
+            ]
+        );
+        let paths: Vec<_> = (0..6)
+            .map(|i| path_of_index(&tree, i).map(|p| p.0))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                Some(vec![]),
+                Some(vec![0]),
+                Some(vec![0, 0]),
+                Some(vec![0, 1]),
+                Some(vec![1]),
+                None
+            ]
+        );
+        for (path, _) in collect_labels(&tree) {
+            assert!(node_at(&tree, &path).is_some());
+        }
+    }
+
+    #[test]
+    fn label_indices_stay_linear_when_every_node_of_a_deep_chain_is_labeled() {
+        // collect_labels would need depth^2 / 2 path entries here (~40 GB).
+        const DEPTH: usize = 100_000;
+        let mut node = prim(5, &[]);
+        for _ in 0..DEPTH {
+            node = seq(vec![node]);
+            node.encoding.length = LengthForm::Indefinite { eoc: true };
+        }
+        let labels = collect_label_indices(&node);
+        assert_eq!(labels.len(), DEPTH);
+        assert_eq!(labels[DEPTH - 1].0, DEPTH - 1);
+        assert_eq!(path_of_index(&node, DEPTH).map(|p| p.0.len()), Some(DEPTH));
+    }
+
+    #[test]
+    fn collect_labels_on_a_deep_chain_with_few_labels_is_cheap() {
+        const DEPTH: usize = 100_000;
+        let mut leaf = prim(5, &[]);
+        leaf.content_labels.push(CONTENT);
+        let mut node = leaf;
+        for _ in 0..DEPTH {
+            node = seq(vec![node]);
+        }
+        node.content_labels.push(CONTENT);
+        let labels = collect_labels(&node);
+        assert_eq!(labels.len(), 2);
+        assert!(labels[0].0.0.is_empty());
+        assert_eq!(labels[1].0.0.len(), DEPTH);
     }
 }

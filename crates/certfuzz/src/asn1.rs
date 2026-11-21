@@ -48,7 +48,7 @@ pub use encoding::{ConstructedBit, Encoding, Order};
 pub use label::{FrameContext, Label, LabelKind};
 pub use length::LengthForm;
 pub use node::{Body, Node, SetKind};
-pub use path::{Path, collect_labels, node_at, node_at_mut};
+pub use path::{Path, collect_label_indices, collect_labels, node_at, node_at_mut, path_of_index};
 pub use primitive::{
     BitStringDeviation, BooleanDeviation, IntegerDeviation, NullDeviation, OidDeviation,
     bit_string, bit_string_with, boolean, boolean_with, deviate_bit_string, deviate_bit_string_as,
