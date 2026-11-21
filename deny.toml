@@ -80,6 +80,20 @@ deny = [
     { crate = "pkcs1", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "der", "spki", "pkcs8", "sec1"] },
     { crate = "pkcs8", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "der", "spki", "pkcs1", "sec1"] },
     { crate = "sec1", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "der", "spki", "pkcs1", "pkcs8"] },
+
+    # Other RustCrypto PKI codecs (password-based encryption, PKCS#7, PKCS#12,
+    # CMS, OCSP, timestamping, CRMF, CMP). Nothing in certfuzz needs them and
+    # certfuzz must not use them to encode its own output. `const-oid` is
+    # deliberately not banned: the signer crates depend on it and it only
+    # defines OID values, not an encoding.
+    { crate = "pkcs5" },
+    { crate = "pkcs7" },
+    { crate = "pkcs12" },
+    { crate = "cms" },
+    { crate = "x509-ocsp" },
+    { crate = "x509-tsp" },
+    { crate = "crmf" },
+    { crate = "cmpv2" },
 ]
 
 [sources]
