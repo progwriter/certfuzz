@@ -21,7 +21,8 @@
 //!   [`bind`], ...) that open a span each;
 //! - the on-disk choice format v1, binary and text, with strict bounded
 //!   decoders ([`encode_binary`], [`decode_binary`], [`encode_text`],
-//!   [`parse_text`]).
+//!   [`parse_text`]);
+//! - the shrinker ([`shrink()`]) with its cache and budgets.
 //!
 //! Must not contain ASN.1 or X.509 knowledge. May not use any other
 //! certfuzz module.
@@ -30,6 +31,7 @@ mod choice;
 mod format;
 mod generator;
 mod rng;
+mod shrink;
 mod span;
 mod test_case;
 
@@ -42,5 +44,6 @@ pub use generator::{
     Generator, MAX_RECURSION_DEPTH, bind, booleans, bytes, filter, integers, just, labeled, map,
     one_of, option, recursive, signed, vec, weighted,
 };
+pub use shrink::{ShrinkBudget, Shrunk, shrink};
 pub use span::{Span, SpanLabel};
 pub use test_case::{Budget, Stop, Tail, TestCase};
