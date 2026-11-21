@@ -24,5 +24,12 @@ required-features = ["cli"]
 [dependencies]
 thiserror = "2"
 
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "asn1"
+harness = false
+
 [lints]
 workspace = true
