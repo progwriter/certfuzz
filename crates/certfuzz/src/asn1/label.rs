@@ -54,6 +54,10 @@ pub(super) const LEADING_0X80: Label = Label {
     clause: "X.690 8.1.2.4.2 c)",
     kind: LabelKind::InvalidBer,
 };
+/// The identifier's constructed bit disagrees with the body, whatever the
+/// type. A fixed-form type in the wrong form also breaks the rule of its
+/// type, which `asn1.form.wrong-for-type` names (see
+/// [`FORM_WRONG_FOR_TYPE`](super::content::FORM_WRONG_FOR_TYPE)).
 pub(super) const CONSTRUCTED_BIT_MISMATCH: Label = Label {
     id: "asn1.constructed-bit.mismatch",
     clause: "X.690 8.1.2.5",

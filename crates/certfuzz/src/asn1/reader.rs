@@ -19,8 +19,8 @@
 use std::ops::Range;
 
 use super::content::{
-    Form, STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact, is_octet_segmented,
-    needs_joined, primitive_facts, universal_form,
+    FORM_WRONG_FOR_TYPE, Form, STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact,
+    is_octet_segmented, needs_joined, primitive_facts, universal_form,
 };
 use super::encoding::{ConstructedBit, Encoding, Order};
 use super::label::{FrameContext, LEADING_0X80, Label, LabelKind};
@@ -985,6 +985,16 @@ impl Parser<'_> {
     /// size. Components that are not segments of the right type are not
     /// marked, so they keep their own facts.
     fn add_content_facts(&mut self) {
+        // Reported whatever the body is, so it comes before the cases that
+        // skip a node's content.
+        for node in &mut self.nodes {
+            let wrong_form = node.tag.class == Class::Universal
+                && universal_form(node.tag.number)
+                    .is_some_and(|form| (form == Form::Constructed) != node.tag.constructed);
+            if wrong_form && node.kind != ParsedKind::Raw {
+                node.facts.push(FORM_WRONG_FOR_TYPE);
+            }
+        }
         let mut inside = vec![false; self.nodes.len()];
         for index in 0..self.nodes.len() {
             let Some(node) = self.nodes.get(index) else {
@@ -1815,7 +1825,11 @@ mod tests {
         assert_eq!(parsed.bytes(&node.contents), hex("02 01 05"));
         assert_eq!(
             ids(&node.facts),
-            ["asn1.constructed-bit.mismatch", "asn1.length.indefinite"]
+            [
+                "asn1.constructed-bit.mismatch",
+                "asn1.length.indefinite",
+                "asn1.form.wrong-for-type"
+            ]
         );
     }
 
@@ -1838,13 +1852,18 @@ mod tests {
 
     #[test]
     fn fixed_form_primitive_types_with_the_constructed_bit_stay_opaque() {
+        let form = "asn1.form.wrong-for-type";
         let cases: [(&str, &str, &[&str]); 6] = [
-            ("21 03 01 01 ff", "01 01 ff", &["asn1.boolean.wrong-length"]),
-            ("22 02 05 00", "05 00", &[]),
-            ("25 00", "", &[]),
-            ("26 00", "", &["asn1.oid.empty"]),
-            ("2a 03 02 01 05", "02 01 05", &[]),
-            ("2d 03 02 01 05", "02 01 05", &[]),
+            (
+                "21 03 01 01 ff",
+                "01 01 ff",
+                &[form, "asn1.boolean.wrong-length"],
+            ),
+            ("22 02 05 00", "05 00", &[form]),
+            ("25 00", "", &[form]),
+            ("26 00", "", &[form, "asn1.oid.empty"]),
+            ("2a 03 02 01 05", "02 01 05", &[form]),
+            ("2d 03 02 01 05", "02 01 05", &[form]),
         ];
         for (text, contents, content_facts) in cases {
             let input = hex(text);
@@ -1860,6 +1879,63 @@ mod tests {
     }
 
     #[test]
+    fn real_the_iri_types_and_the_time_types_are_fixed_primitive() {
+        let form = "asn1.form.wrong-for-type";
+        for number in [9_u8, 14, 31, 32, 33, 34, 35, 36] {
+            let (primitive, constructed) = if number < 31 {
+                (
+                    format!("{number:02x} 00"),
+                    format!("{:02x} 00", 0x20 | number),
+                )
+            } else {
+                (format!("1f {number:02x} 00"), format!("3f {number:02x} 00"))
+            };
+            let input = hex(&primitive);
+            assert!(
+                !facts_of(&parse_ok(&input), 0).contains(&form),
+                "{primitive}"
+            );
+            let input = hex(&constructed);
+            assert!(
+                facts_of(&parse_ok(&input), 0).contains(&form),
+                "{constructed}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_of_and_set_of_share_the_constructed_rule() {
+        let form = "asn1.form.wrong-for-type";
+        for (text, wrong) in [
+            ("30 00", false),
+            ("31 00", false),
+            ("10 00", true),
+            ("11 00", true),
+        ] {
+            let input = hex(text);
+            assert_eq!(
+                facts_of(&parse_ok(&input), 0).contains(&form),
+                wrong,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_form_types_in_their_form_have_no_wrong_form_fact() {
+        for text in [
+            "01 01 ff", "02 01 05", "0a 01 00", "05 00", "06 01 2a", "30 00", "31 00",
+        ] {
+            let input = hex(text);
+            let parsed = parse_ok(&input);
+            assert!(
+                !facts_of(&parsed, 0).contains(&"asn1.form.wrong-for-type"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn primitive_sequence_and_set_are_framed_as_children_when_they_can_be() {
         for (text, children) in [("10 00", 0), ("11 00", 0), ("10 03 02 01 05", 1)] {
             let input = hex(text);
@@ -1869,6 +1945,11 @@ mod tests {
             assert!(!node.tag.constructed, "{text}");
             assert_eq!(node.encoding.constructed_bit, ConstructedBit::Clear);
             assert_eq!(framing(node), ["asn1.constructed-bit.mismatch"], "{text}");
+            assert_eq!(
+                ids(node.content_facts()),
+                ["asn1.form.wrong-for-type"],
+                "{text}"
+            );
             assert_eq!(parsed.children(node).len(), children, "{text}");
         }
         let input = hex("10 02 02 05");
@@ -1876,7 +1957,13 @@ mod tests {
         let node = parsed.node(0).expect("node");
         assert_eq!(node.kind, ParsedKind::Primitive);
         assert_eq!(node.encoding.constructed_bit, ConstructedBit::FromTag);
-        assert_eq!(ids(&node.facts), ["asn1.reader.unframed-constructed"]);
+        assert_eq!(
+            ids(&node.facts),
+            [
+                "asn1.reader.unframed-constructed",
+                "asn1.form.wrong-for-type"
+            ]
+        );
         assert_eq!(parsed.bytes(&node.contents), [0x02, 0x05]);
     }
 
@@ -2980,11 +3067,22 @@ mod tests {
         boolean.encoding.constructed_bit = ConstructedBit::Set;
         let mut oid = oid_with(&[1, 2, 840], OidDeviation::Empty).expect("applies");
         oid.encoding.constructed_bit = ConstructedBit::Set;
-        for node in [boolean, oid] {
+        let cases = [
+            (boolean, "asn1.boolean.wrong-length"),
+            (oid, "asn1.oid.empty"),
+        ];
+        for (node, content_fact) in cases {
             assert_covers(&node);
             let input = enc(&node);
             let parsed = parse_ok(&input);
-            assert_eq!(parsed.node(0).expect("node").facts.len(), 2);
+            assert_eq!(
+                ids(&parsed.node(0).expect("node").facts),
+                [
+                    "asn1.constructed-bit.mismatch",
+                    "asn1.form.wrong-for-type",
+                    content_fact
+                ],
+            );
         }
     }
 

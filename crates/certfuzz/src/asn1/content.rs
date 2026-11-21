@@ -58,9 +58,17 @@ pub(super) const TIME_MALFORMED: Label = Label {
 // Universal tag numbers (X.680 Table 1) of string types that have no
 // constructor or `StringKind` here but whose constructed form is checked.
 const OBJECT_DESCRIPTOR: u32 = 7;
+const REAL: u32 = 9;
+const TIME: u32 = 14;
 const VIDEOTEX_STRING: u32 = 21;
 const GRAPHIC_STRING: u32 = 25;
 const GENERAL_STRING: u32 = 27;
+const DATE: u32 = 31;
+const TIME_OF_DAY: u32 = 32;
+const DATE_TIME: u32 = 33;
+const DURATION: u32 = 34;
+const OID_IRI: u32 = 35;
+const RELATIVE_OID_IRI: u32 = 36;
 
 /// The form X.690 requires of a universal type's encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,11 +77,29 @@ pub(super) enum Form {
     Constructed,
 }
 
+/// Reported on a universal node of a fixed-form type whose identifier has
+/// the other form: a primitive type with the constructed bit set, or
+/// SEQUENCE or SET with it clear (tags 16 and 17 also carry SEQUENCE OF and
+/// SET OF, which have the same rule). It breaks the rule of the type
+/// (`asn1.form.wrong-for-type`), whereas `asn1.constructed-bit.mismatch`
+/// (X.690 8.1.2.5) says only that the bit disagrees with the body, which
+/// also happens to types whose form is not fixed. The reader reports both.
+pub(super) const FORM_WRONG_FOR_TYPE: Label = Label {
+    id: "asn1.form.wrong-for-type",
+    clause: "X.690 8.2.1, 8.3.1, 8.4, 8.5.1, 8.8.1, 8.9.1, 8.10.1, 8.11.1, 8.12.1, \
+             8.19.1, 8.20.1, 8.21.1, 8.22.1, 8.26.1.1, 8.26.2.1, 8.26.3.1, \
+             8.26.4.1, 8.26.5.1",
+    kind: LabelKind::InvalidBer,
+};
+
 /// The form X.690 requires of the universal type `tag_number`, if it is
-/// fixed: BOOLEAN, INTEGER, ENUMERATED, NULL, OBJECT IDENTIFIER and
-/// RELATIVE-OID are primitive (8.2.1, 8.3.1, 8.4, 8.8.1, 8.19.1, 8.20.1),
-/// SEQUENCE and SET constructed (8.9.1, 8.11.1). The string types may be
-/// either. The reader and the checkers share this table.
+/// fixed. Primitive: BOOLEAN, INTEGER, ENUMERATED, REAL, NULL, OBJECT
+/// IDENTIFIER, RELATIVE-OID, OID-IRI, RELATIVE-OID-IRI and the 8.26 time
+/// types TIME, DATE, TIME-OF-DAY, DATE-TIME and DURATION (8.2.1, 8.3.1,
+/// 8.4, 8.5.1, 8.8.1, 8.19.1, 8.20.1, 8.21.1, 8.22.1, 8.26). Constructed:
+/// SEQUENCE and SEQUENCE OF, SET and SET OF, which share tags 16 and 17
+/// (8.9.1, 8.10.1, 8.11.1, 8.12.1). The string types may be either. The
+/// reader and the checkers share this table.
 pub(super) fn universal_form(tag_number: u32) -> Option<Form> {
     match tag_number {
         number::BOOLEAN
@@ -81,7 +107,15 @@ pub(super) fn universal_form(tag_number: u32) -> Option<Form> {
         | number::ENUMERATED
         | number::NULL
         | number::OBJECT_IDENTIFIER
-        | number::RELATIVE_OID => Some(Form::Primitive),
+        | number::RELATIVE_OID
+        | REAL
+        | TIME
+        | DATE
+        | TIME_OF_DAY
+        | DATE_TIME
+        | DURATION
+        | OID_IRI
+        | RELATIVE_OID_IRI => Some(Form::Primitive),
         number::SEQUENCE | number::SET => Some(Form::Constructed),
         _ => None,
     }

@@ -16,8 +16,8 @@
 use std::cmp::Ordering;
 
 use super::content::{
-    Form, STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact, needs_joined,
-    primitive_facts, universal_form,
+    FORM_WRONG_FOR_TYPE, Form, STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact,
+    needs_joined, primitive_facts, universal_form,
 };
 use super::deviation::number;
 use super::encode::{EncodeLimits, cmp_zero_padded, encode, layout, set_sort_key};
@@ -243,8 +243,9 @@ pub fn check_charset(node: &Node, kind: StringKind) -> Vec<Label> {
 /// that type, so an implicitly tagged node can be judged like the
 /// universal one.
 ///
-/// A primitive node is judged on its contents. A constructed node of a
-/// segmented type (BIT STRING, OCTET STRING, the character strings, the
+/// A primitive node is judged on its contents, and gets the wrong-form
+/// fact if its type is fixed-form and the emitted constructed bit is set.
+/// A constructed node of a segmented type (BIT STRING, OCTET STRING, the character strings, the
 /// time types) gets the label for the constructed form (forbidden by X.690
 /// 10.2), `asn1.string.wrong-segment-type` if a component is not a segment,
 /// and the content labels of the segments joined; nested constructed
@@ -256,8 +257,9 @@ pub fn check_charset(node: &Node, kind: StringKind) -> Vec<Label> {
 /// the same octets: the reader reads that as a primitive node with the
 /// constructed bit set. It gets `asn1.constructed-bit.mismatch` (X.690
 /// 8.1.2.5, which is the label the reader gives; the fixed-form rules 8.2.1,
-/// 8.3.1, 8.4, 8.8.1 and 8.19.1 are not in its clause) if the emitted
-/// constructed bit is set, and the content labels of the encodings of its
+/// 8.3.1, 8.4, 8.8.1 and 8.19.1 are not in its clause) and
+/// `asn1.form.wrong-for-type` (those rules) if the emitted constructed bit
+/// is set, and the content labels of the encodings of its
 /// children taken as contents octets: `a0 02 05 00` as `[0] IMPLICIT
 /// BOOLEAN` gets the mismatch and `asn1.boolean.wrong-length`, as `21 02 05
 /// 00` does when parsed.
@@ -271,13 +273,17 @@ pub fn check_universal(node: &Node, kind: UniversalKind) -> Vec<Label> {
     match &node.body {
         Body::Raw(_) => Vec::new(),
         Body::Primitive(bytes) => {
-            let skipped = matches!(node.encoding.length, LengthForm::Indefinite { .. })
-                || (node.encoding.resolved_constructed_bit(&node.tag) && !kind.fixed_form());
-            if skipped {
-                Vec::new()
-            } else {
-                primitive_facts(tag_number, bytes)
+            let bit = node.encoding.resolved_constructed_bit(&node.tag);
+            let mut facts = Vec::new();
+            if bit && kind.fixed_form() {
+                facts.push(FORM_WRONG_FOR_TYPE);
             }
+            let skipped = matches!(node.encoding.length, LengthForm::Indefinite { .. })
+                || (bit && !kind.fixed_form());
+            if !skipped {
+                facts.extend(primitive_facts(tag_number, bytes));
+            }
+            facts
         }
         Body::Constructed(_) if kind.fixed_form() => fixed_form_constructed(node, tag_number),
         Body::Constructed(children) => segmented(children, tag_number),
@@ -287,12 +293,14 @@ pub fn check_universal(node: &Node, kind: UniversalKind) -> Vec<Label> {
 /// A constructed body under a type that has no constructed form: the
 /// reader sees the same octets as a universal node of that type with the
 /// constructed bit set, whose contents are the encodings of the children.
-/// So the facts are the constructed-bit mismatch, if the bit is set in the
-/// emitted identifier, and the content facts of those octets.
+/// So the facts are the constructed-bit mismatch and the wrong-form fact,
+/// if the bit is set in the emitted identifier, and the content facts of
+/// those octets.
 fn fixed_form_constructed(node: &Node, tag_number: u32) -> Vec<Label> {
     let mut facts = Vec::new();
     if node.encoding.resolved_constructed_bit(&node.tag) {
         facts.push(CONSTRUCTED_BIT_MISMATCH);
+        facts.push(FORM_WRONG_FOR_TYPE);
     }
     if !matches!(node.encoding.length, LengthForm::Indefinite { .. }) {
         let contents: Vec<u8> = emitted_encodings(node).concat();
@@ -844,7 +852,10 @@ mod tests {
         let mut integer = integer_u64(1);
         integer.body = Body::Primitive(Vec::new());
         integer.encoding.constructed_bit = ConstructedBit::Set;
-        assert_eq!(check_universal(&integer, UniversalKind::Integer).len(), 1);
+        assert_eq!(
+            ids(&check_universal(&integer, UniversalKind::Integer)),
+            ["asn1.form.wrong-for-type", "asn1.integer.empty"]
+        );
         let mut string = octet_string(b"x");
         string.encoding.constructed_bit = ConstructedBit::Set;
         assert!(check_universal(&string, UniversalKind::String(StringKind::Utf8)).is_empty());
@@ -914,30 +925,31 @@ mod tests {
         };
         let check = |children: Vec<Node>, kind| ids(&check_universal(&constructed(children), kind));
         let mismatch = "asn1.constructed-bit.mismatch";
+        let form = "asn1.form.wrong-for-type";
         // a0 02 05 00
         assert_eq!(
             check(vec![null()], UniversalKind::Boolean),
-            [mismatch, "asn1.boolean.wrong-length"]
+            [mismatch, form, "asn1.boolean.wrong-length"]
         );
         // a0 00
         assert_eq!(
             check(Vec::new(), UniversalKind::Boolean),
-            [mismatch, "asn1.boolean.wrong-length"]
+            [mismatch, form, "asn1.boolean.wrong-length"]
         );
         assert_eq!(
             check(Vec::new(), UniversalKind::Integer),
-            [mismatch, "asn1.integer.empty"]
+            [mismatch, form, "asn1.integer.empty"]
         );
         // a0 04 ff 81 00 00
         assert_eq!(
             check(vec![raw(&[0xFF, 0x81, 0x00, 0x00])], UniversalKind::Integer),
-            [mismatch, "asn1.integer.redundant-leading-octet"]
+            [mismatch, form, "asn1.integer.redundant-leading-octet"]
         );
         let mut indefinite = constructed(vec![null()]);
         indefinite.encoding.length = LengthForm::Indefinite { eoc: true };
         assert_eq!(
             ids(&check_universal(&indefinite, UniversalKind::Boolean)),
-            [mismatch]
+            [mismatch, form]
         );
     }
 
