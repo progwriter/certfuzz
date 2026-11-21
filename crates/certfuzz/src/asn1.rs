@@ -17,6 +17,7 @@
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
 
+mod construct;
 mod deviation;
 mod encode;
 mod encoding;
@@ -29,6 +30,7 @@ mod string;
 mod tag;
 mod time;
 
+pub use construct::{explicit, implicit, sequence, set, set_of};
 pub use deviation::DeviationError;
 pub use encode::{EncodeError, EncodeLimits, encode, encode_into};
 pub use encoding::{ConstructedBit, Encoding, Order};

@@ -33,6 +33,8 @@ pub(super) mod number {
     pub const NULL: u32 = 5;
     pub const OBJECT_IDENTIFIER: u32 = 6;
     pub const UTF8_STRING: u32 = 12;
+    pub const SEQUENCE: u32 = 16;
+    pub const SET: u32 = 17;
     pub const NUMERIC_STRING: u32 = 18;
     pub const PRINTABLE_STRING: u32 = 19;
     pub const TELETEX_STRING: u32 = 20;
