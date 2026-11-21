@@ -17,6 +17,8 @@
 //!   pinned by the format version rather than by a crate release;
 //! - a byte-stream backend ([`TestCase::from_bytes`]) that is total and
 //!   mutation-local, for a fuzzer to drive;
+//! - generators and combinators ([`Generator`], [`just`], [`integers`],
+//!   [`bind`], ...) that open a span each;
 //! - the on-disk choice format v1, binary and text, with strict bounded
 //!   decoders ([`encode_binary`], [`decode_binary`], [`encode_text`],
 //!   [`parse_text`]).
@@ -26,6 +28,7 @@
 
 mod choice;
 mod format;
+mod generator;
 mod rng;
 mod span;
 mod test_case;
@@ -34,6 +37,9 @@ pub use choice::{Choice, Constraint, Probability};
 pub use format::{
     DecodeError, DecodeLimits, FORMAT_VERSION, TextError, TextErrorKind, decode_binary,
     encode_binary, encode_text, parse_text,
+};
+pub use generator::{
+    Generator, bind, booleans, bytes, filter, integers, just, map, one_of, option, signed, weighted,
 };
 pub use span::{Span, SpanLabel};
 pub use test_case::{Budget, Stop, Tail, TestCase};
