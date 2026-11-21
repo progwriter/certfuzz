@@ -27,11 +27,26 @@ fn cargo(name: &str, args: &[&str]) -> Step {
     cargo_env(name, args, &[])
 }
 
+/// Subcommands that resolve dependencies and so must not rewrite `Cargo.lock`.
+const LOCKED_SUBCOMMANDS: &[&str] = &["build", "check", "clippy", "test", "doc", "nextest"];
+
+/// Inserts `--locked` after the subcommand (and any `+toolchain`) of the
+/// resolving subcommands, so a stale `Cargo.lock` fails the step.
+fn with_locked(args: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = args.iter().map(|&a| a.to_owned()).collect();
+    if let Some(i) = out.iter().position(|a| !a.starts_with('+'))
+        && LOCKED_SUBCOMMANDS.contains(&out[i].as_str())
+    {
+        out.insert(i + 1, "--locked".to_owned());
+    }
+    out
+}
+
 fn cargo_env(name: &str, args: &[&str], env: &[(&'static str, &'static str)]) -> Step {
     Step {
         name: name.to_owned(),
         action: Action::Cargo {
-            args: args.iter().map(|&a| a.to_owned()).collect(),
+            args: with_locked(args),
             env: env.to_vec(),
         },
     }
@@ -296,6 +311,44 @@ mod tests {
             panic!("msrv step must be a cargo invocation");
         };
         assert!(env.contains(&("RUSTUP_AUTO_INSTALL", "0")));
+    }
+
+    #[test]
+    fn with_locked_inserts_after_subcommand() {
+        assert_eq!(
+            with_locked(&["clippy", "--workspace", "--", "-D", "warnings"]),
+            ["clippy", "--locked", "--workspace", "--", "-D", "warnings"]
+        );
+        assert_eq!(
+            with_locked(&["+1.98", "check", "--workspace"]),
+            ["+1.98", "check", "--locked", "--workspace"]
+        );
+        assert_eq!(
+            with_locked(&["nextest", "run", "--workspace"]),
+            ["nextest", "--locked", "run", "--workspace"]
+        );
+    }
+
+    #[test]
+    fn with_locked_leaves_other_subcommands_alone() {
+        assert_eq!(with_locked(&["fmt", "--all"]), ["fmt", "--all"]);
+        assert_eq!(with_locked(&["deny", "check"]), ["deny", "check"]);
+    }
+
+    #[test]
+    fn every_resolving_step_is_locked() {
+        for nextest in [false, true] {
+            for step in steps(nextest) {
+                let Action::Cargo { args, .. } = &step.action else {
+                    continue;
+                };
+                let sub = args.iter().find(|a| !a.starts_with('+')).unwrap();
+                if LOCKED_SUBCOMMANDS.contains(&sub.as_str()) {
+                    assert!(args.iter().any(|a| a == "--locked"), "{}", step.name);
+                }
+            }
+        }
+        assert!(names(false).iter().any(|n| n.starts_with("msrv")));
     }
 
     #[test]
