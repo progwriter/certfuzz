@@ -65,6 +65,10 @@ enum Backend {
         prefix: Vec<Choice>,
         tail: Option<Rng>,
     },
+    Bytes {
+        data: Vec<u8>,
+        pos: usize,
+    },
 }
 
 /// A single generation attempt: a source of choices that records what it
@@ -104,6 +108,51 @@ impl TestCase {
             Tail::Random(seed) => Some(Rng::new(seed)),
         };
         Self::with_backend(Backend::Replay { prefix, tail }, budget)
+    }
+
+    /// A case that reads its choices from `data`, for a fuzzer to drive.
+    ///
+    /// Every input is accepted and every draw consumes a number of bytes
+    /// its constraint fixes, so changing one byte changes only the draw that
+    /// reads it (and, for a bytes draw, the length bytes also move where
+    /// later draws start). Zero bytes mean "simplest", so short inputs stay
+    /// near what shrinking prefers:
+    ///
+    /// - an integer reads as many bytes (little endian) as its range needs,
+    ///   `ceil(log256(max - min + 1))`: none for a forced integer
+    ///   (`min == max`), one for a range of up to 256 values, up to 8. They
+    ///   are scaled with a multiply-shift (no rejection loop) to a rank `k`
+    ///   in `0..=max - min`; the value is the `k`th simplest permitted one
+    ///   (nearest `shrink_towards` first, ties below first). A zero input
+    ///   is the simplest value, and a one-byte input already reaches the
+    ///   non-simplest values of a small range;
+    /// - a boolean reads 1 byte `b` and is true when `(b + 1) / 256`
+    ///   exceeds `1 - p_true`. Rounding up makes every `p_true > 0`
+    ///   reachable (by `b == 255`), and `HALF` is exact. A zero byte is
+    ///   `false`. A forced boolean (`NEVER` or `ALWAYS`) reads nothing;
+    /// - bytes read a length `k` in `0..=max_len - min_len` (nothing when
+    ///   that is 0; 1 byte when it is below 256, else 2 bytes), so the
+    ///   length is `min_len + k` and zero is the shortest. Below 65536 the
+    ///   bytes are scaled into the range; above it they are `k` itself, so
+    ///   small lengths map 1:1 however wide the range is, but a length
+    ///   above `min_len + 65535` cannot be produced from bytes. Only then
+    ///   is the length cut to what the byte budget has left, and that many
+    ///   payload bytes follow;
+    /// - a draw that reads something but starts with no input left yields
+    ///   the simplest value, and one that runs out part way reads the
+    ///   missing bytes as zero.
+    ///
+    /// The realized choices are recorded like any other backend's, so a
+    /// finding can be replayed and shrunk from them.
+    #[must_use]
+    pub fn from_bytes(data: &[u8], budget: Budget) -> Self {
+        Self::with_backend(
+            Backend::Bytes {
+                data: data.to_vec(),
+                pos: 0,
+            },
+            budget,
+        )
     }
 
     fn with_backend(backend: Backend, budget: Budget) -> Self {
@@ -288,6 +337,9 @@ impl TestCase {
         let index = self.choices.len();
         match &mut self.backend {
             Backend::Random(rng) => random_choice(rng, constraint, remaining).map(|c| (c, false)),
+            Backend::Bytes { data, pos } => {
+                bytes_choice(data, pos, constraint, remaining).map(|c| (c, false))
+            }
             Backend::Replay { prefix, tail } => match prefix.get_mut(index) {
                 Some(recorded) if constraint.permitted(recorded) => match recorded {
                     Choice::Bytes(b) if b.len() > remaining => Err(Stop::Overrun),
@@ -331,6 +383,128 @@ fn random_choice(rng: &mut Rng, constraint: &Constraint, remaining: usize) -> Re
             let len = usize::try_from(rng.integer_in(to_u64(min_len), to_u64(cap))).unwrap_or(cap);
             let mut bytes = Vec::new();
             rng.fill(&mut bytes, len);
+            Ok(Choice::Bytes(bytes))
+        }
+    }
+}
+
+/// Reads `N` bytes at `*pos`, zero-padded past the end, and advances.
+fn take<const N: usize>(data: &[u8], pos: &mut usize) -> [u8; N] {
+    let mut out = [0; N];
+    let rest = data.get(*pos..).unwrap_or_default();
+    let n = rest.len().min(N);
+    out[..n].copy_from_slice(&rest[..n]);
+    *pos += n;
+    out
+}
+
+/// Reads up to `width` (at most 8) bytes at `*pos` as a little-endian
+/// integer, zero-padded past the end, and advances.
+fn take_le(data: &[u8], pos: &mut usize, width: u32) -> u64 {
+    let rest = data.get(*pos..).unwrap_or_default();
+    let n = rest.len().min(usize::try_from(width).unwrap_or(8)).min(8);
+    let mut out = [0; 8];
+    out[..n].copy_from_slice(&rest[..n]);
+    *pos += n;
+    u64::from_le_bytes(out)
+}
+
+/// Maps `x`, uniform over `0..2^bits`, onto `0..=n` (the high bits of
+/// `x * (n + 1)`); for `n == u64::MAX` (so `bits == 64`) it is `x`.
+fn scale(x: u64, bits: u32, n: u64) -> u64 {
+    match n.checked_add(1) {
+        None => x,
+        Some(m) => {
+            let hi = (u128::from(x) * u128::from(m)) >> bits;
+            u64::try_from(hi).expect("x < 2^bits, so the product shifted down is at most n")
+        }
+    }
+}
+
+/// The `k`th simplest value of `min..=max` (`k` from 0, in the order of
+/// [`Constraint::simplicity_cmp`]): `towards` clamped into the range, then
+/// alternating below and above it, then what is left on the longer side.
+/// `k` must be at most `max - min`.
+fn kth_simplest(min: u64, max: u64, towards: u64, k: u64) -> u64 {
+    let t = towards.max(min).min(max);
+    let (below, above) = (t - min, max - t);
+    // `2 * near` is at most `max - min`, so it cannot overflow.
+    let near = below.min(above);
+    if k <= 2 * near {
+        let d = k.div_ceil(2);
+        if k % 2 == 1 { t - d } else { t + d }
+    } else if below > above {
+        t - (k - near)
+    } else {
+        t + (k - near)
+    }
+}
+
+/// The choice a byte stream encodes under `constraint`; see
+/// [`TestCase::from_bytes`].
+fn bytes_choice(
+    data: &[u8],
+    pos: &mut usize,
+    constraint: &Constraint,
+    remaining: usize,
+) -> Result<Choice, Stop> {
+    // Forced draws read nothing, so they are decided before looking for
+    // input.
+    match *constraint {
+        Constraint::Integer { min, max, .. } if min == max => return Ok(Choice::Integer(min)),
+        Constraint::Boolean { p_true } if p_true == Probability::NEVER => {
+            return Ok(Choice::Boolean(false));
+        }
+        Constraint::Boolean { p_true } if p_true == Probability::ALWAYS => {
+            return Ok(Choice::Boolean(true));
+        }
+        _ => {}
+    }
+    if *pos >= data.len() {
+        return simplest_choice(constraint, remaining);
+    }
+    match *constraint {
+        Constraint::Integer {
+            min,
+            max,
+            shrink_towards,
+        } => {
+            let n = max - min;
+            let width = (u64::BITS - n.leading_zeros()).div_ceil(8);
+            let x = take_le(data, pos, width);
+            let k = scale(x, 8 * width, n);
+            Ok(Choice::Integer(kth_simplest(min, max, shrink_towards, k)))
+        }
+        Constraint::Boolean { p_true } => {
+            let [b] = take(data, pos);
+            let unit = 1_u32 << Probability::BITS;
+            let p = p_true.raw();
+            Ok(Choice::Boolean(
+                b != 0 && (u32::from(b) + 1) << (Probability::BITS - 8) > unit - p,
+            ))
+        }
+        Constraint::Bytes { min_len, max_len } => {
+            if min_len > remaining {
+                return Err(Stop::Overrun);
+            }
+            // The length ignores the budget, so what a byte means does not
+            // depend on how much of the budget earlier draws used.
+            let width = to_u64(max_len - min_len);
+            let k = match width {
+                0 => 0,
+                1..=255 => scale(u64::from(take::<1>(data, pos)[0]), 8, width),
+                256..=65535 => scale(u64::from(u16::from_le_bytes(take(data, pos))), 16, width),
+                // At most 65535, so below the width: no clamping needed.
+                _ => u64::from(u16::from_le_bytes(take(data, pos))),
+            };
+            // `k` is at most `max_len - min_len`, so it fits back into usize.
+            let len = min_len + usize::try_from(k).unwrap_or(max_len - min_len);
+            let len = len.min(remaining);
+            let have = data.get(*pos..).unwrap_or_default();
+            let n = have.len().min(len);
+            let mut bytes = have[..n].to_vec();
+            *pos += n;
+            bytes.resize(len, 0);
             Ok(Choice::Bytes(bytes))
         }
     }
@@ -453,6 +627,289 @@ mod tests {
         let mut tc = TestCase::random(1, Budget::default());
         tc.draw_integer(7, 7, 7).unwrap();
         assert!(format!("{tc:?}").contains("Integer(7)"));
+    }
+
+    fn from_bytes(data: &[u8]) -> TestCase {
+        TestCase::from_bytes(data, Budget::default())
+    }
+
+    #[test]
+    fn byte_integers_scale_what_they_read_into_the_range() {
+        // 11 values: one byte, rank = byte * 11 / 256.
+        let int = |data: &[u8]| from_bytes(data).draw_integer(10, 20, 15);
+        assert_eq!(int(&[0]), Ok(15));
+        assert_eq!(int(&[0xff]), Ok(20));
+        assert_eq!(int(&[0x40]), Ok(16));
+        assert_eq!(int(&[0x80]), Ok(12));
+        // 10 values towards 0: the rank is the value.
+        assert_eq!(from_bytes(&[0x80]).draw_integer(0, 9, 0), Ok(5));
+        // 1001 values: two bytes, rank = (b0 + 256 * b1) * 1001 / 65536.
+        let wide = |data: &[u8]| from_bytes(data).draw_integer(0, 1000, 0);
+        assert_eq!(wide(&[0, 0]), Ok(0));
+        assert_eq!(wide(&[0, 0x80]), Ok(500));
+        assert_eq!(wide(&[0xff, 0xff]), Ok(1000));
+        // The full range reads all 8 bytes.
+        let mut tc = from_bytes(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            tc.draw_integer(0, u64::MAX, 0),
+            Ok(u64::from_le_bytes([1, 2, 3, 4, 5, 6, 7, 8]))
+        );
+        let mut tc = from_bytes(&[0xff; 8]);
+        assert_eq!(tc.draw_integer(u64::MAX, u64::MAX, 0), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn a_one_byte_input_reaches_values_other_than_the_simplest_in_a_small_range() {
+        let values: std::collections::BTreeSet<u64> = (0..=255)
+            .map(|b| from_bytes(&[b]).draw_integer(0, 9, 0).unwrap())
+            .collect();
+        assert_eq!(values, (0..=9).collect());
+    }
+
+    #[test]
+    fn integers_read_ceil_log256_of_their_range_size_in_bytes() {
+        let data: Vec<u8> = (1..=16).collect();
+        // How many bytes `draw_integer(0, n, 0)` consumed: the next
+        // full-range draw starts there.
+        let width = |n: u64| {
+            let mut tc = from_bytes(&data);
+            tc.draw_integer(0, n, 0).unwrap();
+            let next = tc.draw_integer(0, u64::MAX, 0).unwrap().to_le_bytes();
+            usize::from(next[0]) - 1
+        };
+        assert_eq!(width(0), 0);
+        for (n, bytes) in [
+            (1, 1),
+            (255, 1),
+            (256, 2),
+            (65_535, 2),
+            (65_536, 3),
+            ((1 << 24) - 1, 3),
+            (1 << 24, 4),
+            ((1 << 56) - 1, 7),
+            (1 << 56, 8),
+            (u64::MAX, 8),
+        ] {
+            assert_eq!(width(n), bytes, "n = {n}");
+        }
+    }
+
+    #[test]
+    fn forced_booleans_read_no_byte_even_with_no_input_left() {
+        for data in [&[][..], &[0, 0, 0]] {
+            let mut tc = from_bytes(data);
+            assert_eq!(tc.draw_boolean(Probability::ALWAYS), Ok(true));
+            assert_eq!(tc.draw_boolean(Probability::NEVER), Ok(false));
+        }
+        // Nothing was consumed: the byte is still there for the next draw.
+        let mut tc = from_bytes(&[0xff]);
+        assert_eq!(tc.draw_boolean(Probability::ALWAYS), Ok(true));
+        assert_eq!(tc.draw_boolean(Probability::NEVER), Ok(false));
+        assert_eq!(tc.draw_boolean(Probability::HALF), Ok(true));
+    }
+
+    #[test]
+    fn byte_booleans_compare_the_byte_to_the_probability() {
+        let draw = |b: u8, p| from_bytes(&[b]).draw_boolean(p);
+        assert_eq!(draw(0, Probability::HALF), Ok(false));
+        assert_eq!(draw(127, Probability::HALF), Ok(false));
+        assert_eq!(draw(128, Probability::HALF), Ok(true));
+        assert_eq!(draw(255, Probability::NEVER), Ok(false));
+        assert_eq!(draw(0, Probability::ALWAYS), Ok(true));
+    }
+
+    #[test]
+    fn kth_simplest_follows_the_simplicity_order() {
+        for min in 0..4 {
+            for max in min..6 {
+                for towards in 0..8 {
+                    let c = Constraint::Integer {
+                        min,
+                        max,
+                        shrink_towards: towards,
+                    };
+                    let mut all: Vec<Choice> = (min..=max).map(Choice::Integer).collect();
+                    all.sort_by(|a, b| c.simplicity_cmp(a, b).unwrap());
+                    for (k, want) in all.iter().enumerate() {
+                        let k = u64::try_from(k).unwrap();
+                        assert_eq!(
+                            Choice::Integer(kth_simplest(min, max, towards, k)),
+                            *want,
+                            "{c:?} k={k}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(kth_simplest(0, u64::MAX, 0, u64::MAX), u64::MAX);
+        assert_eq!(kth_simplest(0, u64::MAX, u64::MAX, u64::MAX), 0);
+        assert_eq!(kth_simplest(0, u64::MAX, 1 << 63, u64::MAX), 0);
+    }
+
+    #[test]
+    fn zero_bytes_and_exhausted_input_both_mean_the_simplest_value() {
+        let constraints = [
+            Constraint::Integer {
+                min: 3,
+                max: 90,
+                shrink_towards: 40,
+            },
+            Constraint::Integer {
+                min: 0,
+                max: u64::MAX,
+                shrink_towards: 1 << 63,
+            },
+            Constraint::Integer {
+                min: 5,
+                max: 5,
+                shrink_towards: 0,
+            },
+            Constraint::Boolean {
+                p_true: Probability::HALF,
+            },
+            Constraint::Boolean {
+                p_true: Probability::NEVER,
+            },
+            Constraint::Bytes {
+                min_len: 2,
+                max_len: 9,
+            },
+            Constraint::Bytes {
+                min_len: 0,
+                max_len: 100_000,
+            },
+        ];
+        for c in constraints {
+            let mut pos = 0;
+            let zeros = bytes_choice(&[0; 40], &mut pos, &c, usize::MAX).unwrap();
+            let mut pos = 0;
+            let none = bytes_choice(&[], &mut pos, &c, usize::MAX).unwrap();
+            assert_eq!(zeros, c.simplest(), "{c:?}");
+            assert_eq!(none, c.simplest(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_input_stays_near_shrink_towards_in_a_huge_range() {
+        let mut tc = from_bytes(&[1]);
+        assert_eq!(tc.draw_integer(0, u64::MAX, 1 << 63), Ok((1 << 63) - 1));
+        let mut tc = from_bytes(&[2]);
+        assert_eq!(tc.draw_integer(0, u64::MAX, 1 << 63), Ok((1 << 63) + 1));
+    }
+
+    #[test]
+    fn forced_integers_read_no_bytes() {
+        let mut tc = from_bytes(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(tc.draw_integer(5, 5, 5), Ok(5));
+        assert_eq!(tc.draw_integer(u64::MAX, u64::MAX, 0), Ok(u64::MAX));
+        assert_eq!(
+            tc.draw_integer(0, u64::MAX, 0),
+            Ok(u64::from_le_bytes([9, 8, 7, 6, 5, 4, 3, 2]))
+        );
+    }
+
+    #[test]
+    fn byte_booleans_round_up_so_every_probability_is_reachable() {
+        let one_unit = Probability::new(1).unwrap();
+        let draw = |b: u8, p| from_bytes(&[b]).draw_boolean(p);
+        assert_eq!(draw(255, one_unit), Ok(true));
+        assert_eq!(draw(254, one_unit), Ok(false));
+        assert_eq!(draw(255, Probability::NEVER), Ok(false));
+        let below_always = Probability::new(Probability::ALWAYS.raw() - 1).unwrap();
+        assert_eq!(draw(0, below_always), Ok(false));
+        assert_eq!(draw(1, below_always), Ok(true));
+        assert_eq!(draw(0, Probability::ALWAYS), Ok(true));
+        let three_quarters = Probability::new(3 << (Probability::BITS - 2)).unwrap();
+        let trues = (0..=255).filter(|b| draw(*b, three_quarters) == Ok(true));
+        assert_eq!(trues.count(), 192);
+        let trues = (0..=255).filter(|b| draw(*b, Probability::HALF) == Ok(true));
+        assert_eq!(trues.count(), 128);
+    }
+
+    #[test]
+    fn small_byte_lengths_are_reachable_in_a_huge_range() {
+        for n in 1..=15_u8 {
+            let mut data = vec![n, 0];
+            data.resize(2 + 15, 0xaa);
+            let got = from_bytes(&data).draw_bytes(0, usize::MAX).unwrap();
+            assert_eq!(got.len(), usize::from(n));
+            assert_eq!(got, vec![0xaa; usize::from(n)]);
+        }
+        let got = from_bytes(&[0xff, 0xff]).draw_bytes(0, usize::MAX).unwrap();
+        assert_eq!(got.len(), 65535);
+    }
+
+    #[test]
+    fn the_decoded_length_does_not_depend_on_the_byte_budget() {
+        let mut data = vec![0x80, 0x80];
+        data.resize(400, 7);
+        let len = |max_bytes: usize| {
+            let mut tc = TestCase::from_bytes(&data, budget(10, max_bytes));
+            let n = tc.draw_bytes(0, 300).unwrap().len();
+            (n, tc.draw_boolean(Probability::HALF))
+        };
+        assert_eq!(len(1000).0, 151);
+        assert_eq!(len(200).0, 151);
+        assert_eq!(len(100).0, 100);
+        assert_eq!(len(0).0, 0);
+        let mut tc = TestCase::from_bytes(&data, budget(10, 100));
+        assert_eq!(tc.draw_bytes(10, 300).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn byte_strings_read_a_length_then_the_payload() {
+        let mut tc = from_bytes(&[255, 1, 2, 3, 4]);
+        assert_eq!(tc.draw_bytes(1, 3), Ok(vec![1, 2, 3]));
+        assert_eq!(tc.draw_boolean(Probability::HALF), Ok(false));
+        let mut tc = from_bytes(&[0, 9]);
+        assert_eq!(tc.draw_bytes(1, 3), Ok(vec![9]));
+        let mut tc = from_bytes(&[5, 6, 7]);
+        assert_eq!(tc.draw_bytes(2, 2), Ok(vec![5, 6]));
+        assert_eq!(tc.draw_bytes(0, 1), Ok(vec![]));
+        let mut tc = from_bytes(&[0xff, 0xff, 1]);
+        assert_eq!(
+            tc.draw_bytes(0, 300),
+            Ok({
+                let mut v = vec![1];
+                v.resize(300, 0);
+                v
+            })
+        );
+    }
+
+    #[test]
+    fn exhausted_input_gives_the_simplest_value_and_partial_reads_pad_with_zeros() {
+        let mut tc = from_bytes(&[]);
+        assert_eq!(draw_mixed(&mut tc), Ok((15, false, vec![0])));
+        let mut tc = from_bytes(&[1]);
+        assert_eq!(tc.draw_integer(0, u64::MAX, 7), Ok(6));
+        assert_eq!(tc.draw_integer(0, u64::MAX, 7), Ok(7));
+        let mut tc = from_bytes(&[255, 9]);
+        assert_eq!(tc.draw_bytes(0, 3), Ok(vec![9, 0, 0]));
+    }
+
+    #[test]
+    fn byte_draws_are_recorded_and_replay_to_the_same_values() {
+        let data: Vec<u8> = (0..60)
+            .map(|i| u8::try_from((i * 37 + 11) % 256).unwrap())
+            .collect();
+        let mut tc = from_bytes(&data);
+        let vals: Vec<_> = (0..4).map(|_| draw_mixed(&mut tc)).collect();
+        assert_eq!(tc.choices().len(), 12);
+        for (c, k) in tc.choices().iter().zip(tc.constraints()) {
+            assert!(k.permitted(c));
+        }
+        let mut again = TestCase::replay(tc.choices().to_vec(), Tail::Simplest, Budget::default());
+        let vals2: Vec<_> = (0..4).map(|_| draw_mixed(&mut again)).collect();
+        assert_eq!(vals, vals2);
+        assert!(again.misaligned().is_empty());
+    }
+
+    #[test]
+    fn byte_strings_are_cut_to_the_byte_budget() {
+        let mut tc = TestCase::from_bytes(&[255; 40], budget(10, 5));
+        assert_eq!(tc.draw_bytes(0, 100).map(|b| b.len()), Ok(5));
+        assert_eq!(tc.draw_bytes(1, 100), Err(Stop::Overrun));
     }
 
     #[test]

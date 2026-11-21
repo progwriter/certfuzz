@@ -15,6 +15,8 @@
 //!   [`SpanLabel`]). The PRNG is private and implemented here
 //!   (SplitMix64 seeds xoshiro256**), so the stream a seed produces is
 //!   pinned by the format version rather than by a crate release;
+//! - a byte-stream backend ([`TestCase::from_bytes`]) that is total and
+//!   mutation-local, for a fuzzer to drive;
 //! - the on-disk choice format v1, binary and text, with strict bounded
 //!   decoders ([`encode_binary`], [`decode_binary`], [`encode_text`],
 //!   [`parse_text`]).
