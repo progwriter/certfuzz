@@ -6,7 +6,8 @@
 //! order, string tag, constructed forms, OID arcs, trailing bytes), the
 //! tolerant reader. So far it contains the framing layer: tags, the
 //! [`Encoding`] of identifier and length octets, pure functions that size
-//! and write them, and the framing [`Label`]s an encoding implies.
+//! and write them, the framing [`Label`]s an encoding implies, and the raw
+//! tree ([`Node`], [`Body`]).
 //!
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
@@ -14,9 +15,11 @@
 mod encoding;
 mod label;
 mod length;
+mod node;
 mod tag;
 
 pub use encoding::{ConstructedBit, Encoding, Order};
 pub use label::{FrameContext, Label, LabelKind, ORDER_AS_GIVEN};
 pub use length::LengthForm;
+pub use node::{Body, Node, SetKind};
 pub use tag::{Class, Tag, TagForm};
