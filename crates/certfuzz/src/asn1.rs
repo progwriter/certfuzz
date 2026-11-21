@@ -23,8 +23,11 @@
 //! as facts with the same labels. [`Parsed::framing_and_universal_der_verdict`]
 //! summarises them. What needs the schema is left to explicit checkers over
 //! a [`Node`] ([`check_set`], [`check_set_of`], [`check_default_absent`],
-//! [`check_charset`], [`check_universal`]). Value decoders are not part of
-//! it yet.
+//! [`check_charset`], [`check_universal`]). Tolerant value decoders for diff
+//! normalisation ([`decode_integer`], [`decode_oid`], [`decode_time`],
+//! [`decode_string`]) and iterators over the segments of constructed strings
+//! ([`Node::segments`], [`Parsed::segments`]) report validity instead of
+//! failing.
 //!
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
@@ -44,6 +47,7 @@ mod reader;
 mod string;
 mod tag;
 mod time;
+mod value;
 
 pub use check::{
     DEFAULT_VALUE_PRESENT, ORDER_SET_OF_UNSORTED, ORDER_SET_UNSORTED, UniversalKind, check_charset,
@@ -73,4 +77,8 @@ pub use tag::{Class, Tag, TagForm};
 pub use time::{
     CivilTime, TimeDeviation, TimeKind, deviate_time, deviate_time_as, generalized_time,
     generalized_time_with, utc_time, utc_time_with,
+};
+pub use value::{
+    IntegerValue, NodeSegments, OidValue, ParsedSegments, StringValue, TimeFields, TimeUnit,
+    TimeValue, Zone, decode_integer, decode_oid, decode_string, decode_time,
 };

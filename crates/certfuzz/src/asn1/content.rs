@@ -329,7 +329,7 @@ fn utf8(contents: &[u8]) -> Vec<Label> {
 }
 
 /// Splits `n` leading ASCII digits off `rest` and returns their value.
-fn take_digits(rest: &mut &[u8], n: usize) -> Option<u32> {
+pub(super) fn take_digits(rest: &mut &[u8], n: usize) -> Option<u32> {
     let (head, tail) = rest.split_at_checked(n)?;
     if !head.iter().all(u8::is_ascii_digit) {
         return None;
