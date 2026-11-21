@@ -26,62 +26,62 @@ use super::deviation::{
 use super::label::{Label, LabelKind};
 use super::node::Node;
 
-const BOOLEAN_NON_FF_TRUE: Label = Label {
+pub(super) const BOOLEAN_NON_FF_TRUE: Label = Label {
     id: "asn1.boolean.non-ff-true",
     clause: "X.690 11.1",
     kind: LabelKind::BerNotDer,
 };
-const BOOLEAN_WRONG_LENGTH: Label = Label {
+pub(super) const BOOLEAN_WRONG_LENGTH: Label = Label {
     id: "asn1.boolean.wrong-length",
     clause: "X.690 8.2.1",
     kind: LabelKind::InvalidBer,
 };
-const INTEGER_REDUNDANT_LEADING: Label = Label {
+pub(super) const INTEGER_REDUNDANT_LEADING: Label = Label {
     id: "asn1.integer.redundant-leading-octet",
     clause: "X.690 8.3.2",
     kind: LabelKind::InvalidBer,
 };
-const INTEGER_EMPTY: Label = Label {
+pub(super) const INTEGER_EMPTY: Label = Label {
     id: "asn1.integer.empty",
     clause: "X.690 8.3.1",
     kind: LabelKind::InvalidBer,
 };
-const NULL_NON_EMPTY: Label = Label {
+pub(super) const NULL_NON_EMPTY: Label = Label {
     id: "asn1.null.non-empty",
     clause: "X.690 8.8.2",
     kind: LabelKind::InvalidBer,
 };
-const OID_LEADING_0X80: Label = Label {
+pub(super) const OID_LEADING_0X80: Label = Label {
     id: "asn1.oid.leading-0x80",
     clause: "X.690 8.19.2",
     kind: LabelKind::InvalidBer,
 };
-const OID_UNTERMINATED: Label = Label {
+pub(super) const OID_UNTERMINATED: Label = Label {
     id: "asn1.oid.unterminated-last",
     clause: "X.690 8.19.2",
     kind: LabelKind::InvalidBer,
 };
-const OID_EMPTY: Label = Label {
+pub(super) const OID_EMPTY: Label = Label {
     id: "asn1.oid.empty",
     clause: "X.690 8.19.3",
     kind: LabelKind::InvalidBer,
 };
-const BIT_STRING_UNUSED_TOO_LARGE: Label = Label {
+pub(super) const BIT_STRING_UNUSED_TOO_LARGE: Label = Label {
     id: "asn1.bit-string.unused-over-7",
     clause: "X.690 8.6.2.2",
     kind: LabelKind::InvalidBer,
 };
-const BIT_STRING_NON_ZERO_PADDING: Label = Label {
+pub(super) const BIT_STRING_NON_ZERO_PADDING: Label = Label {
     id: "asn1.bit-string.non-zero-padding",
     clause: "X.690 11.2.1",
     kind: LabelKind::BerNotDer,
 };
-const BIT_STRING_UNUSED_ON_EMPTY: Label = Label {
+pub(super) const BIT_STRING_UNUSED_ON_EMPTY: Label = Label {
     id: "asn1.bit-string.unused-on-empty",
     clause: "X.690 8.6.2.3",
     kind: LabelKind::InvalidBer,
 };
-const BIT_STRING_CONSTRUCTED: Label = Label {
+pub(super) const BIT_STRING_CONSTRUCTED: Label = Label {
     id: "asn1.bit-string.constructed",
     clause: "X.690 10.2",
     kind: LabelKind::BerNotDer,

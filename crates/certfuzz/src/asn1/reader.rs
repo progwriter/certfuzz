@@ -7,10 +7,21 @@
 //! is a [`ParseError`]. Clause numbers refer to ITU-T X.690 (02/2021) and
 //! were checked against its text.
 //!
+//! Facts about framing come from [`Encoding::labels`]; facts about the
+//! contents of universal-class nodes come from the checks in `content.rs`,
+//! which use the labels of the typed constructors, so every deviation a
+//! constructor can apply to a universal node is reported when its bytes are
+//! parsed. Implicitly tagged and other non-universal nodes have no content
+//! facts: the reader does not know their type.
+//!
 //! Parsing is iterative: nesting depth costs heap, never call stack.
 
 use std::ops::Range;
 
+use super::content::{
+    STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact, is_octet_segmented,
+    needs_joined, primitive_facts,
+};
 use super::encoding::{ConstructedBit, Encoding, Order};
 use super::label::{FrameContext, Label, LabelKind};
 use super::length::LengthForm;
@@ -369,6 +380,7 @@ pub fn parse(input: &[u8], limits: Limits) -> Result<Parsed<'_>, ParseError> {
         mark: Mark::default(),
     };
     parser.run()?;
+    parser.add_content_facts();
     let start = parser.links.len();
     parser.links.append(&mut parser.pending);
     Ok(Parsed {
@@ -408,6 +420,19 @@ struct Mark {
     nodes: usize,
     links: usize,
     pending: usize,
+}
+
+/// What a walk over the segments of a constructed string found.
+#[derive(Default)]
+struct Segments {
+    /// Contents of the primitive segments, joined, if asked for.
+    joined: Vec<u8>,
+    /// Primitive segments in order.
+    primitives: Vec<usize>,
+    /// Constructed segments inside the walked node.
+    nested: Vec<usize>,
+    /// Some component is not a segment of the right type.
+    wrong_type: bool,
 }
 
 enum Outcome {
@@ -892,6 +917,169 @@ impl Parser<'_> {
         self.pending.push(frame.node);
     }
 
+    /// Appends content facts to universal-class nodes once the arena is
+    /// final.
+    ///
+    /// A constructed string's contents are not contiguous, so the rules
+    /// that need the whole string run on its segments joined. Its
+    /// segments are then marked: they are not strings of their own, and
+    /// joining again for nested constructed strings would cost depth times
+    /// size. Components that are not segments of the right type are not
+    /// marked, so they keep their own facts.
+    fn add_content_facts(&mut self) {
+        let mut inside = vec![false; self.nodes.len()];
+        for index in 0..self.nodes.len() {
+            let Some(node) = self.nodes.get(index) else {
+                continue;
+            };
+            if node.tag.class != Class::Universal || inside.get(index) != Some(&false) {
+                continue;
+            }
+            let number = node.tag.number;
+            let mut segment_facts = Vec::new();
+            let extra = match node.kind {
+                ParsedKind::Raw => continue,
+                // The contents of an indefinite-length primitive are TLVs
+                // that only serve to find its end, not a value.
+                ParsedKind::Primitive
+                    if matches!(node.encoding.length, LengthForm::Indefinite { .. }) =>
+                {
+                    continue;
+                }
+                // Constructed contents that are not TLVs: not a value of
+                // the type either.
+                ParsedKind::Primitive
+                    if node.tag.constructed && fixed_form(&node.tag) != Some(Form::Primitive) =>
+                {
+                    continue;
+                }
+                ParsedKind::Primitive => primitive_facts(
+                    number,
+                    self.input.get(node.contents.clone()).unwrap_or_default(),
+                ),
+                ParsedKind::Constructed => {
+                    self.constructed_facts(index, &mut inside, &mut segment_facts)
+                }
+            };
+            if let Some(node) = self.nodes.get_mut(index) {
+                node.facts.extend(extra);
+            }
+            for (segment, label) in segment_facts {
+                if let Some(node) = self.nodes.get_mut(segment) {
+                    node.facts.push(label);
+                }
+            }
+        }
+    }
+
+    /// Facts of a constructed universal node, and facts for its segments
+    /// (pushed to `segment_facts` with the segment's arena index).
+    fn constructed_facts(
+        &self,
+        index: usize,
+        inside: &mut [bool],
+        segment_facts: &mut Vec<(usize, Label)>,
+    ) -> Vec<Label> {
+        let Some(number) = self.nodes.get(index).map(|node| node.tag.number) else {
+            return Vec::new();
+        };
+        use super::deviation::number as tag_number;
+        let bit_string = number == tag_number::BIT_STRING;
+        if !bit_string && !is_octet_segmented(number) {
+            return Vec::new();
+        }
+        let segment_number = if bit_string {
+            tag_number::BIT_STRING
+        } else {
+            tag_number::OCTET_STRING
+        };
+        let join = needs_joined(number);
+        let segments = self.segments(index, segment_number, join, inside);
+        let mut facts: Vec<Label> = constructed_fact(number).into_iter().collect();
+        if segments.wrong_type {
+            facts.push(STRING_WRONG_SEGMENT_TYPE);
+        }
+        if join {
+            facts.extend(primitive_facts(number, &segments.joined));
+        }
+        if let Some(label) = constructed_fact(number) {
+            segment_facts.extend(segments.nested.iter().map(|nested| (*nested, label)));
+        }
+        if bit_string {
+            for (position, segment) in segments.primitives.iter().enumerate() {
+                let contents = self
+                    .nodes
+                    .get(*segment)
+                    .and_then(|node| self.input.get(node.contents.clone()))
+                    .unwrap_or_default();
+                let last = position + 1 == segments.primitives.len();
+                segment_facts.extend(
+                    bit_string_segment(contents, last)
+                        .into_iter()
+                        .map(|label| (*segment, label)),
+                );
+            }
+        }
+        facts
+    }
+
+    /// Walks the segments of the constructed node `index`, in order. Only
+    /// components of universal class and number `segment_number` are
+    /// segments; they are marked in `inside`. Anything else is reported
+    /// and left alone.
+    fn segments(
+        &self,
+        index: usize,
+        segment_number: u32,
+        join: bool,
+        inside: &mut [bool],
+    ) -> Segments {
+        let mut segments = Segments::default();
+        let mut stack: Vec<usize> = self.children_of(index).iter().rev().copied().collect();
+        while let Some(current) = stack.pop() {
+            let Some(node) = self.nodes.get(current) else {
+                continue;
+            };
+            let is_segment = node.kind != ParsedKind::Raw
+                && node.tag.class == Class::Universal
+                && node.tag.number == segment_number;
+            if !is_segment {
+                segments.wrong_type = true;
+                continue;
+            }
+            if let Some(mark) = inside.get_mut(current) {
+                *mark = true;
+            }
+            match node.kind {
+                ParsedKind::Constructed => {
+                    segments.nested.push(current);
+                    stack.extend(self.children_of(current).iter().rev().copied());
+                }
+                ParsedKind::Primitive
+                    if !node.tag.constructed
+                        && !matches!(node.encoding.length, LengthForm::Indefinite { .. }) =>
+                {
+                    segments.primitives.push(current);
+                    if join {
+                        let contents = self.input.get(node.contents.clone());
+                        segments
+                            .joined
+                            .extend_from_slice(contents.unwrap_or_default());
+                    }
+                }
+                _ => {}
+            }
+        }
+        segments
+    }
+
+    fn children_of(&self, index: usize) -> &[usize] {
+        self.nodes
+            .get(index)
+            .and_then(|node| self.links.get(node.children.clone()))
+            .unwrap_or_default()
+    }
+
     /// Fixes the contents extent of a node and computes its facts.
     fn seal(&mut self, index: usize, outcome: &Outcome, contents_end: usize, tlv_end: usize) {
         let Some(node) = self.nodes.get_mut(index) else {
@@ -942,9 +1130,10 @@ mod tests {
     use super::super::{
         BitStringDeviation, BooleanDeviation, CivilTime, EncodeLimits, IntegerDeviation,
         NullDeviation, OidDeviation, StringDeviation, TimeDeviation, bit_string, bit_string_with,
-        boolean, boolean_with, encode, explicit, generalized_time, generalized_time_with, ia5,
-        implicit, integer_bytes, integer_u64, integer_with, null, null_with, octet_string, oid,
-        oid_with, printable, sequence, set, set_of, string_with, utc_time, utc_time_with, utf8,
+        boolean, boolean_with, deviate_bit_string, deviate_integer, deviate_string, deviate_time,
+        encode, explicit, generalized_time, generalized_time_with, ia5, implicit, integer_bytes,
+        integer_u64, integer_with, null, null_with, octet_string, oid, oid_with, printable,
+        sequence, set, set_of, string_with, utc_time, utc_time_with, utf8,
     };
     use super::*;
 
@@ -1029,6 +1218,11 @@ mod tests {
         }
     }
 
+    /// Facts that come from the framing alone.
+    fn framing(node: &ParsedNode) -> Vec<&'static str> {
+        ids(node.facts.get(..node.framing_facts).unwrap_or_default())
+    }
+
     fn facts_of(parsed: &Parsed<'_>, root: usize) -> Vec<&'static str> {
         let index = *parsed.roots().get(root).expect("root");
         ids(&parsed.node(index).expect("node").facts)
@@ -1099,9 +1293,9 @@ mod tests {
         .collect()
     }
 
-    fn built_nodes() -> Vec<Node> {
+    fn der_nodes() -> Vec<Node> {
         let t = time();
-        let mut nodes = vec![
+        vec![
             boolean(true),
             boolean(false),
             integer_u64(0),
@@ -1140,7 +1334,12 @@ mod tests {
                 },
                 ia5(b"x.example"),
             ),
-        ];
+        ]
+    }
+
+    fn deviated_nodes() -> Vec<Node> {
+        let t = time();
+        let mut nodes = Vec::new();
         let booleans = [
             BooleanDeviation::NonFfTrue(1),
             BooleanDeviation::Empty,
@@ -1230,6 +1429,12 @@ mod tests {
         nodes
     }
 
+    fn built_nodes() -> Vec<Node> {
+        let mut nodes = der_nodes();
+        nodes.extend(deviated_nodes());
+        nodes
+    }
+
     /// Every framing value applied to a primitive and to a constructed
     /// node.
     fn framed_nodes() -> Vec<Node> {
@@ -1309,7 +1514,7 @@ mod tests {
 
     #[test]
     fn der_built_trees_parse_without_facts() {
-        for node in built_nodes().iter().take(20) {
+        for node in der_nodes().iter() {
             let input = enc(node);
             let parsed = parse_ok(&input);
             assert!(
@@ -1349,7 +1554,7 @@ mod tests {
             let parsed = parse_ok(&input);
             let node = parsed.node(0).expect("node");
             assert_eq!(node.encoding.length, form, "{text}");
-            assert_eq!(ids(&node.facts), expected, "{text}");
+            assert_eq!(framing(node), expected, "{text}");
         }
     }
 
@@ -1362,7 +1567,7 @@ mod tests {
         let node = parsed.node(0).expect("node");
         assert_eq!(node.encoding.length, LengthForm::Long { octets: 127 });
         assert_eq!(
-            ids(&node.facts),
+            framing(node),
             ["asn1.length.long-form-short", "asn1.length.reserved-0xff"]
         );
     }
@@ -1403,7 +1608,7 @@ mod tests {
             let node = parsed.node(0).expect("node");
             assert_eq!(node.tag.number, number, "{text}");
             assert_eq!(node.encoding.tag_form, form, "{text}");
-            assert_eq!(ids(&node.facts), expected, "{text}");
+            assert_eq!(framing(node), expected, "{text}");
         }
     }
 
@@ -1434,7 +1639,7 @@ mod tests {
         let node = parsed.node(0).expect("node");
         assert_eq!(node.encoding.length, LengthForm::Indefinite { eoc: true });
         assert_eq!(node.contents, 2..5);
-        assert_eq!(ids(&node.facts), ["asn1.length.indefinite"]);
+        assert_eq!(framing(node), ["asn1.length.indefinite"]);
         assert_eq!(parsed.tlv_bytes(node), input);
     }
 
@@ -1510,7 +1715,7 @@ mod tests {
         assert_eq!(node.kind, ParsedKind::Constructed);
         assert_eq!(node.encoding.constructed_bit, ConstructedBit::Clear);
         assert_eq!(
-            ids(&node.facts),
+            framing(node),
             [
                 "asn1.constructed-bit.mismatch",
                 "asn1.length.indefinite-primitive"
@@ -1521,14 +1726,15 @@ mod tests {
 
     #[test]
     fn fixed_form_primitive_types_with_the_constructed_bit_stay_opaque() {
-        for (text, contents) in [
-            ("21 03 01 01 ff", "01 01 ff"),
-            ("22 02 05 00", "05 00"),
-            ("25 00", ""),
-            ("26 00", ""),
-            ("2a 03 02 01 05", "02 01 05"),
-            ("2d 03 02 01 05", "02 01 05"),
-        ] {
+        let cases: [(&str, &str, &[&str]); 6] = [
+            ("21 03 01 01 ff", "01 01 ff", &["asn1.boolean.wrong-length"]),
+            ("22 02 05 00", "05 00", &[]),
+            ("25 00", "", &[]),
+            ("26 00", "", &["asn1.oid.empty"]),
+            ("2a 03 02 01 05", "02 01 05", &[]),
+            ("2d 03 02 01 05", "02 01 05", &[]),
+        ];
+        for (text, contents, content_facts) in cases {
             let input = hex(text);
             let parsed = parse_ok(&input);
             assert_eq!(parsed.nodes().len(), 1, "{text}");
@@ -1536,11 +1742,8 @@ mod tests {
             assert_eq!(node.kind, ParsedKind::Primitive, "{text}");
             assert_eq!(node.encoding.constructed_bit, ConstructedBit::Set, "{text}");
             assert_eq!(parsed.bytes(&node.contents), hex(contents), "{text}");
-            assert_eq!(
-                ids(&node.facts),
-                ["asn1.constructed-bit.mismatch"],
-                "{text}"
-            );
+            assert_eq!(framing(node), ["asn1.constructed-bit.mismatch"], "{text}");
+            assert_eq!(ids(node.content_facts()), content_facts, "{text}");
         }
     }
 
@@ -1553,11 +1756,7 @@ mod tests {
             assert_eq!(node.kind, ParsedKind::Constructed, "{text}");
             assert!(!node.tag.constructed, "{text}");
             assert_eq!(node.encoding.constructed_bit, ConstructedBit::Clear);
-            assert_eq!(
-                ids(&node.facts),
-                ["asn1.constructed-bit.mismatch"],
-                "{text}"
-            );
+            assert_eq!(framing(node), ["asn1.constructed-bit.mismatch"], "{text}");
             assert_eq!(parsed.children(node).len(), children, "{text}");
         }
         let input = hex("10 02 02 05");
@@ -2059,5 +2258,632 @@ mod tests {
                 check_invariants(&parsed);
             }
         }
+    }
+
+    fn assert_covers(node: &Node) {
+        let input = enc(node);
+        let parsed = parse_ok(&input);
+        let found = expected_labels(&parsed, 0);
+        for (path, label) in collect_labels(node) {
+            assert!(
+                found.contains(&(path.0.clone(), label)),
+                "{} missing for {input:02x?}",
+                label.id
+            );
+        }
+    }
+
+    /// Content facts of one TLV with the given identifier octet.
+    fn content(tag: u8, contents: &[u8]) -> Vec<&'static str> {
+        let mut input = vec![tag, u8::try_from(contents.len()).expect("short")];
+        input.extend_from_slice(contents);
+        let parsed = parse_ok(&input);
+        ids(parsed.node(0).expect("node").content_facts())
+    }
+
+    #[test]
+    fn every_deviation_variant_is_reported_with_its_label() {
+        let nodes = deviated_nodes();
+        let mut all = std::collections::BTreeSet::new();
+        for node in &nodes {
+            let labels = collect_labels(node);
+            assert!(!labels.is_empty());
+            all.extend(labels.iter().map(|(_, label)| label.id));
+            assert_covers(node);
+        }
+        assert_eq!(all.len(), 30, "{all:?}");
+    }
+
+    #[test]
+    fn deviations_inside_a_tree_are_reported_at_their_path() {
+        let tree = sequence(vec![
+            integer_u64(1),
+            sequence(vec![
+                boolean_with(true, BooleanDeviation::NonFfTrue(1)).expect("ok"),
+            ]),
+            utc_time_with(&time(), TimeDeviation::LowercaseZ).expect("ok"),
+        ]);
+        assert_covers(&tree);
+        let input = enc(&tree);
+        let parsed = parse_ok(&input);
+        let found = expected_labels(&parsed, 0);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, [1, 0]);
+        assert_eq!(found[1].0, [2]);
+    }
+
+    #[test]
+    fn stacked_deviations_are_all_reported() {
+        let mut node = utf8("abc");
+        for deviation in [
+            StringDeviation::Utf8Overlong,
+            StringDeviation::Utf8Surrogate,
+            StringDeviation::Utf8Invalid,
+        ] {
+            deviate_string(&mut node, deviation).expect("applies");
+        }
+        assert_eq!(node.content_labels.len(), 3);
+        assert_covers(&node);
+        deviate_string(&mut node, StringDeviation::Constructed { max_segment: 2 }).expect("ok");
+        assert_eq!(node.content_labels.len(), 4);
+        assert_covers(&node);
+
+        let mut node = integer_u64(5);
+        for _ in 0..2 {
+            deviate_integer(&mut node, IntegerDeviation::RedundantLeadingOctet).expect("ok");
+        }
+        assert_covers(&node);
+
+        let mut node = utc_time(&time());
+        for deviation in [TimeDeviation::UtcFraction, TimeDeviation::Second60] {
+            deviate_time(&mut node, deviation).expect("applies");
+        }
+        assert_covers(&node);
+        let mut node = generalized_time(&time());
+        for deviation in [
+            TimeDeviation::TrailingFractionZero,
+            TimeDeviation::CommaSeparator,
+            TimeDeviation::OffsetInsteadOfZ,
+        ] {
+            deviate_time(&mut node, deviation).expect("applies");
+        }
+        assert_covers(&node);
+        for deviation in [
+            TimeDeviation::OffsetInsteadOfZ,
+            TimeDeviation::MissingSeconds,
+        ] {
+            let mut node = utc_time(&time());
+            deviate_time(&mut node, deviation).expect("applies");
+            assert_covers(&node);
+        }
+
+        let mut node = bit_string(&[0xAA, 0xF0], 4);
+        deviate_bit_string(&mut node, BitStringDeviation::NonZeroPadding).expect("applies");
+        deviate_bit_string(
+            &mut node,
+            BitStringDeviation::Constructed { max_segment: 1 },
+        )
+        .expect("applies");
+        // The built tree keeps the padding label on the outer node; the
+        // reader sees the padding in the last segment.
+        let input = enc(&node);
+        let parsed = parse_ok(&input);
+        let last = parsed.nodes().last().expect("segments");
+        assert_eq!(
+            ids(last.content_facts()),
+            ["asn1.bit-string.non-zero-padding"]
+        );
+        assert!(
+            ids(parsed.node(0).expect("outer").content_facts())
+                .contains(&"asn1.bit-string.constructed")
+        );
+    }
+
+    #[test]
+    fn content_facts_of_fixed_size_types() {
+        assert_eq!(content(0x01, &[0x00]), Vec::<&str>::new());
+        assert_eq!(content(0x01, &[0xFF]), Vec::<&str>::new());
+        assert_eq!(content(0x01, &[0x01]), ["asn1.boolean.non-ff-true"]);
+        assert_eq!(content(0x01, &[]), ["asn1.boolean.wrong-length"]);
+        assert_eq!(content(0x01, &[0xFF, 0xFF]), ["asn1.boolean.wrong-length"]);
+
+        assert_eq!(content(0x02, &[]), ["asn1.integer.empty"]);
+        let redundant = ["asn1.integer.redundant-leading-octet"];
+        assert_eq!(content(0x02, &[0x00, 0x7F]), redundant);
+        assert_eq!(content(0xA2 & 0x1F, &[0x00, 0x00]), redundant);
+        assert_eq!(content(0x02, &[0xFF, 0x80]), redundant);
+        for ok in [
+            &[0x00][..],
+            &[0x00, 0x80],
+            &[0xFF, 0x7F],
+            &[0x80],
+            &[0xFF],
+            &[0x7F],
+        ] {
+            assert!(content(0x02, ok).is_empty(), "{ok:02x?}");
+        }
+
+        assert!(content(0x05, &[]).is_empty());
+        assert_eq!(content(0x05, &[0x00]), ["asn1.null.non-empty"]);
+    }
+
+    #[test]
+    fn content_facts_of_oid_and_bit_string() {
+        assert_eq!(content(0x06, &[]), ["asn1.oid.empty"]);
+        assert!(content(0x06, &[0x2A, 0x03, 0x81, 0x00]).is_empty());
+        assert_eq!(content(0x06, &[0x80, 0x2A]), ["asn1.oid.leading-0x80"]);
+        assert_eq!(
+            content(0x06, &[0x2A, 0x80, 0x03]),
+            ["asn1.oid.leading-0x80"]
+        );
+        assert_eq!(content(0x06, &[0x2A, 0x83]), ["asn1.oid.unterminated-last"]);
+        assert_eq!(
+            content(0x06, &[0x80, 0x80]),
+            ["asn1.oid.leading-0x80", "asn1.oid.unterminated-last"]
+        );
+
+        assert!(content(0x03, &[0x00]).is_empty());
+        assert!(content(0x03, &[0x00, 0xFF]).is_empty());
+        assert!(content(0x03, &[0x03, 0x08]).is_empty());
+        assert_eq!(
+            content(0x03, &[0x03, 0x0B]),
+            ["asn1.bit-string.non-zero-padding"]
+        );
+        assert_eq!(
+            content(0x03, &[0x08, 0xFF]),
+            ["asn1.bit-string.unused-over-7"]
+        );
+        assert_eq!(content(0x03, &[0xFF]), ["asn1.bit-string.unused-over-7"]);
+        assert_eq!(content(0x03, &[0x07]), ["asn1.bit-string.unused-on-empty"]);
+        assert_eq!(
+            content(0x03, &[]),
+            ["asn1.bit-string.missing-initial-octet"]
+        );
+    }
+
+    #[test]
+    fn content_facts_of_utf8() {
+        for ok in [
+            &b"abc"[..],
+            &[0xC3, 0xA9],
+            &[0xF0, 0x9F, 0x98, 0x80],
+            &[0xEF, 0xBF, 0xBD],
+        ] {
+            assert!(content(0x0C, ok).is_empty(), "{ok:02x?}");
+        }
+        let overlong = ["asn1.string.utf8-overlong"];
+        assert_eq!(content(0x0C, &[0xC0, 0x80]), overlong);
+        assert_eq!(content(0x0C, &[0xC1, 0xBF]), overlong);
+        assert_eq!(content(0x0C, &[0xE0, 0x80, 0x80]), overlong);
+        assert_eq!(content(0x0C, &[0xF0, 0x80, 0x80, 0x80]), overlong);
+        assert_eq!(
+            content(0x0C, &[0xED, 0xA0, 0x80]),
+            ["asn1.string.utf8-surrogate"]
+        );
+        assert_eq!(
+            content(0x0C, &[0xED, 0xBF, 0xBF]),
+            ["asn1.string.utf8-surrogate"]
+        );
+        let invalid = ["asn1.string.utf8-invalid"];
+        for bad in [
+            &[0xFF][..],
+            &[0x80],
+            &[0xC3],
+            &[0xC3, 0x28],
+            &[0xE2, 0x82],
+            &[0xF4, 0x90, 0x80, 0x80],
+            &[0xF8, 0x88, 0x80, 0x80, 0x80],
+        ] {
+            assert_eq!(content(0x0C, bad), invalid, "{bad:02x?}");
+        }
+        assert_eq!(
+            content(0x0C, &[0xC0, 0x80, 0xED, 0xA0, 0x80, 0xFF]),
+            [
+                "asn1.string.utf8-overlong",
+                "asn1.string.utf8-surrogate",
+                "asn1.string.utf8-invalid"
+            ]
+        );
+    }
+
+    #[test]
+    fn content_facts_of_restricted_alphabets() {
+        let outside = ["asn1.string.outside-alphabet"];
+        let nul = ["asn1.string.embedded-nul"];
+        assert!(content(0x12, b"0123456789 ").is_empty());
+        assert_eq!(content(0x12, b"12A"), outside);
+        assert_eq!(content(0x12, b"1\x002"), nul);
+        assert_eq!(
+            content(0x12, b"1\x00A"),
+            ["asn1.string.embedded-nul", "asn1.string.outside-alphabet"]
+        );
+
+        assert!(content(0x13, b"AZaz09 '()+,-./:=?").is_empty());
+        for bad in [b"*", b"@", b"&", b"_", b"!", b"\x7F", b"\x80"] {
+            assert_eq!(content(0x13, bad), outside, "{bad:02x?}");
+        }
+        assert_eq!(content(0x13, b"a\x00b"), nul);
+
+        assert!(content(0x1A, b" ~az09").is_empty());
+        assert_eq!(content(0x1A, &[0x7F]), outside);
+        assert_eq!(content(0x1A, &[0x1F]), outside);
+        assert_eq!(content(0x1A, b"a\x00"), nul);
+
+        assert!(content(0x16, &[0x00, 0x1F, 0x7F, b'a']).is_empty());
+        assert_eq!(content(0x16, &[0x80]), outside);
+
+        for tag in [0x04, 0x14] {
+            assert!(content(tag, &[0x00, 0xFF, 0x80]).is_empty());
+        }
+        assert_eq!(content(0x1E, &[0x00]), ["asn1.string.bmp-odd-length"]);
+        assert!(content(0x1E, &[0x00, 0x41]).is_empty());
+        assert!(content(0x1E, &[]).is_empty());
+        for len in [1, 2, 3, 5] {
+            assert_eq!(
+                content(0x1C, &vec![0; len]),
+                ["asn1.string.universal-bad-length"]
+            );
+        }
+        assert!(content(0x1C, &[0; 4]).is_empty());
+    }
+
+    #[test]
+    fn content_facts_of_times() {
+        let utc: [(&str, &[&str]); 11] = [
+            ("920622123421Z", &[]),
+            ("9206221234Z", &["asn1.time.missing-seconds"]),
+            ("920622123421", &["asn1.time.utc-no-zone"]),
+            ("920622123421z", &["asn1.time.lowercase-z"]),
+            ("920622123421+0100", &["asn1.time.offset-instead-of-z"]),
+            (
+                "9206221234-0100",
+                &["asn1.time.missing-seconds", "asn1.time.offset-instead-of-z"],
+            ),
+            ("920622123460Z", &["asn1.time.second-60"]),
+            ("920622123421.5Z", &["asn1.time.utc-fraction"]),
+            ("920622240000Z", &["asn1.time.hour-24"]),
+            ("abc", &["asn1.time.malformed"]),
+            ("92062212342", &["asn1.time.malformed"]),
+        ];
+        for (text, expected) in utc {
+            assert_eq!(content(0x17, text.as_bytes()), expected, "{text}");
+        }
+        let generalized: [(&str, &[&str]); 11] = [
+            ("19920622123421Z", &[]),
+            ("19920622123421.3Z", &[]),
+            ("19920622123421.30Z", &["asn1.time.fraction-trailing-zero"]),
+            ("19920622123421.0Z", &["asn1.time.fraction-trailing-zero"]),
+            ("19920622123421,3Z", &["asn1.time.comma-separator"]),
+            ("19920622123460Z", &[]),
+            ("19920622123421", &["asn1.time.no-zone"]),
+            ("19920622123421.5", &["asn1.time.no-zone"]),
+            ("199206221234Z", &["asn1.time.missing-seconds"]),
+            ("19920622240000Z", &["asn1.time.hour-24"]),
+            ("19920622123421+0100", &["asn1.time.offset-instead-of-z"]),
+        ];
+        for (text, expected) in generalized {
+            assert_eq!(content(0x18, text.as_bytes()), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn malformed_times_are_reported() {
+        let malformed = ["asn1.time.malformed"];
+        for text in [
+            "",
+            "9206",
+            "921322123421Z",
+            "920022123421Z",
+            "920632123421Z",
+            "920600123421Z",
+            "920622253421Z",
+            "920622126021Z",
+            "920622123461Z",
+            "9206221234211Z",
+            "920622123421Zx",
+            "920622123421ZZ",
+            "920622123421.Z",
+            "920622123421+01",
+            "920622123421+0160",
+            "920622123421+01000",
+            "920622123421+ab",
+            "920622123421 Z",
+            "92062212 3421Z",
+            "92O622123421Z",
+        ] {
+            let facts = content(0x17, text.as_bytes());
+            assert!(
+                facts.contains(&"asn1.time.malformed"),
+                "{text:?}: {facts:?}"
+            );
+        }
+        assert_eq!(content(0x17, b""), malformed);
+        assert_eq!(content(0x17, b"920622123421Zx"), malformed);
+        assert_eq!(content(0x17, b"921322123421Z"), malformed);
+        for text in [
+            "",
+            "1992",
+            "19921322123421Z",
+            "19920600123421Z",
+            "19920622123421.Z",
+            "19920622123421,Z",
+            "19920622123421.",
+            "19920622123421Zx",
+            "19920622123461Z",
+            "19920622123421+0100x",
+            "19920622123421+1",
+            "199206221234211Z",
+        ] {
+            let facts = content(0x18, text.as_bytes());
+            assert!(
+                facts.contains(&"asn1.time.malformed"),
+                "{text:?}: {facts:?}"
+            );
+        }
+        assert_eq!(content(0x18, b"19920622123421.Z"), ["asn1.time.malformed"]);
+        assert_eq!(content(0x18, b"19920622123421Zx"), malformed);
+        assert_eq!(
+            content(0x18, b"19920622123421."),
+            ["asn1.time.no-zone", "asn1.time.malformed"]
+        );
+        for (text, expected) in [
+            ("1985110621Z", &["asn1.time.missing-seconds"][..]),
+            ("1985110621.14159Z", &["asn1.time.missing-seconds"]),
+            ("198511062106.456Z", &["asn1.time.missing-seconds"]),
+            ("19851106210627.3-05", &["asn1.time.offset-instead-of-z"]),
+            ("19851106210627.3-0500", &["asn1.time.offset-instead-of-z"]),
+        ] {
+            assert_eq!(content(0x18, text.as_bytes()), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn constructed_forms_are_reported_on_the_outer_node() {
+        let input = hex("24 80 04 01 aa 04 01 bb 00 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.string.constructed"]
+        );
+        assert!(parsed.node(1).expect("segment").facts.is_empty());
+        let input = hex("23 06 03 02 00 aa 03 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.bit-string.constructed"]
+        );
+        let input = hex("23 08 03 02 00 aa 03 02 09 ff");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(2).expect("segment").content_facts()),
+            ["asn1.bit-string.unused-over-7"]
+        );
+    }
+
+    #[test]
+    fn constructed_strings_are_checked_across_their_segments() {
+        // The two octets of U+00E9 are split over two segments.
+        let input = hex("2c 80 04 01 c3 04 01 a9 00 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.string.constructed"]
+        );
+        let input = hex("2c 80 04 01 c3 04 01 28 00 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.string.constructed", "asn1.string.utf8-invalid"]
+        );
+        assert!(parsed.node(1).expect("segment").facts.is_empty());
+    }
+
+    #[test]
+    fn nested_constructed_strings_are_joined_once() {
+        let depth = 100_000;
+        let mut input = Vec::new();
+        for _ in 0..depth {
+            input.extend([0x2C, 0x80]);
+        }
+        input.extend([0x04, 0x01, 0xFF]);
+        input.extend(std::iter::repeat_n(0, 2 * depth));
+        let limits = Limits {
+            max_depth: depth + 1,
+            ..Limits::default()
+        };
+        let parsed = parse(&input, limits).expect("parses");
+        assert_eq!(parsed.nodes().len(), depth + 1);
+        let invalid = parsed
+            .nodes()
+            .iter()
+            .filter(|n| n.facts.iter().any(|f| f.id == "asn1.string.utf8-invalid"))
+            .count();
+        assert_eq!(invalid, 1);
+    }
+
+    #[test]
+    fn empty_bit_string_segments_lack_their_initial_octet() {
+        let input = hex("23 06 03 02 00 aa 03 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(2).expect("segment").content_facts()),
+            ["asn1.bit-string.missing-initial-octet"]
+        );
+        assert!(parsed.node(1).expect("segment").facts.is_empty());
+    }
+
+    #[test]
+    fn unused_bits_are_only_allowed_in_the_final_bit_string_segment() {
+        let input = hex("23 0c 03 02 04 f0 03 02 00 aa 03 02 03 e0");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(1).expect("first").content_facts()),
+            ["asn1.bit-string.unused-in-non-final-segment"]
+        );
+        assert!(parsed.node(2).expect("second").facts.is_empty());
+        assert!(parsed.node(3).expect("final").facts.is_empty());
+        let input = hex("23 80 23 80 03 02 04 f0 00 00 03 02 00 aa 00 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(2).expect("nested").content_facts()),
+            ["asn1.bit-string.unused-in-non-final-segment"]
+        );
+        assert_eq!(
+            ids(parsed.node(1).expect("nested").content_facts()),
+            ["asn1.bit-string.constructed"]
+        );
+        // Not applicable: the bits are padding of an empty segment, or too
+        // many to be unused bits.
+        let input = hex("23 07 03 01 03 03 02 00 aa");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(1).expect("segment").content_facts()),
+            ["asn1.bit-string.unused-on-empty"]
+        );
+    }
+
+    #[test]
+    fn wrong_segment_types_are_reported_on_the_constructed_string() {
+        let wrong = ["asn1.string.constructed", "asn1.string.wrong-segment-type"];
+        for text in [
+            "24 03 02 01 05",
+            "2c 03 02 01 41",
+            "24 03 84 01 aa",
+            "24 02 30 00",
+            "36 03 02 01 05",
+            "27 03 02 01 05",
+            "35 03 02 01 05",
+            "39 03 02 01 05",
+            "3b 03 02 01 05",
+        ] {
+            let input = hex(text);
+            let parsed = parse_ok(&input);
+            assert_eq!(
+                ids(parsed.node(0).expect("outer").content_facts()),
+                wrong,
+                "{text}"
+            );
+        }
+        // A BIT STRING needs BIT STRING segments, an OCTET STRING does not
+        // accept them.
+        let input = hex("23 03 04 01 aa");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            [
+                "asn1.bit-string.constructed",
+                "asn1.string.wrong-segment-type"
+            ]
+        );
+        let input = hex("24 06 03 02 00 aa 04 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(ids(parsed.node(0).expect("outer").content_facts()), wrong);
+    }
+
+    #[test]
+    fn components_that_are_not_segments_keep_their_own_facts() {
+        // The INTEGER is not joined into the UTF8String and has its own
+        // fact; the valid segment still counts.
+        let input = hex("2c 06 02 00 04 02 c3 a9");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.string.constructed", "asn1.string.wrong-segment-type"]
+        );
+        assert_eq!(
+            ids(parsed.node(1).expect("integer").content_facts()),
+            ["asn1.integer.empty"]
+        );
+        assert!(parsed.node(2).expect("segment").facts.is_empty());
+        // A constructed component of another type is processed as itself.
+        let input = hex("24 06 23 04 03 02 00 aa");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(1).expect("bit string").content_facts()),
+            ["asn1.bit-string.constructed"]
+        );
+    }
+
+    #[test]
+    fn nested_constructed_segments_report_their_own_constructed_form() {
+        let input = hex("24 80 24 80 04 01 aa 00 00 04 01 bb 00 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.string.constructed"]
+        );
+        assert_eq!(
+            ids(parsed.node(1).expect("nested").content_facts()),
+            ["asn1.string.constructed"]
+        );
+        assert!(parsed.node(2).expect("segment").facts.is_empty());
+    }
+
+    #[test]
+    fn constructed_times_and_other_strings_are_constructed_strings() {
+        for tag in [0x37, 0x38, 0x27, 0x35, 0x39, 0x3b, 0x34] {
+            let input = [&[tag, 0x03][..], &hex("04 01 aa")].concat();
+            let parsed = parse_ok(&input);
+            let expected: &[&str] = match tag {
+                0x37 | 0x38 => &["asn1.string.constructed", "asn1.time.malformed"],
+                _ => &["asn1.string.constructed"],
+            };
+            assert_eq!(
+                ids(parsed.node(0).expect("outer").content_facts()),
+                expected,
+                "{tag:02x}"
+            );
+        }
+        // Times are checked on the joined segments.
+        let input = hex("37 11 04 05 39 32 30 36 32 04 08 32 31 32 33 34 32 31 7a");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.string.constructed", "asn1.time.lowercase-z"]
+        );
+        let node = Node::new(
+            Tag {
+                class: Class::Universal,
+                constructed: true,
+                number: 23,
+            },
+            Body::Constructed(vec![octet_string(b"92062212"), octet_string(b"3421Z")]),
+        );
+        let input = enc(&node);
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(parsed.node(0).expect("outer").content_facts()),
+            ["asn1.string.constructed"]
+        );
+    }
+
+    #[test]
+    fn fixed_form_nodes_with_the_wrong_bit_keep_their_content_facts() {
+        let mut boolean = boolean_with(true, BooleanDeviation::TwoOctets).expect("applies");
+        boolean.encoding.constructed_bit = ConstructedBit::Set;
+        let mut oid = oid_with(&[1, 2, 840], OidDeviation::Empty).expect("applies");
+        oid.encoding.constructed_bit = ConstructedBit::Set;
+        for node in [boolean, oid] {
+            assert_covers(&node);
+            let input = enc(&node);
+            let parsed = parse_ok(&input);
+            assert_eq!(parsed.node(0).expect("node").facts.len(), 2);
+        }
+    }
+
+    #[test]
+    fn implicitly_tagged_and_non_universal_nodes_have_no_content_facts() {
+        let node = implicit(
+            super::super::tag::Tag {
+                class: Class::ContextSpecific,
+                constructed: false,
+                number: 2,
+            },
+            boolean_with(true, BooleanDeviation::NonFfTrue(1)).expect("ok"),
+        );
+        let input = enc(&node);
+        let parsed = parse_ok(&input);
+        assert!(parsed.node(0).expect("node").facts.is_empty());
+        assert_eq!(collect_labels(&node).len(), 1);
     }
 }

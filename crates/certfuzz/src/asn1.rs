@@ -18,13 +18,16 @@
 //! record how each node was encoded, reports every framing deviation as a
 //! fact, and converts back to a [`Node`] tree that encodes to the same
 //! bytes ([`Parsed::to_nodes`]). Only input that cannot be framed, or that
-//! exceeds a [`Limits`] bound, is a [`ParseError`]. Checkers and value
+//! exceeds a [`Limits`] bound, is a [`ParseError`]. For universal-class
+//! nodes it also reports the content deviations of the typed constructors
+//! as facts with the same labels. Schema-dependent checkers and value
 //! decoders are not part of it yet.
 //!
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
 
 mod construct;
+mod content;
 mod deviation;
 mod encode;
 mod encoding;
