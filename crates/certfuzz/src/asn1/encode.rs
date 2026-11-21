@@ -132,6 +132,41 @@ impl Layout {
     pub(super) fn der_order_differs(&self, node: &Node, index: usize) -> bool {
         der_permutation(node, index, &self.sizes, &self.orders).is_some()
     }
+
+    /// The children of `root`, which this layout was built from, in the
+    /// order the encoder emits them, each with its pre-order index (for
+    /// [`Self::write_subtree`]).
+    pub(super) fn emitted_children<'a>(&self, root: &'a Node) -> Vec<(&'a Node, usize)> {
+        let children = children_of(root);
+        if let Some(slots) = self.orders.get(&0) {
+            return slots
+                .iter()
+                .filter_map(|slot| children.get(slot.child).map(|c| (c, slot.index)))
+                .collect();
+        }
+        let mut next = 1;
+        children
+            .iter()
+            .map(|child| {
+                let entry = (child, next);
+                next = sizes_at(&self.sizes, next).end;
+                entry
+            })
+            .collect()
+    }
+
+    /// The encoding of the subtree rooted at pre-order `index`.
+    pub(super) fn write_subtree(&self, node: &Node, index: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(sizes_at(&self.sizes, index).total);
+        write_subtree(node, index, &self.sizes, &self.orders, &mut out);
+        out
+    }
+}
+
+/// The key SET components sort by (X.690 10.3, X.680 8.6): class, then
+/// tag number.
+pub(super) fn set_sort_key(node: &Node) -> (u8, u32) {
+    (node.tag.class.bits(), node.tag.number)
 }
 
 /// Sizes the tree without a limit; `None` only if a size overflows.
@@ -276,11 +311,7 @@ fn der_permutation(
     }
     match node.set_kind {
         SetKind::Plain => return None,
-        SetKind::Set => slots.sort_by_key(|slot| {
-            children
-                .get(slot.child)
-                .map(|c| (c.tag.class.bits(), c.tag.number))
-        }),
+        SetKind::Set => slots.sort_by_key(|slot| children.get(slot.child).map(set_sort_key)),
         SetKind::SetOf => {
             let mut scratch = Vec::with_capacity(sizes_at(sizes, index).contents);
             let mut ranges = Vec::with_capacity(slots.len());
@@ -309,7 +340,7 @@ fn der_permutation(
 
 /// Compares as octet strings, the shorter one padded at its trailing end
 /// with zero octets (X.690 11.6).
-fn cmp_zero_padded(a: &[u8], b: &[u8]) -> Ordering {
+pub(super) fn cmp_zero_padded(a: &[u8], b: &[u8]) -> Ordering {
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);

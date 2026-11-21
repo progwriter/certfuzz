@@ -62,12 +62,38 @@ const VIDEOTEX_STRING: u32 = 21;
 const GRAPHIC_STRING: u32 = 25;
 const GENERAL_STRING: u32 = 27;
 
+/// The form X.690 requires of a universal type's encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Form {
+    Primitive,
+    Constructed,
+}
+
+/// The form X.690 requires of the universal type `tag_number`, if it is
+/// fixed: BOOLEAN, INTEGER, ENUMERATED, NULL, OBJECT IDENTIFIER and
+/// RELATIVE-OID are primitive (8.2.1, 8.3.1, 8.4, 8.8.1, 8.19.1, 8.20.1),
+/// SEQUENCE and SET constructed (8.9.1, 8.11.1). The string types may be
+/// either. The reader and the checkers share this table.
+pub(super) fn universal_form(tag_number: u32) -> Option<Form> {
+    match tag_number {
+        number::BOOLEAN
+        | number::INTEGER
+        | number::ENUMERATED
+        | number::NULL
+        | number::OBJECT_IDENTIFIER
+        | number::RELATIVE_OID => Some(Form::Primitive),
+        number::SEQUENCE | number::SET => Some(Form::Constructed),
+        _ => None,
+    }
+}
+
 /// Facts about the contents octets of a primitive universal node with tag
-/// number `tag_number` (none for types without content rules).
+/// number `tag_number` (none for types without content rules). INTEGER and
+/// ENUMERATED share their rules (X.690 8.4).
 pub(super) fn primitive_facts(tag_number: u32, contents: &[u8]) -> Vec<Label> {
     match tag_number {
         number::BOOLEAN => boolean(contents),
-        number::INTEGER => integer(contents),
+        number::INTEGER | number::ENUMERATED => integer(contents),
         number::BIT_STRING => bit_string(contents),
         number::NULL => {
             if contents.is_empty() {

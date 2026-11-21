@@ -49,12 +49,12 @@ const HIGH_FORM_LOW_NUMBER: Label = Label {
     clause: "X.690 8.1.2.2",
     kind: LabelKind::InvalidBer,
 };
-const LEADING_0X80: Label = Label {
+pub(super) const LEADING_0X80: Label = Label {
     id: "asn1.tag.leading-0x80",
     clause: "X.690 8.1.2.4.2 c)",
     kind: LabelKind::InvalidBer,
 };
-const CONSTRUCTED_BIT_MISMATCH: Label = Label {
+pub(super) const CONSTRUCTED_BIT_MISMATCH: Label = Label {
     id: "asn1.constructed-bit.mismatch",
     clause: "X.690 8.1.2.5",
     kind: LabelKind::InvalidBer,

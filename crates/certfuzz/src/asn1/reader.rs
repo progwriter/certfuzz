@@ -19,11 +19,11 @@
 use std::ops::Range;
 
 use super::content::{
-    STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact, is_octet_segmented,
-    needs_joined, primitive_facts,
+    Form, STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact, is_octet_segmented,
+    needs_joined, primitive_facts, universal_form,
 };
 use super::encoding::{ConstructedBit, Encoding, Order};
-use super::label::{FrameContext, Label, LabelKind};
+use super::label::{FrameContext, LEADING_0X80, Label, LabelKind};
 use super::length::LengthForm;
 use super::node::{Body, Node, SetKind};
 use super::tag::{Class, Tag, TagForm};
@@ -230,6 +230,20 @@ impl ParsedNode {
     }
 }
 
+/// What [`Parsed::framing_and_universal_der_verdict`] could say about the
+/// input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerVerdict {
+    /// No fact breaks DER and every node was examined.
+    Der,
+    /// Some fact is valid BER that DER forbids, or is not valid BER.
+    NotDer,
+    /// No fact breaks DER, but some node is `Raw` because the model cannot
+    /// represent it (a tag number beyond `u32`): the octets inside it were
+    /// not judged.
+    Unjudged,
+}
+
 /// The result of [`parse`]: borrowed input plus an arena of nodes in
 /// pre-order.
 ///
@@ -290,6 +304,41 @@ impl<'a> Parsed<'a> {
                 node.contents.end + 2
             }
             _ => node.contents.end,
+        }
+    }
+
+    /// Whether the framing and the universal types the reader recognises
+    /// are DER, as a [`DerVerdict`]: [`DerVerdict::NotDer`] if some node
+    /// has a fact of kind [`LabelKind::BerNotDer`] or
+    /// [`LabelKind::InvalidBer`]; otherwise [`DerVerdict::Unjudged`] if some
+    /// node is [`ParsedKind::Raw`] because the model cannot represent it
+    /// (a fact of kind [`LabelKind::Unrepresentable`]), since the octets
+    /// inside it were not examined; otherwise [`DerVerdict::Der`].
+    ///
+    /// This does not claim the input is DER, even for `Der`. The reader does
+    /// not know the schema, so it cannot see SET and SET OF ordering
+    /// ([`check_set`](super::check_set), [`check_set_of`](super::check_set_of)),
+    /// DEFAULT values that are present
+    /// ([`check_default_absent`](super::check_default_absent)), or the
+    /// content of implicitly tagged nodes
+    /// ([`check_universal`](super::check_universal)); whoever knows the
+    /// schema must run those checkers too.
+    pub fn framing_and_universal_der_verdict(&self) -> DerVerdict {
+        let mut unjudged = false;
+        for node in &self.nodes {
+            for fact in &node.facts {
+                match fact.kind {
+                    LabelKind::BerNotDer | LabelKind::InvalidBer => return DerVerdict::NotDer,
+                    LabelKind::Unrepresentable => {
+                        unjudged |= node.kind == ParsedKind::Raw;
+                    }
+                }
+            }
+        }
+        if unjudged {
+            DerVerdict::Unjudged
+        } else {
+            DerVerdict::Der
         }
     }
 
@@ -410,7 +459,7 @@ struct Frame {
     pending_start: usize,
     links_len: usize,
     /// Set when the node must become `Raw` once its extent is known.
-    raw_fact: Option<Label>,
+    raw_fact: Option<RawFacts>,
 }
 
 /// Arena state at the start of a root, to roll back to.
@@ -438,14 +487,35 @@ struct Segments {
 enum Outcome {
     Normal,
     Unframed,
-    Raw(Label),
+    Raw(RawFacts),
+}
+
+/// The facts of a node kept as `Raw`: why it is raw, plus a framing fault
+/// that is visible in the octets that were read.
+#[derive(Clone, Copy)]
+struct RawFacts {
+    reason: Label,
+    visible: Option<Label>,
+}
+
+impl RawFacts {
+    fn new(reason: Label) -> Self {
+        RawFacts {
+            reason,
+            visible: None,
+        }
+    }
+
+    fn to_vec(self) -> Vec<Label> {
+        std::iter::once(self.reason).chain(self.visible).collect()
+    }
 }
 
 struct Ident {
     tag: Tag,
     form: TagForm,
     end: usize,
-    overflow: Option<Label>,
+    overflow: Option<RawFacts>,
 }
 
 struct Len {
@@ -455,39 +525,21 @@ struct Len {
     end: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Form {
-    Primitive,
-    Constructed,
-}
-
-/// The form X.690 requires of a universal type, if it is fixed: BOOLEAN,
-/// INTEGER, ENUMERATED, NULL, OBJECT IDENTIFIER and RELATIVE-OID are
-/// primitive (8.2.1, 8.3.1, 8.4, 8.8.1, 8.19.1, 8.20.1), SEQUENCE and SET
-/// constructed (8.9.1, 8.11.1). The string types may be either.
+/// The form X.690 requires of the universal type of `tag`, if it is fixed;
+/// see [`universal_form`].
 fn fixed_form(tag: &Tag) -> Option<Form> {
-    use super::deviation::number;
-
-    if tag.class != Class::Universal {
-        return None;
-    }
-    match tag.number {
-        number::BOOLEAN
-        | number::INTEGER
-        | number::ENUMERATED
-        | number::NULL
-        | number::OBJECT_IDENTIFIER
-        | number::RELATIVE_OID => Some(Form::Primitive),
-        number::SEQUENCE | number::SET => Some(Form::Constructed),
-        _ => None,
+    if tag.class == Class::Universal {
+        universal_form(tag.number)
+    } else {
+        None
     }
 }
 
 /// Universal tag number 0 is reserved for the encoding rules, so the model
 /// has no node for it; end-of-contents octets are recognised before this
 /// is asked.
-fn zero_tag_fact(tag: &Tag) -> Option<Label> {
-    (tag.class == Class::Universal && tag.number == 0).then_some(UNIVERSAL_ZERO_TAG)
+fn zero_tag_fact(tag: &Tag) -> Option<RawFacts> {
+    (tag.class == Class::Universal && tag.number == 0).then_some(RawFacts::new(UNIVERSAL_ZERO_TAG))
 }
 
 struct Parser<'a> {
@@ -713,7 +765,7 @@ impl Parser<'_> {
     fn seal_primitive(
         &mut self,
         index: usize,
-        raw_fact: Option<Label>,
+        raw_fact: Option<RawFacts>,
         contents_end: usize,
         tlv_end: usize,
     ) {
@@ -762,7 +814,7 @@ impl Parser<'_> {
         }
     }
 
-    fn push_frame(&mut self, node: usize, end: usize, definite: bool, raw_fact: Option<Label>) {
+    fn push_frame(&mut self, node: usize, end: usize, definite: bool, raw_fact: Option<RawFacts>) {
         self.stack.push(Frame {
             node,
             end,
@@ -818,10 +870,16 @@ impl Parser<'_> {
             }
         }
         let padding_byte = u8::try_from(padding).ok();
+        // The octets that are not read into a number still show leading
+        // 0x80 padding (8.1.2.4.2 c), so a node that becomes Raw for its
+        // size is not DER when it has some.
         let overflow = if padding_byte.is_none() {
-            Some(TAG_PADDING_OVERFLOW)
+            Some(RawFacts::new(TAG_PADDING_OVERFLOW))
         } else if too_big {
-            Some(TAG_NUMBER_OVERFLOW)
+            Some(RawFacts {
+                reason: TAG_NUMBER_OVERFLOW,
+                visible: (padding > 0).then_some(LEADING_0X80),
+            })
         } else {
             None
         };
@@ -1086,14 +1144,14 @@ impl Parser<'_> {
             return;
         };
         match outcome {
-            Outcome::Raw(fact) => {
+            Outcome::Raw(facts) => {
                 let start = node.header.start;
                 node.kind = ParsedKind::Raw;
                 node.header = start..start;
                 node.contents = start..tlv_end;
                 node.encoding = Encoding::default();
                 node.children = 0..0;
-                node.facts = vec![*fact];
+                node.facts = facts.to_vec();
                 node.framing_facts = 0;
                 return;
             }
@@ -1492,6 +1550,60 @@ mod tests {
         out.push(enc(&all));
         out.push(nested(10));
         out
+    }
+
+    #[test]
+    fn der_verdict_separates_der_from_not_der_and_unjudged() {
+        let verdict = |text: &str| parse_ok(&hex(text)).framing_and_universal_der_verdict();
+        assert_eq!(verdict("30 06 02 01 05 01 01 ff"), DerVerdict::Der);
+        // BerNotDer: BOOLEAN true as 01, long-form length.
+        assert_eq!(verdict("01 01 01"), DerVerdict::NotDer);
+        assert_eq!(verdict("30 81 03 02 01 05"), DerVerdict::NotDer);
+        // InvalidBer: empty INTEGER, trailing garbage.
+        assert_eq!(verdict("02 00"), DerVerdict::NotDer);
+        assert_eq!(verdict("02 01 05 ff"), DerVerdict::NotDer);
+        // A fact deep in the tree counts.
+        assert_eq!(verdict("30 05 30 03 01 01 01"), DerVerdict::NotDer);
+        // Ordering is out of the reader's sight.
+        assert_eq!(verdict("31 06 02 01 02 02 01 01"), DerVerdict::Der);
+    }
+
+    #[test]
+    fn der_verdict_is_unjudged_for_a_huge_tag_number_that_is_valid_der() {
+        let verdict = |text: &str| parse_ok(&hex(text)).framing_and_universal_der_verdict();
+        assert_eq!(verdict("df 90 80 80 80 00 00"), DerVerdict::Unjudged);
+        assert_eq!(
+            verdict("30 08 df 90 80 80 80 00 01 aa"),
+            DerVerdict::Unjudged
+        );
+        // A fact elsewhere still decides.
+        assert_eq!(
+            verdict("30 0b df 90 80 80 80 00 01 aa 01 01 01"),
+            DerVerdict::NotDer
+        );
+    }
+
+    #[test]
+    fn der_verdict_does_not_trust_invalid_ber_hidden_in_an_overflow_node() {
+        let verdict = |text: &str| parse_ok(&hex(text)).framing_and_universal_der_verdict();
+        // Visible padding (8.1.2.4.2 c) in the overflowing tag itself.
+        let input = hex("df 80 90 80 80 80 00 00");
+        let parsed = parse_ok(&input);
+        assert_eq!(
+            ids(&parsed.node(0).expect("raw").facts),
+            ["asn1.reader.tag-number-overflow", "asn1.tag.leading-0x80"]
+        );
+        assert_eq!(
+            parsed.framing_and_universal_der_verdict(),
+            DerVerdict::NotDer
+        );
+        // Not examined: a non-minimal length and an indefinite-length
+        // constructed node inside the Raw span.
+        assert_eq!(verdict("df 90 80 80 80 00 81 01 00"), DerVerdict::Unjudged);
+        assert_eq!(
+            verdict("ff 90 80 80 80 00 03 01 01 01"),
+            DerVerdict::Unjudged
+        );
     }
 
     #[test]
@@ -2402,6 +2514,11 @@ mod tests {
         ] {
             assert!(content(0x02, ok).is_empty(), "{ok:02x?}");
         }
+
+        // ENUMERATED has the rules of INTEGER (8.4).
+        assert_eq!(content(0x0A, &[]), ["asn1.integer.empty"]);
+        assert_eq!(content(0x0A, &[0x00, 0x7F]), redundant);
+        assert!(content(0x0A, &[0x00, 0x80]).is_empty());
 
         assert!(content(0x05, &[]).is_empty());
         assert_eq!(content(0x05, &[0x00]), ["asn1.null.non-empty"]);

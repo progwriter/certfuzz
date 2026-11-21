@@ -87,7 +87,7 @@ pub enum StringKind {
 }
 
 impl StringKind {
-    fn number(self) -> u32 {
+    pub(super) fn number(self) -> u32 {
         match self {
             StringKind::OctetString => number::OCTET_STRING,
             StringKind::Utf8 => number::UTF8_STRING,

@@ -75,7 +75,7 @@ pub enum TimeKind {
 }
 
 impl TimeKind {
-    fn number(self) -> u32 {
+    pub(super) fn number(self) -> u32 {
         match self {
             TimeKind::Utc => number::UTC_TIME,
             TimeKind::Generalized => number::GENERALIZED_TIME,

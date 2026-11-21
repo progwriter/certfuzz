@@ -20,12 +20,16 @@
 //! bytes ([`Parsed::to_nodes`]). Only input that cannot be framed, or that
 //! exceeds a [`Limits`] bound, is a [`ParseError`]. For universal-class
 //! nodes it also reports the content deviations of the typed constructors
-//! as facts with the same labels. Schema-dependent checkers and value
-//! decoders are not part of it yet.
+//! as facts with the same labels. [`Parsed::framing_and_universal_der_verdict`]
+//! summarises them. What needs the schema is left to explicit checkers over
+//! a [`Node`] ([`check_set`], [`check_set_of`], [`check_default_absent`],
+//! [`check_charset`], [`check_universal`]). Value decoders are not part of
+//! it yet.
 //!
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
 
+mod check;
 mod construct;
 mod content;
 mod deviation;
@@ -41,6 +45,10 @@ mod string;
 mod tag;
 mod time;
 
+pub use check::{
+    DEFAULT_VALUE_PRESENT, ORDER_SET_OF_UNSORTED, ORDER_SET_UNSORTED, UniversalKind, check_charset,
+    check_default_absent, check_set, check_set_of, check_universal,
+};
 pub use construct::{explicit, implicit, sequence, set, set_of};
 pub use deviation::DeviationError;
 pub use encode::{EncodeError, EncodeLimits, encode, encode_into};
@@ -56,7 +64,7 @@ pub use primitive::{
     deviate_null_as, deviate_oid, deviate_oid_as, integer_bytes, integer_i64, integer_u64,
     integer_with, null, null_with, oid, oid_der, oid_with,
 };
-pub use reader::{Limits, ParseError, Parsed, ParsedKind, ParsedNode, parse};
+pub use reader::{DerVerdict, Limits, ParseError, Parsed, ParsedKind, ParsedNode, parse};
 pub use string::{
     StringDeviation, StringKind, bmp, deviate_string, deviate_string_as, ia5, numeric,
     octet_string, printable, string_with, teletex, universal, utf8, visible,
