@@ -7,24 +7,38 @@
 //! tolerant reader. So far it contains the framing layer: tags, the
 //! [`Encoding`] of identifier and length octets, pure functions that size
 //! and write them, the framing [`Label`]s an encoding implies, the raw
-//! tree ([`Node`], [`Body`]), its encoder ([`encode`]) and addressing of
-//! nodes by [`Path`].
+//! tree ([`Node`], [`Body`]), its encoder ([`encode`]), addressing of
+//! nodes by [`Path`], and typed constructors for universal types with
+//! their content deviations (`boolean`, `boolean_with`, `deviate_boolean`
+//! and so on; each deviation records a [`Label`] on the node). Tag number 0
+//! as an ordinary tag, tag numbers beyond `u32` and lengths of length above
+//! 127 are not constructors: build them with [`Body::Raw`].
 //!
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
 
+mod deviation;
 mod encode;
 mod encoding;
 mod label;
 mod length;
 mod node;
 mod path;
+mod primitive;
 mod tag;
 
+pub use deviation::DeviationError;
 pub use encode::{EncodeError, EncodeLimits, encode, encode_into};
 pub use encoding::{ConstructedBit, Encoding, Order};
 pub use label::{FrameContext, Label, LabelKind};
 pub use length::LengthForm;
 pub use node::{Body, Node, SetKind};
 pub use path::{Path, collect_labels, node_at, node_at_mut};
+pub use primitive::{
+    BitStringDeviation, BooleanDeviation, IntegerDeviation, NullDeviation, OidDeviation,
+    bit_string, bit_string_with, boolean, boolean_with, deviate_bit_string, deviate_bit_string_as,
+    deviate_boolean, deviate_boolean_as, deviate_integer, deviate_integer_as, deviate_null,
+    deviate_null_as, deviate_oid, deviate_oid_as, integer_bytes, integer_i64, integer_u64,
+    integer_with, null, null_with, oid, oid_der, oid_with,
+};
 pub use tag::{Class, Tag, TagForm};
