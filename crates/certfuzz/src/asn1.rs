@@ -12,12 +12,14 @@
 //! Must not contain randomness, crypto or PKI semantics. May not use any
 //! other certfuzz module.
 
+mod encode;
 mod encoding;
 mod label;
 mod length;
 mod node;
 mod tag;
 
+pub use encode::{EncodeError, EncodeLimits, encode, encode_into};
 pub use encoding::{ConstructedBit, Encoding, Order};
 pub use label::{FrameContext, Label, LabelKind, ORDER_AS_GIVEN};
 pub use length::LengthForm;

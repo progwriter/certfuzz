@@ -21,5 +21,8 @@ name = "certfuzz"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[dependencies]
+thiserror = "2"
+
 [lints]
 workspace = true
