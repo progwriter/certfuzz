@@ -152,19 +152,147 @@ pub fn scan_references(
     Ok(refs)
 }
 
+fn lex_violation(display_path: &str, e: &proc_macro2::LexError) -> Violation {
+    Violation {
+        file: display_path.to_owned(),
+        line: Some(e.span().start().line),
+        message: format!("failed to tokenize: {e}"),
+    }
+}
+
+/// Resolves a `use` leaf path (as written, with any `{ … }` prefix already
+/// joined) to the layered module or target crate it names, if it names
+/// exactly one: `crate::pki`, `self::pki`, `super::pki`, `pki`.
+fn aliased_layer(path: &[String]) -> Option<&str> {
+    let mut path = path;
+    if path.len() > 1 && path.last().is_some_and(|s| s == "self") {
+        path = &path[..path.len() - 1];
+    }
+    let rest: Vec<&String> = path
+        .iter()
+        .skip_while(|s| matches!(s.as_str(), "crate" | "self" | "super"))
+        .collect();
+    match rest[..] {
+        [name] if is_module(name) || name == TARGET_CRATE => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Walks one use-tree (the tokens between `use` and `;`, or one item of a
+/// `{ … }` group) and records every `as` rename of a layered module or the
+/// target crate. Renaming items (`pki::Case as C`) is fine.
+fn use_tree_aliases(toks: &[TokenTree], prefix: &[String], out: &mut Vec<(usize, String)>) {
+    let mut path = prefix.to_vec();
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i] {
+            TokenTree::Ident(id) if id == "as" => {
+                if let (Some(target), Some(TokenTree::Ident(alias))) =
+                    (aliased_layer(&path), toks.get(i + 1))
+                {
+                    out.push((
+                        alias.span().start().line,
+                        format!("`use` renames `{target}` as `{alias}`"),
+                    ));
+                }
+                return;
+            }
+            TokenTree::Ident(id) => path.push(id.to_string()),
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                for item in inner.split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+                {
+                    use_tree_aliases(item, &path, out);
+                }
+                return;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn forbidden_constructs(stream: TokenStream, out: &mut Vec<(usize, String)>) {
+    let toks: Vec<TokenTree> = stream.into_iter().collect();
+    for (i, tt) in toks.iter().enumerate() {
+        match tt {
+            TokenTree::Group(g) => forbidden_constructs(g.stream(), out),
+            TokenTree::Ident(id) if id == "use" => {
+                let end = toks[i..]
+                    .iter()
+                    .position(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ';'))
+                    .map_or(toks.len(), |n| i + n);
+                use_tree_aliases(&toks[i + 1..end], &[], out);
+            }
+            TokenTree::Ident(id) if id == "extern" && is_ident(toks.get(i + 1), "crate") => {
+                if is_ident(toks.get(i + 3), "as") {
+                    out.push((
+                        id.span().start().line,
+                        "`extern crate … as` rename".to_owned(),
+                    ));
+                }
+            }
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                if let Some(TokenTree::Group(g)) = toks.get(i + 1)
+                    && g.delimiter() == Delimiter::Bracket
+                    && has_path_attr(g.stream())
+                {
+                    out.push((p.span().start().line, "`#[path]` attribute".to_owned()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `path = …` at the top of an attribute, or inside `cfg_attr(…)`.
+fn has_path_attr(attr: TokenStream) -> bool {
+    let toks: Vec<TokenTree> = attr.into_iter().collect();
+    let is_eq =
+        |tt: Option<&TokenTree>| matches!(tt, Some(TokenTree::Punct(p)) if p.as_char() == '=');
+    if is_ident(toks.first(), "path") && is_eq(toks.get(1)) {
+        return true;
+    }
+    is_ident(toks.first(), "cfg_attr")
+        && matches!(toks.get(1), Some(TokenTree::Group(g)) if {
+            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+            inner.iter().enumerate().any(|(j, t)| {
+                matches!(t, TokenTree::Ident(id) if id == "path") && is_eq(inner.get(j + 1))
+            })
+        })
+}
+
+/// Constructs that hide a layered module or the target crate from the edge
+/// scan, in any file of the crate (including `lib.rs`, which may otherwise
+/// reference every module): `use`/`pub use` renames of a layered module or
+/// the target crate, `extern crate … as …`, and `#[path]` modules. These are
+/// forbidden outright rather than resolved.
+pub fn check_forbidden(display_path: &str, src: &str) -> Vec<Violation> {
+    let stream: TokenStream = match src.parse() {
+        Ok(s) => s,
+        Err(e) => return vec![lex_violation(display_path, &e)],
+    };
+    let mut found = Vec::new();
+    forbidden_constructs(stream, &mut found);
+    found.sort();
+    found.dedup();
+    found
+        .into_iter()
+        .map(|(line, what)| Violation {
+            file: display_path.to_owned(),
+            line: Some(line),
+            message: format!("{what} is forbidden: it hides layer edges from check-layers"),
+        })
+        .collect()
+}
+
 /// Violations in one file belonging to `module_path[0]`.
 pub fn check_source(display_path: &str, module_path: &[&str], src: &str) -> Vec<Violation> {
     let module = module_path[0];
     let allowed = allowed_edges(module);
     let refs = match scan_references(module_path, src) {
         Ok(refs) => refs,
-        Err(e) => {
-            return vec![Violation {
-                file: display_path.to_owned(),
-                line: None,
-                message: format!("failed to tokenize: {e}"),
-            }];
-        }
+        Err(e) => return vec![lex_violation(display_path, &e)],
     };
     refs.into_iter()
         .filter(|(_, target)| target != module && !allowed.contains(&target.as_str()))
@@ -216,6 +344,8 @@ fn check_modules(root: &Path) -> Result<Vec<Violation>, String> {
             .unwrap_or(&file)
             .display()
             .to_string();
+        let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        violations.extend(check_forbidden(&display, &text));
         if comps.is_empty() && CRATE_ROOT_FILES.contains(&last.as_str()) {
             continue;
         }
@@ -239,7 +369,6 @@ fn check_modules(root: &Path) -> Result<Vec<Violation>, String> {
             }
             continue;
         }
-        let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
         violations.extend(check_source(&display, &path, &text));
     }
     Ok(violations)
@@ -280,6 +409,15 @@ pub fn check_metadata(root: &Path, meta: &Value) -> Vec<Violation> {
                 .unwrap_or(false);
             let is_dev = str_field(dep, "kind") == "dev";
             let path = dep.get("path").and_then(Value::as_str);
+
+            if let Some(rename) = dep.get("rename").and_then(Value::as_str)
+                && dep_name == "certfuzz-target"
+                && rename.replace('-', "_") != TARGET_CRATE
+            {
+                out.push(manifest_violation(format!(
+                    "`{name}` renames dependency `certfuzz-target` as `{rename}`; renamed target dependencies hide layer edges"
+                )));
+            }
 
             if name == "certfuzz-target" && !is_dev {
                 if dep_name.starts_with("certfuzz") {
@@ -587,5 +725,149 @@ mod tests {
         let v = check_source("asn1.rs", &["asn1"], src);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].line, Some(4));
+    }
+
+    fn forbidden(src: &str) -> Vec<Violation> {
+        check_forbidden("lib.rs", src)
+    }
+
+    #[test]
+    fn module_and_crate_aliases_are_forbidden() {
+        for src in [
+            "pub use pki as p;\n",
+            "pub use crate::pki as p;\n",
+            "use self::pki as p;\n",
+            "pub use certfuzz_target as t;\n",
+            "use ::certfuzz_target as t;\n",
+            "use super::super::pki as p;\n",
+            "use crate::{asn1, pki as p};\n",
+            "use crate::pki::{self as p};\n",
+            "use crate::{engine::{self as e}};\n",
+            "use certfuzz_target::{self as t};\n",
+            "macro_rules! m { () => { use $crate::pki as p; }; }\n",
+        ] {
+            let v = forbidden(src);
+            assert_eq!(v.len(), 1, "{src}: {v:?}");
+            assert!(v[0].message.contains("`use` renames"), "{src}");
+        }
+        let v = forbidden("\n\npub use pki as p;\n");
+        assert_eq!(v[0].line, Some(3));
+    }
+
+    #[test]
+    fn item_reexports_and_plain_module_uses_are_allowed() {
+        let src = "pub use pki::Case;\npub use crate::pki::Case as C;\npub use certfuzz_target::Target as T;\n\
+                   pub use crate::{pki::{Case, Key as K}, asn1};\nuse std::fmt as f;\nuse crate::helper as h;\n\
+                   pub use self::pki::{self};\npub mod pki;\n";
+        assert!(forbidden(src).is_empty(), "{:?}", forbidden(src));
+    }
+
+    #[test]
+    fn use_in_strings_and_comments_is_ignored() {
+        let src = "// use pki as p;\nconst S: &str = \"use pki as p;\";\n";
+        assert!(forbidden(src).is_empty());
+    }
+
+    #[test]
+    fn lib_rs_is_scanned_for_aliases_only() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-lib-{}", std::process::id()));
+        let src = dir.join("crates/certfuzz/src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("asn1.rs"), "").unwrap();
+        fs::write(
+            src.join("lib.rs"),
+            "pub mod asn1;\npub mod pki;\npub use pki::Case;\n",
+        )
+        .unwrap();
+        assert!(check_modules(&dir).unwrap().is_empty());
+        fs::write(src.join("lib.rs"), "pub mod pki;\npub use pki as p;\n").unwrap();
+        let v = check_modules(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(v[0].file, "crates/certfuzz/src/lib.rs");
+        assert_eq!(v[0].line, Some(2));
+    }
+
+    #[test]
+    fn extern_crate_rename_is_forbidden() {
+        for src in [
+            "extern crate certfuzz_target as t;\n",
+            "extern crate serde as s;\n",
+            "extern crate self as me;\n",
+        ] {
+            assert_eq!(forbidden(src).len(), 1, "{src}");
+        }
+        assert!(forbidden("extern crate serde;\nextern \"C\" { fn f(); }\n").is_empty());
+        assert_eq!(
+            check_source("asn1.rs", &["asn1"], "extern crate certfuzz_target;\n").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn path_attribute_on_mod_is_forbidden() {
+        for src in [
+            "#[path = \"../elsewhere.rs\"]\nmod m;\n",
+            "#[path = \"x.rs\"] pub mod m;\n",
+            "#[cfg_attr(unix, path = \"x.rs\")]\nmod m;\n",
+            "mod outer { #[path = \"x.rs\"] mod m; }\n",
+        ] {
+            let v = forbidden(src);
+            assert_eq!(v.len(), 1, "{src}: {v:?}");
+            assert!(v[0].message.contains("#[path]"));
+        }
+        let src = "#[cfg(test)]\nmod tests {}\n#[doc = \"path = x\"]\nmod d;\n#[derive(Debug)]\nstruct path;\n\
+                   #[cfg_attr(unix, derive(Debug))]\nstruct S;\nfn f(path: u8) { let _ = path == 1; }\n";
+        assert!(forbidden(src).is_empty(), "{:?}", forbidden(src));
+    }
+
+    #[test]
+    fn renamed_target_dependency_is_rejected() {
+        let renamed = pkg(
+            "certfuzz",
+            "/r/crates/certfuzz/Cargo.toml",
+            &json!([{"name": "certfuzz-target", "kind": null, "rename": "t"}]),
+        );
+        let v = check_metadata(Path::new("/r"), &json!({"packages": [renamed]}));
+        assert_eq!(v.len(), 1);
+        assert!(
+            v[0].message
+                .contains("renames dependency `certfuzz-target`")
+        );
+
+        let dev = pkg(
+            "certfuzz",
+            "/r/crates/certfuzz/Cargo.toml",
+            &json!([{"name": "certfuzz-target", "kind": "dev", "rename": "t"}]),
+        );
+        assert_eq!(
+            check_metadata(Path::new("/r"), &json!({"packages": [dev]})).len(),
+            1
+        );
+
+        for rename in [json!(null), json!("certfuzz_target")] {
+            let ok = pkg(
+                "certfuzz",
+                "/r/crates/certfuzz/Cargo.toml",
+                &json!([
+                    {"name": "certfuzz-target", "kind": null, "rename": rename},
+                    {"name": "serde", "kind": null, "rename": "s"},
+                ]),
+            );
+            assert!(check_metadata(Path::new("/r"), &json!({"packages": [ok]})).is_empty());
+        }
+    }
+
+    #[test]
+    fn tokenize_failure_reports_line_of_error() {
+        let src = "fn f() {}\n\nconst S: &str = \"oops;\n";
+        let v = check_source("crates/certfuzz/src/asn1.rs", &["asn1"], src);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].line, Some(3), "{v:?}");
+        assert!(
+            v[0].to_string()
+                .starts_with("crates/certfuzz/src/asn1.rs:3:")
+        );
+        assert_eq!(check_forbidden("lib.rs", src)[0].line, Some(3));
     }
 }
