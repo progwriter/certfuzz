@@ -11,7 +11,7 @@
 //! `TIME_MALFORMED`); nothing else about a value is validated here.
 
 use super::deviation::number;
-use super::label::{Label, LabelKind};
+use super::label::{Label, LabelKind, Visibility};
 use super::primitive::{
     BIT_STRING_CONSTRUCTED, BIT_STRING_NON_ZERO_PADDING, BIT_STRING_UNUSED_ON_EMPTY,
     BIT_STRING_UNUSED_TOO_LARGE, BOOLEAN_NON_FF_TRUE, BOOLEAN_WRONG_LENGTH, INTEGER_EMPTY,
@@ -30,6 +30,7 @@ pub(super) const BIT_STRING_MISSING_INITIAL_OCTET: Label = Label {
     id: "asn1.bit-string.missing-initial-octet",
     clause: "X.690 8.6.2",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 /// Reported on a primitive segment of a constructed BIT STRING that has
 /// unused bits although another segment follows it.
@@ -37,6 +38,7 @@ pub(super) const BIT_STRING_UNUSED_IN_NON_FINAL: Label = Label {
     id: "asn1.bit-string.unused-in-non-final-segment",
     clause: "X.690 8.6.4",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 /// Reported on a constructed string (or BIT STRING) with a component that
 /// is not a segment of the right universal type: OCTET STRING (4) for
@@ -46,6 +48,7 @@ pub(super) const STRING_WRONG_SEGMENT_TYPE: Label = Label {
     id: "asn1.string.wrong-segment-type",
     clause: "X.690 8.6.4.1, 8.7.3.2, 8.23.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 /// Time text that is not a UTCTime or GeneralizedTime value and that no
 /// more specific time label covers.
@@ -53,6 +56,7 @@ pub(super) const TIME_MALFORMED: Label = Label {
     id: "asn1.time.malformed",
     clause: "X.680 46.3, 47.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 
 // Universal tag numbers (X.680 Table 1) of string types that have no
@@ -90,6 +94,7 @@ pub(super) const FORM_WRONG_FOR_TYPE: Label = Label {
              8.19.1, 8.20.1, 8.21.1, 8.22.1, 8.26.1.1, 8.26.2.1, 8.26.3.1, \
              8.26.4.1, 8.26.5.1",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 
 /// The form X.690 requires of the universal type `tag_number`, if it is

@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Deviation labels and the framing labels an [`Encoding`] implies.
 //!
+//! Each [`Label`] is [`Visibility::Bytes`] (the emitted bytes of a node of
+//! visible universal type determine it, so the reader reports it) or
+//! [`Visibility::Schema`] (the bytes do not decide it: it depends on intent
+//! or schema, as when a SEQUENCE with a primitive body and the constructed
+//! bit set emits `30 02 05 00`, valid DER on its face, or on an extent the
+//! reader cannot reproduce from the bytes, as with a lying length).
+//!
 //! Clause numbers refer to ITU-T X.690 (02/2021) and were checked against
 //! its text.
 
@@ -21,6 +28,29 @@ pub enum LabelKind {
     Unrepresentable,
 }
 
+/// Whether a reader can tell a label applies from the bytes alone.
+///
+/// A built tree is compared with what the reader finds in its emitted
+/// bytes, so the split decides which labels that comparison may demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    /// The bytes of a node whose universal type is visible determine the
+    /// label: the reader reports it there, and a built tree whose node
+    /// carries it must be read back with it. Content labels, framing
+    /// labels that follow from the identifier and length octets, and the
+    /// `asn1.reader.*` labels (which exist only as reader facts) are
+    /// `Bytes`.
+    Bytes,
+    /// The bytes do not decide the label: it depends on intent or on the
+    /// schema (several different trees emit the same bytes), or on an
+    /// extent that the reader cannot reproduce (it frames a lying length
+    /// as another node). The reader may still report it where it happens
+    /// to be visible (`asn1.constructed-bit.mismatch` on a node it frames
+    /// against the bit, say), and checkers confirm it where they know the
+    /// schema, but a reader that lacks it has not failed.
+    Schema,
+}
+
 /// A named deviation from DER and the rule it breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Label {
@@ -31,6 +61,8 @@ pub struct Label {
     pub clause: &'static str,
     /// Whether the result is still valid BER.
     pub kind: LabelKind,
+    /// Whether the bytes alone decide the label.
+    pub visibility: Visibility,
 }
 
 /// Facts about a node that decide which framing labels apply.
@@ -48,67 +80,98 @@ const HIGH_FORM_LOW_NUMBER: Label = Label {
     id: "asn1.tag.high-form-low-number",
     clause: "X.690 8.1.2.2",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const LEADING_0X80: Label = Label {
     id: "asn1.tag.leading-0x80",
     clause: "X.690 8.1.2.4.2 c)",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 /// The identifier's constructed bit disagrees with the body, whatever the
 /// type. A fixed-form type in the wrong form also breaks the rule of its
 /// type, which `asn1.form.wrong-for-type` names (see
 /// [`FORM_WRONG_FOR_TYPE`](super::content::FORM_WRONG_FOR_TYPE)).
+///
+/// `Schema`: a SEQUENCE built with a primitive body and the bit set emits
+/// `30 02 05 00`, valid DER on its face; the reader frames it by type and
+/// finds a well-formed SEQUENCE, as it does an EXPLICIT tag whose bit is
+/// clear.
 pub(super) const CONSTRUCTED_BIT_MISMATCH: Label = Label {
     id: "asn1.constructed-bit.mismatch",
     clause: "X.690 8.1.2.5",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Schema,
 };
 const LONG_FORM_SHORT: Label = Label {
     id: "asn1.length.long-form-short",
     clause: "X.690 10.1",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 const NON_MINIMAL: Label = Label {
     id: "asn1.length.non-minimal",
     clause: "X.690 10.1",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 const RESERVED_0XFF: Label = Label {
     id: "asn1.length.reserved-0xff",
     clause: "X.690 8.1.3.5 c)",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 const INDEFINITE: Label = Label {
     id: "asn1.length.indefinite",
     clause: "X.690 10.1",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
+/// `Bytes`: a clear constructed bit with the length octet `0x80` is all it
+/// takes, and the reader reports it at every node it frames that way. That
+/// the node's extent then survives is another matter: the contents must
+/// frame as TLVs for the reader to find the end, so a tree whose primitive
+/// body does not is not read back (see `Visibility::Schema` labels).
 const INDEFINITE_PRIMITIVE: Label = Label {
     id: "asn1.length.indefinite-primitive",
     clause: "X.690 8.1.3.2 a)",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
+/// `Schema`: the extent is not reproducible from the bytes. The reader
+/// cannot tell an omitted end-of-contents from the end of an enclosing
+/// node, and fails to frame such input or frames a different extent.
 const MISSING_EOC: Label = Label {
     id: "asn1.length.missing-eoc",
     clause: "X.690 8.1.3.6.2",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Schema,
 };
+/// `Schema`: the extent is not reproducible from the bytes. The reader
+/// frames by the stated length, so a lie reads as a different extent, not
+/// as a mismatch.
 const DECLARED_MISMATCH: Label = Label {
     id: "asn1.length.declared-mismatch",
     clause: "X.690 8.1.3.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Schema,
 };
 /// Reported by `collect_labels`, not by [`Encoding::labels`], when children
 /// are emitted in an order that differs from DER order.
+///
+/// `Schema`: whether children were meant to be sorted is not in the bytes.
 pub(super) const ORDER_AS_GIVEN: Label = Label {
     id: "asn1.order.as-given",
     clause: "X.690 10.3, 11.6",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
 };
 
 impl Encoding {
     /// Framing labels this encoding implies in `ctx`, in a fixed order (tag,
-    /// constructed bit, length). DER framing yields none.
+    /// constructed bit, length). DER framing yields none. The result mixes
+    /// [`Visibility::Bytes`] and [`Visibility::Schema`] labels: the reader
+    /// reports only the former reliably.
     ///
     /// Only deviations that the encoding itself guarantees in the emitted
     /// bytes are reported. The order label (`asn1.order.as-given`) is not: whether
@@ -445,6 +508,29 @@ mod tests {
                 "asn1.length.missing-eoc",
             ]
         );
+    }
+
+    #[test]
+    fn only_labels_the_bytes_do_not_decide_are_schema() {
+        for label in [
+            HIGH_FORM_LOW_NUMBER,
+            LEADING_0X80,
+            LONG_FORM_SHORT,
+            NON_MINIMAL,
+            RESERVED_0XFF,
+            INDEFINITE,
+            INDEFINITE_PRIMITIVE,
+        ] {
+            assert_eq!(label.visibility, Visibility::Bytes, "{}", label.id);
+        }
+        for label in [
+            CONSTRUCTED_BIT_MISMATCH,
+            MISSING_EOC,
+            DECLARED_MISMATCH,
+            ORDER_AS_GIVEN,
+        ] {
+            assert_eq!(label.visibility, Visibility::Schema, "{}", label.id);
+        }
     }
 
     #[test]

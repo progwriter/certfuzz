@@ -14,6 +14,36 @@
 //! parsed. Implicitly tagged and other non-universal nodes have no content
 //! facts: the reader does not know their type.
 //!
+//! What the reader owes a built tree is split by [`Visibility`]: every
+//! `Bytes` label of a built node is among the facts at the node the reader
+//! frames at the same place, with these exemptions:
+//!
+//! - Content labels are owed only by universal-class nodes whose tag shows
+//!   the type the labels are about (not an implicit retag to another
+//!   universal number), whose constructed bit agrees with the body (else
+//!   the reader reinterprets the contents) unless the type's form is fixed,
+//!   and which are not [`ParsedKind::Raw`]. Identifier and length labels
+//!   are owed at nodes of every class.
+//! - A node whose extent the reader cannot reproduce (a declared length
+//!   other than the true one, an indefinite length without end-of-contents
+//!   or on a primitive body, an empty universal tag 0 inside an indefinite
+//!   node, which ends it) owes no content labels, and neither it nor
+//!   anything after it among its siblings owes anything beyond its own
+//!   identifier and length labels; the same goes for the siblings after an
+//!   indefinite node that contains one. The input may then fail to frame.
+//! - A [`ParsedKind::Raw`] node was not framed as a node: it owes the
+//!   identifier and length labels of the header the reader read before
+//!   deciding that (universal tag 0, a tag number beyond `u32`), and none
+//!   if it read no header (`00 00` where a TLV was expected, trailing
+//!   garbage).
+//!
+//! `Schema` labels (`asn1.constructed-bit.mismatch`, the order labels,
+//! `asn1.default-value-present` and the labels of lying extents) are not
+//! decided by the bytes: the reader reports a constructed-bit mismatch where
+//! it can see one, but a tree that carries one and reads back without it is
+//! not a reader failure. Checkers confirm `Schema` labels where the schema
+//! is known. The test helper `uncovered_bytes_labels` enforces all of this.
+//!
 //! Parsing is iterative: nesting depth costs heap, never call stack.
 
 use std::ops::Range;
@@ -23,7 +53,7 @@ use super::content::{
     is_octet_segmented, needs_joined, primitive_facts, universal_form,
 };
 use super::encoding::{ConstructedBit, Encoding, Order};
-use super::label::{FrameContext, LEADING_0X80, Label, LabelKind};
+use super::label::{FrameContext, Label, LabelKind, Visibility};
 use super::length::LengthForm;
 use super::node::{Body, Node, SetKind};
 use super::tag::{Class, Tag, TagForm};
@@ -32,16 +62,19 @@ const TRAILING_GARBAGE: Label = Label {
     id: "asn1.reader.trailing-garbage",
     clause: "X.690 8.1.1.1",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 const UNFRAMED_CONSTRUCTED: Label = Label {
     id: "asn1.reader.unframed-constructed",
     clause: "X.690 8.1.2.5, 8.6.3, 8.7.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 const UNEXPECTED_EOC: Label = Label {
     id: "asn1.reader.unexpected-eoc",
     clause: "X.690 8.1.1.2, 8.1.5",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 // X.690 puts no bound on the tag number; the bound is the model's (`u32`),
 // so no rule is broken and there is no clause.
@@ -49,16 +82,19 @@ const TAG_NUMBER_OVERFLOW: Label = Label {
     id: "asn1.reader.tag-number-overflow",
     clause: "",
     kind: LabelKind::Unrepresentable,
+    visibility: Visibility::Bytes,
 };
 const UNIVERSAL_ZERO_TAG: Label = Label {
     id: "asn1.reader.universal-zero-tag",
     clause: "X.680 Table 1",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 const TAG_PADDING_OVERFLOW: Label = Label {
     id: "asn1.reader.tag-padding-overflow",
     clause: "X.690 8.1.2.4.2 c)",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 
 /// Resource bounds for [`parse`].
@@ -216,6 +252,10 @@ pub struct ParsedNode {
     pub encoding: Encoding,
     /// Everything notable about the node: its framing labels (those of
     /// [`Encoding::labels`]) first, then content and `asn1.reader.*` facts.
+    /// A [`ParsedKind::Raw`] node is the exception: its `asn1.reader.*`
+    /// reason comes first, then the framing labels of the header it read,
+    /// and all of them count as content facts, because a `Raw` `Node` has
+    /// no framing labels of its own and `collect_labels` must list them.
     pub facts: Vec<Label>,
     /// Range in [`Parsed`]'s child table, see [`Parsed::children`].
     pub children: Range<usize>,
@@ -223,8 +263,8 @@ pub struct ParsedNode {
 }
 
 impl ParsedNode {
-    /// The facts that are not framing labels; `to_node` stores them as
-    /// content labels.
+    /// The facts that are not framing labels (all of them for a
+    /// [`ParsedKind::Raw`] node); `to_node` stores them as content labels.
     pub fn content_facts(&self) -> &[Label] {
         self.facts.get(self.framing_facts..).unwrap_or_default()
     }
@@ -401,7 +441,9 @@ impl<'a> Parsed<'a> {
 /// even with the constructed bit set, SEQUENCE and SET are parsed into
 /// children even with it clear; the bit read stays in
 /// [`Encoding::constructed_bit`], so the mismatch is a fact. Universal tag
-/// number 0 becomes a [`ParsedKind::Raw`] node.
+/// number 0 becomes a [`ParsedKind::Raw`] node, as does a tag number beyond
+/// `u32`; such a node keeps the identifier and length facts of its own
+/// header after the fact that explains it, and none for what is inside.
 ///
 /// A primitive node with an indefinite length keeps its contents verbatim;
 /// they are scanned as TLVs only to find the end-of-contents octets. If
@@ -459,7 +501,7 @@ struct Frame {
     pending_start: usize,
     links_len: usize,
     /// Set when the node must become `Raw` once its extent is known.
-    raw_fact: Option<RawFacts>,
+    raw_fact: Option<Label>,
 }
 
 /// Arena state at the start of a root, to roll back to.
@@ -487,35 +529,14 @@ struct Segments {
 enum Outcome {
     Normal,
     Unframed,
-    Raw(RawFacts),
-}
-
-/// The facts of a node kept as `Raw`: why it is raw, plus a framing fault
-/// that is visible in the octets that were read.
-#[derive(Clone, Copy)]
-struct RawFacts {
-    reason: Label,
-    visible: Option<Label>,
-}
-
-impl RawFacts {
-    fn new(reason: Label) -> Self {
-        RawFacts {
-            reason,
-            visible: None,
-        }
-    }
-
-    fn to_vec(self) -> Vec<Label> {
-        std::iter::once(self.reason).chain(self.visible).collect()
-    }
+    Raw(Label),
 }
 
 struct Ident {
     tag: Tag,
     form: TagForm,
     end: usize,
-    overflow: Option<RawFacts>,
+    overflow: Option<Label>,
 }
 
 struct Len {
@@ -538,8 +559,8 @@ fn fixed_form(tag: &Tag) -> Option<Form> {
 /// Universal tag number 0 is reserved for the encoding rules, so the model
 /// has no node for it; end-of-contents octets are recognised before this
 /// is asked.
-fn zero_tag_fact(tag: &Tag) -> Option<RawFacts> {
-    (tag.class == Class::Universal && tag.number == 0).then_some(RawFacts::new(UNIVERSAL_ZERO_TAG))
+fn zero_tag_fact(tag: &Tag) -> Option<Label> {
+    (tag.class == Class::Universal && tag.number == 0).then_some(UNIVERSAL_ZERO_TAG)
 }
 
 struct Parser<'a> {
@@ -765,7 +786,7 @@ impl Parser<'_> {
     fn seal_primitive(
         &mut self,
         index: usize,
-        raw_fact: Option<RawFacts>,
+        raw_fact: Option<Label>,
         contents_end: usize,
         tlv_end: usize,
     ) {
@@ -814,7 +835,7 @@ impl Parser<'_> {
         }
     }
 
-    fn push_frame(&mut self, node: usize, end: usize, definite: bool, raw_fact: Option<RawFacts>) {
+    fn push_frame(&mut self, node: usize, end: usize, definite: bool, raw_fact: Option<Label>) {
         self.stack.push(Frame {
             node,
             end,
@@ -870,16 +891,10 @@ impl Parser<'_> {
             }
         }
         let padding_byte = u8::try_from(padding).ok();
-        // The octets that are not read into a number still show leading
-        // 0x80 padding (8.1.2.4.2 c), so a node that becomes Raw for its
-        // size is not DER when it has some.
         let overflow = if padding_byte.is_none() {
-            Some(RawFacts::new(TAG_PADDING_OVERFLOW))
+            Some(TAG_PADDING_OVERFLOW)
         } else if too_big {
-            Some(RawFacts {
-                reason: TAG_NUMBER_OVERFLOW,
-                visible: (padding > 0).then_some(LEADING_0X80),
-            })
+            Some(TAG_NUMBER_OVERFLOW)
         } else {
             None
         };
@@ -1154,14 +1169,30 @@ impl Parser<'_> {
             return;
         };
         match outcome {
-            Outcome::Raw(facts) => {
+            Outcome::Raw(reason) => {
+                // The identifier and length octets were read, so the
+                // framing faults they show are facts even though the
+                // node is kept verbatim. They stay content facts, after
+                // the reason: a Raw Node lists no framing labels itself.
+                let ctx = FrameContext {
+                    tag: node.tag,
+                    body_constructed: node.kind == ParsedKind::Constructed,
+                    contents_len: u64::try_from(contents_end.saturating_sub(node.header.end))
+                        .unwrap_or(u64::MAX),
+                };
+                let visible = node
+                    .encoding
+                    .labels(&ctx)
+                    .into_iter()
+                    .filter(|label| label.visibility == Visibility::Bytes);
+                let facts = std::iter::once(*reason).chain(visible).collect();
                 let start = node.header.start;
                 node.kind = ParsedKind::Raw;
                 node.header = start..start;
                 node.contents = start..tlv_end;
                 node.encoding = Encoding::default();
                 node.children = 0..0;
-                node.facts = facts.to_vec();
+                node.facts = facts;
                 node.framing_facts = 0;
                 return;
             }
@@ -1194,7 +1225,11 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::path::collect_labels;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::super::encode::layout;
+    use super::super::label::CONSTRUCTED_BIT_MISMATCH;
+    use super::super::path::{Path, collect_labels, node_at};
     use super::super::{
         BitStringDeviation, BooleanDeviation, CivilTime, EncodeLimits, IntegerDeviation,
         NullDeviation, OidDeviation, StringDeviation, TimeDeviation, bit_string, bit_string_with,
@@ -1607,9 +1642,13 @@ mod tests {
             parsed.framing_and_universal_der_verdict(),
             DerVerdict::NotDer
         );
-        // Not examined: a non-minimal length and an indefinite-length
-        // constructed node inside the Raw span.
-        assert_eq!(verdict("df 90 80 80 80 00 81 01 00"), DerVerdict::Unjudged);
+        // The node's own length octets were read: non-minimal, so not DER.
+        assert_eq!(verdict("df 90 80 80 80 00 81 01 00"), DerVerdict::NotDer);
+        // Not examined: what is inside the Raw span.
+        assert_eq!(
+            verdict("df 90 80 80 80 00 03 81 01 00"),
+            DerVerdict::Unjudged
+        );
         assert_eq!(
             verdict("ff 90 80 80 80 00 03 01 01 01"),
             DerVerdict::Unjudged
@@ -1637,6 +1676,7 @@ mod tests {
     #[test]
     fn der_built_trees_parse_without_facts() {
         for node in der_nodes().iter() {
+            assert_bytes_labels_covered(node);
             let input = enc(node);
             let parsed = parse_ok(&input);
             assert!(
@@ -1982,6 +2022,7 @@ mod tests {
         ] {
             let input = enc(&node);
             assert_eq!(input, hex(expected));
+            assert_bytes_labels_covered(&node);
             let parsed = parse_ok(&input);
             let found = expected_labels(&parsed, 0);
             let built = collect_labels(&node);
@@ -1998,22 +2039,43 @@ mod tests {
 
     #[test]
     fn universal_tag_zero_is_raw() {
-        for text in [
-            "00 01 aa",
-            "20 00",
-            "00 81 00",
-            "1f 00 01 aa",
-            "20 02 02 05",
-            "20 80 02 01 05 00 00",
-            "00 80 02 01 05 00 00",
-            "00 80 00 00",
-        ] {
+        const ZERO: &str = "asn1.reader.universal-zero-tag";
+        let cases: [(&str, &[&str]); 9] = [
+            ("00 01 aa", &[ZERO]),
+            ("20 00", &[ZERO]),
+            ("00 81 00", &[ZERO, "asn1.length.long-form-short"]),
+            (
+                "1f 00 01 aa",
+                &[
+                    ZERO,
+                    "asn1.tag.high-form-low-number",
+                    "asn1.tag.leading-0x80",
+                ],
+            ),
+            (
+                "1f 80 00 81 00",
+                &[
+                    ZERO,
+                    "asn1.tag.high-form-low-number",
+                    "asn1.tag.leading-0x80",
+                    "asn1.length.long-form-short",
+                ],
+            ),
+            ("20 02 02 05", &[ZERO]),
+            ("20 80 02 01 05 00 00", &[ZERO, "asn1.length.indefinite"]),
+            (
+                "00 80 02 01 05 00 00",
+                &[ZERO, "asn1.length.indefinite-primitive"],
+            ),
+            ("00 80 00 00", &[ZERO, "asn1.length.indefinite-primitive"]),
+        ];
+        for (text, expected) in cases {
             let input = hex(text);
             let parsed = parse_ok(&input);
             assert_eq!(parsed.nodes().len(), 1, "{text}");
             let node = parsed.node(0).expect("node");
             assert_eq!(node.kind, ParsedKind::Raw, "{text}");
-            assert_eq!(ids(&node.facts), ["asn1.reader.universal-zero-tag"]);
+            assert_eq!(ids(&node.facts), expected, "{text}");
             assert_eq!(parsed.bytes(&node.contents), input, "{text}");
         }
         let input = hex("30 05 00 01 aa 05 00");
@@ -2112,17 +2174,28 @@ mod tests {
 
     #[test]
     fn tag_number_beyond_u32_is_raw() {
-        for text in [
-            "1f 90 80 80 80 00 01 aa",
-            "3f 90 80 80 80 00 03 02 01 05",
-            "3f 90 80 80 80 00 80 02 01 05 00 00",
-        ] {
+        let cases: [(&str, &[&str]); 5] = [
+            ("1f 90 80 80 80 00 01 aa", &[]),
+            ("3f 90 80 80 80 00 03 02 01 05", &[]),
+            (
+                "3f 90 80 80 80 00 80 02 01 05 00 00",
+                &["asn1.length.indefinite"],
+            ),
+            ("1f 80 90 80 80 80 00 01 aa", &["asn1.tag.leading-0x80"]),
+            (
+                "1f 90 80 80 80 00 81 01 aa",
+                &["asn1.length.long-form-short"],
+            ),
+        ];
+        for (text, framing) in cases {
             let input = hex(text);
             let parsed = parse_ok(&input);
             assert_eq!(parsed.nodes().len(), 1, "{text}");
             let node = parsed.node(0).expect("node");
             assert_eq!(node.kind, ParsedKind::Raw);
-            assert_eq!(ids(&node.facts), ["asn1.reader.tag-number-overflow"]);
+            let mut expected = vec!["asn1.reader.tag-number-overflow"];
+            expected.extend(framing);
+            assert_eq!(ids(&node.facts), expected, "{text}");
             assert_eq!(parsed.bytes(&node.contents), input);
         }
         let input = hex("1f 8f ff ff ff 7f 01 aa");
@@ -2358,30 +2431,8 @@ mod tests {
     fn framing_values_parse_back_with_their_labels() {
         let mut checked = 0;
         for node in framed_nodes() {
-            // A primitive body under an indefinite length does not frame
-            // as TLVs (see `indefinite_primitive_contents_must_frame_as_tlvs`);
-            // lying lengths change the contents the reader sees.
-            let well_formed = !matches!(
-                node.encoding.length,
-                LengthForm::Declared(_) | LengthForm::Indefinite { eoc: false }
-            ) && !(matches!(node.encoding.length, LengthForm::Indefinite { .. })
-                && matches!(node.body, Body::Primitive(_)));
-            if !well_formed {
-                continue;
-            }
             checked += 1;
-            let input = enc(&node);
-            let parsed = parse_ok(&input);
-            let listed = collect_labels(&node);
-            let facts: Vec<Label> = parsed.node(0).expect("root").facts.clone();
-            let built: Vec<Label> = listed
-                .iter()
-                .filter(|(path, _)| path.0.is_empty())
-                .map(|(_, label)| *label)
-                .collect();
-            for label in &built {
-                assert!(facts.contains(label), "{} of {input:02x?}", label.id);
-            }
+            assert_bytes_labels_covered(&node);
         }
         assert!(checked > 80, "{checked}");
     }
@@ -2459,17 +2510,543 @@ mod tests {
         }
     }
 
-    fn assert_covers(node: &Node) {
-        let input = enc(node);
-        let parsed = parse_ok(&input);
-        let found = expected_labels(&parsed, 0);
-        for (path, label) in collect_labels(node) {
-            assert!(
-                found.contains(&(path.0.clone(), label)),
-                "{} missing for {input:02x?}",
-                label.id
-            );
+    /// Violations of the invariant that the helper reports itself, as
+    /// labels of a pseudo-namespace so that they travel with the library's
+    /// labels in the result of `uncovered_bytes_labels`.
+    const fn violation(id: &'static str) -> Label {
+        Label {
+            id,
+            clause: "",
+            kind: LabelKind::InvalidBer,
+            visibility: Visibility::Bytes,
         }
+    }
+
+    /// The reader returned `Raw` where a node was built, and no fact says why.
+    const RAW_WITHOUT_REASON: Label = violation("test.raw-without-reason");
+    /// The reader frames a node as something other than a constructed node
+    /// with the built children, with nothing to explain it.
+    const SHAPE_CHANGED: Label = violation("test.shape-changed");
+    /// The input does not parse, and no extent-breaking node precedes the
+    /// failure.
+    const PARSE_ERROR_BEFORE_BREAK: Label = violation("test.parse-error-before-break");
+
+    /// Why the reader may keep a span as `Raw`. Anything else is a node
+    /// the reader should have framed.
+    const RAW_REASONS: [&str; 5] = [
+        "asn1.reader.universal-zero-tag",
+        "asn1.reader.tag-number-overflow",
+        "asn1.reader.tag-padding-overflow",
+        "asn1.reader.unexpected-eoc",
+        "asn1.reader.trailing-garbage",
+    ];
+    /// The reasons whose span has no identifier and length octets of its
+    /// own to read: `00 00` where a TLV was expected, and bytes that could
+    /// not be framed.
+    const RAW_WITHOUT_HEADER: [&str; 2] =
+        ["asn1.reader.unexpected-eoc", "asn1.reader.trailing-garbage"];
+
+    /// Whether a read-side `Raw` with reason `id` can stand for a built
+    /// node. Only the zero tag and end-of-contents readings fit a node
+    /// whose tag is universal 0; the others (an overflowing tag number,
+    /// padding, unframeable trailing bytes) cannot come from a built node
+    /// that the probe visits.
+    fn raw_reason_applies(id: &str, zero_tag: bool) -> bool {
+        zero_tag
+            && [
+                "asn1.reader.universal-zero-tag",
+                "asn1.reader.unexpected-eoc",
+            ]
+            .contains(&id)
+    }
+
+    /// Where the extent of the built tree is not what the reader frames
+    /// from its bytes.
+    struct Survey {
+        /// Nodes that break the extent, with the offset of their TLV in the
+        /// emitted bytes. A node breaks it if its declared length is not
+        /// the true one, if it is indefinite without end-of-contents or
+        /// primitive with contents that do not scan as TLVs ending exactly
+        /// at its end (the reader finds the end of an indefinite node by
+        /// scanning TLVs), or if it is a child of an indefinite node and emits `00 00`, which
+        /// the reader takes for the end of its parent.
+        breakers: BTreeMap<Vec<usize>, usize>,
+        /// Nodes whose damage reaches what follows them: a breaker, and
+        /// every indefinite ancestor of one (it ends where the reader
+        /// finds an end-of-contents, not where it was built).
+        damaged: BTreeSet<Vec<usize>>,
+        /// Nodes with a breaker in their subtree, themselves included. The
+        /// reader may fail to frame them, or frame them as opaque bytes.
+        /// Also primitive indefinite nodes whose contents do frame: the
+        /// reader keeps the extent but does not read their contents as a
+        /// value.
+        below: BTreeSet<Vec<usize>>,
+        /// Offsets of the indefinite ancestors of breakers: an
+        /// end-of-contents missing for one of them is reported at its
+        /// offset, before the breaker.
+        open: BTreeSet<usize>,
+    }
+
+    /// Whether `contents` scan as whole TLVs, so that an end-of-contents
+    /// octet pair after them is where the reader's scan for the end of an
+    /// indefinite node stops (`Parser::find_eoc`).
+    fn frames_to_end(contents: &[u8]) -> bool {
+        let mut at = 0usize;
+        let mut open = 0usize;
+        loop {
+            if at == contents.len() {
+                return open == 0;
+            }
+            let Some(&ident) = contents.get(at) else {
+                return false;
+            };
+            if contents
+                .get(at..)
+                .is_some_and(|rest| rest.starts_with(&[0, 0]))
+            {
+                if open == 0 {
+                    return false;
+                }
+                open -= 1;
+                at += 2;
+                continue;
+            }
+            at += 1;
+            if ident & 0x1F == 0x1F {
+                loop {
+                    let Some(&octet) = contents.get(at) else {
+                        return false;
+                    };
+                    at += 1;
+                    if octet & 0x80 == 0 {
+                        break;
+                    }
+                }
+            }
+            let Some(&first) = contents.get(at) else {
+                return false;
+            };
+            at += 1;
+            let value = match first {
+                0x80 => {
+                    open += 1;
+                    continue;
+                }
+                0x00..=0x7F => usize::from(first),
+                _ => {
+                    let mut value = 0usize;
+                    for _ in 0..first & 0x7F {
+                        let Some(&octet) = contents.get(at) else {
+                            return false;
+                        };
+                        at += 1;
+                        value = value.saturating_mul(256).saturating_add(usize::from(octet));
+                    }
+                    value
+                }
+            };
+            at = at.saturating_add(value);
+            if at > contents.len() {
+                return false;
+            }
+        }
+    }
+
+    fn survey(root: &Node) -> Survey {
+        let mut breakers = BTreeMap::new();
+        let mut values_unread = Vec::new();
+        let mut offsets = BTreeMap::new();
+        let mut stack = vec![(root, Vec::new(), 0usize, false)];
+        while let Some((node, path, offset, parent_indefinite)) = stack.pop() {
+            offsets.insert(path.clone(), offset);
+            let layout = layout(node).expect("sizes");
+            let raw = matches!(node.body, Body::Raw(_));
+            let indefinite = !raw && matches!(node.encoding.length, LengthForm::Indefinite { .. });
+            let lies = !raw
+                && match node.encoding.length {
+                    LengthForm::Declared(n) => n != layout.contents_len(0),
+                    LengthForm::Indefinite { eoc } => !eoc,
+                    _ => false,
+                };
+            let primitive_indefinite =
+                indefinite && matches!(&node.body, Body::Primitive(bytes) if !frames_to_end(bytes));
+            if indefinite && matches!(node.body, Body::Primitive(_)) {
+                values_unread.push(path.clone());
+            }
+            let ends_parent =
+                parent_indefinite && layout.write_subtree(node, 0).starts_with(&[0, 0]);
+            if lies || primitive_indefinite || ends_parent {
+                breakers.insert(path.clone(), offset);
+            }
+            let Body::Constructed(children) = &node.body else {
+                continue;
+            };
+            let contents = layout.contents_len(0);
+            let mut at = offset
+                + node.encoding.identifier_len(&node.tag)
+                + node.encoding.length_len(contents);
+            for (child, index) in layout.emitted_children(node) {
+                let given = children
+                    .iter()
+                    .position(|c| std::ptr::eq(c, child))
+                    .expect("an emitted child is a child");
+                stack.push((child, [path.as_slice(), &[given]].concat(), at, indefinite));
+                at += layout.write_subtree(child, index).len();
+            }
+        }
+        let mut survey = Survey {
+            breakers,
+            damaged: BTreeSet::new(),
+            below: BTreeSet::new(),
+            open: BTreeSet::new(),
+        };
+        survey.below.extend(values_unread);
+        for path in survey.breakers.keys() {
+            survey.damaged.insert(path.clone());
+            survey.below.insert(path.clone());
+            let mut spreads = true;
+            for len in (0..path.len()).rev() {
+                let ancestor = path.get(..len).expect("a prefix").to_vec();
+                let indefinite = node_at(root, &Path(ancestor.clone()))
+                    .is_some_and(|n| matches!(n.encoding.length, LengthForm::Indefinite { .. }));
+                spreads &= indefinite;
+                if spreads {
+                    survey.damaged.insert(ancestor.clone());
+                    if let Some(offset) = offsets.get(&ancestor) {
+                        survey.open.insert(*offset);
+                    }
+                }
+                survey.below.insert(ancestor);
+            }
+        }
+        survey
+    }
+
+    /// Whether `id` is a content label that a node with universal tag
+    /// `number` can carry. An implicit retag to a universal number keeps
+    /// the labels of the inner type but shows another type in the bytes,
+    /// so a node whose number does not fit its labels is not demanded to
+    /// show them. A retag within a family (PrintableString as IA5String)
+    /// is not told apart; the constructors build none.
+    fn content_label_fits(number: u32, id: &str) -> bool {
+        use super::super::deviation::number as n;
+        let strings = [
+            n::OCTET_STRING,
+            n::UTF8_STRING,
+            n::NUMERIC_STRING,
+            n::PRINTABLE_STRING,
+            n::TELETEX_STRING,
+            n::IA5_STRING,
+            n::VISIBLE_STRING,
+            n::UNIVERSAL_STRING,
+            n::BMP_STRING,
+        ];
+        let times = [n::UTC_TIME, n::GENERALIZED_TIME];
+        match id.split('.').nth(1) {
+            Some("boolean") => number == n::BOOLEAN,
+            Some("integer") => [n::INTEGER, n::ENUMERATED].contains(&number),
+            Some("null") => number == n::NULL,
+            Some("oid") => [n::OBJECT_IDENTIFIER, n::RELATIVE_OID].contains(&number),
+            Some("bit-string") => number == n::BIT_STRING,
+            Some("time") => times.contains(&number),
+            // A constructed time is a string of segments as well.
+            Some("string") => strings.contains(&number) || times.contains(&number),
+            _ => true,
+        }
+    }
+
+    /// The `Visibility::Bytes` labels of `node` that the reader does not
+    /// report at the same node when it parses `input`, the emitted bytes
+    /// of `node`, together with the violations of the invariant that are
+    /// not labels (`test.*`).
+    fn uncovered_bytes_labels(node: &Node, input: &[u8]) -> Vec<(Vec<usize>, Label)> {
+        let survey = survey(node);
+        match parse(input, Limits::default()) {
+            Ok(parsed) => {
+                check_invariants(&parsed);
+                uncovered_in(node, &survey, &parsed)
+            }
+            Err(error) => {
+                let first = survey.breakers.values().min();
+                let ends_a_node = matches!(error, ParseError::MissingEndOfContents { .. })
+                    && survey.open.contains(&error.offset());
+                if first.is_some_and(|first| error.offset() >= *first) || ends_a_node {
+                    Vec::new()
+                } else {
+                    vec![(Vec::new(), PARSE_ERROR_BEFORE_BREAK)]
+                }
+            }
+        }
+    }
+
+    /// What the reader owes `node`, whose emitted bytes it parsed into
+    /// `parsed`. Every `Bytes` label of a node is demanded at the node that
+    /// the reader frames at the same place, with these exemptions:
+    ///
+    /// - A node the reader returns as `Raw` owes its identifier and length
+    ///   labels only if it read an identifier and length (the reasons in
+    ///   `RAW_WITHOUT_HEADER` have none), and no content labels. A `Raw`
+    ///   without one of the `RAW_REASONS` that fits the built node
+    ///   (`raw_reason_applies`) is a violation.
+    /// - Content labels are owed only by nodes of universal class whose
+    ///   tag fits the label (`content_label_fits`), whose constructed bit
+    ///   agrees with the body (or whose type has a fixed form that the
+    ///   reader frames the same way), and with no extent-breaking node in
+    ///   their subtree (see `Survey`): otherwise the reader reinterprets the
+    ///   contents, or cannot frame them.
+    /// - Below an extent-breaking node nothing is demanded. Among the
+    ///   children of a node, the children before the first damaged one (see
+    ///   `Survey::damaged`) are checked, and that one for its own identifier
+    ///   and length; the rest are not.
+    /// - A node whose constructed bit disagrees with its body and whose type
+    ///   has no fixed form that the reader applies, or whose
+    ///   subtree breaks an extent and was kept as opaque contents
+    ///   (`asn1.reader.unframed-constructed`), may read back with another
+    ///   shape; any other change of shape is a violation.
+    fn uncovered_in(node: &Node, survey: &Survey, parsed: &Parsed<'_>) -> Vec<(Vec<usize>, Label)> {
+        let root = *parsed.roots().first().expect("a parse has a root");
+        let found = expected_labels(parsed, root);
+        let mut missing = Vec::new();
+        let mut stack = vec![(node, Vec::new(), Vec::new(), root)];
+        while let Some((built, path, read_path, index)) = stack.pop() {
+            let read = parsed.node(index).expect("index in arena");
+            if matches!(built.body, Body::Raw(_)) {
+                continue;
+            }
+            let layout = layout(built).expect("sizes");
+            let constructed = matches!(built.body, Body::Constructed(_));
+            let framing = built.encoding.labels(&FrameContext {
+                tag: built.tag,
+                body_constructed: constructed,
+                contents_len: layout.contents_len(0),
+            });
+            let mismatch = framing.iter().any(|l| l.id == CONSTRUCTED_BIT_MISMATCH.id);
+            // The reader frames fixed-form types by their type, so a clear
+            // bit on a SEQUENCE changes neither shape nor content.
+            let form_agrees = !mismatch
+                || fixed_form(&built.tag)
+                    == Some(if constructed {
+                        Form::Constructed
+                    } else {
+                        Form::Primitive
+                    });
+            let zero_tag = built.tag.class == Class::Universal && built.tag.number == 0;
+            let mut owed: Vec<Label> = framing.into_iter().collect();
+            if read.kind == ParsedKind::Raw {
+                match read.facts.iter().find(|f| RAW_REASONS.contains(&f.id)) {
+                    Some(reason) if raw_reason_applies(reason.id, zero_tag) => {
+                        if RAW_WITHOUT_HEADER.contains(&reason.id) {
+                            owed.clear();
+                        }
+                    }
+                    _ => missing.push((path.clone(), RAW_WITHOUT_REASON)),
+                }
+            } else if built.tag.class == Class::Universal
+                && !survey.below.contains(&path)
+                && form_agrees
+            {
+                owed.extend(
+                    built
+                        .content_labels
+                        .iter()
+                        .filter(|label| content_label_fits(built.tag.number, label.id)),
+                );
+            }
+            for label in owed {
+                if label.visibility == Visibility::Bytes
+                    && !found.contains(&(read_path.clone(), label))
+                {
+                    missing.push((path.clone(), label));
+                }
+            }
+            let Body::Constructed(children) = &built.body else {
+                continue;
+            };
+            if read.kind == ParsedKind::Raw || survey.breakers.contains_key(&path) {
+                continue;
+            }
+            let emitted = layout.emitted_children(built);
+            let given = |child: &Node| {
+                children
+                    .iter()
+                    .position(|c| std::ptr::eq(c, child))
+                    .expect("an emitted child is a child")
+            };
+            let child_path = |child: &Node| [path.as_slice(), &[given(child)]].concat();
+            let stop = emitted
+                .iter()
+                .position(|(child, _)| survey.damaged.contains(&child_path(child)));
+            let read_children = parsed.children(read);
+            let owed_children = stop.map_or(emitted.len(), |stop| stop + 1);
+            let shaped = read.kind == ParsedKind::Constructed
+                && match stop {
+                    None => read_children.len() == emitted.len(),
+                    Some(stop) => read_children.len() >= stop,
+                };
+            if !shaped {
+                let opaque = survey.below.contains(&path)
+                    && read.kind == ParsedKind::Primitive
+                    && read.facts.iter().any(|f| f.id == UNFRAMED_CONSTRUCTED.id);
+                if form_agrees && !opaque {
+                    missing.push((path.clone(), SHAPE_CHANGED));
+                }
+                continue;
+            }
+            for (position, (child, _)) in emitted.iter().take(owed_children).enumerate() {
+                let Some(read_child) = read_children.get(position) else {
+                    continue;
+                };
+                let mut read_child_path = read_path.clone();
+                read_child_path.push(position);
+                stack.push((*child, child_path(child), read_child_path, *read_child));
+            }
+        }
+        missing
+    }
+
+    /// Invariant of design 0002 5: every `Visibility::Bytes` label of a
+    /// built tree at a node whose universal type is visible in the
+    /// emitted bytes is among the reader's facts at the same node.
+    /// `Schema` labels are not demanded, so trees that are DER on their
+    /// face but carry them pass. See `uncovered_in` for the exemptions.
+    fn assert_bytes_labels_covered(node: &Node) {
+        let input = enc(node);
+        let missing = uncovered_bytes_labels(node, &input);
+        assert!(
+            missing.is_empty(),
+            "{:?} missing for {input:02x?}",
+            missing.iter().map(|(_, l)| l.id).collect::<Vec<_>>()
+        );
+    }
+
+    /// An INTEGER whose own framing carries a tag and a length label, as a
+    /// sibling that the reader must still be checked on.
+    fn labelled_integer() -> Node {
+        let mut node = integer_u64(1);
+        node.encoding.tag_form = TagForm::HighForm { padding: 1 };
+        node.encoding.length = LengthForm::Long { octets: 1 };
+        node
+    }
+
+    /// The node at the root, inside a SEQUENCE, an indefinite-length
+    /// SEQUENCE, a SET, a SET OF, an EXPLICIT tag, and two SEQUENCEs deep,
+    /// each time with siblings before and after where the parent allows,
+    /// and with labelled siblings on both sides.
+    fn in_every_position(subject: &Node) -> Vec<Node> {
+        let context = Tag {
+            class: Class::ContextSpecific,
+            constructed: true,
+            number: 3,
+        };
+        let mut indefinite = sequence(vec![integer_u64(1), subject.clone(), null()]);
+        indefinite.encoding.length = LengthForm::Indefinite { eoc: true };
+        let mut labelled_indefinite = sequence(vec![
+            labelled_integer(),
+            subject.clone(),
+            labelled_integer(),
+        ]);
+        labelled_indefinite.encoding.length = LengthForm::Indefinite { eoc: true };
+        vec![
+            subject.clone(),
+            sequence(vec![integer_u64(1), subject.clone(), null()]),
+            indefinite,
+            set(vec![integer_u64(1), subject.clone()]),
+            set_of(vec![integer_u64(1), subject.clone()]),
+            explicit(context, subject.clone()),
+            sequence(vec![
+                integer_u64(1),
+                sequence(vec![null(), subject.clone(), integer_u64(2)]),
+                boolean(true),
+            ]),
+            sequence(vec![
+                labelled_integer(),
+                subject.clone(),
+                labelled_integer(),
+            ]),
+            labelled_indefinite,
+        ]
+    }
+
+    /// Trees for the probe: every content deviation, an OCTET STRING long
+    /// enough for non-minimal length forms, and a universal tag-0 node that
+    /// emits `00 00`, as the subject of `in_every_position`.
+    fn probe_subjects() -> Vec<Node> {
+        let mut subjects = deviated_nodes();
+        subjects.push(octet_string(&[7; 130]));
+        subjects.push(Node::new(
+            Tag {
+                class: Class::Universal,
+                constructed: false,
+                number: 0,
+            },
+            Body::Primitive(Vec::new()),
+        ));
+        // Segments that carry facts of their own, which the reader reports
+        // at the segment.
+        let mut segmented = bit_string(&[1, 2], 0);
+        segmented.tag.constructed = true;
+        segmented.body = Body::Constructed(vec![
+            bit_string(&[1], 0),
+            bit_string_with(&[0xAA], 3, BitStringDeviation::UnusedOverSeven(9)).expect("ok"),
+        ]);
+        subjects.push(segmented);
+        subjects
+    }
+
+    #[test]
+    fn every_content_deviation_in_every_framing_and_position_is_reported() {
+        let tag_forms = [
+            TagForm::Minimal,
+            TagForm::HighForm { padding: 0 },
+            TagForm::HighForm { padding: 1 },
+            TagForm::HighForm { padding: 3 },
+        ];
+        let bits = [
+            ConstructedBit::FromTag,
+            ConstructedBit::Set,
+            ConstructedBit::Clear,
+        ];
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for subject in probe_subjects() {
+            let true_len = layout(&subject).expect("sizes").contents_len(0);
+            let lengths = [
+                LengthForm::Minimal,
+                LengthForm::Long { octets: 1 },
+                LengthForm::Long { octets: 2 },
+                LengthForm::Long { octets: 9 },
+                LengthForm::Long { octets: 127 },
+                LengthForm::Indefinite { eoc: true },
+                LengthForm::Indefinite { eoc: false },
+                LengthForm::Declared(0),
+                LengthForm::Declared(200),
+                LengthForm::Declared(true_len),
+            ];
+            for tag_form in tag_forms {
+                for length in lengths {
+                    for constructed_bit in bits {
+                        let mut framed = subject.clone();
+                        framed.encoding = Encoding {
+                            tag_form,
+                            length,
+                            constructed_bit,
+                            order: Order::Der,
+                        };
+                        for tree in in_every_position(&framed) {
+                            checked += 1;
+                            let input = enc(&tree);
+                            let missing = uncovered_bytes_labels(&tree, &input);
+                            if !missing.is_empty() && failures.len() < 10 {
+                                let ids: Vec<_> = missing.iter().map(|(_, l)| l.id).collect();
+                                failures.push(format!("{ids:?} for {input:02x?}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(checked > 45_000, "{checked}");
     }
 
     /// Content facts of one TLV with the given identifier octet.
@@ -2488,7 +3065,7 @@ mod tests {
             let labels = collect_labels(node);
             assert!(!labels.is_empty());
             all.extend(labels.iter().map(|(_, label)| label.id));
-            assert_covers(node);
+            assert_bytes_labels_covered(node);
         }
         assert_eq!(all.len(), 30, "{all:?}");
     }
@@ -2502,7 +3079,7 @@ mod tests {
             ]),
             utc_time_with(&time(), TimeDeviation::LowercaseZ).expect("ok"),
         ]);
-        assert_covers(&tree);
+        assert_bytes_labels_covered(&tree);
         let input = enc(&tree);
         let parsed = parse_ok(&input);
         let found = expected_labels(&parsed, 0);
@@ -2522,22 +3099,22 @@ mod tests {
             deviate_string(&mut node, deviation).expect("applies");
         }
         assert_eq!(node.content_labels.len(), 3);
-        assert_covers(&node);
+        assert_bytes_labels_covered(&node);
         deviate_string(&mut node, StringDeviation::Constructed { max_segment: 2 }).expect("ok");
         assert_eq!(node.content_labels.len(), 4);
-        assert_covers(&node);
+        assert_bytes_labels_covered(&node);
 
         let mut node = integer_u64(5);
         for _ in 0..2 {
             deviate_integer(&mut node, IntegerDeviation::RedundantLeadingOctet).expect("ok");
         }
-        assert_covers(&node);
+        assert_bytes_labels_covered(&node);
 
         let mut node = utc_time(&time());
         for deviation in [TimeDeviation::UtcFraction, TimeDeviation::Second60] {
             deviate_time(&mut node, deviation).expect("applies");
         }
-        assert_covers(&node);
+        assert_bytes_labels_covered(&node);
         let mut node = generalized_time(&time());
         for deviation in [
             TimeDeviation::TrailingFractionZero,
@@ -2546,14 +3123,14 @@ mod tests {
         ] {
             deviate_time(&mut node, deviation).expect("applies");
         }
-        assert_covers(&node);
+        assert_bytes_labels_covered(&node);
         for deviation in [
             TimeDeviation::OffsetInsteadOfZ,
             TimeDeviation::MissingSeconds,
         ] {
             let mut node = utc_time(&time());
             deviate_time(&mut node, deviation).expect("applies");
-            assert_covers(&node);
+            assert_bytes_labels_covered(&node);
         }
 
         let mut node = bit_string(&[0xAA, 0xF0], 4);
@@ -2564,7 +3141,9 @@ mod tests {
         )
         .expect("applies");
         // The built tree keeps the padding label on the outer node; the
-        // reader sees the padding in the last segment.
+        // reader sees the padding in the last segment, so the Bytes
+        // invariant does not hold here (one label is unmatched).
+        assert_eq!(uncovered_bytes_labels(&node, &enc(&node)).len(), 1);
         let input = enc(&node);
         let parsed = parse_ok(&input);
         let last = parsed.nodes().last().expect("segments");
@@ -3072,7 +3651,7 @@ mod tests {
             (oid, "asn1.oid.empty"),
         ];
         for (node, content_fact) in cases {
-            assert_covers(&node);
+            assert_bytes_labels_covered(&node);
             let input = enc(&node);
             let parsed = parse_ok(&input);
             assert_eq!(
@@ -3096,9 +3675,345 @@ mod tests {
             },
             boolean_with(true, BooleanDeviation::NonFfTrue(1)).expect("ok"),
         );
+        assert_bytes_labels_covered(&node);
         let input = enc(&node);
         let parsed = parse_ok(&input);
         assert!(parsed.node(0).expect("node").facts.is_empty());
         assert_eq!(collect_labels(&node).len(), 1);
+    }
+
+    #[test]
+    fn schema_labels_are_not_demanded_of_the_reader() {
+        // `01 02 05 00`: a BOOLEAN whose body is a NULL, bit clear.
+        let mut boolean_of_null = Node::new(
+            Tag {
+                class: Class::Universal,
+                constructed: false,
+                number: 1,
+            },
+            Body::Constructed(vec![null()]),
+        );
+        boolean_of_null.encoding.constructed_bit = ConstructedBit::Clear;
+        // `30 02 05 00`: a SEQUENCE with a primitive body, bit set.
+        let mut sequence_of_null = Node::new(
+            Tag {
+                class: Class::Universal,
+                constructed: true,
+                number: 16,
+            },
+            Body::Primitive(vec![0x05, 0x00]),
+        );
+        sequence_of_null.encoding.constructed_bit = ConstructedBit::Set;
+        for (node, bytes) in [
+            (boolean_of_null, "01 02 05 00"),
+            (sequence_of_null, "30 02 05 00"),
+        ] {
+            assert_eq!(enc(&node), hex(bytes));
+            let labels = collect_labels(&node);
+            assert_eq!(ids(&[labels[0].1]), ["asn1.constructed-bit.mismatch"]);
+            assert!(
+                labels
+                    .iter()
+                    .all(|(_, l)| l.visibility == Visibility::Schema)
+            );
+            assert_bytes_labels_covered(&node);
+        }
+    }
+
+    fn violations(missing: &[(Vec<usize>, Label)]) -> Vec<&'static str> {
+        missing.iter().map(|(_, label)| label.id).collect()
+    }
+
+    fn tag_zero() -> Tag {
+        Tag {
+            class: Class::Universal,
+            constructed: false,
+            number: 0,
+        }
+    }
+
+    #[test]
+    fn helper_reports_a_changed_shape_unless_the_constructed_bit_explains_it() {
+        let tree = sequence(vec![integer_u64(1), integer_u64(2)]);
+        assert!(uncovered_bytes_labels(&tree, &enc(&tree)).is_empty());
+        let three = enc(&sequence(vec![
+            integer_u64(1),
+            integer_u64(2),
+            integer_u64(3),
+        ]));
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&tree, &three)),
+            ["test.shape-changed"]
+        );
+
+        let segmented = |bit| {
+            let mut node = string_with(
+                octet_string(b"abcde"),
+                StringDeviation::Constructed { max_segment: 2 },
+            )
+            .expect("applies");
+            node.encoding.constructed_bit = bit;
+            node
+        };
+        // A primitive identifier on a body of segments: the reader sees a
+        // primitive OCTET STRING, which the bit label explains.
+        let cleared = segmented(ConstructedBit::Clear);
+        let input = enc(&cleared);
+        assert_eq!(input.first(), Some(&0x04));
+        assert!(uncovered_bytes_labels(&cleared, &input).is_empty());
+        let honest = segmented(ConstructedBit::FromTag);
+        let missing = violations(&uncovered_bytes_labels(&honest, &input));
+        assert!(missing.contains(&"test.shape-changed"), "{missing:?}");
+    }
+
+    #[test]
+    fn helper_excuses_a_parse_error_only_at_or_after_an_extent_breaker() {
+        let mut liar = integer_u64(5);
+        liar.encoding.length = LengthForm::Declared(9);
+        let mut tree = sequence(vec![integer_u64(1), liar]);
+        tree.encoding.length = LengthForm::Indefinite { eoc: true };
+        let input = enc(&tree);
+        assert_eq!(
+            parse(&input, Limits::default()).map(|_| ()),
+            Err(ParseError::LengthPastEnd {
+                offset: 5,
+                length: 9,
+                available: 3
+            })
+        );
+        assert!(uncovered_bytes_labels(&tree, &input).is_empty());
+        // The same failure earlier than the liar, or with no liar, is not
+        // the liar's doing.
+        let early = hex("30 03 02");
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&tree, &early)),
+            ["test.parse-error-before-break"]
+        );
+        let honest = sequence(vec![integer_u64(1)]);
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&honest, &early)),
+            ["test.parse-error-before-break"]
+        );
+
+        // An end-of-contents swallowed by a lying child is reported at the
+        // indefinite parent, which precedes the liar.
+        let mut swallowing = integer_u64(1);
+        swallowing.encoding.length = LengthForm::Declared(3);
+        let mut parent = sequence(vec![swallowing]);
+        parent.encoding.length = LengthForm::Indefinite { eoc: true };
+        let input = enc(&parent);
+        assert_eq!(
+            parse(&input, Limits::default()).map(|_| ()),
+            Err(ParseError::MissingEndOfContents { offset: 0 })
+        );
+        assert!(uncovered_bytes_labels(&parent, &input).is_empty());
+        let mut honest_parent = sequence(vec![integer_u64(1)]);
+        honest_parent.encoding.length = LengthForm::Indefinite { eoc: true };
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&honest_parent, &input)),
+            ["test.parse-error-before-break"]
+        );
+    }
+
+    #[test]
+    fn helper_reports_raw_without_a_reason_and_demands_the_header_facts_of_raw_with_one() {
+        let tree = integer_u64(5);
+        let input = enc(&tree);
+        let mut parsed = parse(&input, Limits::default()).expect("parses");
+        let survey = survey(&tree);
+        assert!(uncovered_in(&tree, &survey, &parsed).is_empty());
+        parsed.nodes[0].kind = ParsedKind::Raw;
+        assert_eq!(
+            violations(&uncovered_in(&tree, &survey, &parsed)),
+            ["test.raw-without-reason"]
+        );
+        parsed.nodes[0].facts = vec![UNIVERSAL_ZERO_TAG];
+        assert_eq!(
+            violations(&uncovered_in(&tree, &survey, &parsed)),
+            ["test.raw-without-reason"]
+        );
+
+        let mut zero = Node::new(tag_zero(), Body::Primitive(vec![0xAA]));
+        zero.encoding.tag_form = TagForm::HighForm { padding: 0 };
+        assert_eq!(enc(&zero), hex("1f 00 01 aa"));
+        assert!(uncovered_bytes_labels(&zero, &enc(&zero)).is_empty());
+        // `00 01 aa` is Raw for the same reason but has no high form.
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&zero, &hex("00 01 aa"))),
+            ["asn1.tag.high-form-low-number", "asn1.tag.leading-0x80"]
+        );
+
+        // `00 00` has no header to read, so it owes no framing facts.
+        let eoc = Node::new(tag_zero(), Body::Primitive(Vec::new()));
+        let tree = sequence(vec![integer_u64(1), eoc]);
+        assert_eq!(enc(&tree), hex("30 05 02 01 01 00 00"));
+        assert!(uncovered_bytes_labels(&tree, &enc(&tree)).is_empty());
+    }
+
+    #[test]
+    fn helper_rejects_a_raw_reason_that_does_not_fit_the_built_node() {
+        let tree = utf8("abc");
+        let input = enc(&tree);
+        let mut parsed = parse(&input, Limits::default()).expect("parses");
+        let survey = survey(&tree);
+        assert!(uncovered_in(&tree, &survey, &parsed).is_empty());
+        for reason in [UNIVERSAL_ZERO_TAG, UNEXPECTED_EOC] {
+            parsed.nodes[0].kind = ParsedKind::Raw;
+            parsed.nodes[0].facts = vec![reason];
+            assert_eq!(
+                violations(&uncovered_in(&tree, &survey, &parsed)),
+                ["test.raw-without-reason"],
+                "{}",
+                reason.id
+            );
+        }
+    }
+
+    #[test]
+    fn helper_does_not_excuse_a_changed_shape_of_a_fixed_form_type_with_a_clear_bit() {
+        let mut integer = integer_u64(1);
+        integer.encoding.length = LengthForm::Long { octets: 1 };
+        let mut tree = sequence(vec![integer]);
+        tree.encoding.constructed_bit = ConstructedBit::Clear;
+        let input = enc(&tree);
+        assert_eq!(input, hex("10 04 02 81 01 01"));
+        assert!(uncovered_bytes_labels(&tree, &input).is_empty());
+        // The child loses its label.
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&tree, &hex("10 03 02 01 01"))),
+            ["asn1.length.long-form-short"]
+        );
+        // A reader that took the clear bit for a primitive would change the
+        // shape, which the bit does not excuse for a SEQUENCE.
+        let mut parsed = parse(&input, Limits::default()).expect("parses");
+        parsed.nodes[0].kind = ParsedKind::Primitive;
+        assert_eq!(
+            violations(&uncovered_in(&tree, &survey(&tree), &parsed)),
+            ["test.shape-changed"]
+        );
+    }
+
+    #[test]
+    fn helper_counts_a_primitive_indefinite_node_as_a_breaker_only_if_its_contents_do_not_frame() {
+        let mut framed = null();
+        framed.body = Body::Primitive(vec![0x05, 0x00]);
+        framed.encoding.length = LengthForm::Indefinite { eoc: true };
+        assert_eq!(enc(&framed), hex("05 80 05 00 00 00"));
+        assert!(survey(&framed).breakers.is_empty());
+        assert!(uncovered_bytes_labels(&framed, &enc(&framed)).is_empty());
+        let mut opaque = framed.clone();
+        opaque.body = Body::Primitive(vec![0x05, 0x09]);
+        assert_eq!(survey(&opaque).breakers.len(), 1);
+    }
+
+    #[test]
+    fn helper_checks_a_declared_length_that_is_true_and_excuses_one_that_is_not() {
+        let mut node =
+            integer_with(&[0x05], IntegerDeviation::RedundantLeadingOctet).expect("applies");
+        node.encoding.length = LengthForm::Declared(2);
+        assert_eq!(enc(&node), hex("02 02 00 05"));
+        assert!(uncovered_bytes_labels(&node, &enc(&node)).is_empty());
+        assert!(survey(&node).breakers.is_empty());
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&node, &hex("02 01 05"))),
+            ["asn1.integer.redundant-leading-octet"]
+        );
+
+        node.encoding.length = LengthForm::Declared(1);
+        assert_eq!(enc(&node), hex("02 01 00 05"));
+        assert!(uncovered_bytes_labels(&node, &enc(&node)).is_empty());
+        assert!(uncovered_bytes_labels(&node, &hex("02 01 05")).is_empty());
+    }
+
+    #[test]
+    fn helper_checks_siblings_before_a_breaker_but_not_the_breaker_or_what_follows() {
+        let mut liar = octet_string(&[0x05, 0x00]);
+        liar.encoding.length = LengthForm::Declared(0);
+        let marked = integer_with(&[0x05], IntegerDeviation::RedundantLeadingOctet).expect("ok");
+        let tree = sequence(vec![marked, liar, integer_u64(7)]);
+        let input = enc(&tree);
+        assert_eq!(input, hex("30 0b 02 02 00 05 04 00 05 00 02 01 07"));
+        assert!(uncovered_bytes_labels(&tree, &input).is_empty());
+        let plain = hex("30 0a 02 01 05 04 00 05 00 02 01 07");
+        assert_eq!(
+            uncovered_bytes_labels(&tree, &plain),
+            [(
+                vec![0],
+                integer_with(&[0x05], IntegerDeviation::RedundantLeadingOctet)
+                    .expect("ok")
+                    .content_labels[0]
+            )]
+        );
+    }
+
+    #[test]
+    fn helper_ignores_content_labels_of_a_retagged_universal_node_but_not_framing() {
+        let inner = boolean_with(true, BooleanDeviation::NonFfTrue(1)).expect("ok");
+        let as_octets = implicit(
+            Tag {
+                class: Class::Universal,
+                constructed: false,
+                number: 4,
+            },
+            inner.clone(),
+        );
+        assert_eq!(enc(&as_octets), hex("04 01 01"));
+        assert!(uncovered_bytes_labels(&as_octets, &enc(&as_octets)).is_empty());
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&inner, &hex("01 01 ff"))),
+            ["asn1.boolean.non-ff-true"]
+        );
+
+        let mut context = implicit(
+            Tag {
+                class: Class::ContextSpecific,
+                constructed: false,
+                number: 2,
+            },
+            boolean(true),
+        );
+        context.encoding.length = LengthForm::Long { octets: 1 };
+        assert_eq!(enc(&context), hex("82 81 01 ff"));
+        assert!(uncovered_bytes_labels(&context, &enc(&context)).is_empty());
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&context, &hex("82 01 ff"))),
+            ["asn1.length.long-form-short"]
+        );
+    }
+
+    #[test]
+    fn helper_counts_an_empty_tag_zero_child_of_an_indefinite_parent_as_a_breaker() {
+        let eoc = || Node::new(tag_zero(), Body::Primitive(Vec::new()));
+        let mut parent = sequence(vec![integer_u64(1), eoc()]);
+        parent.encoding.length = LengthForm::Indefinite { eoc: true };
+        let input = enc(&parent);
+        assert_eq!(input, hex("30 80 02 01 01 00 00 00 00"));
+        assert_eq!(survey(&parent).breakers.keys().collect::<Vec<_>>(), [&[1]]);
+        assert!(uncovered_bytes_labels(&parent, &input).is_empty());
+        // Without the breaker the reader's one child would be a changed
+        // shape, as in a parent whose end the child does not touch.
+        let definite = sequence(vec![integer_u64(1), eoc()]);
+        assert!(survey(&definite).breakers.is_empty());
+        assert!(uncovered_bytes_labels(&definite, &enc(&definite)).is_empty());
+        assert_eq!(
+            violations(&uncovered_bytes_labels(&definite, &input)),
+            ["test.shape-changed"]
+        );
+    }
+
+    #[test]
+    fn a_missing_bytes_label_is_reported() {
+        let node = integer_with(&[0x05], IntegerDeviation::RedundantLeadingOctet).expect("applies");
+        assert_eq!(enc(&node), hex("02 02 00 05"));
+        assert!(uncovered_bytes_labels(&node, &enc(&node)).is_empty());
+        // The same tree against bytes that lack the deviation.
+        let missing = uncovered_bytes_labels(&node, &hex("02 01 05"));
+        assert_eq!(
+            missing
+                .iter()
+                .map(|(path, l)| (path.clone(), l.id))
+                .collect::<Vec<_>>(),
+            [(Vec::new(), "asn1.integer.redundant-leading-octet")]
+        );
     }
 }

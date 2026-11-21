@@ -11,58 +11,68 @@
 use super::deviation::{
     DeviationError, contents_as, contents_of, number, primitive, replace_contents,
 };
-use super::label::{Label, LabelKind};
+use super::label::{Label, LabelKind, Visibility};
 use super::node::Node;
 
 pub(super) const MISSING_SECONDS: Label = Label {
     id: "asn1.time.missing-seconds",
     clause: "X.690 11.7.2, 11.8.2",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const OFFSET_INSTEAD_OF_Z: Label = Label {
     id: "asn1.time.offset-instead-of-z",
     clause: "X.690 11.7.1, 11.8.1",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const NO_ZONE: Label = Label {
     id: "asn1.time.no-zone",
     clause: "X.690 11.7.1, 11.8.1",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const UTC_NO_ZONE: Label = Label {
     id: "asn1.time.utc-no-zone",
     clause: "X.680 47.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const LOWERCASE_Z: Label = Label {
     id: "asn1.time.lowercase-z",
     clause: "X.680 46.3, 47.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const UTC_FRACTION: Label = Label {
     id: "asn1.time.utc-fraction",
     clause: "X.680 47.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const FRACTION_TRAILING_ZERO: Label = Label {
     id: "asn1.time.fraction-trailing-zero",
     clause: "X.690 11.7.3",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const COMMA_SEPARATOR: Label = Label {
     id: "asn1.time.comma-separator",
     clause: "X.690 11.7.4",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const HOUR_24: Label = Label {
     id: "asn1.time.hour-24",
     clause: "X.680 46.2, 47.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const SECOND_60: Label = Label {
     id: "asn1.time.second-60",
     clause: "X.680 47.3",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 
 /// The time type of a node, for [`deviate_time_as`].

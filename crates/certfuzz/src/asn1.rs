@@ -20,7 +20,9 @@
 //! bytes ([`Parsed::to_nodes`]). Only input that cannot be framed, or that
 //! exceeds a [`Limits`] bound, is a [`ParseError`]. For universal-class
 //! nodes it also reports the content deviations of the typed constructors
-//! as facts with the same labels. [`Parsed::framing_and_universal_der_verdict`]
+//! as facts with the same labels; labels whose [`Visibility`] is `Schema`
+//! (constructed-bit mismatch, order, defaults, lying or missing extents) are
+//! not decided by the bytes, so the reader need not report them. [`Parsed::framing_and_universal_der_verdict`]
 //! summarises them. What needs the schema is left to explicit checkers over
 //! a [`Node`] ([`check_set`], [`check_set_of`], [`check_default_absent`],
 //! [`check_charset`], [`check_universal`]). Tolerant value decoders for diff
@@ -57,7 +59,7 @@ pub use construct::{explicit, implicit, sequence, set, set_of};
 pub use deviation::DeviationError;
 pub use encode::{EncodeError, EncodeLimits, encode, encode_into};
 pub use encoding::{ConstructedBit, Encoding, Order};
-pub use label::{FrameContext, Label, LabelKind};
+pub use label::{FrameContext, Label, LabelKind, Visibility};
 pub use length::LengthForm;
 pub use node::{Body, Node, SetKind};
 pub use path::{Path, collect_label_indices, collect_labels, node_at, node_at_mut, path_of_index};

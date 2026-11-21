@@ -18,48 +18,56 @@
 use super::deviation::{
     DeviationError, contents_as, contents_of, number, primitive, replace_contents, segment,
 };
-use super::label::{Label, LabelKind};
+use super::label::{Label, LabelKind, Visibility};
 use super::node::Node;
 
 pub(super) const STRING_CONSTRUCTED: Label = Label {
     id: "asn1.string.constructed",
     clause: "X.690 10.2",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const UTF8_OVERLONG: Label = Label {
     id: "asn1.string.utf8-overlong",
     clause: "X.690 8.23.10",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const UTF8_SURROGATE: Label = Label {
     id: "asn1.string.utf8-surrogate",
     clause: "X.690 8.23.10",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const UTF8_INVALID: Label = Label {
     id: "asn1.string.utf8-invalid",
     clause: "X.690 8.23.10",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const BMP_ODD_LENGTH: Label = Label {
     id: "asn1.string.bmp-odd-length",
     clause: "X.690 8.23.8",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const UNIVERSAL_BAD_LENGTH: Label = Label {
     id: "asn1.string.universal-bad-length",
     clause: "X.690 8.23.7",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const OUTSIDE_ALPHABET: Label = Label {
     id: "asn1.string.outside-alphabet",
     clause: "X.690 8.23.1; X.680 41 Tables 8-10",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 pub(super) const EMBEDDED_NUL: Label = Label {
     id: "asn1.string.embedded-nul",
     clause: "X.690 8.23.1; X.680 41 Tables 8-10",
     kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
 };
 
 /// The OCTET STRING or restricted character string type of a node, for

@@ -22,7 +22,7 @@ use super::content::{
 use super::deviation::number;
 use super::encode::{EncodeLimits, cmp_zero_padded, encode, layout, set_sort_key};
 use super::encoding::Encoding;
-use super::label::{CONSTRUCTED_BIT_MISMATCH, Label, LabelKind};
+use super::label::{CONSTRUCTED_BIT_MISMATCH, Label, LabelKind, Visibility};
 use super::length::LengthForm;
 use super::node::{Body, Node};
 use super::reader::{Limits, parse};
@@ -32,27 +32,32 @@ use super::time::TimeKind;
 
 /// Children of a SET are not in ascending tag order (X.690 10.3, with the
 /// canonical order of X.680 8.6). Valid BER: 8.11.2 leaves the order to the
-/// sender.
+/// sender. `Schema`: only the schema says which SET is meant to be sorted.
 pub const ORDER_SET_UNSORTED: Label = Label {
     id: "asn1.order.set-unsorted",
     clause: "X.690 10.3; X.680 8.6",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
 };
 
 /// Elements of a SET OF are not in ascending order of their encodings
 /// (X.690 11.6). Valid BER: 8.12.3 says the order need not be preserved.
+/// `Schema`: only the schema says a SET is a SET OF.
 pub const ORDER_SET_OF_UNSORTED: Label = Label {
     id: "asn1.order.set-of-unsorted",
     clause: "X.690 11.6",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
 };
 
 /// A SET or SEQUENCE component encoded although it equals its DEFAULT
-/// (X.690 11.5). Valid BER: 8.11.3 allows it.
+/// (X.690 11.5). Valid BER: 8.11.3 allows it. `Schema`: only the schema
+/// knows the DEFAULT.
 pub const DEFAULT_VALUE_PRESENT: Label = Label {
     id: "asn1.default-value-present",
     clause: "X.690 11.5",
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
 };
 
 /// The type of a node whose own tag does not say it, for

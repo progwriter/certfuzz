@@ -46,6 +46,10 @@ struct Frame<'a> {
 /// [`Order::AsGiven`] and its children are not in DER order, then its
 /// `content_labels`. Deterministic; iterative, so deep trees are fine.
 ///
+/// Labels carry a [`Visibility`](super::Visibility): a reader parsing the
+/// emitted bytes is expected to report every `Bytes` label at a node of
+/// visible universal type, and not the `Schema` ones.
+///
 /// Framing and order labels need the node sizes; if a size overflows
 /// `usize` (unreachable on 64-bit targets) only content labels are listed.
 ///
@@ -174,7 +178,7 @@ fn visit(
 #[cfg(test)]
 mod tests {
     use super::super::encoding::Encoding;
-    use super::super::label::LabelKind;
+    use super::super::label::{LabelKind, Visibility};
     use super::super::length::LengthForm;
     use super::super::node::SetKind;
     use super::super::tag::{Class, Tag};
@@ -184,6 +188,7 @@ mod tests {
         id: "test.content",
         clause: "test",
         kind: LabelKind::BerNotDer,
+        visibility: Visibility::Bytes,
     };
 
     fn tag(class: Class, constructed: bool, number: u32) -> Tag {
