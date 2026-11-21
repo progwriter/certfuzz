@@ -4,16 +4,17 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod ci;
 mod layers;
 mod release;
 
 const IMPLEMENTED: &[(&str, &str)] = &[
     ("check-layers", "verify module and crate dependency rules"),
     ("release-check", "pre-release gates"),
+    ("ci", "run the full local CI pipeline"),
 ];
 
 const PLANNED: &[(&str, &str)] = &[
-    ("ci", "run the full local CI pipeline"),
     ("build-c-adapters", "build the C adapters"),
     ("fetch-corpora", "fetch pinned test corpora"),
     ("duvet", "extract RFC requirements"),
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
         }
         Some("check-layers") => report(layers::run(&repo_root())),
         Some("release-check") => report(release::run(&repo_root())),
+        Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");
             eprint!("{}", usage());
