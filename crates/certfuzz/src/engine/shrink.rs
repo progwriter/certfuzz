@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use super::choice::{Choice, Constraint};
 use super::format::encode_binary;
 use super::span::Span;
-use super::test_case::{Budget, Tail, TestCase};
+use super::test_case::{Budget, Tail, TestCase, kth_simplest};
 
 /// Block sizes the block passes try, largest first.
 const BLOCK_SIZES: [usize; 4] = [8, 4, 2, 1];
@@ -107,6 +107,38 @@ fn compare_choices(a: &Seq, b: &Seq) -> Ordering {
     Ordering::Equal
 }
 
+/// Position of `value` in the simplicity order of the integers in
+/// `min..=max` that shrink towards `towards`: distance from the target,
+/// ties below first. `None` if `value` is outside the range.
+///
+/// This is the order of [`Constraint::simplicity_cmp`], computed directly
+/// so a binary search can bisect the order instead of the value.
+fn integer_rank(min: u64, max: u64, towards: u64, value: u64) -> Option<u64> {
+    if value < min || value > max {
+        return None;
+    }
+    let target = towards.clamp(min, max);
+    let (below, above) = (target - min, max - target);
+    let reach = u128::from(below.min(above));
+    let d = u128::from(value.abs_diff(target));
+    let rank = if d == 0 {
+        0
+    } else if d <= reach {
+        // Both sides still have values at this distance: below, then above.
+        2 * d - u128::from(value < target)
+    } else {
+        // Only the longer side is left.
+        reach + d
+    };
+    u64::try_from(rank).ok()
+}
+
+/// The inverse of [`integer_rank`]: the `k`th simplest integer, `None` once
+/// `k` is past the range.
+fn kth_simplest_integer(min: u64, max: u64, towards: u64, k: u64) -> Option<u64> {
+    (k <= max.checked_sub(min)?).then(|| kth_simplest(min, max, towards, k))
+}
+
 /// Replays `choices` under `limits`; a case that stopped early is not a
 /// failure whatever the closure said.
 fn replay<O>(
@@ -197,8 +229,10 @@ pub fn shrink<O: Ord + Clone>(
     loop {
         let before = s.best.choices.clone();
         s.delete_spans();
+        s.pass_to_descendant();
         s.delete_blocks();
         s.zero_choices();
+        s.minimize_choices();
         if s.best.choices == before || s.exhausted() {
             break;
         }
@@ -301,7 +335,85 @@ impl<O: Ord + Clone, F: FnMut(&mut TestCase) -> Option<O>> Shrinker<O, F> {
             }
             let improved = span.end > span.start
                 && (self.try_splice(span.start, span.end, &[])
+                    || self.delete_and_lower(span)
                     || self.try_splice(span.start, span.end, &self.simplest(span.start, span.end)));
+            if !improved {
+                i += 1;
+            }
+        }
+    }
+
+    /// Deletes `span` and lowers by one step the integer drawn just before
+    /// the span that holds it.
+    ///
+    /// That integer is how many elements the holder draws when a generator
+    /// draws a count and then that many items (`bind` over a length). With
+    /// the count unchanged the deleted item is redrawn as a simplest
+    /// value, so deleting alone makes no progress and the two have to move
+    /// together.
+    fn delete_and_lower(&mut self, span: Span) -> bool {
+        let Some(at) = span
+            .parent
+            .and_then(|p| self.best.spans.get(p))
+            .and_then(|p| p.start.checked_sub(1))
+            .filter(|&at| at < span.start)
+        else {
+            return false;
+        };
+        let (
+            Some(Choice::Integer(v)),
+            Some(&Constraint::Integer {
+                min,
+                max,
+                shrink_towards,
+            }),
+        ) = (self.best.choices.get(at), self.best.constraints.get(at))
+        else {
+            return false;
+        };
+        let Some(lower) = integer_rank(min, max, shrink_towards, *v)
+            .and_then(|rank| rank.checked_sub(1))
+            .and_then(|k| kth_simplest_integer(min, max, shrink_towards, k))
+        else {
+            return false;
+        };
+        let Some(mut candidate) = self.spliced(span.start, span.end, &[]) else {
+            return false;
+        };
+        if let Some(slot) = candidate.get_mut(at) {
+            *slot = Choice::Integer(lower);
+        }
+        self.try_candidate(candidate)
+    }
+
+    /// Pass 3: replace a span with a span of the same label nested inside
+    /// it (a tree with one of its subtrees), trying the smallest first.
+    fn pass_to_descendant(&mut self) {
+        let mut i = 0;
+        while let Some(span) = self.best.spans.get(i).copied() {
+            if self.exhausted() {
+                return;
+            }
+            // Spans are recorded in the order they open, so the ones nested
+            // in span `i` follow it directly, and the first span that is
+            // not deeper than it ends them.
+            let mut inner: Vec<Span> = self
+                .best
+                .spans
+                .iter()
+                .skip(i + 1)
+                .take_while(|d| d.depth > span.depth)
+                .filter(|d| d.label == span.label)
+                .copied()
+                .collect();
+            inner.sort_by_key(|d| d.end - d.start);
+            let improved = inner.iter().any(|d| {
+                self.best
+                    .choices
+                    .get(d.start..d.end)
+                    .map(<[Choice]>::to_vec)
+                    .is_some_and(|with| self.try_splice(span.start, span.end, &with))
+            });
             if !improved {
                 i += 1;
             }
@@ -341,6 +453,194 @@ impl<O: Ord + Clone, F: FnMut(&mut TestCase) -> Option<O>> Shrinker<O, F> {
                 start += 1;
             }
         }
+    }
+
+    /// Pass 4: move each choice towards its simplest value.
+    fn minimize_choices(&mut self) {
+        let mut i = 0;
+        while i < self.best.choices.len() {
+            if self.exhausted() {
+                return;
+            }
+            match (self.best.choices.get(i), self.best.constraints.get(i)) {
+                (Some(Choice::Integer(_)), Some(&Constraint::Integer { .. })) => {
+                    self.minimize_integer(i);
+                }
+                (Some(Choice::Boolean(true)), _) => {
+                    self.try_splice(i, i + 1, &[Choice::Boolean(false)]);
+                }
+                (Some(Choice::Bytes(_)), Some(&Constraint::Bytes { .. })) => {
+                    self.minimize_bytes(i);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// Moves the integer at `i` towards its target: the target itself
+    /// first, then a bisection of the distance on the side it is on, then
+    /// the far end of the other side, where a failure that only one side
+    /// has may be simpler.
+    ///
+    /// Bisecting the simplicity rank instead would alternate between the
+    /// two sides of the target, and a failure that only one side has is not
+    /// monotone in rank. Every step is checked anyway, so a bisection that
+    /// goes wrong stops short of the minimum and never returns a larger
+    /// sequence.
+    fn minimize_integer(&mut self, i: usize) {
+        let Some(
+            &original @ Constraint::Integer {
+                min,
+                max,
+                shrink_towards,
+            },
+        ) = self.best.constraints.get(i)
+        else {
+            return;
+        };
+        if self.try_splice(i, i + 1, &[original.simplest()]) {
+            return;
+        }
+        let target = shrink_towards.clamp(min, max);
+        while !self.exhausted() {
+            self.bisect_distance(i, &original, target);
+            let Some(v) = self.integer_at(i, &original) else {
+                return;
+            };
+            // The farthest value on the other side that is still simpler:
+            // at the same distance a value below the target is simpler than
+            // one above, so only the way down may use the whole distance.
+            let d = v.abs_diff(target);
+            let mirrored = if v > target {
+                target - d.min(target - min)
+            } else {
+                target + d.saturating_sub(1).min(max - target)
+            };
+            if mirrored == target || !self.try_splice(i, i + 1, &[Choice::Integer(mirrored)]) {
+                return;
+            }
+        }
+    }
+
+    /// Bisects the distance from `target` of the integer at `i`, keeping
+    /// it on its side.
+    fn bisect_distance(&mut self, i: usize, original: &Constraint, target: u64) {
+        // The largest distance known not to fail.
+        let mut lo = 0;
+        while !self.exhausted() {
+            // A smaller candidate may have changed what is drawn at `i`.
+            let Some(v) = self.integer_at(i, original) else {
+                return;
+            };
+            let hi = v.abs_diff(target);
+            if hi <= lo + 1 {
+                return;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let value = if v > target {
+                target + mid
+            } else {
+                target - mid
+            };
+            if !self.try_splice(i, i + 1, &[Choice::Integer(value)]) {
+                lo = mid;
+            }
+        }
+    }
+
+    /// The integer at `i`, if what is drawn there is still drawn under
+    /// `original`.
+    fn integer_at(&self, i: usize, original: &Constraint) -> Option<u64> {
+        match (self.best.choices.get(i), self.best.constraints.get(i)) {
+            (Some(&Choice::Integer(v)), Some(c)) if c == original => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Shrinks the byte string at `i`: the simplest, then truncated, then
+    /// zeroed, then each byte bisected towards zero.
+    ///
+    /// Truncation tries the shortest length first, then bisects: `lo` is a
+    /// length that was tried and did not fail, and the current length is
+    /// one that fails, so each step halves the gap between them until they
+    /// are adjacent.
+    fn minimize_bytes(&mut self, i: usize) {
+        let Some(&original @ Constraint::Bytes { min_len, .. }) = self.best.constraints.get(i)
+        else {
+            return;
+        };
+        if self.try_splice(i, i + 1, &[original.simplest()]) {
+            return;
+        }
+        if self
+            .bytes_at(i, &original)
+            .is_some_and(|b| b.len() > min_len)
+        {
+            self.set_bytes(i, |b| b.truncate(min_len));
+        }
+        // If that failed, `min_len` is the length known not to fail.
+        let mut lo = min_len;
+        while !self.exhausted() {
+            let Some(len) = self.bytes_at(i, &original).map(Vec::len) else {
+                return;
+            };
+            if len <= lo + 1 {
+                break;
+            }
+            let mid = lo + (len - lo) / 2;
+            if !self.set_bytes(i, |b| b.truncate(mid)) {
+                lo = mid;
+            }
+        }
+        self.set_bytes(i, |b| b.fill(0));
+        let mut j = 0;
+        while let Some(len) = self.bytes_at(i, &original).map(Vec::len) {
+            if j >= len || self.exhausted() {
+                break;
+            }
+            self.minimize_byte(i, j, &original);
+            j += 1;
+        }
+    }
+
+    /// Bisects byte `j` of the byte string at `i` towards zero.
+    fn minimize_byte(&mut self, i: usize, j: usize, original: &Constraint) {
+        if self.set_bytes(i, |b| b.get_mut(j).map(|x| *x = 0).unwrap_or_default()) {
+            return;
+        }
+        let mut lo = 0;
+        while !self.exhausted() {
+            let Some(&hi) = self.bytes_at(i, original).and_then(|b| b.get(j)) else {
+                return;
+            };
+            if hi <= lo + 1 {
+                return;
+            }
+            let mid = lo + (hi - lo) / 2;
+            if !self.set_bytes(i, |b| b.get_mut(j).map(|x| *x = mid).unwrap_or_default()) {
+                lo = mid;
+            }
+        }
+    }
+
+    /// The byte string at `i`, if what is drawn there is still drawn under
+    /// `original`.
+    fn bytes_at(&self, i: usize, original: &Constraint) -> Option<&Vec<u8>> {
+        match (self.best.choices.get(i), self.best.constraints.get(i)) {
+            (Some(Choice::Bytes(b)), Some(c)) if c == original => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Tries the best sequence with the byte string at `i` edited by `edit`.
+    fn set_bytes(&mut self, i: usize, edit: impl FnOnce(&mut Vec<u8>)) -> bool {
+        let Some(Choice::Bytes(b)) = self.best.choices.get(i) else {
+            return false;
+        };
+        let mut b = b.clone();
+        edit(&mut b);
+        self.try_splice(i, i + 1, &[Choice::Bytes(b)])
     }
 }
 
@@ -749,5 +1049,250 @@ mod tests {
         });
         s.zero_choices();
         assert_eq!(s.best.choices, ints(&[0, 7, 0]));
+    }
+
+    #[test]
+    fn ranks_follow_the_simplicity_order_and_kth_inverts_them() {
+        for min in 0..4 {
+            for max in min..7 {
+                for towards in 0..9 {
+                    let c = Constraint::Integer {
+                        min,
+                        max,
+                        shrink_towards: towards,
+                    };
+                    let mut all: Vec<Choice> = (min..=max).map(Choice::Integer).collect();
+                    all.sort_by(|a, b| c.simplicity_cmp(a, b).unwrap());
+                    for (k, want) in all.iter().enumerate() {
+                        let Choice::Integer(v) = *want else {
+                            unreachable!()
+                        };
+                        let k = u64::try_from(k).unwrap();
+                        let at = format!("{min}..={max} towards {towards}");
+                        assert_eq!(integer_rank(min, max, towards, v), Some(k), "{at}");
+                        assert_eq!(kth_simplest_integer(min, max, towards, k), Some(v), "{at}");
+                    }
+                    assert_eq!(integer_rank(min, max, towards, max + 1), None);
+                    assert_eq!(kth_simplest_integer(min, max, towards, max - min + 1), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ranks_do_not_overflow_at_the_ends_of_u64() {
+        for towards in [0, 1 << 63, u64::MAX] {
+            for value in [0, 1, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+                let rank = integer_rank(0, u64::MAX, towards, value).unwrap();
+                assert_eq!(
+                    kth_simplest_integer(0, u64::MAX, towards, rank),
+                    Some(value)
+                );
+            }
+        }
+        assert_eq!(integer_rank(0, u64::MAX, 0, u64::MAX), Some(u64::MAX));
+        assert_eq!(
+            kth_simplest_integer(0, u64::MAX, 0, u64::MAX),
+            Some(u64::MAX)
+        );
+    }
+
+    fn only_choices(
+        initial: Vec<Choice>,
+        test: impl FnMut(&mut TestCase) -> Option<Origin>,
+    ) -> Vec<Choice> {
+        let mut s = shrinker(initial, test);
+        s.minimize_choices();
+        s.best.choices
+    }
+
+    #[test]
+    fn minimize_choices_finds_the_threshold_of_an_integer() {
+        let out = only_choices(ints(&[900]), |tc| {
+            (tc.draw_integer(0, 1000, 0).ok()? >= 37).then_some(0)
+        });
+        assert_eq!(out, ints(&[37]));
+    }
+
+    #[test]
+    fn minimize_choices_moves_towards_shrink_towards_from_either_side() {
+        // Simplicity is distance from 100, so 95 is the simplest value that fails.
+        let low = |tc: &mut TestCase| (tc.draw_integer(0, 200, 100).ok()? <= 95).then_some(0);
+        assert_eq!(only_choices(ints(&[20]), low), ints(&[95]));
+        let high = |tc: &mut TestCase| (tc.draw_integer(0, 200, 100).ok()? >= 130).then_some(0);
+        assert_eq!(only_choices(ints(&[199]), high), ints(&[130]));
+    }
+
+    #[test]
+    fn minimize_choices_leaves_an_integer_that_is_already_simplest() {
+        let out = only_choices(ints(&[0]), |tc| {
+            tc.draw_integer(0, 1000, 0).ok()?;
+            Some(0)
+        });
+        assert_eq!(out, ints(&[0]));
+    }
+
+    #[test]
+    fn minimize_choices_turns_booleans_false_only_when_the_failure_survives() {
+        let initial = vec![
+            Choice::Boolean(true),
+            Choice::Integer(9),
+            Choice::Boolean(true),
+        ];
+        let out = only_choices(initial, |tc| {
+            let a = tc.draw_boolean(crate::engine::Probability::HALF).ok()?;
+            let n = tc.draw_integer(0, 9, 0).ok()?;
+            let b = tc.draw_boolean(crate::engine::Probability::HALF).ok()?;
+            (a || n > 5 && b).then_some(0)
+        });
+        assert_eq!(
+            out,
+            vec![
+                Choice::Boolean(false),
+                Choice::Integer(6),
+                Choice::Boolean(true)
+            ]
+        );
+    }
+
+    #[test]
+    fn minimize_choices_truncates_zeroes_and_lowers_bytes() {
+        let initial = vec![Choice::Bytes(vec![9, 200, 5, 5])];
+        let out = only_choices(initial, |tc| {
+            let b = tc.draw_bytes(0, 8).ok()?;
+            (b.len() >= 2 && b[1] >= 100).then_some(0)
+        });
+        assert_eq!(out, vec![Choice::Bytes(vec![0, 100])]);
+    }
+
+    #[test]
+    fn minimize_choices_keeps_the_minimum_length_of_bytes() {
+        let initial = vec![Choice::Bytes(vec![7; 6])];
+        let out = only_choices(initial, |tc| {
+            tc.draw_bytes(3, 8).ok()?;
+            Some(0)
+        });
+        assert_eq!(out, vec![Choice::Bytes(vec![0; 3])]);
+    }
+
+    #[test]
+    fn minimize_choices_ends_when_the_length_is_one_above_the_minimum() {
+        // The bisection of the length reaches `len == lo + 1` here, where
+        // the midpoint is `lo` itself and every candidate is a cache hit.
+        let initial = vec![Choice::Bytes(vec![5])];
+        let out = only_choices(initial, |tc| {
+            (!tc.draw_bytes(0, 8).ok()?.is_empty()).then_some(0)
+        });
+        assert_eq!(out, vec![Choice::Bytes(vec![0])]);
+    }
+
+    #[test]
+    fn minimize_choices_finds_the_shortest_failing_length_of_bytes() {
+        let initial = vec![Choice::Bytes(vec![1; 10])];
+        let out = only_choices(initial, |tc| {
+            (tc.draw_bytes(0, 16).ok()?.len() >= 3).then_some(0)
+        });
+        assert_eq!(out, vec![Choice::Bytes(vec![0; 3])]);
+    }
+
+    #[test]
+    fn minimize_choices_tries_the_other_side_of_the_target() {
+        // Fails at 90 and above and at 45 and below, and the start is on the
+        // upper side, where the nearest failure (90) is 40 away; the lower
+        // side's 45 is 5 away.
+        let initial = ints(&[100]);
+        let out = only_choices(initial, |tc| {
+            let v = tc.draw_integer(0, 100, 50).ok()?;
+            (v >= 90 || v <= 45).then_some(0)
+        });
+        assert_eq!(out, ints(&[45]));
+    }
+
+    #[test]
+    fn minimize_choices_tries_the_upper_side_only_at_a_shorter_distance() {
+        // From 0 (50 away) the nearest failure below is 20, 30 away; above
+        // the target, 55 is only 5 away.
+        let out = only_choices(ints(&[0]), |tc| {
+            let v = tc.draw_integer(0, 100, 50).ok()?;
+            (v <= 20 || v >= 55).then_some(0)
+        });
+        assert_eq!(out, ints(&[55]));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Tree {
+        Leaf(u64),
+        Node(Vec<Tree>),
+    }
+
+    fn tree() -> impl Generator<Tree> {
+        use crate::engine::generator::{map, recursive};
+        recursive(4, map(integers(0..=9), Tree::Leaf), |inner, tc| {
+            vec(0..=3, |tc: &mut TestCase| inner.draw(tc))
+                .draw(tc)
+                .map(Tree::Node)
+        })
+    }
+
+    fn has_leaf(t: &Tree, want: u64) -> bool {
+        match t {
+            Tree::Leaf(v) => *v == want,
+            Tree::Node(kids) => kids.iter().any(|k| has_leaf(k, want)),
+        }
+    }
+
+    #[test]
+    fn pass_to_descendant_replaces_a_tree_with_its_subtree() {
+        let t = Choice::Boolean(true);
+        let f = Choice::Boolean(false);
+        // Node [Node [Leaf 5]]: each node is "branch?", then per child
+        // "more?" and the child, then the "more?" that ends the vector.
+        let initial = vec![
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            t.clone(),
+            f.clone(),
+            Choice::Integer(5),
+            f.clone(),
+            f.clone(),
+        ];
+        let g = tree();
+        let mut s = shrinker(initial, |tc| has_leaf(&g.draw(tc).ok()?, 5).then_some(0));
+        s.pass_to_descendant();
+        assert_eq!(s.best.choices, vec![f, Choice::Integer(5)]);
+    }
+
+    #[test]
+    fn deleting_an_element_lowers_the_count_that_precedes_its_list() {
+        use crate::engine::generator::bind;
+        let g = bind(integers(1..=8), |n| {
+            let n = usize::try_from(n).unwrap();
+            vec(n..=n, integers(0..=99))
+        });
+        let initial = vec![
+            Choice::Integer(3),
+            Choice::Boolean(true),
+            Choice::Integer(1),
+            Choice::Boolean(true),
+            Choice::Integer(70),
+            Choice::Boolean(true),
+            Choice::Integer(2),
+        ];
+        let mut s = shrinker(initial.clone(), |tc| {
+            g.draw(tc).ok()?.iter().any(|&x| x >= 50).then_some(0)
+        });
+        // Deleting alone only moves the 70 forward and pads with a zero,
+        // which is not smaller: the count has to drop with it.
+        assert!(!s.try_splice(1, 3, &[]));
+        s.delete_spans();
+        assert_eq!(
+            s.best.choices,
+            vec![
+                Choice::Integer(1),
+                Choice::Boolean(true),
+                Choice::Integer(70)
+            ]
+        );
     }
 }

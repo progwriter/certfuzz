@@ -425,7 +425,7 @@ fn scale(x: u64, bits: u32, n: u64) -> u64 {
 /// [`Constraint::simplicity_cmp`]): `towards` clamped into the range, then
 /// alternating below and above it, then what is left on the longer side.
 /// `k` must be at most `max - min`.
-fn kth_simplest(min: u64, max: u64, towards: u64, k: u64) -> u64 {
+pub(super) fn kth_simplest(min: u64, max: u64, towards: u64, k: u64) -> u64 {
     let t = towards.max(min).min(max);
     let (below, above) = (t - min, max - t);
     // `2 * near` is at most `max - min`, so it cannot overflow.
