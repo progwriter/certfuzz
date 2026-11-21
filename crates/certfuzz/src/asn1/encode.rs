@@ -5,8 +5,21 @@
 //! pre-order, how long its encoding is; the write pass then emits into a
 //! buffer reserved up front. Neither pass keeps per-level state on the call
 //! stack, so deliberately deep trees are safe.
+//!
+//! DER ordering of SET and SET OF children is decided in the size pass, in
+//! post-order, so a SET OF can compare the final encodings of its elements.
+//! Each [`SetOf`](SetKind::SetOf) node with [`Order::Der`] re-encodes its
+//! whole subtree into a scratch buffer to sort it, so a chain of nested
+//! SET OFs costs about depth times size (8,000 levels take about 1.8 s in a
+//! release build); sorting itself is O(n log n) in the element count. This
+//! bound is accepted: real structures nest SET OF two or three levels, and
+//! generators must cap SET OF nesting.
 
-use super::node::{Body, Node};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use super::encoding::Order;
+use super::node::{Body, Node, SetKind};
 
 /// Resource bounds for [`encode`] and [`encode_into`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,11 +71,11 @@ pub fn encode_into(
     limits: &EncodeLimits,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    let metas = measure(root, limits)?;
+    let Measured { metas, orders } = measure(root, limits)?;
     let total = metas.first().map_or(0, |m| m.total);
     out.try_reserve_exact(total)
         .map_err(|_| EncodeError::Allocation)?;
-    write_subtree(root, 0, &metas, out);
+    write_subtree(root, 0, &metas, &orders, out);
     Ok(())
 }
 
@@ -75,6 +88,23 @@ struct Meta {
     total: usize,
     /// Pre-order index one past the node's last descendant.
     end: usize,
+}
+
+/// One child of a reordered node: its position among the children and its
+/// pre-order index.
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    child: usize,
+    index: usize,
+}
+
+/// Emission order of the children of every node whose DER order differs from
+/// the order given, by pre-order index.
+type Orders = BTreeMap<usize, Vec<Slot>>;
+
+struct Measured {
+    metas: Vec<Meta>,
+    orders: Orders,
 }
 
 fn meta(metas: &[Meta], index: usize) -> Meta {
@@ -119,8 +149,9 @@ struct SizeFrame<'a> {
     contents: usize,
 }
 
-fn measure(root: &Node, limits: &EncodeLimits) -> Result<Vec<Meta>, EncodeError> {
+fn measure(root: &Node, limits: &EncodeLimits) -> Result<Measured, EncodeError> {
     let mut metas = vec![Meta::default()];
+    let mut orders = Orders::new();
     let mut stack = vec![SizeFrame {
         node: root,
         index: 0,
@@ -157,6 +188,11 @@ fn measure(root: &Node, limits: &EncodeLimits) -> Result<Vec<Meta>, EncodeError>
                 end,
             };
         }
+        if done.node.encoding.order == Order::Der
+            && let Some(slots) = der_permutation(done.node, done.index, &metas, &orders)
+        {
+            orders.insert(done.index, slots);
+        }
         if let Some(parent) = stack.last_mut() {
             parent.contents = parent
                 .contents
@@ -164,27 +200,104 @@ fn measure(root: &Node, limits: &EncodeLimits) -> Result<Vec<Meta>, EncodeError>
                 .ok_or(EncodeError::SizeOverflow)?;
         }
     }
-    Ok(metas)
+    Ok(Measured { metas, orders })
+}
+
+/// The DER emission order of `node`'s children when it differs from the
+/// order given. `index` is the node's pre-order index; the metas and orders
+/// of its descendants must be final.
+///
+/// SET components sort by tag (X.690 10.3), SET OF elements by encoding
+/// (X.690 11.6). Both sorts are stable. A [`Body::Raw`] child sorts by its
+/// `tag` field although that is not emitted, because a SET has nothing else
+/// to order it by.
+fn der_permutation(
+    node: &Node,
+    index: usize,
+    metas: &[Meta],
+    orders: &Orders,
+) -> Option<Vec<Slot>> {
+    let children = children_of(node);
+    if node.set_kind == SetKind::Plain || children.len() < 2 {
+        return None;
+    }
+    let mut slots = Vec::with_capacity(children.len());
+    let mut next = index + 1;
+    for child in 0..children.len() {
+        slots.push(Slot { child, index: next });
+        next = meta(metas, next).end;
+    }
+    match node.set_kind {
+        SetKind::Plain => return None,
+        SetKind::Set => slots.sort_by_key(|slot| {
+            children
+                .get(slot.child)
+                .map(|c| (c.tag.class.bits(), c.tag.number))
+        }),
+        SetKind::SetOf => {
+            let mut scratch = Vec::with_capacity(meta(metas, index).contents);
+            let mut ranges = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                let from = scratch.len();
+                if let Some(child) = children.get(slot.child) {
+                    write_subtree(child, slot.index, metas, orders, &mut scratch);
+                }
+                ranges.push(from..scratch.len());
+            }
+            let bytes = |slot: &Slot| {
+                ranges
+                    .get(slot.child)
+                    .and_then(|r| scratch.get(r.clone()))
+                    .unwrap_or_default()
+            };
+            slots.sort_by(|a, b| cmp_zero_padded(bytes(a), bytes(b)));
+        }
+    }
+    if slots.iter().enumerate().all(|(i, slot)| slot.child == i) {
+        None
+    } else {
+        Some(slots)
+    }
+}
+
+/// Compares as octet strings, the shorter one padded at its trailing end
+/// with zero octets (X.690 11.6).
+fn cmp_zero_padded(a: &[u8], b: &[u8]) -> Ordering {
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        match x.cmp(&y) {
+            Ordering::Equal => {}
+            other => return other,
+        }
+    }
+    Ordering::Equal
 }
 
 struct WriteFrame<'a> {
     node: &'a Node,
     children: &'a [Node],
+    order: Option<&'a [Slot]>,
     next: usize,
     next_index: usize,
 }
 
 /// Appends the encoding of the subtree rooted at pre-order `index` of
 /// `metas`.
-fn write_subtree(root: &Node, index: usize, metas: &[Meta], out: &mut Vec<u8>) {
+fn write_subtree(root: &Node, index: usize, metas: &[Meta], orders: &Orders, out: &mut Vec<u8>) {
     let mut stack = Vec::new();
-    open(root, index, metas, out, &mut stack);
+    open(root, index, metas, orders, out, &mut stack);
     while let Some(top) = stack.last_mut() {
-        if let Some(child) = top.children.get(top.next) {
+        let step = match top.order {
+            Some(order) => order
+                .get(top.next)
+                .and_then(|slot| top.children.get(slot.child).map(|c| (c, slot.index))),
+            None => top.children.get(top.next).map(|c| (c, top.next_index)),
+        };
+        if let Some((child, child_index)) = step {
             top.next += 1;
-            let child_index = top.next_index;
             top.next_index = meta(metas, child_index).end;
-            open(child, child_index, metas, out, &mut stack);
+            open(child, child_index, metas, orders, out, &mut stack);
             continue;
         }
         if let Some(done) = stack.pop() {
@@ -199,6 +312,7 @@ fn open<'a>(
     node: &'a Node,
     index: usize,
     metas: &[Meta],
+    orders: &'a Orders,
     out: &mut Vec<u8>,
     stack: &mut Vec<WriteFrame<'a>>,
 ) {
@@ -214,6 +328,7 @@ fn open<'a>(
             stack.push(WriteFrame {
                 node,
                 children,
+                order: orders.get(&index).map(Vec::as_slice),
                 next: 0,
                 next_index: index + 1,
             });
@@ -230,7 +345,7 @@ fn write_header(node: &Node, contents: usize, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::encoding::{ConstructedBit, Encoding};
+    use super::super::encoding::{ConstructedBit, Encoding, Order};
     use super::super::length::LengthForm;
     use super::super::tag::{Class, Tag, TagForm};
     use super::*;
@@ -429,6 +544,201 @@ mod tests {
         };
         let out = enc(&weird);
         assert_eq!(out.len(), 257 + 128 + 2);
+    }
+
+    fn set(kind: SetKind, order: Order, children: Vec<Node>) -> Node {
+        let mut node = Node::new(tag(Class::Universal, true, 17), Body::Constructed(children));
+        node.set_kind = kind;
+        node.encoding.order = order;
+        node
+    }
+
+    fn ctx(number: u32, bytes: &[u8]) -> Node {
+        Node::new(
+            tag(Class::ContextSpecific, false, number),
+            Body::Primitive(bytes.to_vec()),
+        )
+    }
+
+    fn app(number: u32, bytes: &[u8]) -> Node {
+        Node::new(
+            tag(Class::Application, false, number),
+            Body::Primitive(bytes.to_vec()),
+        )
+    }
+
+    fn private(number: u32, bytes: &[u8]) -> Node {
+        Node::new(
+            tag(Class::Private, false, number),
+            Body::Primitive(bytes.to_vec()),
+        )
+    }
+
+    fn set_of(order: Order, children: Vec<Node>) -> Node {
+        set(SetKind::SetOf, order, children)
+    }
+
+    #[test]
+    fn set_sorts_components_by_class_then_number() {
+        let node = set(
+            SetKind::Set,
+            Order::Der,
+            vec![
+                private(0, &[1]),
+                ctx(1, &[2]),
+                ctx(0, &[3]),
+                app(9, &[4]),
+                prim(4, &[5]),
+                prim(2, &[6]),
+            ],
+        );
+        assert_eq!(
+            enc(&node),
+            [
+                0x31, 0x12, 0x02, 0x01, 0x06, 0x04, 0x01, 0x05, 0x49, 0x01, 0x04, 0x80, 0x01, 0x03,
+                0x81, 0x01, 0x02, 0xC0, 0x01, 0x01
+            ]
+        );
+    }
+
+    #[test]
+    fn set_sorts_by_tag_number_not_by_encoded_bytes() {
+        let node = set(SetKind::Set, Order::Der, vec![ctx(31, &[]), ctx(2, &[])]);
+        assert_eq!(enc(&node), [0x31, 0x05, 0x82, 0x00, 0x9F, 0x1F, 0x00]);
+    }
+
+    #[test]
+    fn set_keeps_given_order_of_equal_tags() {
+        let node = set(
+            SetKind::Set,
+            Order::Der,
+            vec![ctx(1, &[9]), ctx(0, &[8]), ctx(1, &[7]), ctx(0, &[6])],
+        );
+        assert_eq!(
+            enc(&node),
+            [
+                0x31, 0x0C, 0x80, 0x01, 0x08, 0x80, 0x01, 0x06, 0x81, 0x01, 0x09, 0x81, 0x01, 0x07
+            ]
+        );
+    }
+
+    #[test]
+    fn as_given_keeps_the_given_order_for_set_and_set_of() {
+        let given = vec![ctx(1, &[]), ctx(0, &[])];
+        assert_eq!(
+            enc(&set(SetKind::Set, Order::AsGiven, given.clone())),
+            [0x31, 0x04, 0x81, 0x00, 0x80, 0x00]
+        );
+        let given = vec![prim(5, &[]), prim(2, &[1])];
+        assert_eq!(
+            enc(&set_of(Order::AsGiven, given)),
+            [0x31, 0x05, 0x05, 0x00, 0x02, 0x01, 0x01]
+        );
+    }
+
+    #[test]
+    fn plain_constructed_nodes_are_never_sorted() {
+        let mut node = seq(vec![ctx(1, &[]), ctx(0, &[])]);
+        node.encoding.order = Order::Der;
+        assert_eq!(enc(&node), [0x30, 0x04, 0x81, 0x00, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn set_of_sorts_elements_by_encoding() {
+        let node = set_of(
+            Order::Der,
+            vec![
+                prim(4, &[2]),
+                prim(4, &[1]),
+                prim(2, &[5]),
+                prim(4, &[1, 0]),
+            ],
+        );
+        assert_eq!(
+            enc(&node),
+            [
+                0x31, 0x0D, 0x02, 0x01, 0x05, 0x04, 0x01, 0x01, 0x04, 0x01, 0x02, 0x04, 0x02, 0x01,
+                0x00
+            ]
+        );
+    }
+
+    #[test]
+    fn set_of_orders_by_octets_not_by_length() {
+        // DER orders NULL (`05 00`, padded to `05 00 00`) after OCTET STRING
+        // `00` (`04 01 00`) because 0x04 < 0x05, although the NULL is shorter;
+        // an ordering that puts shorter encodings first would emit NULL first.
+        let node = set_of(Order::Der, vec![prim(5, &[]), prim(4, &[0])]);
+        assert_eq!(enc(&node), [0x31, 0x05, 0x04, 0x01, 0x00, 0x05, 0x00]);
+    }
+
+    #[test]
+    fn set_of_pads_the_shorter_encoding_with_zero_octets() {
+        // `02 01 00` padded to `02 01 00 00` equals the longer encoding, so
+        // plain lexicographic order (prefix first) would swap these two
+        // while X.690 11.6 treats them as equal and keeps the given order.
+        let long_first = set_of(
+            Order::Der,
+            vec![raw(&[0x02, 0x01, 0x00, 0x00]), raw(&[0x02, 0x01, 0x00])],
+        );
+        assert_eq!(
+            enc(&long_first),
+            [0x31, 0x07, 0x02, 0x01, 0x00, 0x00, 0x02, 0x01, 0x00]
+        );
+        let short_first = set_of(
+            Order::Der,
+            vec![raw(&[0x02, 0x01, 0x00]), raw(&[0x02, 0x01, 0x00, 0x00])],
+        );
+        assert_eq!(
+            enc(&short_first),
+            [0x31, 0x07, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x00]
+        );
+        // A non-zero tail makes the longer encoding greater.
+        let tail = set_of(
+            Order::Der,
+            vec![raw(&[0x02, 0x01, 0x00, 0x01]), raw(&[0x02, 0x01, 0x00])],
+        );
+        assert_eq!(
+            enc(&tail),
+            [0x31, 0x07, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x01]
+        );
+    }
+
+    #[test]
+    fn set_of_keeps_duplicates_and_is_stable_for_equal_encodings() {
+        let dup = set_of(
+            Order::Der,
+            vec![prim(2, &[1]), prim(2, &[1]), prim(2, &[0])],
+        );
+        assert_eq!(
+            enc(&dup),
+            [
+                0x31, 0x09, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01
+            ]
+        );
+    }
+
+    #[test]
+    fn set_of_compares_the_sorted_encodings_of_nested_sets() {
+        let unsorted_inner = set_of(Order::Der, vec![prim(2, &[9]), prim(2, &[1])]);
+        let other = set_of(Order::Der, vec![prim(2, &[5]), prim(2, &[5])]);
+        let outer = set_of(Order::Der, vec![other, unsorted_inner]);
+        assert_eq!(
+            enc(&outer),
+            [
+                0x31, 0x10, 0x31, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x09, 0x31, 0x06, 0x02, 0x01,
+                0x05, 0x02, 0x01, 0x05
+            ]
+        );
+    }
+
+    #[test]
+    fn sorting_does_not_change_sizes_or_lengths() {
+        let inner = set_of(Order::Der, vec![prim(4, &[1; 200]), prim(2, &[1])]);
+        let out = enc(&seq(vec![inner]));
+        assert_eq!(out[..2], [0x30, 0x81]);
+        assert_eq!(out.len(), usize::from(out[2]) + 3);
+        assert_eq!(out[3..5], [0x31, 0x81]);
     }
 
     #[test]

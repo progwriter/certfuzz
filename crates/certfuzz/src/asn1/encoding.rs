@@ -19,7 +19,9 @@ pub enum ConstructedBit {
 /// Order in which a constructed node's children are emitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Order {
-    /// SET components sorted by tag, SET OF elements by encoding (DER).
+    /// DER sorting. [`Node::set_kind`](super::Node::set_kind) chooses the
+    /// rule: SET components by tag, SET OF elements by encoding.
+    /// [`SetKind::Plain`](super::SetKind::Plain) is never sorted.
     #[default]
     Der,
     /// Children in the order given.

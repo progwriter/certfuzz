@@ -15,7 +15,9 @@ pub enum SetKind {
     /// Not a SET or SET OF: children are always emitted as given.
     #[default]
     Plain,
-    /// SET: components sorted by tag (X.690 10.3).
+    /// SET: components sorted by tag (X.690 10.3). A [`Body::Raw`] child
+    /// has no emitted tag and sorts by its `tag` field, which is otherwise
+    /// ignored.
     Set,
     /// SET OF: elements sorted by their encodings (X.690 11.6).
     SetOf,
