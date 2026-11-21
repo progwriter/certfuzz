@@ -8,19 +8,26 @@
 //! says how, if at all, it fails.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::choice::{Choice, Constraint};
 use super::format::encode_binary;
+use super::generator::{ONE_OF, WEIGHTED};
 use super::span::Span;
 use super::test_case::{Budget, Tail, TestCase, kth_simplest};
 
 /// Block sizes the block passes try, largest first.
 const BLOCK_SIZES: [usize; 4] = [8, 4, 2, 1];
 
-/// How much work a shrink may do. There is no wall-clock limit here: the
-/// runner adds one, and it may only stop a shrink, never change what a
-/// candidate contains.
+/// How many integers after one `lower_pairs` pairs it with.
+const PAIR_WINDOW: usize = 3;
+
+/// How many lower indices `lower_alternatives` tries for a `one_of`.
+const MAX_ALTERNATIVES: usize = 32;
+
+/// How much work a shrink may do. There is no wall-clock limit, here or in
+/// the runner: a time limit would make the result depend on the machine, so
+/// the limits are counts of calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShrinkBudget {
     /// Most times the test closure is called, the first replay of the
@@ -221,6 +228,7 @@ pub fn shrink<O: Ord + Clone>(
         origin,
         best,
         cache,
+        probes: BTreeMap::new(),
         limits: *limits,
         budget,
         calls: 1,
@@ -233,6 +241,11 @@ pub fn shrink<O: Ord + Clone>(
         s.delete_blocks();
         s.zero_choices();
         s.minimize_choices();
+        s.minimize_duplicates();
+        s.lower_pairs();
+        s.reorder_spans();
+        s.shrink_bytes();
+        s.lower_alternatives();
         if s.best.choices == before || s.exhausted() {
             break;
         }
@@ -248,6 +261,16 @@ pub fn shrink<O: Ord + Clone>(
     }
 }
 
+/// The choices that the alternative picked by a probe replay drew, pick
+/// included, if the replay has a span for it.
+fn redrawn_choices(seq: &Seq, span: Span) -> Option<Vec<Choice>> {
+    seq.spans
+        .iter()
+        .find(|s| s.start == span.start && s.label == span.label)
+        .and_then(|s| seq.choices.get(span.start..s.end))
+        .map(<[Choice]>::to_vec)
+}
+
 struct Shrinker<O, F> {
     test: F,
     origin: O,
@@ -256,6 +279,9 @@ struct Shrinker<O, F> {
     /// never run twice. Keyed on the encoding, not the choices, so the key
     /// is the same bytes a corpus would store.
     cache: BTreeSet<Vec<u8>>,
+    /// What `lower_alternatives` learned from each probe, keyed on its
+    /// binary form: the alternative's own choices, if the probe had one.
+    probes: BTreeMap<Vec<u8>, Option<Vec<Choice>>>,
     limits: Budget,
     budget: ShrinkBudget,
     calls: u64,
@@ -270,29 +296,38 @@ impl<O: Ord + Clone, F: FnMut(&mut TestCase) -> Option<O>> Shrinker<O, F> {
     /// Replays `candidate`; makes it the best if it fails with the same
     /// origin and is strictly smaller. Returns whether it did.
     fn try_candidate(&mut self, candidate: Vec<Choice>) -> bool {
+        self.run_candidate(candidate)
+            .is_some_and(|(_, improved)| improved)
+    }
+
+    /// Like [`try_candidate`](Self::try_candidate), but also returns the
+    /// sequence the replay realized, whether or not it was taken. `None`
+    /// if nothing was replayed (a budget is spent, or the candidate was
+    /// seen before).
+    fn run_candidate(&mut self, candidate: Vec<Choice>) -> Option<(Seq, bool)> {
         if self.exhausted() {
-            return false;
+            return None;
         }
         // Answered without a call, but still a candidate that found
         // nothing: counting it is what makes a pass that cycles through
         // cached candidates end.
         if candidate == self.best.choices || !self.cache.insert(encode_binary(&candidate)) {
             self.stall += 1;
-            return false;
+            return None;
         }
         let limits = limits_for(&self.best.choices, &self.limits);
         let (seq, outcome) = replay(&mut self.test, candidate, limits);
         self.calls += 1;
         self.cache.insert(encode_binary(&seq.choices));
         let same_failure = outcome.is_some_and(|o| o.cmp(&self.origin) == Ordering::Equal);
-        if same_failure && shortlex_cmp(&seq, &self.best) == Ordering::Less {
-            self.best = seq;
+        let improved = same_failure && shortlex_cmp(&seq, &self.best) == Ordering::Less;
+        if improved {
+            self.best = seq.clone();
             self.stall = 0;
-            true
         } else {
             self.stall += 1;
-            false
         }
+        Some((seq, improved))
     }
 
     /// The best sequence with `start..end` replaced by `with`.
@@ -469,13 +504,416 @@ impl<O: Ord + Clone, F: FnMut(&mut TestCase) -> Option<O>> Shrinker<O, F> {
                 (Some(Choice::Boolean(true)), _) => {
                     self.try_splice(i, i + 1, &[Choice::Boolean(false)]);
                 }
-                (Some(Choice::Bytes(_)), Some(&Constraint::Bytes { .. })) => {
-                    self.minimize_bytes(i);
-                }
                 _ => {}
             }
             i += 1;
         }
+    }
+
+    /// Pass 9: shrink each byte string (see [`minimize_bytes`](Self::minimize_bytes)).
+    fn shrink_bytes(&mut self) {
+        let mut i = 0;
+        while i < self.best.choices.len() {
+            if self.exhausted() {
+                return;
+            }
+            if let (Some(Choice::Bytes(_)), Some(&Constraint::Bytes { .. })) =
+                (self.best.choices.get(i), self.best.constraints.get(i))
+            {
+                self.minimize_bytes(i);
+            }
+            i += 1;
+        }
+    }
+
+    /// Pass 6: lower integers that are equal and drawn under the same
+    /// constraint together, for failures that need them to stay equal and
+    /// that lowering either alone would break.
+    ///
+    /// Only integers that share one constraint are grouped, so the exact
+    /// minimum is reached only for those; a failure that ties integers of
+    /// different constraints can stop at a local minimum.
+    fn minimize_duplicates(&mut self) {
+        let mut tried = BTreeSet::new();
+        loop {
+            // The groups are found again after every success, since the
+            // sequence they index into has changed.
+            let Some((value, at)) = self
+                .duplicate_groups()
+                .into_iter()
+                .find(|(v, at)| at.len() >= 2 && !tried.contains(&(*v, at.clone())))
+            else {
+                return;
+            };
+            tried.insert((value, at.clone()));
+            if self.exhausted() {
+                return;
+            }
+            self.lower_together(&at);
+        }
+    }
+
+    /// Integer choices grouped by value and constraint: the value and the
+    /// indices, in order of first appearance.
+    fn duplicate_groups(&self) -> Vec<(u64, Vec<usize>)> {
+        let mut groups: Vec<(Constraint, u64, Vec<usize>)> = Vec::new();
+        for (i, (c, k)) in self
+            .best
+            .choices
+            .iter()
+            .zip(&self.best.constraints)
+            .enumerate()
+        {
+            let (Choice::Integer(v), Constraint::Integer { .. }) = (c, k) else {
+                continue;
+            };
+            match groups.iter_mut().find(|(gk, gv, _)| gk == k && gv == v) {
+                Some((_, _, at)) => at.push(i),
+                None => groups.push((*k, *v, vec![i])),
+            }
+        }
+        groups.into_iter().map(|(_, v, at)| (v, at)).collect()
+    }
+
+    /// Moves the equal integers at `at` towards their target together:
+    /// all the way, then by bisecting the distance.
+    fn lower_together(&mut self, at: &[usize]) {
+        let Some(&first) = at.first() else {
+            return;
+        };
+        let Some(
+            &original @ Constraint::Integer {
+                min,
+                max,
+                shrink_towards,
+            },
+        ) = self.best.constraints.get(first)
+        else {
+            return;
+        };
+        let target = shrink_towards.clamp(min, max);
+        let set_all = |s: &mut Self, value: u64| {
+            let mut candidate = s.best.choices.clone();
+            for &i in at {
+                if let Some(slot) = candidate.get_mut(i) {
+                    *slot = Choice::Integer(value);
+                }
+            }
+            s.try_candidate(candidate)
+        };
+        if set_all(self, target) {
+            return;
+        }
+        // The largest distance known not to fail.
+        let mut lo = 0;
+        while !self.exhausted() {
+            // The group is only the group while it still holds one value.
+            let Some(v) = self.integer_at(first, &original) else {
+                return;
+            };
+            if at
+                .iter()
+                .any(|&i| self.best.choices.get(i) != Some(&Choice::Integer(v)))
+            {
+                return;
+            }
+            let hi = v.abs_diff(target);
+            if hi <= lo + 1 {
+                return;
+            }
+            let mid = lo + (hi - lo) / 2;
+            let value = if v > target {
+                target + mid
+            } else {
+                target - mid
+            };
+            if !set_all(self, value) {
+                lo = mid;
+            }
+        }
+    }
+
+    /// Pass 7: move value from an integer to a later one, so that a failure
+    /// that depends on a sum can collect it in one place, where the other
+    /// is left at its simplest and can be deleted.
+    ///
+    /// A shift keeps the sum of the two raw values, so it reaches the exact
+    /// minimum of a failure that depends on a sum only for integers that
+    /// share one constraint (the elements of one vector, say). With mixed
+    /// constraints the sum the failure sees is not the sum shifted, and the
+    /// result can be a local minimum such as `[1, 500, 500]`.
+    fn lower_pairs(&mut self) {
+        let mut i = 0;
+        while i < self.best.choices.len() {
+            if self.exhausted() {
+                return;
+            }
+            let later: Vec<usize> = (i + 1..self.best.choices.len())
+                .filter(|&j| self.is_integer(j))
+                .take(PAIR_WINDOW)
+                .collect();
+            let improved = self.is_integer(i) && later.iter().any(|&j| self.shift(i, j));
+            if !improved {
+                i += 1;
+            }
+        }
+    }
+
+    fn is_integer(&self, i: usize) -> bool {
+        matches!(
+            (self.best.choices.get(i), self.best.constraints.get(i)),
+            (Some(Choice::Integer(_)), Some(Constraint::Integer { .. }))
+        )
+    }
+
+    /// Takes as much as the failure allows from the integer at `i`, towards
+    /// its target, and gives it to the one at `j`: a value above the target
+    /// goes down and `j` goes up, a value below it goes up and `j` goes
+    /// down, so the sum of the two is kept. `j` stays in its own range.
+    /// Tries all of it, then bisects the amount. Returns whether anything
+    /// was taken.
+    fn shift(&mut self, i: usize, j: usize) -> bool {
+        let (
+            Some(&Choice::Integer(a)),
+            Some(&Choice::Integer(b)),
+            Some(&Constraint::Integer {
+                min: min_a,
+                max: max_a,
+                shrink_towards: towards_a,
+            }),
+            Some(&Constraint::Integer {
+                min: min_b,
+                max: max_b,
+                ..
+            }),
+        ) = (
+            self.best.choices.get(i),
+            self.best.choices.get(j),
+            self.best.constraints.get(i),
+            self.best.constraints.get(j),
+        )
+        else {
+            return false;
+        };
+        let target = towards_a.clamp(min_a, max_a);
+        let down = a > target;
+        let most = if down {
+            (a - target).min(max_b.saturating_sub(b))
+        } else {
+            (target - a).min(b.saturating_sub(min_b))
+        };
+        let moved = |s: &mut Self, amount: u64| {
+            let mut candidate = s.best.choices.clone();
+            let (new_a, new_b) = if down {
+                (a - amount, b + amount)
+            } else {
+                (a + amount, b - amount)
+            };
+            if let Some(slot) = candidate.get_mut(i) {
+                *slot = Choice::Integer(new_a);
+            }
+            if let Some(slot) = candidate.get_mut(j) {
+                *slot = Choice::Integer(new_b);
+            }
+            s.try_candidate(candidate)
+        };
+        if most == 0 {
+            return false;
+        }
+        if moved(self, most) {
+            return true;
+        }
+        // `lo` is an amount that was taken (0 at first), `hi` one that was
+        // not; the amounts are relative to the sequence as it was when the
+        // search began, and every one is checked by a replay.
+        let (mut lo, mut hi) = (0, most);
+        while hi - lo > 1 && !self.exhausted() {
+            let mid = lo + (hi - lo) / 2;
+            if moved(self, mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo > 0
+    }
+
+    /// Pass 8: put sibling spans of one kind in order, simplest first, by
+    /// swapping neighbours that are the wrong way round.
+    fn reorder_spans(&mut self) {
+        while !self.exhausted() && self.swap_one_pair() {}
+    }
+
+    /// Tries the swaps of neighbouring same-label siblings in turn, and
+    /// returns after the first that is taken.
+    fn swap_one_pair(&mut self) -> bool {
+        for (x, y) in self.sibling_pairs() {
+            if self.exhausted() {
+                return false;
+            }
+            let (Some(first), Some(second)) = (
+                self.best.choices.get(x.start..x.end),
+                self.best.choices.get(y.start..y.end),
+            ) else {
+                continue;
+            };
+            // The swap changes the sequence first where the two runs first
+            // differ, and the sequence is compared there, so only a swap
+            // that puts the simpler choice at that position can be
+            // smaller. Runs of different lengths that agree as far as the
+            // shorter goes differ further on, which the replay decides.
+            let order = self.run_cmp(y.start..y.end, x.start..x.end);
+            if order == Ordering::Greater || (order == Ordering::Equal && first == second) {
+                continue;
+            }
+            let (first, second) = (first.to_vec(), second.to_vec());
+            let Some(middle) = self.best.choices.get(x.end..y.start) else {
+                continue;
+            };
+            let mut candidate = Vec::new();
+            candidate.extend_from_slice(self.best.choices.get(..x.start).unwrap_or_default());
+            candidate.extend(second);
+            candidate.extend_from_slice(middle);
+            candidate.extend(first);
+            candidate.extend_from_slice(self.best.choices.get(y.end..).unwrap_or_default());
+            if self.try_candidate(candidate) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Each pair of spans that follow one another among the spans with one
+    /// parent and one label, in order, without overlapping.
+    fn sibling_pairs(&self) -> Vec<(Span, Span)> {
+        let mut pairs = Vec::new();
+        for (i, x) in self.best.spans.iter().enumerate() {
+            // A discarded span is an attempt that was thrown away (the
+            // "more?" that ends a vector, say), not an element to order.
+            let live = |s: &Span| s.end > s.start && !s.discarded;
+            if !live(x) {
+                continue;
+            }
+            let next = self
+                .best
+                .spans
+                .iter()
+                .skip(i + 1)
+                .find(|y| y.parent == x.parent && y.label == x.label && live(y));
+            if let Some(y) = next.filter(|y| y.start >= x.end) {
+                pairs.push((*x, *y));
+            }
+        }
+        pairs
+    }
+
+    /// Order of two runs of the best sequence, position by position as a
+    /// whole sequence is compared, by the constraint each choice was drawn
+    /// under. `Equal` if they agree over the length of the shorter. The
+    /// length is not compared: a run is not a sequence, and a longer run
+    /// that starts simpler makes the sequence it is in simpler.
+    fn run_cmp(&self, a: std::ops::Range<usize>, b: std::ops::Range<usize>) -> Ordering {
+        for (p, q) in a.zip(b) {
+            let (Some(x), Some(y)) = (self.best.choices.get(p), self.best.choices.get(q)) else {
+                break;
+            };
+            if x != y {
+                return [p, q]
+                    .iter()
+                    .filter_map(|&at| self.best.constraints.get(at))
+                    .find_map(|c| c.simplicity_cmp(x, y))
+                    .unwrap_or(Ordering::Equal);
+            }
+        }
+        Ordering::Equal
+    }
+
+    /// Pass 10: for a `one_of` or `weighted`, try a lower alternative, with
+    /// the choices that followed redrawn for it.
+    ///
+    /// Lowering the pick alone leaves the old alternative's choices behind,
+    /// and the new one reads them as its own and the draws after it read
+    /// what is left, shifted. So each pick is also tried with the new
+    /// alternative's choices drawn fresh (as the simplest ones) and the
+    /// rest of the sequence put back after them.
+    ///
+    /// A `weighted` pick is a point in the weights' sum; its alternatives'
+    /// ranges are known to the generator and not to the shrinker, so
+    /// the points tried are 0 and then steps that halve the distance to the
+    /// current point, one of which lands in each earlier range that is
+    /// wider than the gap it leaves.
+    fn lower_alternatives(&mut self) {
+        let mut i = 0;
+        while let Some(span) = self.best.spans.get(i).copied() {
+            if self.exhausted() {
+                return;
+            }
+            let alternatives = span.label == ONE_OF || span.label == WEIGHTED;
+            if !(alternatives && span.end > span.start && self.lower_alternative(span)) {
+                i += 1;
+            }
+        }
+    }
+
+    fn lower_alternative(&mut self, span: Span) -> bool {
+        let (Some(&Choice::Integer(v)), Some(Constraint::Integer { min, .. })) = (
+            self.best.choices.get(span.start),
+            self.best.constraints.get(span.start),
+        ) else {
+            return false;
+        };
+        let lower: Vec<u64> = if span.label == ONE_OF {
+            (*min..v).take(MAX_ALTERNATIVES).collect()
+        } else {
+            let mut points = vec![*min];
+            points.extend((1..64).map(|shift| v - (v >> shift)).filter(|&p| p < v));
+            points.dedup();
+            points
+        };
+        for pick in lower {
+            if self.exhausted() {
+                return false;
+            }
+            let Some(head) = self.best.choices.get(..span.start).map(<[Choice]>::to_vec) else {
+                return false;
+            };
+            if self.try_splice(span.start, span.start + 1, &[Choice::Integer(pick)]) {
+                return true;
+            }
+            // The head and the pick alone: what is drawn after them is the
+            // simplest, and the span in the result says how long the new
+            // alternative's own choices are. That depends on the head and
+            // the pick and not on what follows, so it is remembered: the
+            // probe is in `cache` after the first sweep, and without the
+            // memo a later sweep, with another tail, would skip the repair.
+            let mut probe = head.clone();
+            probe.push(Choice::Integer(pick));
+            let key = encode_binary(&probe);
+            let redrawn = match self.probes.get(&key) {
+                Some(redrawn) => redrawn.clone(),
+                None => {
+                    let Some((seq, improved)) = self.run_candidate(probe) else {
+                        continue;
+                    };
+                    if improved {
+                        return true;
+                    }
+                    let redrawn = redrawn_choices(&seq, span);
+                    self.probes.insert(key, redrawn.clone());
+                    redrawn
+                }
+            };
+            let Some(redrawn) = redrawn else {
+                continue;
+            };
+            let mut candidate = head;
+            candidate.extend_from_slice(&redrawn);
+            candidate.extend_from_slice(self.best.choices.get(span.end..).unwrap_or_default());
+            if self.try_candidate(candidate) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Moves the integer at `i` towards its target: the target itself
@@ -648,7 +1086,7 @@ impl<O: Ord + Clone, F: FnMut(&mut TestCase) -> Option<O>> Shrinker<O, F> {
 mod tests {
     use super::*;
     use crate::engine::Stop;
-    use crate::engine::generator::{Generator, integers, vec};
+    use crate::engine::generator::{Generator, integers, signed, vec};
 
     fn int(min: u64, max: u64) -> Constraint {
         Constraint::Integer {
@@ -978,6 +1416,7 @@ mod tests {
             origin: outcome.expect("the initial sequence fails"),
             best,
             cache: BTreeSet::new(),
+            probes: BTreeMap::new(),
             limits: Budget::default(),
             budget: ShrinkBudget::default(),
             calls: 1,
@@ -1106,6 +1545,15 @@ mod tests {
         s.best.choices
     }
 
+    fn only_bytes(
+        initial: Vec<Choice>,
+        test: impl FnMut(&mut TestCase) -> Option<Origin>,
+    ) -> Vec<Choice> {
+        let mut s = shrinker(initial, test);
+        s.shrink_bytes();
+        s.best.choices
+    }
+
     #[test]
     fn minimize_choices_finds_the_threshold_of_an_integer() {
         let out = only_choices(ints(&[900]), |tc| {
@@ -1156,9 +1604,9 @@ mod tests {
     }
 
     #[test]
-    fn minimize_choices_truncates_zeroes_and_lowers_bytes() {
+    fn shrink_bytes_truncates_zeroes_and_lowers_bytes() {
         let initial = vec![Choice::Bytes(vec![9, 200, 5, 5])];
-        let out = only_choices(initial, |tc| {
+        let out = only_bytes(initial, |tc| {
             let b = tc.draw_bytes(0, 8).ok()?;
             (b.len() >= 2 && b[1] >= 100).then_some(0)
         });
@@ -1166,9 +1614,9 @@ mod tests {
     }
 
     #[test]
-    fn minimize_choices_keeps_the_minimum_length_of_bytes() {
+    fn shrink_bytes_keeps_the_minimum_length_of_bytes() {
         let initial = vec![Choice::Bytes(vec![7; 6])];
-        let out = only_choices(initial, |tc| {
+        let out = only_bytes(initial, |tc| {
             tc.draw_bytes(3, 8).ok()?;
             Some(0)
         });
@@ -1176,20 +1624,20 @@ mod tests {
     }
 
     #[test]
-    fn minimize_choices_ends_when_the_length_is_one_above_the_minimum() {
+    fn shrink_bytes_ends_when_the_length_is_one_above_the_minimum() {
         // The bisection of the length reaches `len == lo + 1` here, where
         // the midpoint is `lo` itself and every candidate is a cache hit.
         let initial = vec![Choice::Bytes(vec![5])];
-        let out = only_choices(initial, |tc| {
+        let out = only_bytes(initial, |tc| {
             (!tc.draw_bytes(0, 8).ok()?.is_empty()).then_some(0)
         });
         assert_eq!(out, vec![Choice::Bytes(vec![0])]);
     }
 
     #[test]
-    fn minimize_choices_finds_the_shortest_failing_length_of_bytes() {
+    fn shrink_bytes_finds_the_shortest_failing_length_of_bytes() {
         let initial = vec![Choice::Bytes(vec![1; 10])];
-        let out = only_choices(initial, |tc| {
+        let out = only_bytes(initial, |tc| {
             (tc.draw_bytes(0, 16).ok()?.len() >= 3).then_some(0)
         });
         assert_eq!(out, vec![Choice::Bytes(vec![0; 3])]);
@@ -1217,6 +1665,227 @@ mod tests {
             (v <= 20 || v >= 55).then_some(0)
         });
         assert_eq!(out, ints(&[55]));
+    }
+
+    fn two(tc: &mut TestCase) -> Result<(u64, u64), Stop> {
+        Ok((tc.draw_integer(0, 2000, 0)?, tc.draw_integer(0, 2000, 0)?))
+    }
+
+    #[test]
+    fn minimize_duplicates_lowers_equal_integers_together() {
+        let mut s = shrinker(ints(&[500, 500]), |tc| {
+            let (a, b) = two(tc).ok()?;
+            (a == b && a >= 10).then_some(0)
+        });
+        // Alone, neither can move.
+        s.minimize_choices();
+        assert_eq!(s.best.choices, ints(&[500, 500]));
+        s.minimize_duplicates();
+        assert_eq!(s.best.choices, ints(&[10, 10]));
+    }
+
+    #[test]
+    fn minimize_duplicates_leaves_integers_that_differ_or_have_other_ranges() {
+        let mut s = shrinker(ints(&[500, 400]), |tc| {
+            let (a, b) = two(tc).ok()?;
+            (a >= 10 && b >= 10).then_some(0)
+        });
+        s.minimize_duplicates();
+        assert_eq!(s.best.choices, ints(&[500, 400]));
+        let mut s = shrinker(ints(&[9, 9]), |tc| {
+            let a = tc.draw_integer(0, 9, 0).ok()?;
+            let b = tc.draw_integer(5, 20, 5).ok()?;
+            (a == b).then_some(0)
+        });
+        // 9 is the same value but under two constraints; lowering the group
+        // would put 0 where 5.. is required.
+        s.minimize_duplicates();
+        assert_eq!(s.best.choices, ints(&[9, 9]));
+    }
+
+    #[test]
+    fn lower_pairs_moves_value_into_the_later_integer() {
+        let mut s = shrinker(ints(&[600, 700]), |tc| {
+            let (a, b) = two(tc).ok()?;
+            (a + b > 1000).then_some(0)
+        });
+        s.lower_pairs();
+        assert_eq!(s.best.choices, ints(&[0, 1300]));
+    }
+
+    #[test]
+    fn lower_pairs_moves_only_as_much_as_the_failure_allows() {
+        let mut s = shrinker(ints(&[600, 700]), |tc| {
+            let (a, b) = two(tc).ok()?;
+            (a + b > 1000 && a >= 250).then_some(0)
+        });
+        s.lower_pairs();
+        assert_eq!(s.best.choices, ints(&[250, 1050]));
+    }
+
+    #[test]
+    fn lower_pairs_collects_a_negative_sum_in_one_element() {
+        let g = vec(0..=20, signed(-2000..=2000));
+        let mut failing = 0;
+        for seed in 0..300 {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let Ok(v) = g.draw(&mut tc) else { continue };
+            if v.iter().sum::<i64>() >= -1000 {
+                continue;
+            }
+            failing += 1;
+            let out = run(tc.choices().to_vec(), ShrinkBudget::default(), &g, |v| {
+                (v.iter().sum::<i64>() < -1000).then_some(0)
+            });
+            let mut replayed = TestCase::replay(out.choices, Tail::Simplest, Budget::default());
+            assert_eq!(g.draw(&mut replayed), Ok(vec![-1001]), "seed {seed}");
+        }
+        assert!(failing > 20, "only {failing} seeds failed");
+    }
+
+    #[test]
+    fn reorder_spans_puts_sibling_elements_in_order() {
+        let g = vec(0..=5, integers(0..=9));
+        let mut s = shrinker(flags(&[Some(9), Some(3), Some(5)]), |tc| {
+            let v = g.draw(tc).ok()?;
+            [3, 5, 9].iter().all(|x| v.contains(x)).then_some(0)
+        });
+        s.reorder_spans();
+        assert_eq!(s.best.choices, flags(&[Some(3), Some(5), Some(9)]));
+    }
+
+    #[test]
+    fn reorder_spans_puts_a_longer_run_first_if_it_starts_simpler() {
+        // An element draws a second integer only if its first is odd.
+        let element = |tc: &mut TestCase| {
+            let a = tc.draw_integer(0, 9, 0)?;
+            if a % 2 == 1 {
+                tc.draw_integer(0, 9, 0)?;
+            }
+            Ok(a)
+        };
+        let g = vec(0..=5, element);
+        let (t, f) = (Choice::Boolean(true), Choice::Boolean(false));
+        let initial = vec![t.clone(), Choice::Integer(4), t.clone(), Choice::Integer(1)];
+        let initial = [initial, ints(&[0]), vec![f.clone()]].concat();
+        let mut s = shrinker(initial, |tc| {
+            let v = g.draw(tc).ok()?;
+            (v.contains(&1) && v.contains(&4)).then_some(0)
+        });
+        s.reorder_spans();
+        let want = [
+            vec![t.clone(), Choice::Integer(1)],
+            ints(&[0]),
+            vec![t, Choice::Integer(4), f],
+        ];
+        assert_eq!(s.best.choices, want.concat());
+    }
+
+    #[test]
+    fn reorder_spans_leaves_a_sorted_sequence_alone() {
+        let g = vec(0..=5, integers(0..=9));
+        let initial = flags(&[Some(3), Some(5), Some(9)]);
+        let mut s = shrinker(initial.clone(), |tc| {
+            let v = g.draw(tc).ok()?;
+            [3, 5, 9].iter().all(|x| v.contains(x)).then_some(0)
+        });
+        let calls = s.calls;
+        s.reorder_spans();
+        assert_eq!(s.best.choices, initial);
+        assert_eq!(s.calls, calls);
+    }
+
+    fn pick_then_last(
+        pick: impl Fn(&[&dyn Generator<u64>], &mut TestCase) -> Result<u64, Stop>,
+    ) -> impl FnMut(&mut TestCase) -> Option<Origin> {
+        let one = |tc: &mut TestCase| tc.draw_integer(0, 9, 0);
+        let both = |tc: &mut TestCase| {
+            tc.draw_integer(0, 9, 0)?;
+            tc.draw_integer(0, 9, 0)
+        };
+        move |tc| {
+            pick(&[&one, &both, &both], tc).ok()?;
+            (tc.draw_integer(0, 9, 0).ok()? >= 5).then_some(0)
+        }
+    }
+
+    #[test]
+    fn lower_alternatives_redraws_the_choices_of_a_lower_one_of() {
+        use crate::engine::generator::one_of;
+        let test = pick_then_last(|alts, tc| one_of(alts).draw(tc));
+        // Alternative 1 draws two integers and 0 draws one. Lowering the
+        // pick alone leaves [0, 3, 4, 7]: 0 reads the 3, and the draw after
+        // it reads the 4, which is too small to fail.
+        let mut s = shrinker(ints(&[1, 3, 4, 7]), test);
+        s.lower_alternatives();
+        assert_eq!(s.best.choices, ints(&[0, 0, 7]));
+    }
+
+    #[test]
+    fn lower_alternatives_steps_a_weighted_point_down_and_redraws() {
+        use crate::engine::generator::weighted;
+        let test = pick_then_last(|alts, tc| {
+            let w: Vec<(u32, &dyn Generator<u64>)> = alts.iter().map(|&a| (1, a)).collect();
+            weighted(&w).draw(tc)
+        });
+        // Point 2 is the third alternative, which draws two integers.
+        let mut s = shrinker(ints(&[2, 3, 4, 7]), test);
+        s.lower_alternatives();
+        assert_eq!(s.best.choices, ints(&[0, 0, 7]));
+    }
+
+    #[test]
+    fn lower_alternatives_halves_the_distance_to_a_weighted_point_to_find_a_range() {
+        use crate::engine::generator::weighted;
+        let (a0, a1, a2, a3) = (
+            |tc: &mut TestCase| tc.draw_integer(0, 9, 0).map(|_| 0),
+            |tc: &mut TestCase| tc.draw_integer(0, 9, 0).map(|_| 1),
+            |tc: &mut TestCase| tc.draw_integer(0, 9, 0).map(|_| 2),
+            |tc: &mut TestCase| {
+                tc.draw_integer(0, 9, 0)?;
+                tc.draw_integer(0, 9, 0).map(|_| 3)
+            },
+        );
+        // Weights 1, 20, 1, 20 put the alternatives at points 0, 1..=20,
+        // 21 and 22..=41. The failure needs any alternative but the first,
+        // so point 0 does not do, and the halved distance from 40 lands in
+        // the second alternative at 20.
+        let alts: [(u32, &dyn Generator<u64>); 4] = [(1, &a0), (20, &a1), (1, &a2), (20, &a3)];
+        let mut s = shrinker(ints(&[40, 3, 4, 7]), |tc| {
+            let pick = weighted(&alts).draw(tc).ok()?;
+            let last = tc.draw_integer(0, 9, 0).ok()?;
+            (pick >= 1 && last >= 5).then_some(0)
+        });
+        s.lower_alternatives();
+        assert_eq!(s.best.choices, ints(&[1, 0, 7]));
+    }
+
+    #[test]
+    fn lower_alternatives_repairs_with_a_probe_from_an_earlier_sweep() {
+        use crate::engine::generator::one_of;
+        let first = |tc: &mut TestCase| tc.draw_integer(0, 9, 0).map(|_| 0);
+        let second = |tc: &mut TestCase| {
+            tc.draw_integer(0, 9, 0)?;
+            tc.draw_integer(0, 9, 0).map(|_| 1)
+        };
+        // The second alternative fails with a last draw of 2 or more, the
+        // first one only with 2 or 3.
+        let mut s = shrinker(ints(&[1, 3, 4, 7]), |tc| {
+            let pick = one_of(&[&first, &second]).draw(tc).ok()?;
+            let last = tc.draw_integer(0, 9, 0).ok()?;
+            match pick {
+                0 => (2..=3).contains(&last),
+                _ => last >= 2,
+            }
+            .then_some(0)
+        });
+        // The repair [0, 0, 7] does not fail, and the probe [0] is tried.
+        s.lower_alternatives();
+        assert_eq!(s.best.choices, ints(&[1, 3, 4, 7]));
+        assert!(s.try_candidate(ints(&[1, 3, 4, 2])));
+        // The probe is not replayed again, but the repair is.
+        s.lower_alternatives();
+        assert_eq!(s.best.choices, ints(&[0, 0, 2]));
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1357,42 +2026,37 @@ mod tests {
         }
 
         #[test]
-        fn a_sum_that_no_single_element_can_carry_stalls_until_pairs_are_lowered_together() {
-            // No element exceeds 1000 here, so the sum cannot be moved into
-            // one element without lowering one integer while raising
-            // another; that is pass 7 (increment 4). Passes 1-5 reach a
-            // local minimum: neither element can drop without the sum
-            // falling to 1000.
+        fn a_sum_that_no_single_element_can_carry_is_collected_into_one_by_lowering_pairs() {
+            // Neither 600 nor 700 can drop alone without the sum falling to
+            // 1000; moving value from the first to the second can.
             let g = sum_g();
             let initial = flags(&[Some(600), Some(700)]);
-            let (value, _) = shrink_value(&g, initial, over_1000);
-            assert_eq!(value, [301, 700]);
+            let (value, choices) = shrink_value(&g, initial, over_1000);
+            assert_eq!(value, [1001]);
+            assert_eq!(choices, flags(&[Some(1001)]));
         }
 
         #[test]
-        fn every_sum_failure_shrinks_to_elements_adding_up_to_exactly_1001() {
+        fn every_sum_failure_shrinks_to_one_element_of_1001() {
             let g = sum_g();
             let cases = failing(&g, over_1000, 0..300);
             assert!(cases.len() > 100);
             for initial in cases {
                 let (value, _) = shrink_value(&g, initial.clone(), over_1000);
-                assert_eq!(value.iter().sum::<u64>(), 1001, "{value:?}");
-                assert!(value.len() <= 3, "{value:?}");
-                assert!(value.iter().all(|&x| x > 0), "{value:?}");
+                assert_eq!(value, [1001]);
             }
         }
 
         #[test]
-        fn two_equal_integers_stay_put_without_the_duplicate_pass() {
-            // Lowering either integer alone makes them differ, so passes
-            // 1-5 cannot take (500, 500) to (10, 10); that is
-            // minimize_duplicates (pass 6, increment 4).
+        fn two_equal_integers_are_lowered_together_to_the_threshold() {
+            // Lowering either alone makes them differ, so only the
+            // duplicate pass takes (500, 500) to (10, 10).
             let g = bind(integers(0..=1000), |a| {
                 map(integers(0..=1000), move |b| (a, b))
             });
             let (value, choices) = shrink_value(&g, ints(&[500, 500]), |&(a, b)| a == b && a >= 10);
-            assert_eq!(value, (500, 500));
-            assert_eq!(choices, ints(&[500, 500]));
+            assert_eq!(value, (10, 10));
+            assert_eq!(choices, ints(&[10, 10]));
         }
 
         fn dependent() -> impl Generator<Vec<u64>> {
