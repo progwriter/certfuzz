@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Policy for the core workspace (crates/ and xtask). cargo-deny cannot scope
+# bans per member, so these rules apply to everything resolved from the root
+# Cargo.toml. The adapters workspace has its own deny.toml.
+
+[graph]
+all-features = true
+
+[advisories]
+# Defaults check the RustSec database for vulnerabilities and unmaintained or
+# yanked crates.
+version = 2
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+# certfuzz is an unbiased generator: it must never encode its own output with
+# code under test or with another ASN.1 codec. Any shared bug would be
+# invisible to differential testing, because generator and target would agree
+# on the wrong encoding. Everything is therefore encoded by certfuzz's own
+# `asn1` module, and the crates below are banned outright.
+deny = [
+    # X.509 / ASN.1 stacks that are (or may become) targets under test, plus
+    # foreign ASN.1 codecs.
+    { crate = "x509-cert" },
+    { crate = "x509-parser" },
+    { crate = "asn1-rs" },
+    { crate = "der-parser" },
+    { crate = "rasn" },
+    { crate = "bcder" },
+    { crate = "yasna" },
+    { crate = "rcgen" },
+    { crate = "picky" },
+    { crate = "picky-asn1" },
+    { crate = "picky-asn1-der" },
+    { crate = "picky-asn1-x509" },
+    { crate = "picky-krb" },
+    { crate = "asn1" },
+
+    # TLS / crypto stacks that contain their own certificate parsers and
+    # verifiers (stacks under test).
+    { crate = "rustls-webpki" },
+    { crate = "ring" },
+    { crate = "aws-lc-rs" },
+    { crate = "aws-lc-sys" },
+    { crate = "aws-lc-fips-sys" },
+    { crate = "openssl" },
+    { crate = "openssl-sys" },
+    { crate = "openssl-src" },
+    { crate = "openssl-macros" },
+    { crate = "boring" },
+    { crate = "boring-sys" },
+    { crate = "boring2" },
+    { crate = "boring-sys2" },
+
+    # RustCrypto DER-based encoding crates. The signer crates need them
+    # internally to serialize keys and signatures, so they are allowed only
+    # when pulled in by those signers; certfuzz must not depend on them
+    # directly for its own encoding. `unused-wrapper` warnings are expected
+    # until the signers are added; cargo-deny has no config key to silence
+    # them.
+    { crate = "der", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "spki", "pkcs1", "pkcs8", "sec1"] },
+    { crate = "spki", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "der", "pkcs1", "pkcs8", "sec1"] },
+    { crate = "pkcs1", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "der", "spki", "pkcs8", "sec1"] },
+    { crate = "pkcs8", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "der", "spki", "pkcs1", "sec1"] },
+    { crate = "sec1", wrappers = ["rsa", "p256", "p384", "p521", "ecdsa", "ed25519-dalek", "ml-dsa", "dsa", "elliptic-curve", "ed25519", "der", "spki", "pkcs1", "pkcs8"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
