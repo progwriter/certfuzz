@@ -34,6 +34,20 @@ See [docs/prior-work.md](docs/prior-work.md) for the survey this is based on.
 This project is unrelated to the CERT Basic Fuzzing Framework, also named
 `certfuzz` (https://github.com/CERTCC/certfuzz).
 
+## Development
+
+Required tools:
+
+- git; `release-check` reads `git ls-files`.
+- rustup; the pinned toolchain (`rust-toolchain.toml`) installs itself on first use.
+- Rust 1.98, the minimum supported version, for the MSRV check:
+  `rustup toolchain install 1.98 --profile minimal`
+- cargo-deny: `cargo install --locked cargo-deny`
+- Optional: cargo-nextest (`cargo install --locked cargo-nextest`); used for tests when present, otherwise `cargo test`.
+
+Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands.
+Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; the gate is skipped when it is absent.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md).
