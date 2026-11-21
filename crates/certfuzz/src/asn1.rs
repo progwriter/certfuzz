@@ -27,6 +27,7 @@ mod path;
 mod primitive;
 mod string;
 mod tag;
+mod time;
 
 pub use deviation::DeviationError;
 pub use encode::{EncodeError, EncodeLimits, encode, encode_into};
@@ -47,3 +48,7 @@ pub use string::{
     octet_string, printable, string_with, teletex, universal, utf8, visible,
 };
 pub use tag::{Class, Tag, TagForm};
+pub use time::{
+    CivilTime, TimeDeviation, TimeKind, deviate_time, deviate_time_as, generalized_time,
+    generalized_time_with, utc_time, utc_time_with,
+};
