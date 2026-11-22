@@ -579,25 +579,8 @@ pub fn tbs_parts(
     subject_kind: KeyKind,
     issuer: (KeyKind, u8),
 ) -> impl Generator<CertParts> + '_ {
-    tbs_parts_with(pool, subject_kind, None, issuer)
-}
-
-/// [`tbs_parts`] with the subject's key fixed to `subject_index` when it is
-/// given, so that nothing is drawn for it.
-pub fn tbs_parts_with(
-    pool: &KeyPool,
-    subject_kind: KeyKind,
-    subject_index: Option<u8>,
-    issuer: (KeyKind, u8),
-) -> impl Generator<CertParts> + '_ {
     labeled(TBS, move |tc: &mut TestCase| {
-        let (subject_index, subject_key) = match subject_index {
-            Some(index) => (
-                index,
-                pool.signer(subject_kind, index).map_err(|_| tc.reject())?,
-            ),
-            None => pool.draw(tc, subject_kind)?,
-        };
+        let (subject_index, subject_key) = pool.draw(tc, subject_kind)?;
         let issuer_key = pool.signer(issuer.0, issuer.1).map_err(|_| tc.reject())?;
         let serial = serials().draw(tc)?;
         let mut issuer_name = names().draw(tc)?;
