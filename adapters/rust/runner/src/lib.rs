@@ -379,6 +379,8 @@ fn kind_text(kind: &Kind) -> String {
         Kind::Split(o) => format!("split {}", op(o)),
         Kind::Field(f) => format!("field {f:?}"),
         Kind::Crash(o) => format!("crash {}", op(o)),
+        Kind::Timeout(o) => format!("timeout {}", op(o)),
+        Kind::Resource(o) => format!("resource {}", op(o)),
         Kind::Violation(o, text) => format!("violation {}: {text}", op(o)),
     }
 }
@@ -461,8 +463,15 @@ pub fn render(options: &Options, report: &Report, full: bool) -> String {
         for (op, s) in [("parse", &t.parse), ("verify", &t.verify)] {
             let _ = writeln!(
                 out,
-                "  {:<28} {op:<6} accept {} reject {} skipped {} crash {} violation {}",
-                t.target, s.accept, s.reject, s.skipped, s.crash, s.violation
+                "  {:<28} {op:<6} accept {} reject {} skipped {} crash {} timeout {} resource {} violation {}",
+                t.target,
+                s.accept,
+                s.reject,
+                s.skipped,
+                s.crash,
+                s.timeout,
+                s.resource,
+                s.violation
             );
         }
     }
@@ -744,6 +753,8 @@ mod tests {
                     key.kind,
                     Kind::Split(Op::Verify)
                         | Kind::Crash(Op::Verify)
+                        | Kind::Timeout(Op::Verify)
+                        | Kind::Resource(Op::Verify)
                         | Kind::Violation(Op::Verify, _)
                 )
             })

@@ -184,6 +184,8 @@ impl<H: Host> Differential<H> {
                         finding.kind,
                         Kind::Split(Op::Verify)
                             | Kind::Crash(Op::Verify)
+                            | Kind::Timeout(Op::Verify)
+                            | Kind::Resource(Op::Verify)
                             | Kind::Violation(Op::Verify, _)
                     ) {
                         finding.replay.issuer_spki =
@@ -321,6 +323,8 @@ fn violation_name(violation: &Violation) -> String {
         Violation::FieldViewMismatch(_) => "field view does not match the declaration",
         Violation::InvalidCapabilities(_) => "invalid declaration",
         Violation::HandshakeVersion { .. } => "wrong contract version",
+        Violation::Protocol(_) => "protocol error",
+        Violation::HandshakeChanged => "handshake changed after a restart",
     }
     .to_owned()
 }
@@ -362,6 +366,18 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
                 Observed::Ran(Outcome::Crash { .. }) => findings.push(Finding::new(
                     case,
                     Kind::Crash(op),
+                    vec![report(i, o)],
+                    vec![0],
+                )),
+                Observed::Ran(Outcome::Timeout { .. }) => findings.push(Finding::new(
+                    case,
+                    Kind::Timeout(op),
+                    vec![report(i, o)],
+                    vec![0],
+                )),
+                Observed::Ran(Outcome::Resource { .. }) => findings.push(Finding::new(
+                    case,
+                    Kind::Resource(op),
                     vec![report(i, o)],
                     vec![0],
                 )),
@@ -793,6 +809,28 @@ mod tests {
         assert_eq!(
             result.findings[0].targets[0].observed.describe(),
             "crash: boom"
+        );
+    }
+
+    #[test]
+    fn timeouts_and_resource_kills_are_findings_of_their_own_and_no_split() {
+        let a = mock("a", caps(None), |_| Outcome::Timeout {
+            elapsed: std::time::Duration::from_millis(1500),
+        });
+        let b = mock("b", caps(None), |_| Outcome::Resource {
+            detail: "SIGABRT".into(),
+        });
+        let c = mock("c", caps(None), |_| reject());
+        let (result, _) = run(vec![a, b, c], Violations::Never);
+        let kinds: Vec<Kind> = result.findings.iter().map(|f| f.kind.clone()).collect();
+        assert_eq!(kinds, [Kind::Timeout(Op::Parse), Kind::Resource(Op::Parse)]);
+        assert_eq!(
+            result.findings[0].targets[0].observed.describe(),
+            "timeout after 1.5s"
+        );
+        assert_eq!(
+            result.findings[1].targets[0].observed.describe(),
+            "resource: SIGABRT"
         );
     }
 

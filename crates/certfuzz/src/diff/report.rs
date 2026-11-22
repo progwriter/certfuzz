@@ -19,6 +19,10 @@ pub enum Kind {
     Field(Field),
     /// A target crashed on the operation.
     Crash(Op),
+    /// A target did not answer in time and was killed.
+    Timeout(Op),
+    /// A target was stopped by a resource limit of the host.
+    Resource(Op),
     /// A target broke the contract on the operation; the text names the
     /// kind of violation, without the numbers of the batch it was in.
     Violation(Op, String),
@@ -161,6 +165,10 @@ pub struct OpStats {
     pub skipped: u64,
     /// Crashed.
     pub crash: u64,
+    /// Killed after the deadline.
+    pub timeout: u64,
+    /// Stopped by a resource limit.
+    pub resource: u64,
     /// Broke the contract.
     pub violation: u64,
 }
@@ -173,6 +181,8 @@ impl OpStats {
             Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => self.reject += 1,
             Observed::Ran(Outcome::Returned(Verdict::Unsupported(_))) => self.skipped += 1,
             Observed::Ran(Outcome::Crash { .. }) => self.crash += 1,
+            Observed::Ran(Outcome::Timeout { .. }) => self.timeout += 1,
+            Observed::Ran(Outcome::Resource { .. }) => self.resource += 1,
             Observed::Ran(Outcome::Violation(_)) => self.violation += 1,
         }
     }
@@ -265,11 +275,14 @@ impl Report {
             .filter(|(key, _)| matches!(key.kind, Kind::Split(_) | Kind::Field(_)))
     }
 
-    /// The groups of crashes.
+    /// The groups of crashes, timeouts and resource kills.
     pub fn crashes(&self) -> impl Iterator<Item = (&GroupKey, &Group)> {
-        self.groups
-            .iter()
-            .filter(|(key, _)| matches!(key.kind, Kind::Crash(_)))
+        self.groups.iter().filter(|(key, _)| {
+            matches!(
+                key.kind,
+                Kind::Crash(_) | Kind::Timeout(_) | Kind::Resource(_)
+            )
+        })
     }
 
     /// The groups of contract violations.
@@ -282,7 +295,8 @@ impl Report {
 
 impl Observed {
     /// A short description for a report: `accept`, `reject Class: detail`,
-    /// `skipped`, `crash: detail` or `violation: text`.
+    /// `skipped`, `crash: detail`, `timeout: seconds`, `resource: detail` or
+    /// `violation: text`.
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
@@ -300,6 +314,10 @@ impl Observed {
                 format!("unsupported {c:?}")
             }
             Observed::Ran(Outcome::Crash { detail }) => format!("crash: {detail}"),
+            Observed::Ran(Outcome::Timeout { elapsed }) => {
+                format!("timeout after {:.1}s", elapsed.as_secs_f64())
+            }
+            Observed::Ran(Outcome::Resource { detail }) => format!("resource: {detail}"),
             Observed::Ran(Outcome::Violation(v)) => format!("violation: {v}"),
         }
     }

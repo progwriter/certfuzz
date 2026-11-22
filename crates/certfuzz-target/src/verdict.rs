@@ -8,6 +8,8 @@
 //! capability declarations, which it only refers to, and no checking logic:
 //! the host decides when an answer is a violation.
 
+use std::time::Duration;
+
 use crate::{Capability, Field, FieldView, InvalidCapabilities};
 
 /// The result of an accepted request.
@@ -98,6 +100,16 @@ pub enum Violation {
         /// The version the target sent.
         got: u32,
     },
+    /// The worker of a process transport broke the protocol: an invalid
+    /// frame, an unexpected message or a wrong verdict index. The text says
+    /// how.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    /// A worker that was started again after a crash or a timeout declared
+    /// another handshake than the first one, so the targets of the run are
+    /// not the same.
+    #[error("the handshake of a restarted worker differs from the first")]
+    HandshakeChanged,
 }
 
 /// What the harness recorded for one request.
@@ -111,6 +123,22 @@ pub enum Outcome {
     /// The target panicked, aborted or exited.
     Crash {
         /// The panic message, signal or exit status.
+        detail: String,
+    },
+    /// The target did not answer within the deadline of the host, which
+    /// killed it.
+    Timeout {
+        /// How long the host waited, from the start of the request (the end
+        /// of the previous verdict or the batch) to the kill.
+        elapsed: Duration,
+    },
+    /// The target ran out of a resource the host limits (memory) and was
+    /// stopped by it. Only a transport that limits resources reports it, by a
+    /// heuristic its documentation states; a kill of this kind that the
+    /// heuristic misses is a [`Crash`](Outcome::Crash).
+    Resource {
+        /// What the host observed: the signal or exit status and the end of
+        /// the standard error.
         detail: String,
     },
     /// The target broke the contract.
