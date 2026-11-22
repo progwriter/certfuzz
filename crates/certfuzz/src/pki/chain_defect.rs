@@ -2,7 +2,7 @@
 //! The defects of one edge of a chain and the labels that name the rule each
 //! breaks (design 0007 section 3).
 //!
-//! Owns [`EdgeDefect`], where each applies in a straight chain, and the
+//! Owns [`EdgeDefect`], where each applies in a chain's graph, and the
 //! labels of what stops a path. It must not contain how a defect changes a
 //! certificate (the generator in `chain` does) or reachability.
 //!
@@ -242,23 +242,40 @@ impl EdgeDefect {
         }
     }
 
-    /// Whether the defect has a meaning on the certificate of entity `id` in
-    /// a straight chain of `count` entities (root, CAs, leaf). The root's
-    /// certificate is a trust anchor, which path validation does not check
-    /// (RFC 5280 6.1.1), so no defect applies to it.
-    pub(super) fn applies(self, id: usize, count: usize) -> bool {
-        let is_ca = id > 0 && id + 1 < count;
+    /// Whether the defect has a meaning on a certificate placed `at`. A
+    /// trust anchor's certificate is not checked by path validation (RFC
+    /// 5280 6.1.1), so no defect applies to it, nor to a certificate that
+    /// no path from the leaf reaches. The pathLen defect needs a CA below
+    /// the certificate on every path through it.
+    pub(super) fn applies(self, at: &Placement) -> bool {
+        let Some(depth) = at.depth.filter(|_| !at.anchor) else {
+            return false;
+        };
+        let is_ca = at.ca && !at.leaf;
         match self {
-            Self::Expired | Self::NotYetValid | Self::BadSignature | Self::WrongIssuerName => {
-                id > 0
-            }
+            Self::Expired | Self::NotYetValid | Self::BadSignature | Self::WrongIssuerName => true,
             Self::NotCa
             | Self::NoBasicConstraints
             | Self::NoKeyCertSign
             | Self::NameConstraintsExclude
             | Self::CaNoKeyUsage => is_ca,
-            Self::PathLenExceeded => is_ca && id + 2 < count,
-            Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch => id > 0 && id + 1 == count,
+            Self::PathLenExceeded => is_ca && depth >= 2,
+            Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch => at.leaf,
         }
     }
+}
+
+/// Where a certificate sits in a chain's graph, which decides the defects
+/// it can take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Placement {
+    /// It is a trust anchor.
+    pub(super) anchor: bool,
+    /// It is the end-entity certificate.
+    pub(super) leaf: bool,
+    /// Its subject is a CA (or a root).
+    pub(super) ca: bool,
+    /// The fewest issuer steps from the leaf to it (0 for the leaf), or
+    /// `None` if no path from the leaf reaches it.
+    pub(super) depth: Option<usize>,
 }

@@ -15,7 +15,7 @@ use super::certificate::Tbs;
 use super::chain_context::{
     ChainContext, EXCLUDED_DNS, PeerName, draw_context, leaf_names, mismatching,
 };
-use super::chain_defect::EdgeDefect;
+use super::chain_defect::{EdgeDefect, Placement};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, serials, sign_parts};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
@@ -34,6 +34,11 @@ pub const CHAIN: &str = "chain";
 
 /// The default most intermediates a generated chain has.
 pub const DEFAULT_DEPTH_MAX: u8 = 4;
+
+/// The largest index drawn to pick among candidates, which is taken modulo
+/// their number: above the number of links of any chain, so every
+/// candidate can be picked.
+const INDEX_MAX: u64 = 63;
 
 /// The default most edge defects a generated chain has.
 pub const DEFAULT_DEFECTS_MAX: u8 = 2;
@@ -128,7 +133,21 @@ pub struct ChainGraph {
     pub pool: Vec<usize>,
 }
 
+impl Anchor {
+    /// The edge whose certificate is the anchor.
+    pub fn edge(self) -> usize {
+        match self {
+            Self::SelfSigned(edge) => edge,
+        }
+    }
+}
+
 impl ChainGraph {
+    /// Whether the certificate of `edge` is a trust anchor.
+    pub fn is_anchor(&self, edge: usize) -> bool {
+        self.anchors.iter().any(|anchor| anchor.edge() == edge)
+    }
+
     /// The position in the pool of the certificate of `edge`.
     fn position(&self, edge: usize) -> Option<u32> {
         self.pool
@@ -314,93 +333,35 @@ impl ChainProfile {
             .chain(ca_kinds)
             .chain([leaf_kind])
             .collect();
-        let count = kinds.len();
+        let topology = Topology::backbone(&kinds).ok_or_else(|| tc.reject())?;
         let signing = signing_times(2000..=2060).draw(tc)?;
         let names = leaf_names(booleans().draw(tc)?);
         let validity = Validity {
             not_before: signing.add_seconds(-86_400).map_err(|_| tc.reject())?,
             not_after: signing.add_days(365).map_err(|_| tc.reject())?,
         };
-        let defects = draw_defects(tc, usize::from(self.defects_max), count)?;
+        let validity = (
+            validity.not_before.unix_seconds(),
+            validity.not_after.unix_seconds(),
+        );
+        let defects = draw_defects(tc, usize::from(self.defects_max), &topology.placements())?;
         let mut context = draw_context(tc, signing.unix_seconds(), &names)?;
-        if defects.contains(&(count - 1, EdgeDefect::LeafPeerNameMismatch)) {
+        if defects.contains(&(topology.leaf, EdgeDefect::LeafPeerNameMismatch)) {
             context.peer_name = Some(mismatching(context.peer_name.as_ref()));
         }
-
-        let mut entities = Vec::with_capacity(count);
-        let mut edges = Vec::with_capacity(count);
-        for (id, &kind) in kinds.iter().enumerate() {
-            let role = match id {
-                0 => Role::Root,
-                _ if id == count - 1 => Role::Leaf,
-                _ => Role::Ca,
-            };
-            let name = entity_name(role, id);
-            // The n-th entity of a kind has key n of it, so no two entities
-            // share a key and a signature by the wrong parent cannot verify.
-            let earlier = kinds.iter().take(id).filter(|&&k| k == kind).count();
-            let key_index = u8::try_from(earlier).map_err(|_| tc.reject())?;
-            let (issuer_id, issuer_key) = match id {
-                0 => (0, (kind, key_index)),
-                _ => (id - 1, entity_key(&entities, id - 1, tc)?),
-            };
-            let issuer_name = match id {
-                0 => name.to_node(),
-                _ => entity_ref(&entities, issuer_id, tc)?.name.to_node(),
-            };
-            let mut parts = edge_parts(tc, pool, (kind, key_index), issuer_key)?;
-            let entity = Entity {
-                name,
-                key: (kind, parts.subject_index),
-                role,
-            };
-            parts.tbs.issuer = issuer_name;
-            parts.tbs.subject = entity.name.to_node();
-            let mut build = EdgeBuild {
-                shape: Shape::of(role, &names),
-                validity: (
-                    validity.not_before.unix_seconds(),
-                    validity.not_after.unix_seconds(),
-                ),
-                applied: Vec::new(),
-            };
-            for &(_, defect) in defects.iter().filter(|(edge, _)| *edge == id) {
-                build.apply(
-                    defect,
-                    &mut parts,
-                    context.time,
-                    (count - 1 - id).saturating_sub(1),
-                    tc,
-                )?;
-            }
-            let (not_before, not_after) = build.validity;
-            parts.tbs.validity = Validity {
-                not_before: Time::from_unix_seconds(not_before).map_err(|_| tc.reject())?,
-                not_after: Time::from_unix_seconds(not_after).map_err(|_| tc.reject())?,
-            }
-            .to_node();
-            parts.tbs.extensions = build.shape.extensions(&parts, tc)?;
-            edges.push(Edge {
-                issuer: issuer_id,
-                subject: id,
-                parts,
-                aki: AkiMode::Match,
-                validity: build.validity,
-                path_len: build.shape.basic.and_then(|b| b.path_len),
-                defects: build.applied,
-                labels: Vec::new(),
-            });
-            entities.push(entity);
-        }
-        // The root's certificate is edge 0, the leaf's the last.
-        let graph = ChainGraph {
-            leaf: edges.len() - 1,
-            anchors: vec![Anchor::SelfSigned(0)],
-            pool: (0..edges.len()).collect(),
-            leaf_names: names,
-            entities,
-            edges,
-        };
+        let order = (0..topology.links.len()).collect();
+        let graph = build_graph(
+            tc,
+            pool,
+            topology,
+            &Build {
+                defects: &defects,
+                validity,
+                names,
+                time: context.time,
+                order,
+            },
+        )?;
         self.sign(tc, pool, graph, context)
     }
 
@@ -408,98 +369,301 @@ impl ChainProfile {
         &self,
         tc: &mut TestCase,
         pool: &KeyPool,
-        mut graph: ChainGraph,
+        graph: ChainGraph,
         context: ChainContext,
     ) -> Result<PathCase, Stop> {
-        let mut signed = Vec::new();
-        for edge in &mut graph.edges {
-            let issuer_kind = graph
-                .entities
-                .get(edge.issuer)
-                .ok_or_else(|| tc.reject())?
-                .key
-                .0;
-            let (der, labels) = sign_parts(tc, pool, issuer_kind, &edge.parts)?;
-            edge.labels = labels;
-            edge.labels.extend(
-                edge.defects
-                    .iter()
-                    .filter(|defect| !defect.on_case())
-                    .map(|defect| defect.label()),
-            );
-            let signer = pool
-                .signer(issuer_kind, edge.parts.issuer_index)
-                .map_err(|_| tc.reject())?;
-            signed.push((der, signer.signed_with()));
-        }
-        let mut context_labels: Vec<Label> = graph
-            .edges
-            .iter()
-            .flat_map(|edge| &edge.defects)
-            .filter(|defect| defect.on_case() && defect.in_effect(&context))
-            .map(|defect| defect.label())
-            .collect();
-        context_labels.sort_by_key(|label| label.id);
-        context_labels.dedup();
-        let at = |edge: usize| graph.position(edge).ok_or(Stop::Invalid);
-        let mut certs = Vec::new();
-        let mut requirements = Vec::new();
-        let mut labels = Vec::new();
-        for edge in &graph.pool {
-            let (der, with) = signed.get(*edge).ok_or_else(|| tc.reject())?;
-            certs.push(der.clone());
-            requirements.push(*with);
-            labels.push(
-                graph
-                    .edges
-                    .get(*edge)
-                    .ok_or_else(|| tc.reject())?
-                    .labels
-                    .clone(),
-            );
-        }
-        let expected = match graph.reachable(&context) {
-            Ok(path) => {
-                Expectation::Reachable(path.iter().map(|&e| at(e)).collect::<Result<Vec<_>, _>>()?)
-            }
-            Err(reasons) => Expectation::Unreachable(reasons),
+        let mut case = sign_graph(tc, pool, graph, context)?;
+        case.profile = self.config();
+        Ok(case)
+    }
+}
+
+/// A certificate before its parts are made: who signs it for whom.
+#[derive(Clone, Debug)]
+pub(super) struct Link {
+    pub(super) issuer: EntityId,
+    pub(super) subject: EntityId,
+    pub(super) aki: AkiMode,
+}
+
+/// The entities and who signs for whom, before any certificate is made:
+/// what the defects are placed on.
+#[derive(Clone, Debug)]
+pub(super) struct Topology {
+    pub(super) entities: Vec<Entity>,
+    pub(super) links: Vec<Link>,
+    pub(super) leaf: usize,
+    pub(super) anchors: Vec<Anchor>,
+}
+
+impl Topology {
+    /// A straight chain of entities with keys of `kinds`: a root that signs
+    /// itself (link 0, the trust anchor), each CA signed by the one before
+    /// it, and the leaf, the last link.
+    pub(super) fn backbone(kinds: &[KeyKind]) -> Option<Self> {
+        let count = kinds.len();
+        let mut topology = Self {
+            entities: Vec::with_capacity(count),
+            links: Vec::with_capacity(count),
+            leaf: count.checked_sub(1)?,
+            anchors: vec![Anchor::SelfSigned(0)],
         };
-        let leaf = at(graph.leaf)?;
-        let anchors = graph
-            .anchors
-            .iter()
-            .map(|&Anchor::SelfSigned(edge)| at(edge))
-            .collect::<Result<Vec<_>, _>>()?;
-        let intermediates = graph
-            .edges
+        for (id, &kind) in kinds.iter().enumerate() {
+            let role = match id {
+                0 => Role::Root,
+                _ if id == count - 1 => Role::Leaf,
+                _ => Role::Ca,
+            };
+            topology.add_entity(entity_name(role, id), kind, role)?;
+            topology.links.push(Link {
+                issuer: id.saturating_sub(1),
+                subject: id,
+                aki: AkiMode::Match,
+            });
+        }
+        Some(topology)
+    }
+
+    /// Adds an entity with the next unused key of `kind`: the n-th entity
+    /// of a kind has key n of it, so no two entities share a key and a
+    /// signature by the wrong parent cannot verify.
+    pub(super) fn add_entity(&mut self, name: Name, kind: KeyKind, role: Role) -> Option<EntityId> {
+        let earlier = self.entities.iter().filter(|e| e.key.0 == kind).count();
+        let index = u8::try_from(earlier)
+            .ok()
+            .filter(|&i| i < BAD_SIGNATURE_KEY)?;
+        self.entities.push(Entity {
+            name,
+            key: (kind, index),
+            role,
+        });
+        Some(self.entities.len() - 1)
+    }
+
+    pub(super) fn is_anchor(&self, link: usize) -> bool {
+        self.anchors.iter().any(|anchor| anchor.edge() == link)
+    }
+
+    /// Where each link sits, for [`EdgeDefect::applies`].
+    pub(super) fn placements(&self) -> Vec<Placement> {
+        let depths = self.depths();
+        self.links
             .iter()
             .enumerate()
-            .filter(|(i, e)| {
-                *i != graph.leaf
-                    && graph
-                        .entities
-                        .get(e.subject)
-                        .is_some_and(|s| s.role == Role::Ca)
+            .map(|(at, link)| Placement {
+                anchor: self.is_anchor(at),
+                leaf: at == self.leaf,
+                ca: self
+                    .entities
+                    .get(link.subject)
+                    .is_some_and(|e| e.role != Role::Leaf),
+                depth: depths.get(at).copied().flatten(),
             })
-            .map(|(i, _)| at(i))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(PathCase {
-            certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
-            profile: self.config(),
-            pool_seed: pool.seed(),
-            choices: tc.choices().to_vec(),
-            graph,
-            certs,
-            leaf,
-            intermediates,
-            anchors,
-            context,
-            expected,
-            requirements,
-            labels,
-            context_labels,
-        })
+            .collect()
     }
+
+    /// The fewest issuer steps from the leaf to each link, matching issuers
+    /// by name as a path builder does, and not past a trust anchor; `None`
+    /// for a link that no path from the leaf reaches.
+    fn depths(&self) -> Vec<Option<usize>> {
+        let mut depths = vec![None; self.links.len()];
+        let mut queue = std::collections::VecDeque::new();
+        if let Some(depth) = depths.get_mut(self.leaf) {
+            *depth = Some(0);
+            queue.push_back((self.leaf, 0));
+        }
+        while let Some((at, depth)) = queue.pop_front() {
+            if self.is_anchor(at) {
+                continue;
+            }
+            let Some(issuer) = self
+                .links
+                .get(at)
+                .and_then(|link| self.entities.get(link.issuer))
+            else {
+                continue;
+            };
+            for (next, link) in self.links.iter().enumerate() {
+                let named = self
+                    .entities
+                    .get(link.subject)
+                    .is_some_and(|s| s.name == issuer.name);
+                if let Some(slot) = depths.get_mut(next).filter(|d| named && d.is_none()) {
+                    *slot = Some(depth + 1);
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+        depths
+    }
+}
+
+/// What [`build_graph`] needs besides the topology.
+pub(super) struct Build<'a> {
+    /// The defects, as `(link, defect)`.
+    pub(super) defects: &'a [(usize, EdgeDefect)],
+    /// `notBefore` and `notAfter` of every certificate a defect does not
+    /// change.
+    pub(super) validity: (i64, i64),
+    /// The names of the leaf's subjectAltName.
+    pub(super) names: Vec<PeerName>,
+    /// The validation time, which validity defects are relative to.
+    pub(super) time: i64,
+    /// The link at each position of the pool.
+    pub(super) order: Vec<usize>,
+}
+
+/// The certificate of every link of `topology`, with its defects applied,
+/// not yet signed.
+pub(super) fn build_graph(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    topology: Topology,
+    build: &Build<'_>,
+) -> Result<ChainGraph, Stop> {
+    let placements = topology.placements();
+    let mut edges = Vec::with_capacity(topology.links.len());
+    for (at, link) in topology.links.iter().enumerate() {
+        let subject = entity_ref(&topology.entities, link.subject, tc)?;
+        let issuer = entity_ref(&topology.entities, link.issuer, tc)?;
+        let mut parts = edge_parts(tc, pool, subject.key, issuer.key)?;
+        parts.tbs.issuer = issuer.name.to_node();
+        parts.tbs.subject = subject.name.to_node();
+        let mut edge_build = EdgeBuild {
+            shape: Shape::of(subject.role, &build.names),
+            validity: build.validity,
+            applied: Vec::new(),
+        };
+        // The CAs below the certificate on the shortest path from the leaf.
+        let cas_below = placements
+            .get(at)
+            .and_then(|p| p.depth)
+            .map_or(0, |depth| depth.saturating_sub(1));
+        for &(_, defect) in build.defects.iter().filter(|(edge, _)| *edge == at) {
+            edge_build.apply(defect, &mut parts, build.time, cas_below, tc)?;
+        }
+        let (not_before, not_after) = edge_build.validity;
+        parts.tbs.validity = Validity {
+            not_before: Time::from_unix_seconds(not_before).map_err(|_| tc.reject())?,
+            not_after: Time::from_unix_seconds(not_after).map_err(|_| tc.reject())?,
+        }
+        .to_node();
+        let aki = match link.aki {
+            AkiMode::Match => key_identifier(&parts.issuer_spki),
+        };
+        parts.tbs.extensions = edge_build.shape.extensions(&parts, aki, tc)?;
+        edges.push(Edge {
+            issuer: link.issuer,
+            subject: link.subject,
+            parts,
+            aki: link.aki,
+            validity: edge_build.validity,
+            path_len: edge_build.shape.basic.and_then(|b| b.path_len),
+            defects: edge_build.applied,
+            labels: Vec::new(),
+        });
+    }
+    Ok(ChainGraph {
+        entities: topology.entities,
+        edges,
+        leaf: topology.leaf,
+        anchors: topology.anchors,
+        leaf_names: build.names.clone(),
+        pool: build.order.clone(),
+    })
+}
+
+/// Signs every certificate of `graph` and makes the case of it, with
+/// what a validator should answer in `context`. The profile is left empty
+/// for the caller.
+pub(super) fn sign_graph(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    mut graph: ChainGraph,
+    context: ChainContext,
+) -> Result<PathCase, Stop> {
+    let mut signed = Vec::new();
+    for edge in &mut graph.edges {
+        let issuer_kind = graph
+            .entities
+            .get(edge.issuer)
+            .ok_or_else(|| tc.reject())?
+            .key
+            .0;
+        let (der, labels) = sign_parts(tc, pool, issuer_kind, &edge.parts)?;
+        edge.labels = labels;
+        edge.labels.extend(
+            edge.defects
+                .iter()
+                .filter(|defect| !defect.on_case())
+                .map(|defect| defect.label()),
+        );
+        let signer = pool
+            .signer(issuer_kind, edge.parts.issuer_index)
+            .map_err(|_| tc.reject())?;
+        signed.push((der, signer.signed_with()));
+    }
+    let mut context_labels: Vec<Label> = graph
+        .edges
+        .iter()
+        .flat_map(|edge| &edge.defects)
+        .filter(|defect| defect.on_case() && defect.in_effect(&context))
+        .map(|defect| defect.label())
+        .collect();
+    context_labels.sort_by_key(|label| label.id);
+    context_labels.dedup();
+    let at = |edge: usize| graph.position(edge).ok_or(Stop::Invalid);
+    let mut certs = Vec::new();
+    let mut requirements = Vec::new();
+    let mut labels = Vec::new();
+    for edge in &graph.pool {
+        let (der, with) = signed.get(*edge).ok_or_else(|| tc.reject())?;
+        certs.push(der.clone());
+        requirements.push(*with);
+        labels.push(
+            graph
+                .edges
+                .get(*edge)
+                .ok_or_else(|| tc.reject())?
+                .labels
+                .clone(),
+        );
+    }
+    let expected = match graph.reachable(&context) {
+        Ok(path) => {
+            Expectation::Reachable(path.iter().map(|&e| at(e)).collect::<Result<Vec<_>, _>>()?)
+        }
+        Err(reasons) => Expectation::Unreachable(reasons),
+    };
+    let leaf = at(graph.leaf)?;
+    let mut anchors = graph
+        .anchors
+        .iter()
+        .map(|anchor| at(anchor.edge()))
+        .collect::<Result<Vec<_>, _>>()?;
+    anchors.sort_unstable();
+    // Every certificate but the leaf and the anchors, in pool order.
+    let mut intermediates = (0..graph.edges.len())
+        .filter(|&i| i != graph.leaf && !graph.is_anchor(i))
+        .map(at)
+        .collect::<Result<Vec<_>, _>>()?;
+    intermediates.sort_unstable();
+    Ok(PathCase {
+        certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
+        profile: String::new(),
+        pool_seed: pool.seed(),
+        choices: tc.choices().to_vec(),
+        graph,
+        certs,
+        leaf,
+        intermediates,
+        anchors,
+        context,
+        expected,
+        requirements,
+        labels,
+        context_labels,
+    })
 }
 
 /// Chains drawn by `profile`.
@@ -546,10 +710,6 @@ fn entity_ref<'a>(
     tc: &mut TestCase,
 ) -> Result<&'a Entity, Stop> {
     entities.get(id).ok_or_else(|| tc.reject())
-}
-
-fn entity_key(entities: &[Entity], id: EntityId, tc: &mut TestCase) -> Result<(KeyKind, u8), Stop> {
-    Ok(entity_ref(entities, id, tc)?.key)
 }
 
 /// A name that no other entity of the chain has.
@@ -602,9 +762,14 @@ impl Shape {
         }
     }
 
-    /// The extensions: the shape, then the subject's key identifier and the
-    /// issuer's.
-    fn extensions(&self, parts: &CertParts, tc: &mut TestCase) -> Result<Vec<Node>, Stop> {
+    /// The extensions: the shape, then the subject's key identifier and
+    /// `aki`, the key identifier the authorityKeyIdentifier holds, if any.
+    fn extensions(
+        &self,
+        parts: &CertParts,
+        aki: Option<Vec<u8>>,
+        tc: &mut TestCase,
+    ) -> Result<Vec<Node>, Stop> {
         let mut list: Vec<Extension> = Vec::new();
         list.extend(self.basic.map(|b| b.to_extension()));
         list.extend(self.usage.map(|u| u.to_extension()));
@@ -613,8 +778,7 @@ impl Shape {
         list.extend(self.constraints.as_ref().map(NameConstraints::to_extension));
         list.extend(SubjectKeyIdentifier::from_spki(&parts.tbs.spki).map(|v| v.to_extension()));
         list.extend(
-            key_identifier(&parts.issuer_spki)
-                .map(AuthorityKeyIdentifier::from_key_id)
+            aki.map(AuthorityKeyIdentifier::from_key_id)
                 .map(|v| v.to_extension()),
         );
         list.into_iter()
@@ -686,28 +850,31 @@ impl EdgeBuild {
     }
 }
 
-/// At most `max` defects, each a kind and an index among the edges it
-/// applies to, as `(edge, defect)`. A draw that applies to no edge of a
-/// chain of `count` entities is dropped, so every defect shrinks to
-/// nothing, and then to [`EdgeDefect::Expired`] on the first edge.
+/// At most `max` defects, each a kind and an index among the links it
+/// applies to ([`EdgeDefect::applies`] at their `placements`), as
+/// `(link, defect)`. A draw that applies to no link is dropped, so every
+/// defect shrinks to nothing, and then to [`EdgeDefect::Expired`] on the
+/// first link it applies to.
 fn draw_defects(
     tc: &mut TestCase,
     max: usize,
-    count: usize,
+    placements: &[Placement],
 ) -> Result<Vec<(usize, EdgeDefect)>, Stop> {
     let last = u64::try_from(EdgeDefect::ALL.len() - 1).map_err(|_| Stop::Invalid)?;
     let drawn = vec(0..=max, |tc: &mut TestCase| {
         let kind = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
-        let at = usize::try_from(integers(0..=7).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        let at = usize::try_from(integers(0..=INDEX_MAX).draw(tc)?).map_err(|_| Stop::Invalid)?;
         Ok((kind, at))
     })
     .draw(tc)?;
     let mut defects = Vec::new();
     for (kind, at) in drawn {
         let defect = *EdgeDefect::ALL.get(kind).ok_or(Stop::Invalid)?;
-        let edges: Vec<usize> = (0..count).filter(|&id| defect.applies(id, count)).collect();
-        if let Some(&edge) = edges.get(at % edges.len().max(1)) {
-            defects.push((edge, defect));
+        let links: Vec<usize> = (0..placements.len())
+            .filter(|&link| placements.get(link).is_some_and(|p| defect.applies(p)))
+            .collect();
+        if let Some(&link) = links.get(at % links.len().max(1)) {
+            defects.push((link, defect));
         }
     }
     Ok(defects)
@@ -1097,8 +1264,14 @@ mod tests {
         // Every defect but the keyUsage-free CA, which stops nothing.
         assert_eq!(reasons.len(), EdgeDefect::ALL.len() - 1, "{reasons:?}");
         assert!(!reasons.contains("pki.chain.ca-no-key-usage"));
+        let anchor = Placement {
+            anchor: true,
+            leaf: false,
+            ca: true,
+            depth: Some(4),
+        };
         for defect in EdgeDefect::ALL {
-            assert!(!defect.applies(0, 5), "{defect:?}");
+            assert!(!defect.applies(&anchor), "{defect:?}");
         }
     }
 
@@ -1240,16 +1413,51 @@ else:
 
     #[test]
     fn defects_apply_only_where_they_mean_something() {
+        let at = |leaf: bool, depth: Option<usize>| Placement {
+            anchor: false,
+            leaf,
+            ca: !leaf,
+            depth,
+        };
         // A pathLen defect needs a CA below the one it sits on.
-        assert!(!EdgeDefect::PathLenExceeded.applies(1, 3));
-        assert!(EdgeDefect::PathLenExceeded.applies(1, 4));
-        assert!(EdgeDefect::LeafPeerNameMismatch.applies(3, 4));
-        assert!(!EdgeDefect::LeafPeerNameMismatch.applies(2, 4));
-        assert!(!EdgeDefect::NotCa.applies(3, 4));
+        assert!(!EdgeDefect::PathLenExceeded.applies(&at(false, Some(1))));
+        assert!(EdgeDefect::PathLenExceeded.applies(&at(false, Some(2))));
+        assert!(EdgeDefect::LeafPeerNameMismatch.applies(&at(true, Some(0))));
+        assert!(!EdgeDefect::LeafPeerNameMismatch.applies(&at(false, Some(1))));
+        assert!(!EdgeDefect::NotCa.applies(&at(true, Some(0))));
         // The purpose is the leaf's (RFC 5280 4.2.1.12), not a CA's.
-        assert!(EdgeDefect::EkuMissingServerAuth.applies(3, 4));
-        assert!(!EdgeDefect::EkuMissingServerAuth.applies(1, 4));
-        assert!(!EdgeDefect::EkuMissingServerAuth.applies(2, 4));
+        assert!(EdgeDefect::EkuMissingServerAuth.applies(&at(true, Some(0))));
+        assert!(!EdgeDefect::EkuMissingServerAuth.applies(&at(false, Some(1))));
+        // A certificate that no path from the leaf reaches takes none.
+        for defect in EdgeDefect::ALL {
+            assert!(!defect.applies(&at(false, None)), "{defect:?}");
+        }
+        // The topology of a straight chain: root, two CAs, leaf.
+        let kinds = [KeyKind::Ed25519; 4];
+        let placements = Topology::backbone(&kinds).expect("fits").placements();
+        let depths: Vec<Option<usize>> = placements.iter().map(|p| p.depth).collect();
+        assert_eq!(depths, [Some(3), Some(2), Some(1), Some(0)]);
+        assert!(placements[0].anchor && placements[3].leaf);
+        assert!(EdgeDefect::PathLenExceeded.applies(&placements[1]));
+        assert!(!EdgeDefect::PathLenExceeded.applies(&placements[2]));
+    }
+
+    #[test]
+    fn the_depth_of_a_link_does_not_follow_its_entity_id() {
+        // A CA cross-signed by the root sits one step from the leaf on one
+        // path and two on the other, and the shortest path decides.
+        let mut topology = Topology::backbone(&[KeyKind::Ed25519; 4]).expect("fits");
+        topology.links.push(Link {
+            issuer: 0,
+            subject: 2,
+            aki: AkiMode::Match,
+        });
+        let depths: Vec<Option<usize>> = topology.placements().iter().map(|p| p.depth).collect();
+        assert_eq!(depths, [Some(2), Some(2), Some(1), Some(0), Some(1)]);
+        // The cross-signed CA has no CA below it, so no pathLen defect; the
+        // first CA has one on every path through it.
+        assert!(!EdgeDefect::PathLenExceeded.applies(&topology.placements()[4]));
+        assert!(EdgeDefect::PathLenExceeded.applies(&topology.placements()[1]));
     }
 
     const SAN: &str = "

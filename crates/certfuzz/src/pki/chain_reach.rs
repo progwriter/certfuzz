@@ -6,6 +6,12 @@
 //! stop an edge or a whole path. It must not contain how a defect is
 //! applied to a certificate.
 //!
+//! A step from a certificate to its issuer's is tried for every certificate
+//! whose subject is the issuer name, as a path builder matches them, and is
+//! valid only if that certificate's key made the signature: a wrong name or
+//! a wrong key stops the step, not the certificate, so a certificate with
+//! two candidate issuers is valid through the right one.
+//!
 //! The answer is an intent for triage, never a gate: the generator and a
 //! validator may disagree for reasons this model does not have, such as
 //! greedy issuer choice or a lower limit than the RFC's. A trust anchor is
@@ -14,7 +20,7 @@
 //! as far as the generated certificates need: none has a
 //! certificatePolicies extension, so initial-explicit-policy cannot be met.
 
-use super::chain::{Anchor, ChainGraph};
+use super::chain::ChainGraph;
 use super::chain_context::{ChainContext, EXCLUDED_DNS, PeerName};
 use super::chain_defect::{
     BAD_SIGNATURE, EKU_MISSING_SERVER_AUTH, EXPIRED, EXPLICIT_POLICY_UNMET, EdgeDefect,
@@ -68,13 +74,52 @@ impl ChainGraph {
                 EdgeDefect::NotCa => blocks.push(NOT_CA),
                 EdgeDefect::NoBasicConstraints => blocks.push(NO_BASIC_CONSTRAINTS),
                 EdgeDefect::NoKeyCertSign => blocks.push(NO_KEY_CERT_SIGN),
-                EdgeDefect::BadSignature => blocks.push(BAD_SIGNATURE),
-                EdgeDefect::WrongIssuerName => blocks.push(WRONG_ISSUER_NAME),
                 EdgeDefect::EkuMissingServerAuth if defect.in_effect(context) => {
                     blocks.push(EKU_MISSING_SERVER_AUTH);
                 }
                 _ => {}
             }
+        }
+        blocks
+    }
+
+    /// The certificates a path builder may try as the issuer of `edge`'s:
+    /// those whose subject is its issuer name, and the certificates of the
+    /// entity that signed it, whatever their name (so that a wrong issuer
+    /// name is reported as such). In edge order.
+    fn issuer_candidates(&self, edge: usize) -> Vec<usize> {
+        let Some(child) = self.edges.get(edge) else {
+            return Vec::new();
+        };
+        (0..self.edges.len())
+            .filter(|&at| {
+                self.edges.get(at).is_some_and(|parent| {
+                    parent.parts.tbs.subject == child.parts.tbs.issuer
+                        || parent.subject == child.issuer
+                })
+            })
+            .collect()
+    }
+
+    /// What stops the step from the certificate of `child` to the one of
+    /// `parent` as its issuer: a name that is not the parent's subject
+    /// (6.1.3 (a)(4)), or a signature the parent's key does not verify
+    /// (6.1.3 (a)(1)), which is the case of a same-name decoy.
+    fn step_blocks(&self, child: usize, parent: usize) -> Vec<Label> {
+        let (Some(child), Some(parent)) = (self.edges.get(child), self.edges.get(parent)) else {
+            return Vec::new();
+        };
+        let mut blocks = Vec::new();
+        if parent.parts.tbs.subject != child.parts.tbs.issuer {
+            blocks.push(WRONG_ISSUER_NAME);
+        }
+        let signed_by = self
+            .entities
+            .get(child.issuer)
+            .map(|issuer| (issuer.key.0, child.parts.issuer_index));
+        let parent_key = self.entities.get(parent.subject).map(|subject| subject.key);
+        if signed_by.is_none() || signed_by != parent_key {
+            blocks.push(BAD_SIGNATURE);
         }
         blocks
     }
@@ -162,7 +207,7 @@ impl Search<'_> {
             return false;
         }
         self.path.push(edge);
-        if self.graph.anchors.contains(&Anchor::SelfSigned(edge)) {
+        if self.graph.is_anchor(edge) {
             let blocks = self.graph.path_blocks(&self.path, self.context);
             if blocks.is_empty() && !dead {
                 return true;
@@ -172,12 +217,16 @@ impl Search<'_> {
             let blocks = self.graph.edge_blocks(edge, self.context);
             let dead = dead || !blocks.is_empty();
             self.blocked.extend(blocks);
-            let issuer = self.graph.edges.get(edge).map(|e| e.issuer);
-            let next: Vec<usize> = (0..self.graph.edges.len())
-                .filter(|&i| self.graph.edges.get(i).map(|e| e.subject) == issuer)
-                .collect();
-            if next.into_iter().any(|i| self.walk(i, dead)) {
-                return true;
+            for next in self.graph.issuer_candidates(edge) {
+                if self.visited.get(next).is_none_or(|&seen| seen) {
+                    continue;
+                }
+                let step = self.graph.step_blocks(edge, next);
+                let dead = dead || !step.is_empty();
+                self.blocked.extend(step);
+                if self.walk(next, dead) {
+                    return true;
+                }
             }
         }
         self.path.pop();
@@ -212,6 +261,8 @@ mod tests {
         // the valid path leaf, B (by the root), root needs as well.
         let mut cross = graph.edges[2].clone();
         cross.issuer = 0;
+        cross.parts.tbs.issuer = graph.entities[0].name.to_node();
+        cross.parts.issuer_index = graph.entities[0].key.1;
         graph.edges[2].validity = (case.context.time - 2, case.context.time - 1);
         graph.edges.push(cross);
         assert_eq!(graph.reachable(&case.context), Ok(vec![3, 4, 0]));
