@@ -49,12 +49,14 @@ offset  size  field
 4       2     protocol version, u16 (this document: 1)
 ```
 
-The sides write their preambles at once and independently; neither waits for the other. The host's version is the newest
-it implements. The worker answers with the version it will speak: the newest it implements that is not above the host's.
-A side that reads a preamble whose magic differs MUST stop. A worker that implements no version up to the host's MUST
-stop. A host that implements no version equal to the worker's (section 7) MUST stop. Either MAY first send an ERROR
-frame after its own preamble. The host sends its HELLO only after it has read the worker's preamble, and the session is
-in the version of the worker's preamble.
+The host writes its preamble at once; its version is the newest it implements. The worker answers with the version it
+will speak: the newest it implements that is not above the host's. A worker that implements one version writes its
+preamble at once as well; a worker that implements several MUST read the host's preamble first, since the version it
+announces depends on it (section 9). Neither side waits for anything else before it writes. A side that reads a
+preamble whose magic differs MUST stop. A worker that implements no version up to the host's MUST stop. A host that
+implements no version equal to the worker's (section 7) MUST stop. Either MAY first send an ERROR frame after its own
+preamble. The host sends its HELLO only after it has read the worker's preamble, and the session is in the version of
+the worker's preamble.
 
 After the preamble the stream is a sequence of frames, with no padding or alignment.
 
@@ -116,8 +118,8 @@ Direction: H is the host, W the worker. The payload of BATCH_END and BYE is empt
 3. The host sends BATCH. The worker answers with exactly one VERDICT per request, in request order, whose `index` is the
    position of the request in the batch (0 for the first), and then BATCH_END. The host sends the next BATCH only after
    BATCH_END. A BATCH may be empty (the worker answers BATCH_END alone).
-4. The host sends BYE. The worker exits with status 0 without answering. The worker MUST treat end of input like BYE when it
-   comes between two frames; end of input inside a frame (a cut header or payload) is an invalid frame (item 5).
+4. The host sends BYE. The worker exits with status 0 without answering. The worker MUST treat end of input like BYE
+   when it comes between two frames; end of input inside a frame (a cut header or payload) is an invalid frame (item 5).
 5. ERROR ends the session: after sending or receiving it a side stops reading and closes its end. A side that
    receives an invalid frame, or an unexpected type for the state of the session (a second HELLO, a BATCH before the
    HELLO, a VERDICT from the host), SHOULD send ERROR if it is the worker, and MUST stop. A worker that dies without an
@@ -380,8 +382,8 @@ new message type, a new id in a table, a new item or trailing octets in a payloa
 Because decoders reject trailing octets and unassigned ids, no extension is invisible to an old peer, and none is
 attempted: an extension is a new protocol version. A host raises MIN_SUPPORTED when it drops a version.
 
-The serve mode planned for a later milestone (certfuzz serving cases to other tools) is not this protocol: it has its own
-magic and its own version line, and the versions of the two are unrelated.
+The serve mode planned for a later milestone (certfuzz serving cases to other tools) is not this protocol: it has its
+own magic and its own version line, and the versions of the two are unrelated.
 
 The contract version of the HANDSHAKE (5.2) is independent: it changes when the meaning of a declaration or a verdict
 changes, without a change of the byte layout.
@@ -454,9 +456,9 @@ VERDICT, request 1, Parsed, with every field:
 ## 9. Implementing a worker
 
 A worker is a loop: write the preamble (the newest version you implement that is not above the host's, which you know
-only after reading its preamble; with one version, write yours at once); read and check the host's preamble; read the HELLO; write the HANDSHAKE;
-then read a frame and answer it until BYE or end of input. Keep one buffer of `max_frame` octets at most and read frames
-into it. Read the 5-octet header first and compare the length with `max_frame` before touching the payload. Use the
-bytes of a request in place; they stay valid until the next read. Build each VERDICT in a buffer, check it against
-`max_frame`, and write it with a single write. Flush standard output after BATCH_END and after any ERROR. After a fatal
-error send ERROR once and exit; do not try to resynchronise a stream.
+only after reading its preamble; with one version, write yours at once); read and check the host's preamble; read the
+HELLO; write the HANDSHAKE; then read a frame and answer it until BYE or end of input. Keep one buffer of `max_frame`
+octets at most and read frames into it. Read the 5-octet header first and compare the length with `max_frame` before
+touching the payload. Use the bytes of a request in place; they stay valid until the next read. Build each VERDICT in a
+buffer, check it against `max_frame`, and write it with a single write. Flush standard output after BATCH_END and after
+any ERROR. After a fatal error send ERROR once and exit; do not try to resynchronise a stream.

@@ -44,52 +44,55 @@ Required tools:
   `rustup toolchain install 1.98 --profile minimal`
 - cargo-deny: `cargo install --locked cargo-deny`
 - Optional: [Duvet](https://github.com/awslabs/duvet) 0.4.3 (`cargo install --locked duvet --version 0.4.3`). The gate
-  is written against that version and warns when `cargo install --list` shows another. Without Duvet, `cargo xtask duvet`
-  and `cargo xtask ci` skip the gate with a warning, and `ci` prints `SKIP (duvet 0.4.3 is not installed)` for the step.
+  is written against that version and warns when `cargo install --list` shows another. Without Duvet,
+  `cargo xtask duvet` and `cargo xtask ci` skip the gate with a warning, and `ci` prints
+  `SKIP (duvet 0.4.3 is not installed)` for the step.
 - Optional: cargo-nextest (`cargo install --locked cargo-nextest`); used for tests when present, otherwise `cargo test`.
 
 - Optional, for the adapters workspace once it depends on aws-lc-sys or ring: a C compiler (`cc`). Without it
-  `cargo xtask adapters` skips with a reason, and `ci` prints `SKIP (ring needs a C compiler ... which is not installed)`.
+  `cargo xtask adapters` skips with a reason, and `ci` prints
+  `SKIP (ring needs a C compiler ... which is not installed)`.
 
 - Optional, for the C workers of `adapters/c`: cmake, ninja and a C compiler (`cc`) with the sanitizer runtimes of its
-  `-fsanitize=address,undefined`. Without cmake, ninja or `cc`, `cargo xtask build-c-adapters` skips with a reason and `ci`
-  prints `SKIP (... not installed)` for the `c-adapters` step; the tests that run the workers then pass without running
-  them.
+  `-fsanitize=address,undefined`. Without cmake, ninja or `cc`, `cargo xtask build-c-adapters` skips with a reason and
+  `ci` prints `SKIP (... not installed)` for the `c-adapters` step; the tests that run the workers then pass without
+  running them.
 
-Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands.
-`cargo xtask adapters` runs fmt, clippy, tests and `cargo deny` (with `adapters/rust/deny.toml`) on the separate
-`adapters/rust` workspace, which the root workspace excludes, and fails if any profile of either workspace sets
-`panic = "abort"`. `ci` runs it as the `adapters` step. The adapters workspace links the bundled AWS-LC source, never a
-system one: `adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`. `cargo xtask adapters` passes that file
-to the clippy and test steps and fails if another `AWS_LC_SYS_*` variable is set in the environment; a manual `cargo`
-run picks the file up from `adapters/rust` or below, not from the repository root.
-`certfuzz-rust` (`adapters/rust/runner`) runs the parse and verify differential over the Rust adapters and prints the
-per-target counts and the divergences, crashes and violations it found, grouped, with one replayable example each:
+Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands. `cargo xtask adapters` runs fmt,
+clippy, tests and `cargo deny` (with `adapters/rust/deny.toml`) on the separate `adapters/rust` workspace, which the
+root workspace excludes, and fails if any profile of either workspace sets `panic = "abort"`. `ci` runs it as the
+`adapters` step. The adapters workspace links the bundled AWS-LC source, never a system one:
+`adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`. `cargo xtask adapters` passes that file to the clippy
+and test steps and fails if another `AWS_LC_SYS_*` variable is set in the environment; a manual `cargo` run picks the
+file up from `adapters/rust` or below, not from the repository root. `certfuzz-rust` (`adapters/rust/runner`) runs the
+parse and verify differential over the Rust adapters and prints the per-target counts and the divergences, crashes and
+violations it found, grouped, with one replayable example each:
 `cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- --profile rfc5280 --kind rsa-2048 --violations
-random --seed 1 --cases 1000` (also `--show-choices`, `--list-targets`, `--violations never|random|entry=N`, `--der-out
-DIR`, which writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each example,
-and `--replay FILE`, which runs one; an unknown flag prints the usage). After the groups it lists the panics that a
-replay did not reproduce (a batch that panicked while its requests one at a time did not, or a factory that panicked
-during the replay); the report counts those batches as returned. With `random`, a third of the cases are conforming, a
-third carry one violation of the profile's catalog and a third one encoding deviation (a framing or content deviation at
-a node of the TBS before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE);
-`entry=N` forces the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N
-past the last deviation is a configuration error.
-Its `parity` test checks that generation there matches `crates/certfuzz/tests/parity.golden`; after an intended change
-to generation run `cargo test -p certfuzz --all-features --test parity -- --ignored bless` and commit the file.
-`adapters/c` holds the C side of the process transport: `include/certfuzz_target.h` is the ABI between the generic worker
-(`worker/`: the framing loop in `worker.c`, the verdict encoder behind the sink API in `sink.c`, the byte primitives in
-`wire.c`) and a shim for one library, and `dummy/shim.c` is a shim that wraps no library and does what the bytes of the
-request say (accept with a field view, reject, crash, hang, break the sink rules). `cargo xtask build-c-adapters` builds
-each worker with cmake and ninja (`-Wall -Wextra -Werror -std=c11`) into `target/c/<lib>/<variant>/certfuzz-worker`, in a
-`plain` and an `asan` (AddressSanitizer and UBSan) variant; `ci` runs it as the `c-adapters` step before the tests.
-`crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the dummy worker through `host::process`, and feeds
-the sanitized worker every truncation and single-octet mutation of a session and compares what it does with the Rust
-codec's reading of the same bytes. It skips what is not built. Fetching and building the libraries comes with their shims.
-`release-check` requires the SPDX line of AGENTS.md on the first line of every tracked `.rs` (`// SPDX-...`), `.c` and `.h`
-(`/* SPDX-... */`) file and every `CMakeLists.txt` or `.cmake` file (`# SPDX-...`).
-Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without
-it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
+random --seed 1 --cases 1000`
+(also `--show-choices`, `--list-targets`, `--violations never|random|entry=N`, `--der-out DIR`, which writes the DER, a
+replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each example, and `--replay FILE`, which
+runs one; an unknown flag prints the usage). After the groups it lists the panics that a replay did not reproduce (a
+batch that panicked while its requests one at a time did not, or a factory that panicked during the replay); the report
+counts those batches as returned. With `random`, a third of the cases are conforming, a third carry one violation of the
+profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS before it is
+signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE); `entry=N` forces the catalog entry
+N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last deviation is a
+configuration error. Its `parity` test checks that generation there matches `crates/certfuzz/tests/parity.golden`; after
+an intended change to generation run `cargo test -p certfuzz --all-features --test parity -- --ignored bless` and commit
+the file. `adapters/c` holds the C side of the process transport: `include/certfuzz_target.h` is the ABI between the
+generic worker (`worker/`: the framing loop in `worker.c`, the verdict encoder behind the sink API in `sink.c`, the byte
+primitives in `wire.c`) and a shim for one library, and `dummy/shim.c` is a shim that wraps no library and does what the
+bytes of the request say (accept with a field view, reject, crash, hang, break the sink rules).
+`cargo xtask build-c-adapters` builds each worker with cmake and ninja (`-Wall -Wextra -Werror -std=c11`) into
+`target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan) variant; `ci` runs
+it as the `c-adapters` step before the tests. `crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the
+dummy worker through `host::process`, and feeds the sanitized worker every truncation and single-octet mutation of a
+session and compares what it does with the Rust codec's reading of the same bytes. It skips what is not built. Fetching
+and building the libraries comes with their shims. `release-check` requires the SPDX line of AGENTS.md on the first line
+of every tracked `.rs` (`// SPDX-...`), `.c` and `.h` (`/* SPDX-... */`) file and every `CMakeLists.txt` or `.cmake`
+file (`# SPDX-...`). Maintainers may keep a local, untracked `.release-check-patterns` file that
+`cargo xtask release-check` reads; without it the pattern gate is skipped and `ci` prints
+`SKIP (.release-check-patterns not found)`.
 
 ### Target protocol
 
@@ -98,13 +101,16 @@ it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns no
 are written from the text. Its tests pin every id and golden byte vector, so a change to the format shows up as a
 failing test and needs a new protocol version.
 
-`certfuzz::host::process::Process` (feature `host-subprocess`) is the host side: it starts a worker over pipes, applies a
-deadline to each verdict (`Outcome::Timeout`, then the worker is killed and replaced), reports a crash with the exit
-status and the end of stderr (`Outcome::Crash`, replayed alone on a new worker and kept in `unreproduced()` if the replay
-does not crash), limits the worker's address space on Linux with `prlimit` (`memory_bytes`; an abort that mentions an
-allocation failure, or a SIGKILL the host did not send, is `Outcome::Resource`) and treats a broken frame, a wrong
-verdict index or a changed handshake as a `Violation`. The feature also builds `cf-test-worker`
-(`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/process.rs`.
+`certfuzz::host::process::Process` (feature `host-subprocess`) is the host side: it starts a worker over pipes in its
+own process group (killing a worker kills what it started), applies a deadline to each verdict (`Outcome::Timeout`,
+which carries the configured deadline; the worker is killed and replaced), reports a crash with the exit status and the
+end of stderr (`Outcome::Crash`, replayed alone on a new worker and kept in `unreproduced()` if the replay does not
+crash), limits the worker's address space on Linux with `prlimit` (`memory_bytes`; an abort whose own stderr mentions an
+allocation failure, or a SIGKILL the host did not send, is `Outcome::Resource`) and its core dumps (off unless
+`core_dumps`), and treats a broken frame, a frame nobody asked for, a wrong verdict index or a changed handshake as a
+`Violation`. A worker that cannot be restarted, more than `max_restarts` restarts in one run, or a request that does not
+fit `max_frame` give `Outcome::NotRun`, a problem of the host that reports count and never group. The feature also
+builds `cf-test-worker` (`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/process.rs`.
 
 ### Spec traceability
 
@@ -125,13 +131,13 @@ quotes in the source are matched against this text (pypdf 6.19.0 is pinned; add 
 Clauses become headings named by their number: X.690 clause 8.3.2 is `.duvet/specifications/itu/x690.md#8-3-2`.
 Annotations on these texts use `//~` and `//%` where the others use `//=` and `//#`; `.duvet/itu.toml` reads only those,
 so the committed snapshot never mentions the ITU texts. `cargo xtask duvet` checks them (quotes must occur in the
-clause) when the texts are present and otherwise warns, and `ci` prints `SKIP (ITU-T texts not fetched)`. `cargo xtask
-duvet` also enforces, without Duvet or the texts, that an annotation uses one style throughout, that every citation is
-followed directly by a quote, that `//=` never cites an ITU text (its quote would reach the snapshot) and that `//~`
-cites only ITU texts, and it fails if the committed snapshot mentions one. The ITU pass has no snapshot and needs the
-texts, so the citations themselves (target and type, never ITU text) are listed in `.duvet/itu-citations.txt`: adding,
-deleting or changing an ITU annotation fails `cargo xtask duvet` until `cargo xtask duvet --update` rewrites the list,
-whether or not the texts are present.
+clause) when the texts are present and otherwise warns, and `ci` prints `SKIP (ITU-T texts not fetched)`.
+`cargo xtask duvet` also enforces, without Duvet or the texts, that an annotation uses one style throughout, that every
+citation is followed directly by a quote, that `//=` never cites an ITU text (its quote would reach the snapshot) and
+that `//~` cites only ITU texts, and it fails if the committed snapshot mentions one. The ITU pass has no snapshot and
+needs the texts, so the citations themselves (target and type, never ITU text) are listed in `.duvet/itu-citations.txt`:
+adding, deleting or changing an ITU annotation fails `cargo xtask duvet` until `cargo xtask duvet --update` rewrites the
+list, whether or not the texts are present.
 
 `Label.clause` holds Duvet targets (`&[".duvet/specifications/itu/x690.md#8-3-2"]`), and `cargo xtask duvet` checks, by
 reading the `Label { … }` literals under `crates/` with proc-macro2, that every target of every label is cited by an
