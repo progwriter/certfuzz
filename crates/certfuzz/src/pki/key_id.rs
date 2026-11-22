@@ -199,11 +199,11 @@ pub fn label_aki_without_key_id(tbs: &mut Node) -> Result<(), ViolationError> {
         .find(|e| {
             extension_flags(e, oid::AUTHORITY_KEY_IDENTIFIER).is_some()
                 && value_root(e).is_some_and(|root| match &root.body {
-                    Body::Constructed(fields) => !fields.iter().any(|f| {
-                        f.tag.class == Class::ContextSpecific
-                            && f.tag.number == 0
-                            && !f.tag.constructed
-                    }),
+                    // The keyIdentifier is an implicit OCTET STRING, which BER
+                    // may make constructed.
+                    Body::Constructed(fields) => !fields
+                        .iter()
+                        .any(|f| f.tag.class == Class::ContextSpecific && f.tag.number == 0),
                     _ => false,
                 })
         })
@@ -282,8 +282,8 @@ impl SubjectKeyIdentifierViolation {
 mod tests {
     use super::*;
     use crate::asn1::{
-        EncodeLimits, Limits, bit_string, collect_labels, encode, integer_u64, oid as oid_node,
-        parse,
+        EncodeLimits, Limits, bit_string, collect_labels, encode, integer_u64, octet_string,
+        oid as oid_node, parse,
     };
     use crate::pki::{Attribute, BasicConstraints, Name, Rdn, Tbs};
 
@@ -415,6 +415,21 @@ mod tests {
         label_aki_without_key_id(&mut node).expect("applies");
         assert_eq!(ids(&node), ["pki.aki.no-key-identifier"]);
         assert_eq!(facts(&node), 0);
+        // A constructed [0] is a keyIdentifier too (BER).
+        let segments = Node::new(
+            super::super::alt_name::context(0, true),
+            Body::Constructed(vec![octet_string(&[1]), octet_string(&[2])]),
+        );
+        let ext = Extension::new(
+            oid::AUTHORITY_KEY_IDENTIFIER,
+            false,
+            sequence(vec![segments]),
+        );
+        let mut constructed = tbs_with(vec![ext.to_node().unwrap()]);
+        assert_eq!(
+            label_aki_without_key_id(&mut constructed),
+            Err(ViolationError::NotApplicable)
+        );
         let mut with_id = tbs(true);
         assert_eq!(
             label_aki_without_key_id(&mut with_id),

@@ -12,13 +12,16 @@
 //! Owns the labels, their levels and the decision of each from a tree.
 //! Must not contain generators or the violation entries.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use super::algorithm::{
     Curve, Hash, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm, signature_algorithm,
 };
 use super::alt_name::context;
 use super::oid::{self, Arcs};
 use super::tbs_view::{
-    Decoded, basic_constraints, extension_list, find_extension, is_v3, key_usage, value_root,
+    Decoded, basic_constraints, extension_list, find_extension, is_v3, key_usage, string_octets,
+    value_root,
 };
 use super::{KeyUsage, Time};
 use crate::asn1::{
@@ -1278,7 +1281,9 @@ fn name_labels(name: &Node, out: &mut Vec<Label>) {
     }
 }
 
-fn attribute_values(name: &Node, kind: Arcs) -> Vec<&[u8]> {
+/// The values of the attributes of type `kind` in `name`; `None` for a
+/// value that cannot be read.
+fn attribute_values(name: &Node, kind: Arcs) -> Vec<Option<Vec<u8>>> {
     let want = arcs_der(kind);
     let mut out = Vec::new();
     for rdn in children(name) {
@@ -1286,7 +1291,7 @@ fn attribute_values(name: &Node, kind: Arcs) -> Vec<&[u8]> {
             if let [type_id, value] = children(attribute)
                 && contents(type_id) == want
             {
-                out.push(contents(value));
+                out.push(string_octets(value));
             }
         }
     }
@@ -1443,11 +1448,14 @@ fn crl_labels(extension: &Node, out: &mut Vec<Label>) -> bool {
                 _ => {}
             }
         }
+        // A URI that cannot be read decides nothing.
         let http = |name: &Node| {
-            name.tag == context(6, false)
-                && contents(name)
-                    .get(..7)
-                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"http://"))
+            name.tag.class == Class::ContextSpecific
+                && name.tag.number == 6
+                && string_octets(name).is_none_or(|uri| {
+                    uri.get(..7)
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"http://"))
+                })
         };
         let good = full_name
             .is_some_and(|names| !children(names).is_empty() && children(names).iter().all(http));
@@ -1479,9 +1487,15 @@ fn dns_name_ok(name: &[u8]) -> bool {
     })
 }
 
-fn ipv4_text(octets: &[u8]) -> Option<String> {
-    let [a, b, c, d] = octets else { return None };
-    Some(format!("{a}.{b}.{c}.{d}"))
+/// The text of an iPAddress entry as a commonName writes it: dotted
+/// decimal, or the RFC 5952 form of an IPv6 address, which is what the
+/// `Display` of [`Ipv6Addr`] gives.
+fn ip_text(octets: &[u8]) -> Option<String> {
+    match octets.len() {
+        4 => Some(Ipv4Addr::from(<[u8; 4]>::try_from(octets).ok()?).to_string()),
+        16 => Some(Ipv6Addr::from(<[u8; 16]>::try_from(octets).ok()?).to_string()),
+        _ => None,
+    }
 }
 
 fn san_labels(subject: &Node, exts: &[Node], out: &mut Vec<Label>) {
@@ -1501,7 +1515,7 @@ fn san_labels(subject: &Node, exts: &[Node], out: &mut Vec<Label>) {
         match (name.tag.class, name.tag.number) {
             (Class::ContextSpecific, 2) => {
                 dns = true;
-                if !dns_name_ok(contents(name)) {
+                if string_octets(name).is_some_and(|text| !dns_name_ok(&text)) {
                     out.push(LEAF_SAN_DNS_NAME_MALFORMED);
                 }
             }
@@ -1516,9 +1530,15 @@ fn san_labels(subject: &Node, exts: &[Node], out: &mut Vec<Label>) {
         out.push(LEAF_SAN_OTHER_NAME_TYPE);
     }
     for common_name in attribute_values(subject, oid::COMMON_NAME) {
+        let Some(common_name) = common_name else {
+            continue;
+        };
+        // An entry that cannot be read might be the name.
         let listed = names.iter().any(|name| match name.tag.number {
-            2 => contents(name) == common_name,
-            7 => ipv4_text(contents(name)).is_some_and(|t| t.as_bytes() == common_name),
+            2 => string_octets(name).is_none_or(|text| text == common_name),
+            7 => string_octets(name).is_none_or(|octets| {
+                ip_text(&octets).is_some_and(|text| text.as_bytes() == common_name)
+            }),
             _ => false,
         });
         if !listed {
@@ -1601,15 +1621,18 @@ fn aki_labels(role: BrRole, exts: &[Node], out: &mut Vec<Label>) {
             .iter()
             .find(|n| n.tag.class == Class::ContextSpecific && n.tag.number == number)
     };
-    let key_id = field(0).map(contents);
+    let key_id = field(0);
     let mut bad = key_id.is_none() || field(1).is_some() || field(2).is_some();
     if role == BrRole::Root {
         let ski = find_extension(exts, oid::SUBJECT_KEY_IDENTIFIER)
             .and_then(|(e, _)| value_root(e))
-            .map(|n| contents(&n).to_vec());
-        // A missing subjectKeyIdentifier has its own label.
-        if let Some(ski) = ski {
-            bad |= key_id != Some(ski.as_slice());
+            .map(|n| string_octets(&n));
+        // A missing subjectKeyIdentifier has its own label, and a value
+        // that cannot be read decides nothing.
+        if let (Some(key_id), Some(Some(ski))) = (key_id, ski)
+            && string_octets(key_id).is_some_and(|id| id != ski)
+        {
+            bad = true;
         }
     }
     if bad {

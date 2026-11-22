@@ -738,7 +738,8 @@ mod tests {
 
     use super::*;
     use crate::asn1::{
-        Body, CivilTime, Limits, bit_string, integer_bytes, integer_u64, parse, sequence,
+        Body, CivilTime, Class, Limits, Tag, bit_string, integer_bytes, integer_u64, octet_string,
+        parse, sequence, set as asn1_set, utf8,
     };
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
     use crate::pki::br_rules::{BR_LABELS, BR_NOT_CHECKED, br_level};
@@ -1354,6 +1355,165 @@ print('OK', n)
         };
         tbs[6] = spki;
         cert
+    }
+
+    /// A string of type `tag` whose octets are two segments, as BER allows.
+    fn constructed(class: Class, number: u32, text: &[u8]) -> Node {
+        let (first, second) = text.split_at(text.len() / 2);
+        let tag = Tag {
+            class,
+            constructed: true,
+            number,
+        };
+        Node::new(
+            tag,
+            Body::Constructed(vec![octet_string(first), octet_string(second)]),
+        )
+    }
+
+    fn context_node(number: u32, children: Vec<Node>) -> Node {
+        let tag = Tag {
+            class: Class::ContextSpecific,
+            constructed: true,
+            number,
+        };
+        Node::new(tag, Body::Constructed(children))
+    }
+
+    fn names_of(dns: &str) -> LeafNames {
+        LeafNames {
+            names: vec![GeneralName::dns(dns)],
+            country: None,
+            common_name: Some(dns.to_owned()),
+        }
+    }
+
+    fn leaf_parts(pool: &KeyPool) -> (BrParts, TestCase) {
+        let mut tc = TestCase::random(0, Budget::default());
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        let b = br_parts(&mut tc, pool, BrRole::Leaf, (kind, kind), None).expect("builds");
+        (b, tc)
+    }
+
+    fn labels_of(mut b: BrParts, tc: &mut TestCase, pool: &KeyPool) -> BTreeSet<&'static str> {
+        let cert = b.sign(tc, pool).expect("signs");
+        b.claims.clear();
+        ids(&check_br(BrRole::Leaf, &cert))
+    }
+
+    #[test]
+    fn check_accepts_an_ipv6_common_name_in_the_text_of_rfc_5952() {
+        let pool = KeyPool::new(1);
+        let address = "2606:4700::1111";
+        let octets = address.parse::<std::net::Ipv6Addr>().expect("an address");
+        for (names, common) in [
+            (vec![GeneralName::Ip(octets.octets().to_vec())], address),
+            (
+                vec![GeneralName::Ip(vec![93, 184, 216, 34])],
+                "93.184.216.34",
+            ),
+        ] {
+            let (mut b, mut tc) = leaf_parts(&pool);
+            let leaf = LeafNames {
+                names,
+                country: None,
+                common_name: Some(common.to_owned()),
+            };
+            b.install_leaf(leaf, None).expect("installs");
+            assert_eq!(labels_of(b, &mut tc, &pool), BTreeSet::new(), "{common}");
+        }
+        let (mut b, mut tc) = leaf_parts(&pool);
+        let leaf = LeafNames {
+            names: vec![GeneralName::Ip(octets.octets().to_vec())],
+            country: None,
+            common_name: Some("2606:4700:0:0:0:0:0:1111".to_owned()),
+        };
+        b.install_leaf(leaf, None).expect("installs");
+        assert!(labels_of(b, &mut tc, &pool).contains("br.leaf.common-name-not-in-san"));
+    }
+
+    #[test]
+    fn a_constructed_dns_name_is_read_through_its_segments() {
+        let pool = KeyPool::new(1);
+        for (name, malformed) in [("www.example.com", false), ("a..example.com", true)] {
+            let (mut b, mut tc) = leaf_parts(&pool);
+            b.install_leaf(names_of(name), None).expect("installs");
+            let value = sequence(vec![constructed(
+                Class::ContextSpecific,
+                2,
+                name.as_bytes(),
+            )]);
+            set(
+                &mut b.parts,
+                &Extension::new(oid::SUBJECT_ALT_NAME, false, value),
+            )
+            .expect("sets");
+            let found = labels_of(b, &mut tc, &pool);
+            assert_eq!(
+                found.contains("br.leaf.san-dns-name-malformed"),
+                malformed,
+                "{name}"
+            );
+            assert!(!found.contains("br.leaf.common-name-not-in-san"), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_constructed_common_name_is_read_through_its_segments() {
+        let pool = KeyPool::new(1);
+        let (mut b, mut tc) = leaf_parts(&pool);
+        b.install_leaf(names_of("www.example.com"), None)
+            .expect("installs");
+        let value = constructed(Class::Universal, 12, b"www.example.com");
+        let attribute = sequence(vec![crate::asn1::oid(oid::COMMON_NAME), value]);
+        b.parts.tbs.subject = sequence(vec![asn1_set(vec![attribute])]);
+        assert_eq!(labels_of(b, &mut tc, &pool), BTreeSet::new());
+        let (mut b, mut tc) = leaf_parts(&pool);
+        b.install_leaf(names_of("www.example.com"), None)
+            .expect("installs");
+        let attribute = sequence(vec![
+            crate::asn1::oid(oid::COMMON_NAME),
+            utf8("other.example"),
+        ]);
+        b.parts.tbs.subject = sequence(vec![asn1_set(vec![attribute])]);
+        assert!(labels_of(b, &mut tc, &pool).contains("br.leaf.common-name-not-in-san"));
+    }
+
+    #[test]
+    fn a_constructed_crl_uri_is_read_through_its_segments() {
+        let pool = KeyPool::new(1);
+        for (uri, http) in [("http://crl.example/ca.crl", true), ("ldap://x/y", false)] {
+            let (mut b, mut tc) = leaf_parts(&pool);
+            let name = constructed(Class::ContextSpecific, 6, uri.as_bytes());
+            let point = sequence(vec![context_node(0, vec![context_node(0, vec![name])])]);
+            set(
+                &mut b.parts,
+                &Extension::new(oid::CRL_DISTRIBUTION_POINTS, false, sequence(vec![point])),
+            )
+            .expect("sets");
+            let found = labels_of(b, &mut tc, &pool);
+            assert_eq!(found.contains("br.crl-dp.not-http-uri"), !http, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_constructed_key_identifier_is_read_through_its_segments() {
+        let pool = KeyPool::new(1);
+        for (id, differs) in [(None, false), (Some(vec![1, 2, 3, 4]), true)] {
+            let mut tc = TestCase::random(0, Budget::default());
+            let kind = KeyKind::Ecdsa(Curve::P256);
+            let mut b = br_parts(&mut tc, &pool, BrRole::Root, (kind, kind), None).expect("builds");
+            let id = id.unwrap_or_else(|| key_identifier(&b.parts.issuer_spki).expect("an id"));
+            let value = sequence(vec![constructed(Class::ContextSpecific, 0, &id)]);
+            set(
+                &mut b.parts,
+                &Extension::new(oid::AUTHORITY_KEY_IDENTIFIER, false, value),
+            )
+            .expect("sets");
+            let cert = b.sign(&mut tc, &pool).expect("signs");
+            let found = ids(&check_br(BrRole::Root, &cert));
+            assert_eq!(found.contains("br.aki.contents"), differs);
+        }
     }
 
     #[test]

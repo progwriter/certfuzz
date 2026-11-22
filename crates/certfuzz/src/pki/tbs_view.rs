@@ -141,6 +141,20 @@ pub(super) fn value_root(extension: &Node) -> Option<Node> {
         .to_node()
 }
 
+/// The octets of a string value, of any tag (an implicitly tagged name,
+/// say): the contents of a primitive node, or the joined segments of a
+/// constructed one (BER). `None` if they cannot be read, so a rule that
+/// needs them is skipped: a node that was not parsed as a value, or a
+/// primitive one whose contents are not a value.
+pub(super) fn string_octets(node: &Node) -> Option<Vec<u8>> {
+    let mut segments = node.segments(UniversalKind::String(StringKind::OctetString));
+    match &node.body {
+        Body::Raw(_) => None,
+        Body::Primitive(_) => segments.next().map(<[u8]>::to_vec),
+        Body::Constructed(_) => Some(segments.flatten().copied().collect()),
+    }
+}
+
 fn is_universal(node: &Node, number: u32) -> bool {
     node.tag.class == Class::Universal && !node.tag.constructed && node.tag.number == number
 }
