@@ -368,8 +368,8 @@ impl ChainProfile {
 
     /// A chain drawn from `tc`: a depth and the key kind of each entity, the
     /// graph extras, the leaf's names, the edge defects, a validation
-    /// context, then every certificate with its defects applied, signed
-    /// last.
+    /// context, the order of the pool, then every certificate with its
+    /// defects applied, signed last.
     ///
     /// # Errors
     ///
@@ -411,7 +411,7 @@ impl ChainProfile {
         if defects.contains(&(topology.leaf, EdgeDefect::LeafPeerNameMismatch)) {
             context.peer_name = Some(mismatching(context.peer_name.as_ref()));
         }
-        let order = (0..topology.links.len()).collect();
+        let order = draw_order(tc, topology.links.len())?;
         let graph = build_graph(
             tc,
             pool,
@@ -933,6 +933,25 @@ impl EdgeBuild {
         self.applied.push(defect);
         Ok(())
     }
+}
+
+/// The order of the `n` certificates in the pool a target sees, the link at
+/// each position: Lehmer digits, the i-th below `n - i`, each picking among
+/// the links not yet placed and shrinking to 0, so the order shrinks to the
+/// order of the links. The last digit has one value and is not drawn.
+fn draw_order(tc: &mut TestCase, n: usize) -> Result<Vec<usize>, Stop> {
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut order = Vec::with_capacity(n);
+    while left.len() > 1 {
+        let max = u64::try_from(left.len() - 1).map_err(|_| Stop::Invalid)?;
+        let digit = usize::try_from(integers(0..=max).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        if digit >= left.len() {
+            return Err(tc.reject());
+        }
+        order.push(left.remove(digit));
+    }
+    order.extend(left);
+    Ok(order)
 }
 
 /// At most `max` defects, each a kind and an index among the links it
@@ -1593,7 +1612,15 @@ print('OK', len(ders))
         let profile = straight(kinds()).with_defects_max(0);
         for seed in 0..40 {
             let case = random(&profile, &pool, seed);
-            let ders: Vec<&[u8]> = case.certs.iter().rev().map(Vec::as_slice).collect();
+            // Leaf first: the edges of a straight chain in reverse, wherever
+            // the pool put them.
+            let ders: Vec<&[u8]> = (0..case.certs.len())
+                .rev()
+                .map(|edge| {
+                    let at = case.graph.pool.iter().position(|&e| e == edge).unwrap();
+                    case.certs[at].as_slice()
+                })
+                .collect();
             match python_runs(VERIFY, &[], &ders) {
                 None => return,
                 Some(result) => assert_eq!(result, Ok(ders.len()), "seed {seed}"),
@@ -1703,6 +1730,62 @@ print('OK', len(ders))
         let entities = usize::from(DEPTH_LIMIT) + 2 + 2 * usize::from(EXTRAS_LIMIT);
         assert!(entities <= usize::from(BAD_SIGNATURE_KEY));
         assert!(pool.signer(KeyKind::Ed25519, BAD_SIGNATURE_KEY).is_ok());
+    }
+
+    #[test]
+    fn the_pool_order_is_a_permutation_and_every_index_follows_it() {
+        let pool = KeyPool::new(18);
+        let profile = profile(kinds()).with_extras_max(3).with_defects_max(2);
+        let mut moved = 0;
+        for seed in 0..80 {
+            let case = random(&profile, &pool, seed);
+            let graph = &case.graph;
+            let mut sorted = graph.pool.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..graph.edges.len()).collect::<Vec<_>>());
+            moved += usize::from(graph.pool.iter().enumerate().any(|(at, &e)| at != e));
+            // The certificate at each position is the one of the edge there.
+            for (at, &edge) in graph.pool.iter().enumerate() {
+                let tbs = crate::asn1::encode(
+                    &graph.edges[edge].parts.tbs_node(),
+                    &crate::asn1::EncodeLimits::default(),
+                )
+                .unwrap();
+                assert!(
+                    case.certs[at]
+                        .windows(tbs.len())
+                        .any(|w| w == tbs.as_slice()),
+                    "seed {seed}"
+                );
+            }
+            let edge_at = |at: u32| graph.pool[at as usize];
+            assert_eq!(edge_at(case.leaf), graph.leaf);
+            for &anchor in &case.anchors {
+                assert!(graph.is_anchor(edge_at(anchor)), "seed {seed}");
+            }
+            assert!(case.anchors.is_sorted() && case.intermediates.is_sorted());
+            assert_eq!(
+                case.intermediates.len() + case.anchors.len() + 1,
+                case.certs.len()
+            );
+            if let Expectation::Reachable(path) = &case.expected {
+                let edges: Vec<usize> = path.iter().map(|&at| edge_at(at)).collect();
+                assert_eq!(graph.reachable(&case.context), Ok(edges), "seed {seed}");
+            }
+        }
+        assert!(moved > 60, "{moved}");
+    }
+
+    #[test]
+    fn a_pool_out_of_order_shrinks_to_one_swap() {
+        let pool = KeyPool::new(19);
+        let profile = profile(kinds());
+        let case = shrunk(&profile, &pool, |c| {
+            c.graph.pool.iter().enumerate().any(|(at, &e)| at != e)
+        });
+        assert_eq!(case.graph.pool, [1, 0]);
+        assert_eq!((case.leaf, case.anchors.clone()), (0, vec![1]));
+        assert_eq!(case.expected, Expectation::Reachable(vec![0, 1]));
     }
 
     #[test]
