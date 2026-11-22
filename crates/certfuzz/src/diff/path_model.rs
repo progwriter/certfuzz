@@ -28,7 +28,8 @@
 use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
 use crate::pki::{AkiMode, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase};
-use certfuzz_target::{Feature, Handshake};
+use certfuzz_target::{Feature, Handshake, Reject, RejectClass};
+use std::collections::BTreeSet;
 
 /// Why a target's verdict on a path case may differ from the expectation
 /// without a bug: a documented behaviour of its path builder.
@@ -226,6 +227,53 @@ struct Prediction {
     /// the library's trust store decides).
     accept: Option<bool>,
     causes: Vec<PathClass>,
+    /// For a reject, what the target's reject may be: one of these.
+    reasons: Vec<Reason>,
+}
+
+/// A reject the model allows: its class and, if not empty, one of the
+/// texts its detail holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reason {
+    class: RejectClass,
+    texts: &'static [&'static str],
+}
+
+impl Reason {
+    const fn class(class: RejectClass) -> Self {
+        Self { class, texts: &[] }
+    }
+
+    fn allows(self, reject: &Reject) -> bool {
+        reject.class == self.class
+            && (self.texts.is_empty() || self.texts.iter().any(|t| reject.detail.contains(t)))
+    }
+}
+
+/// OpenSSL's errors of the `X509_STRICT` checks the model knows
+/// (`X509_verify_cert_error_string`), in the order check_extensions tests
+/// them on one certificate (openssl 3.5.9 x509_vfy.c:648-700).
+static STRICT_TEXTS: [&str; 4] = [
+    "Path length given without key usage keyCertSign",
+    "CA cert does not include key usage extension",
+    "Missing Authority Key Identifier",
+    "Missing Subject Key Identifier",
+];
+
+/// The reject classes a library gives for a rule a path breaks, as the
+/// shims map its errors (`VERIFY_ERRORS` in adapters/c/common/ossl.c): a
+/// CA without keyCertSign is not found as an issuer or is not a CA (Path),
+/// or is refused for its keyUsage (Usage).
+fn label_reasons(id: &str) -> Vec<Reason> {
+    let classes: &[RejectClass] = match id {
+        "pki.chain.bad-signature" => &[RejectClass::Signature],
+        "pki.chain.expired" | "pki.chain.not-yet-valid" => &[RejectClass::Time],
+        NO_KEY_CERT_SIGN => &[RejectClass::Path, RejectClass::Usage],
+        "pki.chain.eku-missing-server-auth" => &[RejectClass::Usage],
+        "pki.chain.leaf-peer-name-mismatch" => &[RejectClass::Name],
+        _ => &[RejectClass::Path],
+    };
+    classes.iter().map(|&c| Reason::class(c)).collect()
 }
 
 impl TargetModel {
@@ -262,14 +310,14 @@ impl TargetModel {
         }
     }
 
-    /// The explanation of a verdict (`accepted`, with the reject's
-    /// `detail`) that is not the expectation of `case`.
-    pub(super) fn explain_verdict(
-        &self,
-        case: &PathCase,
-        accepted: bool,
-        detail: &str,
-    ) -> Explanation {
+    /// The explanation of a verdict that is not the expectation of
+    /// `case`: an accept (`None`) or this reject. A reject is explained only
+    /// if the model predicts one, and of a class (and, for X509_STRICT and
+    /// policy constraints, a text) the model's reason for it gives: a
+    /// reject for another reason is unexplained, not flagged.
+    pub(super) fn explain_verdict(&self, case: &PathCase, reject: Option<&Reject>) -> Explanation {
+        let accepted = reject.is_none();
+        let detail = reject.map_or("", |r| r.detail.as_str());
         if expected_reachable(case).is_none() {
             return Explanation::of(vec![PathClass::SearchLimit]);
         }
@@ -287,11 +335,18 @@ impl TargetModel {
             Some(Prediction {
                 accept: None,
                 causes,
+                ..
             }) => Explanation::of(causes),
             Some(Prediction {
                 accept: Some(accept),
                 causes,
-            }) if accept == accepted => Explanation::of(causes),
+                reasons,
+            }) if accept == accepted => match reject {
+                Some(reject) if !reasons.iter().any(|r| r.allows(reject)) => {
+                    Explanation::Unexplained
+                }
+                _ => Explanation::of(causes),
+            },
             Some(_) => Explanation::Unexplained,
             None => self.by_features(case, accepted),
         }
@@ -364,9 +419,20 @@ impl TargetModel {
                 causes.extend(capped.map(|_| PathClass::DepthCap));
             }
         }
+        // webpki reports the most specific error of all the branches it
+        // tried and ranks its cap (MaximumPathDepthExceeded, Path) below
+        // every rule, so a reject may be the error of a shorter branch:
+        // any rule a branch within the cap breaks.
+        let mut reasons = vec![Reason::class(RejectClass::Path)];
+        if !accept {
+            for id in webpki_work(case).rules {
+                reasons.extend(label_reasons(id));
+            }
+        }
         Prediction {
             accept: Some(accept),
             causes,
+            reasons,
         }
     }
 
@@ -389,6 +455,7 @@ impl TargetModel {
                 return Prediction {
                     accept: None,
                     causes: vec![PathClass::ModelUndetermined(Undetermined::LeafIsAnchor)],
+                    reasons: Vec::new(),
                 };
             }
             vec![(vec![graph.leaf], true)]
@@ -397,29 +464,36 @@ impl TargetModel {
         };
         // The chains are those of the library: a constraint on another
         // certificate of the pool does not apply.
-        let outcomes: Vec<(bool, Vec<PathClass>)> = chains
+        let outcomes: Vec<(bool, Vec<PathClass>, Vec<Reason>)> = chains
             .iter()
             .map(|(chain, trusted)| self.evaluate(case, chain, *trusted))
             .collect();
-        let accept = outcomes.first().is_some_and(|(ok, _)| *ok);
-        if outcomes.iter().any(|(ok, _)| *ok != accept) {
+        let accept = outcomes.first().is_some_and(|(ok, _, _)| *ok);
+        if outcomes.iter().any(|(ok, _, _)| *ok != accept) {
             return Prediction {
                 accept: None,
                 causes: vec![PathClass::ModelUndetermined(Undetermined::SeveralAnchors)],
+                reasons: Vec::new(),
             };
         }
+        // The library names the first error it meets: any of the chain's.
+        let reasons = outcomes
+            .iter()
+            .flat_map(|(_, _, reasons)| reasons.iter().copied())
+            .collect();
         let causes = if accept == expected {
             Vec::new()
         } else {
             outcomes
                 .into_iter()
                 .next()
-                .map(|(_, c)| c)
+                .map(|(_, c, _)| c)
                 .unwrap_or_default()
         };
         Prediction {
             accept: Some(accept),
             causes,
+            reasons,
         }
     }
 
@@ -547,11 +621,25 @@ impl TargetModel {
 
     /// Whether the target accepts `chain` (edges), and, if it does not,
     /// the classes of why a valid path may still exist.
-    fn evaluate(&self, case: &PathCase, chain: &[usize], trusted: bool) -> (bool, Vec<PathClass>) {
+    fn evaluate(
+        &self,
+        case: &PathCase,
+        chain: &[usize],
+        trusted: bool,
+    ) -> (bool, Vec<PathClass>, Vec<Reason>) {
         let mut causes = Vec::new();
-        let valid = trusted && case.graph.check_path(chain, &case.context).is_ok();
-        if !valid {
+        let mut reasons = Vec::new();
+        // No anchor reached: the library finds no issuer.
+        let breaks = if trusted {
+            case.graph.check_path(chain, &case.context).err()
+        } else {
+            reasons.push(Reason::class(RejectClass::Path));
+            Some(Vec::new())
+        };
+        let valid = breaks.is_none();
+        if let Some(breaks) = breaks {
             causes.push(self.wrong_issuer(case, chain));
+            reasons.extend(breaks.iter().flat_map(|l| label_reasons(l.id)));
         }
         let anchor_bad = trusted
             && chain
@@ -559,6 +647,20 @@ impl TargetModel {
                 .is_some_and(|&anchor| self.anchor_rejected(case, anchor));
         if anchor_bad {
             causes.push(PathClass::AnchorChecks);
+            if let Some(&anchor) = chain.last() {
+                reasons.extend(
+                    case.graph
+                        .edge_blocks(anchor, &case.context)
+                        .iter()
+                        .flat_map(|l| label_reasons(l.id)),
+                );
+            }
+        }
+        if trusted && self.strict {
+            reasons.extend(strict_texts(case, chain).into_iter().map(|texts| Reason {
+                class: RejectClass::Policy,
+                texts,
+            }));
         }
         let strict_bad = trusted && self.strict && strict_rejected(case, chain);
         if strict_bad {
@@ -573,8 +675,16 @@ impl TargetModel {
             && explicit_policy_unmet(&case.graph, chain);
         if policy_bad {
             causes.push(PathClass::PolicyConstraintsAlways);
+            reasons.push(Reason {
+                class: RejectClass::Path,
+                texts: &["explicit policy"],
+            });
         }
-        (valid && !anchor_bad && !strict_bad && !policy_bad, causes)
+        (
+            valid && !anchor_bad && !strict_bad && !policy_bad,
+            causes,
+            reasons,
+        )
     }
 
     /// Why a greedy chain is not a valid path: an authorityKeyIdentifier
@@ -669,6 +779,10 @@ struct WebpkiWork {
     signatures: u64,
     calls: u64,
     comparisons: u64,
+    /// The ids of the rules the branches it tries break (keyUsage left
+    /// out, which webpki does not check): the errors it may report, since
+    /// it reports the most specific error of all its branches.
+    rules: BTreeSet<&'static str>,
 }
 
 /// [`WebpkiWork`] of `case`, counted up to the largest budget.
@@ -687,69 +801,100 @@ fn webpki_work(case: &PathCase) -> WebpkiWork {
     let names = u64::try_from(graph.leaf_names.len()).unwrap_or(u64::MAX);
     let mut work = WebpkiWork::default();
     let mut path = vec![graph.leaf];
-    walk_webpki(graph, &anchors, &intermediates, names, &mut path, &mut work);
+    let walk = Walk {
+        graph,
+        context: &case.context,
+        anchors: &anchors,
+        intermediates: &intermediates,
+        names,
+    };
+    work.note(graph.edge_blocks(graph.leaf, &case.context));
+    walk.from(&mut path, &mut work);
     work
 }
 
-fn walk_webpki(
-    graph: &ChainGraph,
-    anchors: &[usize],
-    intermediates: &[usize],
-    names: u64,
-    path: &mut Vec<usize>,
-    work: &mut WebpkiWork,
-) {
-    const LIMIT: u64 = 250_000;
-    if work.calls >= LIMIT {
-        return;
+impl WebpkiWork {
+    fn note(&mut self, labels: Vec<crate::asn1::Label>) {
+        self.rules.extend(
+            labels
+                .iter()
+                .map(|l| l.id)
+                .filter(|&id| id != NO_KEY_CERT_SIGN),
+        );
     }
-    work.calls += 1;
-    let Some(head) = path.last().and_then(|&e| graph.edges.get(e)) else {
-        return;
-    };
-    let issuer = &head.parts.tbs.issuer;
-    let length = u64::try_from(path.len()).unwrap_or(u64::MAX);
-    let constrained = u64::try_from(
-        path.iter()
-            .filter(|&&e| {
+}
+
+/// What webpki's search walks over.
+struct Walk<'a> {
+    graph: &'a ChainGraph,
+    context: &'a ChainContext,
+    anchors: &'a [usize],
+    intermediates: &'a [usize],
+    names: u64,
+}
+
+impl Walk<'_> {
+    fn from(&self, path: &mut Vec<usize>, work: &mut WebpkiWork) {
+        let (graph, anchors, intermediates, names) =
+            (self.graph, self.anchors, self.intermediates, self.names);
+        const LIMIT: u64 = 250_000;
+        if work.calls >= LIMIT {
+            return;
+        }
+        work.calls += 1;
+        let Some(head) = path.last().and_then(|&e| graph.edges.get(e)) else {
+            return;
+        };
+        let issuer = &head.parts.tbs.issuer;
+        let length = u64::try_from(path.len()).unwrap_or(u64::MAX);
+        let constrained = u64::try_from(
+            path.iter()
+                .filter(|&&e| {
+                    graph
+                        .edges
+                        .get(e)
+                        .is_some_and(|e| e.defects.contains(&EdgeDefect::NameConstraintsExclude))
+                })
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
+        for &anchor in anchors {
+            if graph
+                .edges
+                .get(anchor)
+                .is_some_and(|a| &a.parts.tbs.subject == issuer)
+            {
+                work.signatures = work.signatures.saturating_add(length);
+                work.comparisons = work
+                    .comparisons
+                    .saturating_add(constrained.saturating_mul(names));
+                path.push(anchor);
+                if let Err(labels) = graph.check_path(path, self.context) {
+                    work.note(labels);
+                }
+                path.pop();
+            }
+        }
+        // The leaf and at most six intermediates.
+        if path.len() > usize::from(WEBPKI_MAX_INTERMEDIATES) {
+            return;
+        }
+        for &next in intermediates {
+            let Some(candidate) = graph.edges.get(next) else {
+                continue;
+            };
+            let looped = path.iter().any(|&e| {
                 graph
                     .edges
                     .get(e)
-                    .is_some_and(|e| e.defects.contains(&EdgeDefect::NameConstraintsExclude))
-            })
-            .count(),
-    )
-    .unwrap_or(u64::MAX);
-    for &anchor in anchors {
-        if graph
-            .edges
-            .get(anchor)
-            .is_some_and(|a| &a.parts.tbs.subject == issuer)
-        {
-            work.signatures = work.signatures.saturating_add(length);
-            work.comparisons = work
-                .comparisons
-                .saturating_add(constrained.saturating_mul(names));
-        }
-    }
-    // The leaf and at most six intermediates.
-    if path.len() > usize::from(WEBPKI_MAX_INTERMEDIATES) {
-        return;
-    }
-    for &next in intermediates {
-        let Some(candidate) = graph.edges.get(next) else {
-            continue;
-        };
-        let looped = path.iter().any(|&e| {
-            graph
-                .edges
-                .get(e)
-                .is_some_and(|e| e.subject == candidate.subject)
-        });
-        if &candidate.parts.tbs.subject == issuer && !looped {
-            path.push(next);
-            walk_webpki(graph, anchors, intermediates, names, path, work);
-            path.pop();
+                    .is_some_and(|e| e.subject == candidate.subject)
+            });
+            if &candidate.parts.tbs.subject == issuer && !looped {
+                work.note(graph.edge_blocks(next, self.context));
+                path.push(next);
+                self.from(path, work);
+                path.pop();
+            }
         }
     }
 }
@@ -796,6 +941,49 @@ const ANY_POLICY: &[u8] = &[0x55, 0x1d, 0x20, 0x00];
 /// Whether OpenSSL's `X509_STRICT` checks refuse a certificate of `chain`
 /// (edges, anchor last): a CA without keyUsage anywhere, a missing AKI key
 /// identifier below the last, a CA without a subjectKeyIdentifier.
+/// The texts OpenSSL's `X509_STRICT` checks can refuse a certificate of
+/// `chain` (edges, anchor last) with, each a one-text slice of
+/// [`STRICT_TEXTS`]. A CA with a pathLenConstraint and no keyCertSign
+/// (none in its keyUsage, or no keyUsage at all, where OpenSSL leaves
+/// `ex_kusage` 0) is refused for that first, so its missing keyUsage is not
+/// the text. A CA whose keyUsage lacks keyCertSign is refused by check_ca
+/// (invalid CA, Path, which check_path's rules give) before the strict
+/// checks; the pathLen text is allowed for it too.
+fn strict_texts(case: &PathCase, chain: &[usize]) -> Vec<&'static [&'static str]> {
+    let mut texts = Vec::new();
+    if chain.len() < 2 {
+        return texts;
+    }
+    for (at, &edge) in chain.iter().enumerate() {
+        let (Some(certificate), Some(labels)) = (
+            case.graph.edges.get(edge),
+            case.graph
+                .pool
+                .iter()
+                .position(|&e| e == edge)
+                .and_then(|at| case.labels.get(at)),
+        ) else {
+            continue;
+        };
+        let has = |id: &str| labels.iter().any(|l| l.id == id);
+        let no_key_usage = has(CA_NO_KEY_USAGE);
+        let no_cert_sign = no_key_usage || certificate.defects.contains(&EdgeDefect::NoKeyCertSign);
+        if certificate.path_len.is_some() && no_cert_sign {
+            texts.push(&STRICT_TEXTS[0..1]);
+        } else if no_key_usage {
+            texts.push(&STRICT_TEXTS[1..2]);
+        }
+        if has(AKI_MISSING) && at + 1 < chain.len() {
+            texts.push(&STRICT_TEXTS[2..3]);
+        }
+        if has(SKI_MISSING_IN_CA) {
+            texts.push(&STRICT_TEXTS[3..4]);
+        }
+    }
+    texts.dedup();
+    texts
+}
+
 fn strict_rejected(case: &PathCase, chain: &[usize]) -> bool {
     if chain.len() < 2 {
         return false;
@@ -899,6 +1087,24 @@ mod tests {
         ))
     }
 
+    /// A reject of `class` with `detail`.
+    fn rejected(class: RejectClass, detail: &str) -> Reject {
+        Reject {
+            class,
+            detail: detail.to_owned(),
+        }
+    }
+
+    /// A reject of the first reason `model` gives for rejecting `case`
+    /// (Path for one it does not reject).
+    fn predicted(model: &TargetModel, case: &PathCase) -> Reject {
+        let reason = model
+            .predict(case)
+            .and_then(|p| p.reasons.first().copied())
+            .unwrap_or(Reason::class(RejectClass::Path));
+        rejected(reason.class, reason.texts.first().copied().unwrap_or("x"))
+    }
+
     fn expected(classes: &[PathClass]) -> Explanation {
         Explanation::Expected(classes.to_vec())
     }
@@ -939,10 +1145,13 @@ mod tests {
                 && boringssl().predicts_accept(c) == Some(false)
         });
         let greedy = expected(&[PathClass::GreedyBuilder]);
-        assert_eq!(boringssl().explain_verdict(&case, false, "x"), greedy);
+        assert_eq!(
+            boringssl().explain_verdict(&case, Some(&predicted(&boringssl(), &case))),
+            greedy
+        );
         assert_eq!(webpki().predicts_accept(&case), Some(true));
         assert_eq!(
-            webpki().explain_verdict(&case, false, "x"),
+            webpki().explain_verdict(&case, Some(&predicted(&webpki(), &case))),
             Explanation::Unexplained
         );
         // A target without a model is explained by its declaration and the
@@ -950,14 +1159,18 @@ mod tests {
         let other = TargetModel::of(&handshake("other", "", &[]));
         assert_eq!(other.predicts_accept(&case), None);
         assert_eq!(
-            other.explain_verdict(&case, false, "x"),
+            other.explain_verdict(&case, Some(&predicted(&other, &case))),
             Explanation::FeatureOnly(vec![PathClass::GreedyBuilder])
         );
-        assert!(other.explain_verdict(&case, false, "x").is_flagged());
+        assert!(
+            other
+                .explain_verdict(&case, Some(&predicted(&other, &case)))
+                .is_flagged()
+        );
         assert!(!greedy.is_flagged());
         let plain = find(2, 0, 0, reachable);
         assert_eq!(
-            other.explain_verdict(&plain, false, "x"),
+            other.explain_verdict(&plain, Some(&predicted(&other, &plain))),
             Explanation::Unexplained
         );
     }
@@ -971,11 +1184,11 @@ mod tests {
                 && aws_lc().predicts_accept(c) == Some(false)
         });
         assert_eq!(
-            aws_lc().explain_verdict(&case, false, "x"),
+            aws_lc().explain_verdict(&case, Some(&predicted(&aws_lc(), &case))),
             expected(&[PathClass::AkidIssuerMatching])
         );
         assert_eq!(
-            webpki().explain_verdict(&case, false, "x"),
+            webpki().explain_verdict(&case, Some(&predicted(&webpki(), &case))),
             Explanation::Unexplained
         );
     }
@@ -1012,6 +1225,189 @@ mod tests {
         }
     }
 
+    /// A reject is explained only for a reason the model gives: the class
+    /// of a rule the greedy chain breaks, OpenSSL's strict texts, a path
+    /// rule for webpki's cap.
+    #[test]
+    fn a_reject_for_another_reason_than_the_models_is_unexplained() {
+        let greedy = find(4, 0, 2, |c| {
+            reachable(c)
+                && labelled(c, AMBIGUOUS_ISSUER)
+                && !labelled(c, AKI_NAMES_DECOY)
+                && boringssl().predicts_accept(c) == Some(false)
+        });
+        let name = rejected(RejectClass::Name, "hostname mismatch");
+        assert_eq!(
+            boringssl().explain_verdict(&greedy, Some(&name)),
+            Explanation::Unexplained
+        );
+        let strict = find(4, 1, 0, |c| reachable(c) && labelled(c, CA_NO_KEY_USAGE));
+        assert_eq!(
+            openssl().explain_verdict(&strict, Some(&rejected(RejectClass::Policy, "x"))),
+            Explanation::Unexplained
+        );
+        let text = rejected(
+            RejectClass::Policy,
+            "CA cert does not include key usage extension",
+        );
+        assert_eq!(
+            openssl().explain_verdict(&strict, Some(&text)),
+            expected(&[PathClass::X509Strict])
+        );
+        let deep = find(
+            8,
+            0,
+            0,
+            |c| matches!(&c.expected, Expectation::Reachable(p) if p.len() > 8),
+        );
+        assert_eq!(
+            webpki().explain_verdict(&deep, Some(&rejected(RejectClass::Time, "CertExpired"))),
+            Explanation::Unexplained
+        );
+    }
+
+    /// Cases of the M6.10 smoke run (pool seed 15000000, c8-ec) where
+    /// webpki rejected a chain over its cap with the error of a shorter
+    /// branch, which it ranks above the cap: each such error is a rule a
+    /// branch within the cap breaks, so the depth cap explains it, and an
+    /// error no branch produces does not.
+    #[cfg(feature = "ec")]
+    #[test]
+    fn a_shorter_branchs_error_is_a_reason_of_the_depth_cap() {
+        use crate::engine::{Choice, Tail};
+        let profile = ChainProfile::from_config(
+            "chain;depth-max=8;defects-max=3;extras-max=4;kinds=ecdsa-p256,ecdsa-p384,ecdsa-p521",
+        )
+        .expect("a profile");
+        let pool = KeyPool::new(15_000_000);
+        let cases = [
+            (
+                "i2,b1,i1,b1,i2,b1,i0,b1,i2,b1,i1,b1,i0,b1,i1,b0,i0,b1,i5,i16,i30,b1,i4,i14,i40,b1,i3,\
+                 i15,i25,b1,i5,i16,i53,i2027,i7,i7,i19,i26,i35,b1,b1,i5,i44,b1,i2,i17,b1,i11,i11,i110,\
+                 i4,i1,i8,i2,i1,i2,i4,i0,i5,i2,i3,i2,i4,i1,i1,i0",
+                RejectClass::Path,
+                "PathLenConstraintViolated",
+            ),
+            (
+                "i2,b1,i0,b1,i0,b1,i0,b1,i2,b1,i1,b1,i1,b1,i1,b1,i2,i2,b1,i5,i1,i39,b1,i3,i17,i53,b1,i2,\
+                 i61,i6,b1,i5,i28,i31,i2019,i9,i10,i19,i51,i16,b1,b1,i0,i62,b0,i260,i2,i1,i4,i0,i11,\
+                 i12,i3,i2,i0,i8,i6,i2,i0,i4,i2,i0,i0",
+                RejectClass::Time,
+                "CertExpired",
+            ),
+            (
+                "i0,b1,i2,b1,i1,b1,i2,b1,i1,b1,i2,b1,i0,b1,i0,b1,i1,i1,b1,i5,i8,i62,b1,i3,i20,i27,b1,\
+                 i4,i42,i47,b1,i1,i49,i6,i2032,i11,i17,i20,i14,i49,b0,b0,i226,i0,i6,i0,i6,i8,i10,i6,\
+                 i3,i5,i4,i2,i2,i5,i3,i1,i2,i0",
+                RejectClass::Signature,
+                "InvalidSignatureForPublicKey",
+            ),
+        ];
+        for (choices, class, detail) in cases {
+            let choices: Vec<Choice> = choices
+                .split(',')
+                .map(|c| match c.split_at(1) {
+                    ("b", v) => Choice::Boolean(v == "1"),
+                    (_, v) => Choice::Integer(v.parse().expect("an integer")),
+                })
+                .collect();
+            let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+            let case = profile.generate(&mut tc, &pool).expect("replays");
+            assert_eq!(webpki().predicts_accept(&case), Some(false), "{detail}");
+            assert_eq!(
+                webpki().explain_verdict(&case, Some(&rejected(class, detail))),
+                expected(&[PathClass::DepthCap]),
+                "{detail}"
+            );
+            assert_eq!(
+                webpki().explain_verdict(&case, Some(&rejected(RejectClass::Name, "x"))),
+                Explanation::Unexplained,
+                "{detail}"
+            );
+        }
+    }
+
+    /// A case of the M6.10 smoke rerun (c4-ed-1, pool seed 3000000): the
+    /// greedy chain passes a bridge CA with pathLenConstraint 0 and no
+    /// keyUsage; OpenSSL refuses it with the pathLen text (it leaves
+    /// ex_kusage 0 without the extension and tests the pathLen first), not
+    /// with the missing-keyUsage one.
+    #[test]
+    fn a_ca_with_a_path_length_and_no_key_usage_is_refused_for_the_path_length() {
+        use crate::engine::{Choice, Tail};
+        let profile =
+            ChainProfile::from_config("chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519")
+                .expect("a profile");
+        let choices: Vec<Choice> = "i0,b1,i0,b1,i0,b1,i0,b1,i0,i0,b1,i6,i54,i9,b1,i2,i50,i11,\
+                                    i2015,i6,i27,i7,i1,i3,b0,b1,i11,i46,b1,i5,i18,i338,i3,i4,i8,i2,\
+                                    i1,i0,i7,i3,i4,i4,i0,i0,i0"
+            .split(',')
+            .map(|c| match c.split_at(1) {
+                ("b", v) => Choice::Boolean(v == "1"),
+                (_, v) => Choice::Integer(v.parse().expect("an integer")),
+            })
+            .collect();
+        let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+        let case = profile
+            .generate(&mut tc, &KeyPool::new(3_000_000))
+            .expect("replays");
+        assert!(labelled(&case, CA_NO_KEY_USAGE));
+        assert!(labelled(
+            &case,
+            "pki.basic-constraints.pathlen-without-key-cert-sign"
+        ));
+        assert_eq!(openssl().predicts_accept(&case), Some(false));
+        let path_len = rejected(
+            RejectClass::Policy,
+            "Path length given without key usage keyCertSign",
+        );
+        let explanation = openssl().explain_verdict(&case, Some(&path_len));
+        assert!(
+            matches!(&explanation, Explanation::Expected(c) if c.contains(&PathClass::X509Strict)),
+            "{explanation:?}"
+        );
+        let key_usage = rejected(
+            RejectClass::Policy,
+            "CA cert does not include key usage extension",
+        );
+        assert_eq!(
+            openssl().explain_verdict(&case, Some(&key_usage)),
+            Explanation::Unexplained
+        );
+    }
+
+    /// OpenSSL's X509_STRICT refuses a pathLenConstraint without
+    /// keyCertSign (class Policy) before check_ca refuses the CA: a reason
+    /// of a chain through such a CA.
+    #[test]
+    fn a_path_length_without_key_cert_sign_is_an_openssl_strict_reason() {
+        let mut case = find(
+            2,
+            0,
+            0,
+            |c| matches!(&c.expected, Expectation::Reachable(p) if p.len() == 3),
+        );
+        let Expectation::Reachable(path) = case.expected.clone() else {
+            unreachable!("reachable");
+        };
+        let chain: Vec<usize> = path
+            .iter()
+            .map(|&at| case.graph.pool[usize::try_from(at).expect("an index")])
+            .collect();
+        let ca = &mut case.graph.edges[chain[1]];
+        ca.defects.push(EdgeDefect::NoKeyCertSign);
+        ca.path_len = Some(1);
+        let text = rejected(
+            RejectClass::Policy,
+            "Path length given without key usage keyCertSign",
+        );
+        let (ok, _, reasons) = openssl().evaluate(&case, &chain, true);
+        assert!(!ok);
+        assert!(reasons.iter().any(|r| r.allows(&text)), "{reasons:?}");
+        let (_, _, reasons) = aws_lc().evaluate(&case, &chain, true);
+        assert!(!reasons.iter().any(|r| r.allows(&text)), "{reasons:?}");
+    }
+
     #[test]
     fn a_ca_without_key_cert_sign_is_explained_for_a_target_that_ignores_key_usage() {
         let case = find(4, 1, 0, |c| {
@@ -1020,9 +1416,9 @@ mod tests {
         });
         let ignored = expected(&[PathClass::KeyUsageIgnored]);
         assert_eq!(webpki().predicts_accept(&case), Some(true));
-        assert_eq!(webpki().explain_verdict(&case, true, ""), ignored);
+        assert_eq!(webpki().explain_verdict(&case, None), ignored);
         assert_eq!(
-            aws_lc().explain_verdict(&case, true, ""),
+            aws_lc().explain_verdict(&case, None),
             Explanation::Unexplained
         );
         assert_eq!(webpki().explain_chain(&[NO_KEY_CERT_SIGN]), ignored);
@@ -1047,11 +1443,11 @@ mod tests {
         );
         assert_eq!(webpki().predicts_accept(&case), Some(false));
         assert_eq!(
-            webpki().explain_verdict(&case, false, "x"),
+            webpki().explain_verdict(&case, Some(&predicted(&webpki(), &case))),
             expected(&[PathClass::DepthCap])
         );
         assert_eq!(
-            aws_lc().explain_verdict(&case, false, "x"),
+            aws_lc().explain_verdict(&case, Some(&predicted(&aws_lc(), &case))),
             Explanation::Unexplained
         );
         let short = find(
@@ -1076,7 +1472,7 @@ mod tests {
         );
         let detail = "MaximumSignatureChecksExceeded (webpki budget: 100 signature checks)";
         assert_eq!(
-            webpki().explain_verdict(&case, false, detail),
+            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
             Explanation::Unexplained
         );
         let graph = &mut case.graph;
@@ -1101,20 +1497,20 @@ mod tests {
         // signatures: 122 checks at most.
         assert_eq!(webpki_work(&case).signatures, 122);
         assert_eq!(
-            webpki().explain_verdict(&case, false, detail),
+            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
             expected(&[PathClass::Budget])
         );
         let calls = "MaximumPathBuildCallsExceeded (webpki budget: 200000 path-building calls)";
         assert_eq!(
-            webpki().explain_verdict(&case, false, calls),
+            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, calls))),
             Explanation::Unexplained
         );
         assert_eq!(
-            aws_lc().explain_verdict(&case, false, detail),
+            aws_lc().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
             Explanation::Unexplained
         );
         assert_eq!(
-            webpki().explain_verdict(&case, false, "BadDer"),
+            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Encoding, "BadDer"))),
             Explanation::Unexplained
         );
     }
@@ -1124,12 +1520,12 @@ mod tests {
         let case = find(4, 1, 0, |c| reachable(c) && labelled(c, CA_NO_KEY_USAGE));
         assert_eq!(openssl().predicts_accept(&case), Some(false));
         assert_eq!(
-            openssl().explain_verdict(&case, false, "x"),
+            openssl().explain_verdict(&case, Some(&predicted(&openssl(), &case))),
             expected(&[PathClass::X509Strict])
         );
         assert_eq!(aws_lc().predicts_accept(&case), Some(true));
         assert_eq!(
-            aws_lc().explain_verdict(&case, false, "x"),
+            aws_lc().explain_verdict(&case, Some(&predicted(&aws_lc(), &case))),
             Explanation::Unexplained
         );
     }
@@ -1143,11 +1539,11 @@ mod tests {
         assert!(case.graph.reachable(&case.context).is_ok());
         assert_eq!(aws_lc().predicts_accept(&case), Some(false));
         assert_eq!(
-            aws_lc().explain_verdict(&case, false, "x"),
+            aws_lc().explain_verdict(&case, Some(&predicted(&aws_lc(), &case))),
             expected(&[PathClass::AnchorChecks])
         );
         assert_eq!(
-            webpki().explain_verdict(&case, false, "x"),
+            webpki().explain_verdict(&case, Some(&predicted(&webpki(), &case))),
             Explanation::Unexplained
         );
     }
@@ -1181,7 +1577,7 @@ mod tests {
         let detail = "no explicit policy";
         assert_eq!(boringssl().predicts_accept(&case), Some(true));
         assert_eq!(
-            boringssl().explain_verdict(&case, false, detail),
+            boringssl().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
             Explanation::Unexplained
         );
         let Expectation::Reachable(path) = case.expected.clone() else {
@@ -1197,11 +1593,11 @@ mod tests {
         require_explicit_policy(&mut case.graph.edges[upper_ca], 2);
         assert_eq!(boringssl().predicts_accept(&case), Some(false));
         assert_eq!(
-            boringssl().explain_verdict(&case, false, detail),
+            boringssl().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
             expected(&[PathClass::PolicyConstraintsAlways])
         );
         assert_eq!(
-            openssl().explain_verdict(&case, false, detail),
+            openssl().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
             Explanation::Unexplained
         );
         // A policy every certificate below the anchor asserts meets it.
@@ -1231,12 +1627,12 @@ mod tests {
         case.expected = Expectation::Reachable(vec![case.leaf]);
         assert_eq!(openssl().predicts_accept(&case), None);
         assert_eq!(
-            openssl().explain_verdict(&case, false, "x"),
+            openssl().explain_verdict(&case, Some(&predicted(&openssl(), &case))),
             expected(&[PathClass::ModelUndetermined(Undetermined::LeafIsAnchor)])
         );
         assert_eq!(boringssl().predicts_accept(&case), Some(true));
         assert_eq!(
-            boringssl().explain_verdict(&case, false, "x"),
+            boringssl().explain_verdict(&case, Some(&predicted(&boringssl(), &case))),
             Explanation::Unexplained
         );
     }
@@ -1275,7 +1671,10 @@ mod tests {
         let undetermined = expected(&[PathClass::ModelUndetermined(Undetermined::SeveralAnchors)]);
         for model in [aws_lc(), openssl(), boringssl()] {
             assert_eq!(model.predicts_accept(&case), None);
-            assert_eq!(model.explain_verdict(&case, false, "x"), undetermined);
+            assert_eq!(
+                model.explain_verdict(&case, Some(&predicted(&model, &case))),
+                undetermined
+            );
         }
         assert!(undetermined.is_flagged());
         assert_eq!(webpki().predicts_accept(&case), Some(true));
@@ -1288,7 +1687,7 @@ mod tests {
         for model in [webpki(), aws_lc(), openssl(), boringssl()] {
             assert_eq!(model.predicts_accept(&case), None);
             assert_eq!(
-                model.explain_verdict(&case, true, ""),
+                model.explain_verdict(&case, None),
                 expected(&[PathClass::SearchLimit])
             );
         }

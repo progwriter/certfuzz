@@ -237,11 +237,9 @@ fn report(target: &PathTargetResult) -> PathTargetReport {
 /// not the expectation.
 fn explain(case: &PathCase, target: &PathTargetResult, model: &TargetModel) -> Explanation {
     match &target.observed {
-        Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => {
-            model.explain_verdict(case, true, "")
-        }
+        Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => model.explain_verdict(case, None),
         Observed::Ran(Outcome::Returned(Verdict::Reject(reject))) => {
-            model.explain_verdict(case, false, &reject.detail)
+            model.explain_verdict(case, Some(reject))
         }
         _ => Explanation::Unexplained,
     }
