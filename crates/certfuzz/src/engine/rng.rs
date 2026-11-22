@@ -36,9 +36,15 @@ pub(super) fn mix(seed: u64, index: u64) -> u64 {
     SplitMix64(seed.wrapping_add(index.wrapping_mul(SPLITMIX_STEP))).next_u64()
 }
 
-/// xoshiro256** (Blackman and Vigna, <https://prng.di.unimi.it/xoshiro256starstar.c>).
+/// xoshiro256** (Blackman and Vigna, <https://prng.di.unimi.it/xoshiro256starstar.c>),
+/// seeded by SplitMix64.
+///
+/// The stream a seed produces is part of the replay contract: it changes
+/// only with the format version. It is not cryptographically secure; it is
+/// public so that `pki` can derive test key material from a seed without
+/// OS randomness.
 #[derive(Clone, Debug)]
-pub(super) struct Rng {
+pub struct Rng {
     s: [u64; 4],
 }
 
@@ -46,14 +52,15 @@ impl Rng {
     /// Seeds the generator. The state is never all zero: SplitMix64 maps
     /// its counter bijectively, so at most one of any 2^64 consecutive
     /// outputs is zero.
-    pub(super) fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         let mut sm = SplitMix64(seed);
         Self {
             s: [sm.next_u64(), sm.next_u64(), sm.next_u64(), sm.next_u64()],
         }
     }
 
-    pub(super) fn next_u64(&mut self) -> u64 {
+    /// The next 64 bits of the stream.
+    pub fn next_u64(&mut self) -> u64 {
         let s = &mut self.s;
         let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9);
         let t = s[1] << 17;
@@ -125,6 +132,16 @@ fn split(m: u128) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_seeds_give_equal_streams_and_different_seeds_do_not() {
+        let stream = |seed| {
+            let mut rng = Rng::new(seed);
+            (0..8).map(|_| rng.next_u64()).collect::<Vec<_>>()
+        };
+        assert_eq!(stream(5), stream(5));
+        assert_ne!(stream(5), stream(6));
+    }
 
     #[test]
     fn mix_is_the_indexth_splitmix_output_and_never_repeats() {

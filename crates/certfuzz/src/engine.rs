@@ -12,9 +12,10 @@
 //! - [`TestCase`], the source generators draw from, with a seeded random
 //!   backend and a replay backend (punning misaligned choices to the
 //!   simplest value), a [`Budget`], and the span table ([`Span`],
-//!   [`SpanLabel`]). The PRNG is private and implemented here
-//!   (SplitMix64 seeds xoshiro256**), so the stream a seed produces is
-//!   pinned by the format version rather than by a crate release;
+//!   [`SpanLabel`]). The PRNG ([`Rng`], public for `pki`'s key material)
+//!   is implemented here (SplitMix64 seeds xoshiro256**), so the stream a
+//!   seed produces is pinned by the format version rather than by a crate
+//!   release;
 //! - a byte-stream backend ([`TestCase::from_bytes`]) that is total and
 //!   mutation-local, for a fuzzer to drive;
 //! - generators and combinators ([`Generator`], [`just`], [`integers`],
@@ -48,6 +49,7 @@ pub use generator::{
     Generator, MAX_RECURSION_DEPTH, bind, booleans, bytes, filter, integers, just, labeled, map,
     one_of, option, recursive, signed, vec, weighted,
 };
+pub use rng::Rng;
 pub use runner::{
     CaseRecord, CaseSource, FailedCase, Failure, Phases, Report, RunConfig, ShrinkStats,
     StopReason, run,
