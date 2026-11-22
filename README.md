@@ -87,8 +87,11 @@ bytes of the request say (accept with a field view, reject, crash, hang, break t
 `target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan) variant; `ci` runs
 it as the `c-adapters` step before the tests. `crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the
 dummy worker through `host::process`, and feeds the sanitized worker every truncation and single-octet mutation of a
-session and compares what it does with the Rust codec's reading of the same bytes. It skips what is not built. Fetching
-and building the libraries comes with their shims. `release-check` requires the SPDX line of AGENTS.md on the first line
+session and compares what it does with the Rust codec's reading of the same bytes. It skips what is not built.
+`cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (AWS-LC, OpenSSL, BoringSSL: name,
+version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose sha256 differs, and
+extracts it next to it; a verified, extracted library is not fetched again. It needs network access and curl and tar, and
+`ci` never runs it. `release-check` requires the SPDX line of AGENTS.md on the first line
 of every tracked `.rs` (`// SPDX-...`), `.c` and `.h` (`/* SPDX-... */`) file and every `CMakeLists.txt` or `.cmake`
 file (`# SPDX-...`). Maintainers may keep a local, untracked `.release-check-patterns` file that
 `cargo xtask release-check` reads; without it the pattern gate is skipped and `ci` prints

@@ -7,6 +7,7 @@ use std::process::ExitCode;
 mod adapters;
 mod annotations;
 mod c_adapters;
+mod c_libs;
 mod ci;
 mod duvet;
 mod fetch;
@@ -30,6 +31,10 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     (
         "build-c-adapters",
         "build the C workers of adapters/c (plain and ASan variants)",
+    ),
+    (
+        "fetch-c-libs",
+        "download, verify and extract the pinned C libraries",
     ),
     ("ci", "run the full local CI pipeline"),
 ];
@@ -95,6 +100,7 @@ fn main() -> ExitCode {
         Some("fetch-specs") => report(fetch::run(&repo_root())),
         Some("adapters") => report(adapters::run(&repo_root())),
         Some("build-c-adapters") => report(c_adapters::run(&repo_root())),
+        Some("fetch-c-libs") => report(c_libs::run(&repo_root())),
         Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");

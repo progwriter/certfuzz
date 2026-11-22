@@ -68,3 +68,9 @@ in effect on the date of its publication (TLP 4.0, effective 28 December 2009)
 allows
 (https://trustee.ietf.org/license-info)
 (`.duvet/specifications/www.rfc-editor.org/rfc/rfc6818.txt`).
+
+The C libraries that certfuzz tests (AWS-LC, OpenSSL and BoringSSL) are not part of this repository. `cargo xtask
+fetch-c-libs` downloads pinned release tarballs from their upstream projects into `target/c/` at build time, and
+nothing from them is committed or redistributed here. Their licences, listed in `adapters/c/fetch.toml`, are those of
+the upstream projects: Apache-2.0 for OpenSSL 3.5 and BoringSSL, and Apache-2.0 OR ISC (with parts under the OpenSSL,
+SSLeay and MIT licences) for AWS-LC.

@@ -34,7 +34,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     Err("neither `sha256sum` nor `shasum` is installed".to_owned())
 }
 
-fn is_sha256(s: &str) -> bool {
+pub fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
