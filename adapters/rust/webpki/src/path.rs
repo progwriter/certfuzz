@@ -231,7 +231,8 @@ fn index_of(certs: &[&[u8]], offered: &[u32], der: &[u8]) -> Option<u32> {
 ///
 /// An anchor that webpki cannot read as a trust anchor is left out of the
 /// set, as rustls's `RootCertStore::add_parsable_certificates` leaves out
-/// what it cannot parse; a path that needs it then has no anchor.
+/// what it cannot parse; a path that needs it then has no anchor. An
+/// intermediate webpki cannot decode is left out too (spec 5.7).
 pub(crate) fn path(
     certs: &[&[u8]],
     leaf: u32,
@@ -277,9 +278,17 @@ fn run(
     let leaf_der = CertificateDer::from(leaf_bytes);
     let end_entity = EndEntityCert::try_from(&leaf_der)
         .map_err(|e| Verdict::Reject(reject::from_error(&e, leaf_bytes)))?;
+    // webpki skips an intermediate it cannot decode but ranks the decoding
+    // error above `UnknownIssuer`, so the reject would not be the one
+    // without it (spec 5.7). `EndEntityCert::try_from` is the decoder
+    // webpki uses for an intermediate (`Cert::from_der`).
     let offered = intermediates
         .iter()
         .map(|&at| cert(certs, at).map(CertificateDer::from))
+        .filter(|der| {
+            der.as_ref()
+                .map_or(true, |der| EndEntityCert::try_from(der).is_ok())
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let anchor_ders = anchors
         .iter()

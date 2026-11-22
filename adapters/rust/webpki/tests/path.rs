@@ -641,6 +641,51 @@ fn an_unreadable_anchor_is_skipped() {
     assert_eq!(answer(ask(&mut host, &case), "garbage first"), Ok(want));
 }
 
+/// Spec 5.7: an intermediate webpki cannot decode (garbage, or a
+/// certificate with bytes after it) is left out, and the answer is the one
+/// without it, the reject's class and detail included (webpki would rank
+/// its decoding error above `UnknownIssuer`); an anchor it cannot decode is
+/// left out too, and a leaf it cannot decode is an Encoding reject.
+#[test]
+fn certificates_that_do_not_decode_are_left_out_but_the_leaf() {
+    let pool = KeyPool::new(1);
+    let mut host = host();
+    let case = plain(&pool, KeyKind::Ed25519, 1);
+    let Expectation::Reachable(want) = case.expected.clone() else {
+        panic!("a plain chain is reachable");
+    };
+    let at = u32::try_from(case.certs.len()).expect("an index");
+    let mut trailing =
+        case.certs[usize::try_from(case.intermediates[0]).expect("an index")].clone();
+    trailing.push(0);
+    for bad in [vec![0x30, 0x03, 0x02, 0x01, 0x00], trailing] {
+        let mut with = case.clone();
+        with.certs.push(bad.clone());
+        with.requirements.push(with.requirements[0]);
+        with.intermediates.insert(0, at);
+        assert_eq!(answer(ask(&mut host, &with), "valid"), Ok(want.clone()));
+        let mut without = with.clone();
+        without.intermediates.retain(|&i| i == at);
+        let mut alone = case.clone();
+        alone.intermediates.clear();
+        let want_reject = answer(ask(&mut host, &alone), "no issuer").expect_err("no issuer");
+        assert_eq!(
+            answer(ask(&mut host, &without), "undecodable only"),
+            Err(want_reject),
+            "{bad:02x?}"
+        );
+        let mut anchor = with.clone();
+        anchor.intermediates.remove(0);
+        anchor.anchors.insert(0, at);
+        assert_eq!(answer(ask(&mut host, &anchor), "anchor"), Ok(want.clone()));
+        let mut leaf = with;
+        leaf.intermediates.remove(0);
+        leaf.leaf = at;
+        let reject = answer(ask(&mut host, &leaf), "leaf").expect_err("an undecodable leaf");
+        assert_eq!(reject.class, RejectClass::Encoding, "{reject:?}");
+    }
+}
+
 /// A plain chain of seven intermediates is valid but over webpki's cap:
 /// the reject is of class Path and names the cap.
 #[test]
