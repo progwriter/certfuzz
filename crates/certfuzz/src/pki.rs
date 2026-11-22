@@ -24,10 +24,9 @@
 //!   case, on the engine's pinned PRNG, for key material and signatures;
 //! - the [`Signer`] trait with its [`KeySigner`] enum, and the [`KeyPool`]
 //!   that derives and keeps the keys, from which a case draws an index
-//!   only; Ed25519 (RFC 8410) is the first family, behind the `ed25519`
-//!   feature;
-//! - `EcdsaSigner`, ECDSA on P-256, P-384 and P-521 (RFC 5480, RFC 6979)
-//!   behind the `ec` feature, with the signature value as two integers.
+//!   only; Ed25519 (RFC 8410) behind the `ed25519` feature, and ECDSA on
+//!   P-256, P-384 and P-521 (RFC 5480, RFC 6979, `EcdsaSigner`) behind
+//!   `ec`, which also gives the signature value as two integers.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.

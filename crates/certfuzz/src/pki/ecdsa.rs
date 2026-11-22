@@ -257,6 +257,7 @@ impl Signer for EcdsaSigner {
 mod tests {
     use super::*;
     use crate::asn1::{Limits, ParsedKind, collect_labels, parse};
+    use crate::pki::{KeyKind, KeyPool};
     use p256::ecdsa::signature::Verifier as _;
 
     fn hex(text: &str) -> Vec<u8> {
@@ -556,10 +557,69 @@ mod tests {
     }
 
     #[test]
+    fn key_zero_of_pool_zero_is_pinned_on_every_curve() {
+        // A change of these values is a change of every stored key: a
+        // Cargo.lock bump or a code change altered key derivation.
+        let pool = KeyPool::new(0);
+        for (curve, want) in [
+            (
+                Curve::P256,
+                concat!(
+                    "3059301306072a8648ce3d020106082a8648ce3d030107034200046f9e4cabff",
+                    "78a545da46d1d445716ecde514cd8ad3ede10139833e975cbd48cf7bce817ee8",
+                    "bd872b299347a227203efd4ca1d8ed481040f8aeefd02c5a745bf1"
+                ),
+            ),
+            (
+                Curve::P384,
+                concat!(
+                    "3076301006072a8648ce3d020106052b8104002203620004fc95b0cd46138983",
+                    "ecb203db3e54b580a3dd2077488b36a42456ca29cb9d203232a3aaa3b2d5330d",
+                    "f047722352364390ab3e324e7f2c0b39761e4d1eeff01c7fcdf7bf9096eacc66",
+                    "7fa1f41091345198c927c9f6aa033c128b2f916d85c2b570"
+                ),
+            ),
+            (
+                Curve::P521,
+                concat!(
+                    "30819b301006072a8648ce3d020106052b810400230381860004017437bd21a4",
+                    "fad43b0bd0989c535e014ef8e12e75f9d32c0e41de7e18c81d238047aa3d839f",
+                    "957a9b7c10024827a4d535116c137b1822b8dcd100b0a6c515a55fa001406f1c",
+                    "09f4d63485072af1ace566c51ef308b5d13bcddb08ee72f0cb0814f5e4d724c1",
+                    "fa53b759f98ac0b9dfa4c58913f2a36ce55b1dd17985a7bf58169abb04ab"
+                ),
+            ),
+        ] {
+            let key = pool.signer(KeyKind::Ecdsa(curve), 0).expect("in range");
+            let got: String = der(&key.subject_public_key_info())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(got, want, "{curve:?}");
+        }
+    }
+
+    #[test]
     fn a_scalar_of_zero_or_the_wrong_width_is_rejected() {
         assert!(EcdsaSigner::from_scalar(Curve::P256, &[0; 32]).is_err());
         assert!(EcdsaSigner::from_scalar(Curve::P256, &[1; 31]).is_err());
         assert!(EcdsaSigner::from_scalar(Curve::P384, &[0xFF; 48]).is_err());
+    }
+
+    #[test]
+    fn the_pool_gives_the_same_ecdsa_key_for_the_same_seed_and_index() {
+        for curve in [Curve::P256, Curve::P384, Curve::P521] {
+            let kind = KeyKind::Ecdsa(curve);
+            let spki = |seed: u64, index: u8| {
+                der(&KeyPool::new(seed)
+                    .signer(kind, index)
+                    .expect("in range")
+                    .subject_public_key_info())
+            };
+            assert_eq!(spki(1, 2), spki(1, 2), "{curve:?}");
+            assert_ne!(spki(1, 2), spki(1, 3), "{curve:?}");
+            assert_ne!(spki(1, 2), spki(2, 2), "{curve:?}");
+        }
     }
 
     #[test]

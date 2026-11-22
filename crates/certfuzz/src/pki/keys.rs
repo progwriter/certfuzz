@@ -2,6 +2,10 @@
 //! The key pool: a case picks a key by index, and the pool derives and keeps
 //! the key.
 
+#[cfg(feature = "ec")]
+use super::algorithm::Curve;
+#[cfg(feature = "ec")]
+use super::ecdsa::EcdsaSigner;
 #[cfg(feature = "ed25519")]
 use super::ed25519::Ed25519Signer;
 use super::rng::SeedRng;
@@ -28,6 +32,9 @@ pub enum KeyKind {
     /// Ed25519.
     #[cfg(feature = "ed25519")]
     Ed25519,
+    /// ECDSA on a NIST curve.
+    #[cfg(feature = "ec")]
+    Ecdsa(Curve),
 }
 
 impl KeyKind {
@@ -35,6 +42,12 @@ impl KeyKind {
     const ALL: &[Self] = &[
         #[cfg(feature = "ed25519")]
         Self::Ed25519,
+        #[cfg(feature = "ec")]
+        Self::Ecdsa(Curve::P256),
+        #[cfg(feature = "ec")]
+        Self::Ecdsa(Curve::P384),
+        #[cfg(feature = "ec")]
+        Self::Ecdsa(Curve::P521),
     ];
 
     /// A stable name, which keys are derived from: it changes only with the
@@ -43,6 +56,12 @@ impl KeyKind {
         match self {
             #[cfg(feature = "ed25519")]
             Self::Ed25519 => "ed25519",
+            #[cfg(feature = "ec")]
+            Self::Ecdsa(Curve::P256) => "ecdsa-p256",
+            #[cfg(feature = "ec")]
+            Self::Ecdsa(Curve::P384) => "ecdsa-p384",
+            #[cfg(feature = "ec")]
+            Self::Ecdsa(Curve::P521) => "ecdsa-p521",
         }
     }
 }
@@ -87,13 +106,15 @@ fn key_seed(pool_seed: u64, kind: KeyKind, index: u8) -> [u8; 32] {
 // Keep the `any` list in step with the family features (also in
 // `KeySigner::key`).
 #[cfg_attr(
-    not(any(feature = "ed25519")),
+    not(any(feature = "ed25519", feature = "ec")),
     expect(unused_variables, reason = "without a family there is no key to make")
 )]
 fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
     match kind {
         #[cfg(feature = "ed25519")]
         KeyKind::Ed25519 => KeySigner::Ed25519(Ed25519Signer::generate(rng)),
+        #[cfg(feature = "ec")]
+        KeyKind::Ecdsa(curve) => KeySigner::Ecdsa(EcdsaSigner::generate(curve, rng)),
     }
 }
 

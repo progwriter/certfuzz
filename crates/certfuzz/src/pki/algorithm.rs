@@ -38,7 +38,7 @@ impl Hash {
 }
 
 /// An elliptic curve of the permitted ECDSA keys.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Curve {
     /// P-256 (secp256r1).
     P256,

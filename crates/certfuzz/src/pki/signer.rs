@@ -25,9 +25,11 @@ pub trait Signer {
     /// The SubjectPublicKeyInfo of the key.
     fn subject_public_key_info(&self) -> Node;
 
-    /// The raw signature over `message`: for Ed25519 its 64 octets. Callers
-    /// wrap it (a BIT STRING, and for ECDSA a SEQUENCE of two INTEGERs
-    /// first), so that its encoding can be varied.
+    /// The signature over `message`, which the signatureValue BIT STRING
+    /// holds: for Ed25519 its 64 octets, for ECDSA the DER of the
+    /// `ECDSA-Sig-Value`. A caller that wants another encoding of it (a
+    /// non-minimal INTEGER) takes the parts from the key type instead, for
+    /// example `EcdsaSigner::sign_parts`.
     ///
     /// # Errors
     ///
@@ -44,6 +46,9 @@ pub enum KeySigner {
     /// An Ed25519 key.
     #[cfg(feature = "ed25519")]
     Ed25519(super::ed25519::Ed25519Signer),
+    /// An ECDSA key.
+    #[cfg(feature = "ec")]
+    Ecdsa(super::ecdsa::EcdsaSigner),
 }
 
 impl KeySigner {
@@ -51,7 +56,9 @@ impl KeySigner {
         match self {
             #[cfg(feature = "ed25519")]
             Self::Ed25519(key) => key,
-            #[cfg(not(any(feature = "ed25519")))]
+            #[cfg(feature = "ec")]
+            Self::Ecdsa(key) => key,
+            #[cfg(not(any(feature = "ed25519", feature = "ec")))]
             _ => match *self {},
         }
     }
