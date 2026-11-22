@@ -31,6 +31,18 @@ const EXPLICIT_TEXT_TOO_LONG: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+const DISPLAY_TEXT_EMPTY: Label = Label {
+    id: "pki.certificate-policies.display-text-empty",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const ORGANIZATION_TOO_LONG: Label = Label {
+    id: "pki.certificate-policies.organization-too-long",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 const EXPLICIT_TEXT_TYPE: Label = Label {
     id: "pki.certificate-policies.explicit-text-type",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
@@ -70,20 +82,35 @@ impl DisplayText {
         self.len() == 0
     }
 
+    /// The string, labeled `pki.certificate-policies.display-text-empty`
+    /// if it has no character, as every alternative of `DisplayText` is
+    /// `SIZE (1..200)`.
     fn node(&self) -> Node {
-        match self {
+        let mut node = match self {
             Self::Utf8(text) => utf8(text),
             Self::Ia5(octets) => ia5(octets),
             Self::Visible(octets) => visible(octets),
             Self::Bmp(units) => bmp(units),
+        };
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=implementation
+        //# ia5String        IA5String      (SIZE (1..200)),
+        //# visibleString    VisibleString  (SIZE (1..200)),
+        //# bmpString        BMPString      (SIZE (1..200)),
+        //# utf8String       UTF8String     (SIZE (1..200)) }
+        if self.is_empty() {
+            node.content_labels.push(DISPLAY_TEXT_EMPTY);
         }
+        node
     }
 }
 
 /// A `NoticeReference`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NoticeReference {
-    /// The `organization`.
+    /// The `organization`; longer than 200 characters is labeled
+    /// `pki.certificate-policies.organization-too-long`, and empty
+    /// `pki.certificate-policies.display-text-empty`.
     pub organization: DisplayText,
     /// The `noticeNumbers`.
     pub numbers: Vec<u64>,
@@ -95,7 +122,8 @@ pub struct UserNotice {
     /// The `noticeRef`, which RFC 5280 says conforming CAs SHOULD NOT use.
     pub notice_ref: Option<NoticeReference>,
     /// The `explicitText`: longer than 200 characters is labeled
-    /// `pki.certificate-policies.explicit-text-too-long`, a VisibleString
+    /// `pki.certificate-policies.explicit-text-too-long`, empty
+    /// `pki.certificate-policies.display-text-empty`, a VisibleString
     /// or BMPString `pki.certificate-policies.explicit-text-type`.
     pub explicit_text: Option<DisplayText>,
 }
@@ -112,8 +140,12 @@ impl UserNotice {
     fn node(&self) -> Node {
         let mut children = Vec::new();
         if let Some(reference) = &self.notice_ref {
+            let mut organization = reference.organization.node();
+            if reference.organization.len() > DISPLAY_TEXT_MAX {
+                organization.content_labels.push(ORGANIZATION_TOO_LONG);
+            }
             children.push(sequence(vec![
-                reference.organization.node(),
+                organization,
                 sequence(reference.numbers.iter().map(|n| integer_u64(*n)).collect()),
             ]));
         }
@@ -473,12 +505,71 @@ mod tests {
     }
 
     #[test]
+    fn display_text_needs_one_to_200_characters_wherever_it_is() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=test
+        //# ia5String        IA5String      (SIZE (1..200)),
+        //# visibleString    VisibleString  (SIZE (1..200)),
+        //# bmpString        BMPString      (SIZE (1..200)),
+        //# utf8String       UTF8String     (SIZE (1..200)) }
+        for text in [
+            DisplayText::Utf8(String::new()),
+            DisplayText::Ia5(Vec::new()),
+            DisplayText::Visible(Vec::new()),
+            DisplayText::Bmp(Vec::new()),
+        ] {
+            let node = notice_policy(text.clone()).value();
+            let mut ids = ids(&node);
+            ids.retain(|id| id.ends_with("display-text-empty"));
+            assert_eq!(ids, ["pki.certificate-policies.display-text-empty"]);
+            assert_eq!(facts(&node), 0);
+            // The organization of a noticeRef is DisplayText too.
+            let notice = UserNotice {
+                notice_ref: Some(NoticeReference {
+                    organization: text,
+                    numbers: Vec::new(),
+                }),
+                explicit_text: None,
+            };
+            let labels = collect_labels(&notice.node());
+            assert_eq!(labels.len(), 1);
+            assert_eq!(
+                labels[0].1.id,
+                "pki.certificate-policies.display-text-empty"
+            );
+            assert_eq!(labels[0].0.0, [0, 0]);
+        }
+        for (organization, long) in [
+            (DisplayText::Utf8("a".repeat(200)), false),
+            (DisplayText::Utf8("a".repeat(201)), true),
+            (DisplayText::Bmp(vec![97; 201]), true),
+        ] {
+            let notice = UserNotice {
+                notice_ref: Some(NoticeReference {
+                    organization,
+                    numbers: vec![1],
+                }),
+                explicit_text: None,
+            };
+            let found = ids(&notice.node());
+            let want: &[&str] = if long {
+                &["pki.certificate-policies.organization-too-long"]
+            } else {
+                &[]
+            };
+            assert_eq!(found, want);
+        }
+    }
+
+    #[test]
     fn violation_labels_have_their_kind_and_clauses() {
         for label in [
             EMPTY,
             DUPLICATE_POLICY,
             EXPLICIT_TEXT_TOO_LONG,
             EXPLICIT_TEXT_TYPE,
+            DISPLAY_TEXT_EMPTY,
+            ORGANIZATION_TOO_LONG,
         ] {
             assert_eq!(label.kind, LabelKind::ValidDer, "{}", label.id);
             assert_eq!(label.visibility, Visibility::Schema);

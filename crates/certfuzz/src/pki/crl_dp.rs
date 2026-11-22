@@ -16,6 +16,18 @@ const EMPTY: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+const EMPTY_GENERAL_NAMES: Label = Label {
+    id: "pki.crl-dp.empty-general-names",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const RELATIVE_NAME_WITH_MULTIPLE_ISSUERS: Label = Label {
+    id: "pki.crl-dp.relative-name-with-multiple-issuers",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 const EMPTY_POINT: Label = Label {
     id: "pki.crl-dp.empty-point",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
@@ -82,11 +94,14 @@ pub enum DistributionPointName {
 /// A `DistributionPoint`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DistributionPoint {
-    /// `distributionPoint [0]`.
+    /// `distributionPoint [0]`; a `fullName` without a name is labeled
+    /// `pki.crl-dp.empty-general-names`, and a relative name with more than
+    /// one directoryName in `crl_issuer`
+    /// `pki.crl-dp.relative-name-with-multiple-issuers`.
     pub name: Option<DistributionPointName>,
     /// `reasons [1]`.
     pub reasons: Option<ReasonFlags>,
-    /// `cRLIssuer [2]`.
+    /// `cRLIssuer [2]`; empty is labeled `pki.crl-dp.empty-general-names`.
     pub crl_issuer: Option<Vec<GeneralName>>,
 }
 
@@ -101,8 +116,16 @@ impl DistributionPoint {
     }
 
     fn node(&self) -> Node {
-        let general_names =
-            |names: &[GeneralName]| sequence(names.iter().map(GeneralName::to_node).collect());
+        let general_names = |names: &[GeneralName]| {
+            let mut node = sequence(names.iter().map(GeneralName::to_node).collect());
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=implementation
+            //# GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+            if names.is_empty() {
+                node.content_labels.push(EMPTY_GENERAL_NAMES);
+            }
+            node
+        };
         let mut children = Vec::new();
         if let Some(name) = &self.name {
             // DistributionPointName is a CHOICE, so [0] is explicit.
@@ -130,6 +153,21 @@ impl DistributionPoint {
         //# cRLIssuer MUST be present.
         if self.name.is_none() && self.crl_issuer.is_none() {
             node.content_labels.push(EMPTY_POINT);
+        }
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=implementation
+        //# The
+        //# DistributionPointName MUST NOT use the nameRelativeToCRLIssuer
+        //# alternative when cRLIssuer contains more than one distinguished name.
+        let issuer_names = self.crl_issuer.iter().flatten();
+        let distinguished = issuer_names
+            .filter(|name| matches!(name, GeneralName::Directory(_)))
+            .count();
+        if matches!(self.name, Some(DistributionPointName::RelativeToIssuer(_)))
+            && distinguished > 1
+        {
+            node.content_labels
+                .push(RELATIVE_NAME_WITH_MULTIPLE_ISSUERS);
         }
         node
     }
@@ -321,6 +359,61 @@ mod tests {
         ] {
             assert!(collect_labels(&point.node()).is_empty());
         }
+    }
+
+    #[test]
+    fn an_empty_general_names_is_labeled_where_it_is() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+        let full = DistributionPoint::full_name(Vec::new());
+        let issuer = DistributionPoint {
+            name: None,
+            reasons: None,
+            crl_issuer: Some(Vec::new()),
+        };
+        for point in [full, issuer] {
+            let node = point.node();
+            assert_eq!(ids(&node), ["pki.crl-dp.empty-general-names"]);
+            assert_eq!(facts(&node), 0);
+        }
+        // The issuer alone is a valid point, so the empty point label is not
+        // added for it.
+        let both = DistributionPoint {
+            name: Some(DistributionPointName::Full(vec![url()])),
+            reasons: None,
+            crl_issuer: Some(vec![directory("a")]),
+        };
+        assert!(ids(&both.node()).is_empty());
+    }
+
+    #[test]
+    fn a_relative_name_needs_at_most_one_issuer_name() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=test
+        //# The
+        //# DistributionPointName MUST NOT use the nameRelativeToCRLIssuer
+        //# alternative when cRLIssuer contains more than one distinguished name.
+        let relative = Some(DistributionPointName::RelativeToIssuer(Rdn::single(
+            Attribute::new(oid::COMMON_NAME, "a"),
+        )));
+        let point = |issuers: Vec<GeneralName>, name| DistributionPoint {
+            name,
+            reasons: None,
+            crl_issuer: Some(issuers),
+        };
+        let two = vec![directory("a"), directory("b")];
+        let node = point(two.clone(), relative.clone()).node();
+        assert_eq!(
+            ids(&node),
+            ["pki.crl-dp.relative-name-with-multiple-issuers"]
+        );
+        assert_eq!(facts(&node), 0);
+        // One name, or a full name, or names that are not distinguished
+        // names, are fine.
+        assert!(ids(&point(vec![directory("a")], relative.clone()).node()).is_empty());
+        assert!(ids(&point(two, Some(DistributionPointName::Full(vec![url()]))).node()).is_empty());
+        assert!(ids(&point(vec![url(), url()], relative).node()).is_empty());
     }
 
     #[test]

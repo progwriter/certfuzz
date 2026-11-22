@@ -26,6 +26,24 @@ const EMPTY: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+const EMPTY_SUBTREES: Label = Label {
+    id: "pki.name-constraints.empty-subtrees",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const IP_MASK_NON_CONTIGUOUS: Label = Label {
+    id: "pki.name-constraints.ip-mask-non-contiguous",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const IP_HOST_BITS_SET: Label = Label {
+    id: "pki.name-constraints.ip-host-bits-set",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 const MINIMUM_ZERO_EXPLICIT: Label = Label {
     id: "pki.name-constraints.minimum-zero-explicit",
     clause: &[".duvet/specifications/itu/x690.md#11-5"],
@@ -80,6 +98,36 @@ pub fn ip_range(address: &[u8], prefix: u32) -> Option<GeneralName> {
     Some(GeneralName::Ip(network))
 }
 
+/// The labels of an iPAddress constraint `address || mask` of eight or 32
+/// octets that is not a CIDR range: a mask that is not a run of one bits
+/// followed by zero bits, and an address with a bit set that the mask
+/// clears (RFC 4632 3.1: a prefix names its network address).
+fn cidr_labels(octets: &[u8]) -> Vec<Label> {
+    let mut labels = Vec::new();
+    if !matches!(octets.len(), 8 | 32) {
+        return labels;
+    }
+    let (address, mask) = octets.split_at(octets.len() / 2);
+    let mut zero_seen = false;
+    let mut contiguous = true;
+    for bit in mask
+        .iter()
+        .flat_map(|octet| (0..8).rev().map(move |n| octet >> n & 1 == 1))
+    {
+        if bit && zero_seen {
+            contiguous = false;
+        }
+        zero_seen |= !bit;
+    }
+    if !contiguous {
+        labels.push(IP_MASK_NON_CONTIGUOUS);
+    }
+    if address.iter().zip(mask).any(|(a, m)| a & !m != 0) {
+        labels.push(IP_HOST_BITS_SET);
+    }
+    labels
+}
+
 /// A `GeneralSubtree`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralSubtree {
@@ -106,7 +154,11 @@ impl GeneralSubtree {
     }
 
     fn node(&self) -> Node {
-        let mut children = vec![self.base.to_constraint_node(IP_BAD_LENGTH)];
+        let mut base = self.base.to_constraint_node(IP_BAD_LENGTH);
+        if let GeneralName::Ip(octets) = &self.base {
+            base.content_labels.extend(cidr_labels(octets));
+        }
+        let mut children = vec![base];
         if let Some(minimum) = self.minimum {
             let mut node = implicit(context(0, false), integer_u64(minimum));
             if minimum == 0 {
@@ -145,14 +197,22 @@ pub struct NameConstraints {
 
 impl NameConstraints {
     /// The `NameConstraints` SEQUENCE; the subtrees are implicitly tagged.
-    /// With no subtree at all, whether both fields are omitted or empty,
-    /// it is labeled `pki.name-constraints.empty`.
+    /// With both fields omitted it is labeled `pki.name-constraints.empty`;
+    /// a field that is present without a subtree is labeled
+    /// `pki.name-constraints.empty-subtrees`, whatever the other holds.
     pub fn value(&self) -> Node {
         let subtrees = |list: &[GeneralSubtree], number: u32| {
-            implicit(
+            let mut node = implicit(
                 context(number, true),
                 sequence(list.iter().map(GeneralSubtree::node).collect()),
-            )
+            );
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+            //= type=implementation
+            //# GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
+            if list.is_empty() {
+                node.content_labels.push(EMPTY_SUBTREES);
+            }
+            node
         };
         let mut children = Vec::new();
         if let Some(list) = &self.permitted {
@@ -168,8 +228,7 @@ impl NameConstraints {
         //# issue certificates where name constraints is an empty sequence.  That
         //# is, either the permittedSubtrees field or the excludedSubtrees MUST
         //# be present.
-        let members = |list: &Option<Vec<GeneralSubtree>>| list.as_ref().map_or(0, Vec::len);
-        if members(&self.permitted) + members(&self.excluded) == 0 {
+        if self.permitted.is_none() && self.excluded.is_none() {
             node.content_labels.push(EMPTY);
         }
         node
@@ -392,14 +451,37 @@ mod tests {
         assert_eq!(ids(&node), ["pki.name-constraints.empty"]);
         assert_eq!(der(&node), [0x30, 0x00]);
         assert_eq!(facts(&node), 0);
-        // Present but empty lists have no subtree either.
+        // A present list needs a subtree (GeneralSubtrees is SIZE
+        // (1..MAX)), whatever the other list holds.
         let node = NameConstraints {
             permitted: Some(Vec::new()),
             excluded: Some(Vec::new()),
         }
         .value();
-        assert_eq!(ids(&node), ["pki.name-constraints.empty"]);
+        assert_eq!(
+            ids(&node),
+            [
+                "pki.name-constraints.empty-subtrees",
+                "pki.name-constraints.empty-subtrees"
+            ]
+        );
         assert_eq!(der(&node), [0x30, 0x04, 0xa0, 0x00, 0xa1, 0x00]);
+        assert_eq!(facts(&node), 0);
+        let one = vec![GeneralSubtree::new(GeneralName::dns("a"))];
+        for (permitted, excluded, at) in [
+            (Some(Vec::new()), Some(one.clone()), 0),
+            (Some(one.clone()), Some(Vec::new()), 1),
+        ] {
+            let node = NameConstraints {
+                permitted,
+                excluded,
+            }
+            .value();
+            let labels = collect_labels(&node);
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[0].1.id, "pki.name-constraints.empty-subtrees");
+            assert_eq!(labels[0].0.0, [at]);
+        }
         // Either list alone is enough.
         for value in [
             permitted(GeneralName::dns("a")),
@@ -502,12 +584,90 @@ mod tests {
             assert_eq!(facts(&node), 0);
         }
         for length in [8usize, 32] {
-            assert!(ids(&permitted(GeneralName::Ip(vec![1; length])).value()).is_empty());
+            let mut octets = vec![0; length];
+            octets[length / 2..length / 2 + 1].fill(0xff);
+            assert!(ids(&permitted(GeneralName::Ip(octets)).value()).is_empty());
         }
         // Outside a name constraint the lengths are the other way round.
         assert_eq!(
             ids(&GeneralName::Ip(vec![1; 8]).to_node()),
             ["pki.san.ip-bad-length"]
+        );
+    }
+
+    #[test]
+    fn an_ip_constraint_must_be_a_cidr_range() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+        //= type=test
+        //# For IPv4
+        //# addresses, the iPAddress field of GeneralName MUST contain eight (8)
+        //# octets, encoded in the style of RFC 4632 (CIDR) to represent an
+        //# address range [RFC4632].  For IPv6 addresses, the iPAddress field
+        //# MUST contain 32 octets similarly encoded.
+        let label_of = |octets: Vec<u8>| ids(&permitted(GeneralName::Ip(octets)).value());
+        assert!(label_of(vec![10, 0, 0, 0, 255, 0, 0, 0]).is_empty());
+        assert!(label_of(vec![0; 8]).is_empty());
+        assert!(label_of(vec![255; 8]).is_empty());
+        assert_eq!(
+            label_of(vec![10, 0, 0, 0, 255, 0, 255, 0]),
+            ["pki.name-constraints.ip-mask-non-contiguous"]
+        );
+        assert_eq!(
+            label_of(vec![10, 0, 0, 1, 255, 0, 0, 0]),
+            ["pki.name-constraints.ip-host-bits-set"]
+        );
+        assert_eq!(
+            label_of(vec![0, 0, 0, 2, 0x55, 0x55, 0x55, 0x55]),
+            [
+                "pki.name-constraints.ip-mask-non-contiguous",
+                "pki.name-constraints.ip-host-bits-set"
+            ]
+        );
+        // The octets of a longer mask, in the second half.
+        let mut v6 = vec![0u8; 32];
+        v6[16..24].fill(0xff);
+        assert!(label_of(v6.clone()).is_empty());
+        v6[20] = 0x7f;
+        assert_eq!(
+            label_of(v6),
+            ["pki.name-constraints.ip-mask-non-contiguous"]
+        );
+        // A wrong length is only a wrong length.
+        assert_eq!(label_of(vec![1; 7]), ["pki.name-constraints.ip-bad-length"]);
+        // ip_range always makes a range.
+        for prefix in 0..=32 {
+            let range = ip_range(&[10, 255, 1, 7], prefix).expect("a range");
+            assert!(ids(&permitted(range).value()).is_empty(), "/{prefix}");
+        }
+    }
+
+    #[test]
+    fn a_ber_ca_flag_still_counts_as_a_ca() {
+        let ber_true = crate::asn1::boolean_with(true, crate::asn1::BooleanDeviation::NonFfTrue(1))
+            .expect("applies");
+        let mut tbs = Tbs::new(
+            sequence(Vec::new()),
+            integer_u64(7),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+        );
+        tbs.extensions.push(
+            Extension::new(oid::BASIC_CONSTRAINTS, true, sequence(vec![ber_true]))
+                .to_node()
+                .expect("encodes"),
+        );
+        tbs.extensions.push(
+            permitted(GeneralName::dns("a"))
+                .to_extension()
+                .to_node()
+                .expect("encodes"),
+        );
+        let mut node = tbs.to_node();
+        assert_eq!(
+            label_name_constraints_in_end_entity(&mut node),
+            Err(ViolationError::NotApplicable)
         );
     }
 
@@ -583,6 +743,9 @@ mod tests {
         for (label, kind) in [
             (NOT_CRITICAL, LabelKind::ValidDer),
             (EMPTY, LabelKind::ValidDer),
+            (EMPTY_SUBTREES, LabelKind::ValidDer),
+            (IP_MASK_NON_CONTIGUOUS, LabelKind::ValidDer),
+            (IP_HOST_BITS_SET, LabelKind::ValidDer),
             (MINIMUM_ZERO_EXPLICIT, LabelKind::BerNotDer),
             (MINIMUM_NON_ZERO, LabelKind::ValidDer),
             (MAXIMUM_PRESENT, LabelKind::ValidDer),

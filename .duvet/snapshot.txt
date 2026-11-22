@@ -117,6 +117,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:       Conforming CAs MUST NOT encode explicitText as VisibleString or
     TEXT[implementation,test]:       BMPString.
     TEXT[implementation,test]:    certificatePolicies ::= SEQUENCE SIZE (1..MAX) OF PolicyInformation
+    TEXT[implementation,test]:         ia5String        IA5String      (SIZE (1..200)),
+    TEXT[implementation,test]:         visibleString    VisibleString  (SIZE (1..200)),
+    TEXT[implementation,test]:         bmpString        BMPString      (SIZE (1..200)),
+    TEXT[implementation,test]:         utf8String       UTF8String     (SIZE (1..200)) }
 
   SECTION: [Subject Alternative Name](#section-4.2.1.6)
     TEXT[implementation,test]: If the subject field
@@ -130,6 +134,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    stored in the uniformResourceIdentifier (an IA5String).
     TEXT[test]:    If the subjectAltName extension is present, the sequence MUST contain
     TEXT[test]:    at least one entry.
+    TEXT[implementation,test]:    GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
 
   SECTION: [Basic Constraints](#section-4.2.1.9)
     TEXT[test]: If the cA boolean is not asserted,
@@ -162,6 +167,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    octets, encoded in the style of RFC 4632 (CIDR) to represent an
     TEXT[implementation,test]:    address range [RFC4632].  For IPv6 addresses, the iPAddress field
     TEXT[implementation,test]:    MUST contain 32 octets similarly encoded.
+    TEXT[implementation]:       GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
 
   SECTION: [Extended Key Usage](#section-4.2.1.12)
     TEXT[implementation,test]:    ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
@@ -172,6 +178,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    While each of these fields is optional, a DistributionPoint MUST NOT
     TEXT[implementation,test]:    consist of only the reasons field; either distributionPoint or
     TEXT[implementation,test]:    cRLIssuer MUST be present.
+    TEXT[implementation,test]: The
+    TEXT[implementation,test]:    DistributionPointName MUST NOT use the nameRelativeToCRLIssuer
+    TEXT[implementation,test]:    alternative when cRLIssuer contains more than one distinguished name.
     TEXT[implementation,test]:    CRLDistributionPoints ::= SEQUENCE SIZE (1..MAX) OF DistributionPoint
 
   SECTION: [Authority Information Access](#section-4.2.2.1)
