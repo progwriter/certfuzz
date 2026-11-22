@@ -16,7 +16,7 @@ use crate::reject;
 
 /// The elements of the SEQUENCE `tlv`, each as a whole TLV.
 pub(crate) fn elements(tlv: &[u8]) -> Result<Vec<&[u8]>, Reject> {
-    let fail = |what: &str| reject::new(RejectClass::Other, format!("adapter: {what}"));
+    let fail = |what: &str| reject::new(RejectClass::Other, format!("shim: {what}"));
     let sequence = AnyRef::from_der(tlv).map_err(|_| fail("cannot read the SEQUENCE"))?;
     if sequence.tag() != Tag::Sequence {
         return Err(fail("not a SEQUENCE"));
@@ -37,7 +37,7 @@ pub(crate) fn elements(tlv: &[u8]) -> Result<Vec<&[u8]>, Reject> {
 fn content(tlv: &[u8]) -> Result<&[u8], Reject> {
     AnyRef::from_der(tlv)
         .map(|any| any.value())
-        .map_err(|_| reject::new(RejectClass::Other, "adapter: cannot read a TLV"))
+        .map_err(|_| reject::new(RejectClass::Other, "shim: cannot read a TLV"))
 }
 
 fn original(tlv: &[u8]) -> Bytes {
@@ -51,7 +51,7 @@ fn time(tlv: &[u8], time: x509_cert::time::Time) -> Result<Time, Reject> {
     // x509-cert cannot hold a date before 1970 (UTCTime and DateTime reject
     // it while decoding), so the duration always exists.
     let unix = i64::try_from(time.to_unix_duration().as_secs())
-        .map_err(|_| reject::new(RejectClass::Time, "adapter: time out of range"))?;
+        .map_err(|_| reject::new(RejectClass::Time, "shim: time out of range"))?;
     Ok(Time {
         tlv: Some(tlv.to_vec()),
         unix,
@@ -62,7 +62,7 @@ fn time(tlv: &[u8], time: x509_cert::time::Time) -> Result<Time, Reject> {
 pub(crate) fn field_view(der: &[u8], cert: &Certificate) -> Result<FieldView, Reject> {
     let tbs = *elements(der)?
         .first()
-        .ok_or_else(|| reject::new(RejectClass::Other, "adapter: no TBSCertificate"))?;
+        .ok_or_else(|| reject::new(RejectClass::Other, "shim: no TBSCertificate"))?;
     let mut fields = elements(tbs)?.into_iter().peekable();
     // The optional [0] version.
     if fields.peek().is_some_and(|f| f.first() == Some(&0xa0)) {
@@ -71,7 +71,7 @@ pub(crate) fn field_view(der: &[u8], cert: &Certificate) -> Result<FieldView, Re
     let mut next = |what: &str| {
         fields
             .next()
-            .ok_or_else(|| reject::new(RejectClass::Other, format!("adapter: no {what}")))
+            .ok_or_else(|| reject::new(RejectClass::Other, format!("shim: no {what}")))
     };
     let serial = next("serial")?;
     next("signature")?;
@@ -80,7 +80,7 @@ pub(crate) fn field_view(der: &[u8], cert: &Certificate) -> Result<FieldView, Re
     let subject = next("subject")?;
     let spki = next("SPKI")?;
     let [not_before, not_after] = validity[..] else {
-        return Err(reject::new(RejectClass::Other, "adapter: validity shape"));
+        return Err(reject::new(RejectClass::Other, "shim: validity shape"));
     };
     let parsed = &cert.tbs_certificate();
     Ok(FieldView {
@@ -106,4 +106,23 @@ pub(crate) fn field_view(der: &[u8], cert: &Certificate) -> Result<FieldView, Re
         ),
         ..FieldView::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the adapter cannot read is its own reject, which the diff layer
+    /// tells from x509-cert's by the detail's prefix.
+    #[test]
+    fn a_shape_the_adapter_cannot_read_is_marked_as_the_shims() {
+        let reject = elements(&[0x02, 0x01, 0x00]).expect_err("not a SEQUENCE");
+        assert!(
+            reject
+                .detail
+                .starts_with(certfuzz::diff::ADAPTER_DETAIL_PREFIX),
+            "{}",
+            reject.detail
+        );
+    }
 }

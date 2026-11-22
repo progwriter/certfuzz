@@ -220,7 +220,7 @@ fn check_key_parameters(alg: SigAlg, parameters: Option<&Any>) -> Result<(), Rej
 pub(crate) fn verify(der: &[u8], cert: &Certificate, spki: &[u8]) -> Result<(), Reject> {
     let parts = elements(der)?;
     let [tbs, algorithm, _] = parts[..] else {
-        return Err(new(RejectClass::Other, "adapter: certificate shape"));
+        return Err(new(RejectClass::Other, "shim: certificate shape"));
     };
     let unknown = |which: &str| {
         new(

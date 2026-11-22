@@ -25,7 +25,7 @@ fn tlv<'a>(der: &'a [u8], part: &[u8]) -> Option<&'a [u8]> {
 fn cut(der: &[u8], part: &[u8], what: &str) -> Result<Vec<u8>, Reject> {
     tlv(der, part).map(<[u8]>::to_vec).ok_or_else(|| Reject {
         class: RejectClass::Other,
-        detail: format!("adapter: cannot locate the {what} TLV in the input"),
+        detail: format!("shim: cannot locate the {what} TLV in the input"),
     })
 }
 
@@ -64,4 +64,25 @@ pub(crate) fn field_view(der: &[u8], cert: &X509Certificate<'_>) -> Result<Field
         ),
         ..FieldView::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field the adapter cannot locate is its own reject, which the diff
+    /// layer tells from x509-parser's by the detail's prefix.
+    #[test]
+    fn a_field_the_adapter_cannot_locate_is_marked_as_the_shims() {
+        let der = [0x30, 0x00];
+        let elsewhere = [0x02, 0x01, 0x00];
+        let reject = cut(&der, &elsewhere, "x").expect_err("not in the input");
+        assert!(
+            reject
+                .detail
+                .starts_with(certfuzz::diff::ADAPTER_DETAIL_PREFIX),
+            "{}",
+            reject.detail
+        );
+    }
 }

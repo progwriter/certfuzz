@@ -30,7 +30,7 @@ fn cut(
     whole: bool,
     what: &str,
 ) -> Result<Vec<u8>, Reject> {
-    let mismatch = || reject::other(format!("adapter: cannot locate the {what} in the input"));
+    let mismatch = || reject::other(format!("shim: cannot locate the {what} in the input"));
     let tlv = field.ok_or_else(mismatch)?;
     let tlv_bytes = der.get(tlv.whole.clone()).ok_or_else(mismatch)?;
     let same = if whole {
@@ -105,6 +105,21 @@ mod tests {
         assert_eq!(copy, &der[2..3]);
         assert!(cut(&der, Some(&tlv), &copy, false, "x").is_err());
         assert!(cut(&der, Some(&tlv), &der[5..6], false, "x").is_err());
+    }
+
+    /// A field the adapter cannot locate is its own reject, which the diff
+    /// layer tells from webpki's by the detail's prefix.
+    #[test]
+    fn a_field_the_adapter_cannot_locate_is_marked_as_the_shims() {
+        let (der, tlv) = twin();
+        let reject = cut(&der, Some(&tlv), &der[5..6], false, "x").expect_err("not the field");
+        assert!(
+            reject
+                .detail
+                .starts_with(certfuzz::diff::ADAPTER_DETAIL_PREFIX),
+            "{}",
+            reject.detail
+        );
     }
 
     #[test]
