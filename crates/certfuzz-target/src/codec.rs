@@ -34,9 +34,20 @@ use crate::{Handshake, Request, Verdict};
 /// The first four octets of each direction of a stream.
 pub const MAGIC: [u8; 4] = *b"CFZ1";
 
-/// The protocol version this codec implements. Any change to the format
-/// increases it; a peer that sees another version stops.
+/// The newest protocol version this codec implements, and the one the host
+/// announces in its preamble. Any change to the format increases it.
 pub const PROTOCOL_VERSION: u16 = 1;
+
+/// The oldest protocol version the host still speaks. A host speaks the
+/// version in the preamble of the worker if it is from here to
+/// [`PROTOCOL_VERSION`]; both are 1 today.
+pub const MIN_PROTOCOL_VERSION: u16 = 1;
+
+/// Whether a host implements the protocol version `version`.
+#[must_use]
+pub fn is_supported_version(version: u16) -> bool {
+    (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version)
+}
 
 /// The length of the stream preamble: the magic and the version.
 pub const PREAMBLE_LEN: usize = 6;
@@ -54,10 +65,19 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// The smallest `max_frame` a HELLO may set.
-    pub const MIN_FRAME: u32 = 4096;
-    /// The largest `max_frame` a HELLO may set.
-    pub const HARD_MAX_FRAME: u32 = 1 << 28;
+    /// The smallest `max_frame` a HELLO may set: 64 KiB, which holds the
+    /// largest request or verdict of the algorithms known today with room to
+    /// spare (a self-signed ML-DSA-87 certificate is 7.6 KB, and a
+    /// verification request with its issuer key about 10 KB). The host
+    /// chooses a `max_frame` at least as large as its largest request and
+    /// the largest verdict it expects.
+    pub const MIN_FRAME: u32 = 1 << 16;
+    /// The largest `max_frame` a HELLO may set: 64 MiB. Decoding allocates
+    /// several times the frame size (the read buffer, which grows by
+    /// doubling, and the owned message, whose small items cost more than
+    /// their encoding: about 6 to 8 times in the worst case), so the bound
+    /// is what one frame may cost a peer.
+    pub const HARD_MAX_FRAME: u32 = 1 << 26;
     /// The largest `max_batch` a HELLO may set.
     pub const HARD_MAX_BATCH: u32 = 1 << 20;
 
@@ -247,23 +267,33 @@ pub fn decode_frame(bytes: &[u8], limits: Limits) -> Result<(Message<'_>, usize)
 }
 
 /// Reads one frame from `reader` into `buf` and decodes it. `buf` is
-/// replaced; the message borrows from it.
+/// replaced; the message borrows from it. `None` is a clean end of the
+/// stream: no octet of a header was left, which is where end of input means
+/// BYE (spec 5.0).
 ///
 /// The buffer grows with the octets that arrive, not with the length the
 /// header claims, so a lying length costs nothing before the stream ends.
 ///
 /// # Errors
 ///
-/// [`ReadError::Io`] if the stream fails or ends inside the header (a clean
-/// end between frames is an `UnexpectedEof` there), and [`ReadError::Decode`]
-/// if the header or payload is invalid or the stream ends inside the payload.
+/// [`ReadError::Io`] if the stream fails or ends inside the header (an
+/// `UnexpectedEof`), and [`ReadError::Decode`] if the header or payload is
+/// invalid or the stream ends inside the payload.
 pub fn read_message<'b, R: Read>(
     reader: &mut R,
     limits: Limits,
     buf: &'b mut Vec<u8>,
-) -> Result<Message<'b>, ReadError> {
+) -> Result<Option<Message<'b>>, ReadError> {
     let mut header = [0; HEADER_LEN];
-    reader.read_exact(&mut header)?;
+    loop {
+        match reader.read(&mut header[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    reader.read_exact(&mut header[1..])?;
     let (ty, len) = decode_header(header, limits)?;
     buf.clear();
     let want = u64::try_from(len).map_err(|_| DecodeError::Truncated)?;
@@ -271,7 +301,7 @@ pub fn read_message<'b, R: Read>(
     if buf.len() != len {
         return Err(DecodeError::Truncated.into());
     }
-    Ok(decode_message(ty, buf, limits)?)
+    Ok(Some(decode_message(ty, buf, limits)?))
 }
 
 #[cfg(test)]
@@ -603,7 +633,10 @@ mod tests {
                 protocol_version: u16::try_from(r.next() & 0xffff).unwrap(),
                 limits: Limits {
                     max_frame: Limits::MIN_FRAME
-                        + u32::try_from(r.next() & 0xfff_ffff).unwrap() % 0xfff_f000,
+                        + u32::try_from(
+                            r.next() % u64::from(Limits::HARD_MAX_FRAME - Limits::MIN_FRAME + 1),
+                        )
+                        .unwrap(),
                     max_batch: 1 + u32::try_from(r.next() & 0xfffff).unwrap()
                         % Limits::HARD_MAX_BATCH,
                 },
@@ -650,6 +683,16 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn the_supported_versions_are_a_range_that_ends_at_the_current_one() {
+        const _: () =
+            assert!(MIN_PROTOCOL_VERSION >= 1 && MIN_PROTOCOL_VERSION <= PROTOCOL_VERSION);
+        assert!(is_supported_version(MIN_PROTOCOL_VERSION));
+        assert!(is_supported_version(PROTOCOL_VERSION));
+        assert!(!is_supported_version(0));
+        assert!(!is_supported_version(PROTOCOL_VERSION + 1));
     }
 
     #[test]
@@ -954,14 +997,50 @@ mod tests {
         for (name, msg, _) in goldens() {
             assert_eq!(
                 read_message(&mut reader, LIMITS, &mut buf).unwrap(),
-                msg,
+                Some(msg),
                 "{name}"
             );
         }
         assert!(matches!(
             read_message(&mut reader, LIMITS, &mut buf),
-            Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+            Ok(None)
         ));
+    }
+
+    #[test]
+    fn a_cut_header_is_an_error_and_only_no_octet_is_a_clean_end() {
+        let bytes = encode(&Message::Bye);
+        let mut buf = Vec::new();
+        for n in 1..HEADER_LEN {
+            let err = read_message(&mut Cursor::new(&bytes[..n]), LIMITS, &mut buf).unwrap_err();
+            assert!(
+                matches!(&err, ReadError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+                "cut to {n}: {err:?}"
+            );
+        }
+        assert!(matches!(
+            read_message(&mut Cursor::new(&bytes[..0]), LIMITS, &mut buf),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn a_verify_request_with_an_ml_dsa_87_certificate_fits_the_smallest_frame() {
+        // A self-signed ML-DSA-87 certificate of the pool is 7645 octets and
+        // its SPKI 2592 plus the header.
+        let cert = vec![0x30; 7645];
+        let spki = vec![0x30; 2600];
+        let request = Request::Verify {
+            cert: &cert,
+            issuer_spki: &spki,
+        };
+        let mut out = Vec::new();
+        let limits = Limits {
+            max_frame: Limits::MIN_FRAME,
+            max_batch: 1,
+        };
+        assert!(encode_message(&Message::Batch(vec![request]), limits, &mut out).is_ok());
+        assert!(out.len() < usize::try_from(Limits::MIN_FRAME).unwrap() / 4);
     }
 
     #[test]
@@ -971,7 +1050,8 @@ mod tests {
             max_batch: 2,
         };
         let mut out = vec![9, 9];
-        let big = vec![0; 5000];
+        let min = usize::try_from(Limits::MIN_FRAME).unwrap();
+        let big = vec![0; min + 904];
         let err = encode_message(
             &Message::Batch(vec![Request::Parse { der: &big }]),
             small,
@@ -979,7 +1059,10 @@ mod tests {
         );
         assert!(matches!(
             err,
-            Err(EncodeError::FrameTooLarge { max: 4096, .. })
+            Err(EncodeError::FrameTooLarge {
+                max: Limits::MIN_FRAME,
+                ..
+            })
         ));
         let req = Request::Parse { der: &[] };
         let err = encode_message(&Message::Batch(vec![req; 3]), small, &mut out);
@@ -996,11 +1079,11 @@ mod tests {
             Err(InvalidLimits::MaxFrame(1).into())
         );
         assert_eq!(out, [9, 9]);
-        let exact = Message::Error("x".repeat(4096));
+        let exact = Message::Error("x".repeat(min));
         assert!(encode_message(&exact, small, &mut out).is_ok());
-        let over = Message::Error("x".repeat(4097));
+        let over = Message::Error("x".repeat(min + 1));
         assert!(encode_message(&over, small, &mut out).is_err());
-        assert_eq!(out.len(), 2 + HEADER_LEN + 4096);
+        assert_eq!(out.len(), 2 + HEADER_LEN + min);
     }
 
     #[test]
@@ -1009,14 +1092,15 @@ mod tests {
             max_frame: Limits::MIN_FRAME,
             max_batch: 2,
         };
-        let at = frame(6, &vec![b'x'; 4096]);
+        let min = usize::try_from(Limits::MIN_FRAME).unwrap();
+        let at = frame(6, &vec![b'x'; min]);
         assert!(decode_frame(&at, small).is_ok());
-        let over = frame(6, &vec![b'x'; 4097]);
+        let over = frame(6, &vec![b'x'; min + 1]);
         assert_eq!(
             decode_frame(&over, small),
             Err(DecodeError::FrameTooLarge {
-                len: 4097,
-                max: 4096
+                len: Limits::MIN_FRAME + 1,
+                max: Limits::MIN_FRAME
             })
         );
     }

@@ -49,9 +49,12 @@ offset  size  field
 4       2     protocol version, u16 (this document: 1)
 ```
 
-The sides write their preambles at once and independently; neither waits for the other. A side that reads a preamble
-whose magic differs, or whose version it does not implement, MUST stop (it MAY first send an ERROR frame after its own
-preamble). Versions are compared for equality (section 7).
+The sides write their preambles at once and independently; neither waits for the other. The host's version is the newest
+it implements. The worker answers with the version it will speak: the newest it implements that is not above the host's.
+A side that reads a preamble whose magic differs MUST stop. A worker that implements no version up to the host's MUST
+stop. A host that implements no version equal to the worker's (section 7) MUST stop. Either MAY first send an ERROR
+frame after its own preamble. The host sends its HELLO only after it has read the worker's preamble, and the session is
+in the version of the worker's preamble.
 
 After the preamble the stream is a sequence of frames, with no padding or alignment.
 
@@ -72,14 +75,21 @@ allocate or read the payload.
 
 | Limit       | Meaning                                          | Default | Allowed in HELLO               |
 |-------------|--------------------------------------------------|---------|--------------------------------|
-| `max_frame` | the largest payload length of a frame, in octets | 2^24    | 4096 to 2^28                   |
-| `max_batch` | the most requests in one BATCH                   | 4096    | 1 to 2^20                      |
+| `max_frame` | the largest payload length of a frame, in octets | 2^24    | 2^16 to 2^26, inclusive        |
+| `max_batch` | the most requests in one BATCH                   | 4096    | 1 to 2^20, inclusive           |
 
 The defaults apply until the worker has read the HELLO. The HELLO carries the limits that apply to every frame sent
 after it, in both directions, the HANDSHAKE included. A HELLO whose limits are outside the allowed range is an error.
 Both sides check the limits on what they receive and MUST respect them in what they send; a sender that cannot fit a
 message into `max_frame` (for example a VERDICT with a very large field view) MUST send ERROR instead, or, for the host,
 split the work into smaller batches.
+
+The host chooses `max_frame` at least as large as its largest request and the largest verdict it expects: a request
+that does not fit is not sent (the host reports it), and a worker whose verdict does not fit sends ERROR. For scale, a
+self-signed ML-DSA-87 certificate is 7.6 KB and a Verify request with its issuer SPKI about 10 KB; the minimum of 64 KiB
+leaves room for large field views. The upper bound keeps what one frame costs a peer finite: a decoder allocates several
+times the payload (the buffer that holds it, and the decoded message, in which each small item takes more memory than
+its encoding does; 6 to 8 times is the worst case), so a receiver that honours `max_frame` of 2^26 may use some 512 MiB.
 
 The first frame the worker receives MUST be a HELLO, whose payload is exactly 10 octets; the worker SHOULD check that
 before reading any more.
@@ -106,7 +116,8 @@ Direction: H is the host, W the worker. The payload of BATCH_END and BYE is empt
 3. The host sends BATCH. The worker answers with exactly one VERDICT per request, in request order, whose `index` is the
    position of the request in the batch (0 for the first), and then BATCH_END. The host sends the next BATCH only after
    BATCH_END. A BATCH may be empty (the worker answers BATCH_END alone).
-4. The host sends BYE. The worker exits with status 0 without answering. The worker MUST treat end of input like BYE.
+4. The host sends BYE. The worker exits with status 0 without answering. The worker MUST treat end of input like BYE when it
+   comes between two frames; end of input inside a frame (a cut header or payload) is an invalid frame (item 5).
 5. ERROR ends the session: after sending or receiving it a side stops reading and closes its end. A side that
    receives an invalid frame, or an unexpected type for the state of the session (a second HELLO, a BATCH before the
    HELLO, a VERDICT from the host), SHOULD send ERROR if it is the worker, and MUST stop. A worker that dies without an
@@ -122,12 +133,12 @@ of the target, not of the protocol, and is reported as such.
 ### 5.1 HELLO
 
 ```
-u16  protocol version      MUST equal the version in the host's preamble
+u16  protocol version      MUST equal the version in the worker's preamble
 u32  max_frame
 u32  max_batch
 ```
 
-The worker MUST stop with ERROR if the version is not one it implements or the limits are out of range.
+The worker MUST stop with ERROR if the version is not the one its preamble announced or the limits are out of range.
 
 ### 5.2 HANDSHAKE
 
@@ -360,13 +371,17 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 
 ## 7. Versioning
 
-The protocol has one version number, the `u16` in the preamble and the HELLO (1 here). Two peers speak the protocol if
-and only if their versions are equal; there is no negotiation and no minor version. Any change to this document that an
-implementation of the previous version could not handle raises the version: a new message type, a new id in a table, a
-new item or trailing octets in a payload, a changed layout or limit range. Because decoders reject trailing octets and
-unassigned ids, no extension is invisible to an old peer, and none is attempted: an extension is a new protocol version.
-A worker that is sent another version stops (with ERROR if it can); a host that meets a worker of another version
-reports it and does not use the worker.
+The protocol has one version number, the `u16` in the preamble and the HELLO (1 here), and no minor version. A host
+implements a range of versions from MIN_SUPPORTED to CURRENT; both are 1 in this document, and CURRENT is the version
+the host announces. A worker implements one or more versions and answers with one, the newest not above the host's
+(section 2); the host speaks the worker's version if it is in its range and otherwise reports the worker and does not
+use it. Any change to this document that an implementation of the previous version could not handle raises CURRENT: a
+new message type, a new id in a table, a new item or trailing octets in a payload, a changed layout or limit range.
+Because decoders reject trailing octets and unassigned ids, no extension is invisible to an old peer, and none is
+attempted: an extension is a new protocol version. A host raises MIN_SUPPORTED when it drops a version.
+
+The serve mode planned for a later milestone (certfuzz serving cases to other tools) is not this protocol: it has its own
+magic and its own version line, and the versions of the two are unrelated.
 
 The contract version of the HANDSHAKE (5.2) is independent: it changes when the meaning of a declaration or a verdict
 changes, without a change of the byte layout.
@@ -438,7 +453,8 @@ VERDICT, request 1, Parsed, with every field:
 
 ## 9. Implementing a worker
 
-A worker is a loop: write the preamble; read and check the host's preamble; read the HELLO; write the HANDSHAKE;
+A worker is a loop: write the preamble (the newest version you implement that is not above the host's, which you know
+only after reading its preamble; with one version, write yours at once); read and check the host's preamble; read the HELLO; write the HANDSHAKE;
 then read a frame and answer it until BYE or end of input. Keep one buffer of `max_frame` octets at most and read frames
 into it. Read the 5-octet header first and compare the length with `max_frame` before touching the payload. Use the
 bytes of a request in place; they stay valid until the next read. Build each VERDICT in a buffer, check it against

@@ -1,0 +1,1072 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The subprocess transport.
+//!
+//! [`Process`] starts a worker, speaks the protocol of
+//! `spec/target-protocol.md` to it over its stdin and stdout, and turns what
+//! happens to the worker into [`Outcome`]s, with the contract checks of
+//! [`InProcess`](super::InProcess).
+//!
+//! # Threads
+//!
+//! Each worker has three helper threads, so that the host never blocks on a
+//! worker that does not read or write: a writer (frames go through a
+//! channel), a reader that decodes frames and hands them over through a
+//! rendezvous channel, and a reader of stderr that keeps the last
+//! [`STDERR_TAIL`] octets. The host waits for each verdict with
+//! `recv_timeout`. The threads end when the worker's pipes close, which
+//! killing the worker does.
+//!
+//! The reader decodes one frame at a time and holds it until the host takes
+//! it, so a worker that floods the host is held back by its pipe, and at most
+//! one frame is in memory besides the read buffer. The host also tells the
+//! reader when it expects frames (after a HELLO or a BATCH, until the
+//! HANDSHAKE or BATCH_END arrives); a frame at any other time is a protocol
+//! violation, reported when the host next waits for the worker, and the
+//! reader stops.
+//!
+//! # Versions
+//!
+//! The host announces [`PROTOCOL_VERSION`] and speaks the version of the
+//! worker's preamble if it is from [`MIN_PROTOCOL_VERSION`] to that; the HELLO
+//! is sent after the worker's preamble is read and names that version. Another
+//! version is a [`Violation::Protocol`] at spawn.
+//!
+//! # Deadlines
+//!
+//! [`ProcessLimits::request_timeout`] bounds the wait for the HANDSHAKE and,
+//! in a batch, the wait for each VERDICT counted from the end of the previous
+//! one (or the sending of the BATCH). When it passes, the worker is killed
+//! and the request being processed is [`Outcome::Timeout`], which carries the
+//! configured deadline and not the time measured; the requests
+//! after it run on a new worker.
+//!
+//! # Crashes
+//!
+//! A worker that ends (end of its output, a non-zero or signalled exit) or
+//! sends ERROR while verdicts are outstanding is a crash of the request being
+//! processed: the number of verdicts received is its index. The worker is
+//! started again, its handshake must equal the first ([`Violation::HandshakeChanged`]
+//! otherwise) and the request is replayed alone. If it crashes again the
+//! crash stands; if it does not, the replay's outcome is reported and the
+//! crash is kept in [`Process::unreproduced`], as [`InProcess`](super::InProcess)
+//! does. The remaining requests then run on the new worker.
+//!
+//! # Memory
+//!
+//! With `memory_bytes`, the address-space limit (`RLIMIT_AS`) of the worker is
+//! set with `prlimit` right after it starts, before the HELLO is sent. Unless
+//! [`ProcessLimits::core_dumps`] is set, so is `RLIMIT_CORE`, to 0. A
+//! crash is reported as [`Outcome::Resource`] instead of `Crash` when
+//!
+//! - the worker was killed by SIGKILL without the host sending it (the
+//!   kernel's out-of-memory killer, a cgroup limit), with or without
+//!   `memory_bytes`; or
+//! - `memory_bytes` is set and its stderr mentions an allocation failure
+//!   (see `ALLOCATION_FAILURES`), which is what Rust, C++ and the JVM print
+//!   before they abort on a failed allocation.
+//!
+//! Only what the worker wrote to stderr since the start of the request (the
+//! last verdict, or the BATCH) counts, so a message printed for an earlier
+//! request cannot turn a later plain abort into a resource kill. Output that
+//! is still in the pipe when a request starts counts to that request.
+//!
+//! This is a heuristic: a worker that aborts without a message under the
+//! limit is a `Crash`, and one that prints such a message for another reason
+//! is a `Resource`. The limit is Linux-only; on other systems `spawn` refuses
+//! `memory_bytes`.
+//!
+//! # Requests that do not run
+//!
+//! When a replacement worker cannot be started (the command fails, the worker
+//! dies or stays silent before its handshake) the requests that were waiting
+//! are [`Outcome::NotRun`], and so is a request that does not fit
+//! `max_frame` even alone. Those are problems of the host and its
+//! configuration, which reports count and never group. A replacement that
+//! breaks the protocol or declares another handshake is still a
+//! [`Violation`]: the target is at fault.
+//!
+//! # Protocol errors
+//!
+//! A frame that does not decode, an unexpected message, a verdict out of
+//! order or a wrong count are [`Violation`]s of the request being processed
+//! (the whole batch for a wrong count). The worker is killed and a new one
+//! started for the rest. ERROR from the worker ends its session by the spec
+//! and is reported as a crash.
+//!
+//! Must not contain oracle logic and uses `certfuzz_target` only. No
+//! `unsafe`: pipes, threads and `Child` are std, and `prlimit` is rustix's
+//! safe wrapper.
+
+use std::io::{self, Read, Write};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use certfuzz_target::codec::{
+    self, DecodeError, Hello, InvalidLimits, Limits, MIN_PROTOCOL_VERSION, Message, MsgType,
+    PROTOCOL_VERSION, ReadError,
+};
+use certfuzz_target::{Handshake, Outcome, Request, Verdict, Violation};
+
+use super::{Requirement, check, validate_handshake};
+
+/// How much of the end of the worker's stderr is kept for crash details.
+pub const STDERR_TAIL: usize = 1024;
+
+/// How long a worker gets to leave after BYE (or after it closed its output)
+/// before it is killed.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// How long to wait for the end of stderr after the worker is gone.
+const STDERR_WAIT: Duration = Duration::from_millis(500);
+
+/// What a worker prints, in lower case, when an allocation fails.
+const ALLOCATION_FAILURES: [&str; 6] = [
+    "memory allocation of",
+    "out of memory",
+    "outofmemoryerror",
+    "cannot allocate memory",
+    "bad_alloc",
+    "allocation failed",
+];
+
+/// The limits of a [`Process`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessLimits {
+    /// The longest wait for the handshake and for each verdict.
+    pub request_timeout: Duration,
+    /// The address-space limit of the worker in bytes, or `None`. Linux only.
+    pub memory_bytes: Option<u64>,
+    /// Whether a crash of the worker may write a core file. Off by default:
+    /// `RLIMIT_CORE` of the worker is set to 0 right after it starts, because
+    /// the dump of a worker that exhausted its memory takes seconds and fills
+    /// the disk. Linux only; elsewhere the setting has no effect.
+    pub core_dumps: bool,
+    /// The most workers one `run` starts after the first. A worker that dies
+    /// on every request (a binary that does not start, an environment that
+    /// is gone) would otherwise be started twice per request; the requests
+    /// after the limit are [`Outcome::NotRun`].
+    pub max_restarts: usize,
+    /// The `max_frame` of the HELLO.
+    pub max_frame: u32,
+    /// The `max_batch` of the HELLO; larger batches are split.
+    pub max_batch: u32,
+}
+
+impl Default for ProcessLimits {
+    fn default() -> Self {
+        ProcessLimits {
+            request_timeout: Duration::from_secs(10),
+            memory_bytes: None,
+            core_dumps: false,
+            max_restarts: 64,
+            max_frame: Limits::DEFAULT.max_frame,
+            max_batch: Limits::DEFAULT.max_batch,
+        }
+    }
+}
+
+impl ProcessLimits {
+    fn wire(&self) -> Limits {
+        Limits {
+            max_frame: self.max_frame,
+            max_batch: self.max_batch,
+        }
+    }
+}
+
+/// Why a worker could not be started.
+#[derive(Debug, thiserror::Error)]
+pub enum SpawnError {
+    /// The command could not be run, or a thread or pipe failed.
+    #[error("cannot start the worker: {0}")]
+    Io(#[from] io::Error),
+    /// The frame or batch limit is outside what a HELLO may carry.
+    #[error("{0}")]
+    Limits(#[from] InvalidLimits),
+    /// `memory_bytes` is set on a system without `prlimit`.
+    #[error("a memory limit needs Linux")]
+    MemoryLimitUnsupported,
+    /// The worker died, reported an error or stayed silent before its
+    /// handshake.
+    #[error("the worker failed during the handshake: {0}")]
+    Failed(String),
+    /// The handshake or the stream broke the contract or the protocol.
+    #[error("{0}")]
+    Violation(#[from] Violation),
+}
+
+/// What the reader thread of a worker tells the host.
+enum Event {
+    /// The worker's preamble, with a version the host implements.
+    Preamble(u16),
+    Message(Incoming),
+    /// The output ended or failed: the worker is gone or going.
+    Closed(String),
+    /// The bytes are not the protocol.
+    Protocol(String),
+}
+
+/// A message of a worker, owned.
+enum Incoming {
+    Handshake(Handshake),
+    Verdict {
+        index: u32,
+        verdict: Verdict,
+    },
+    BatchEnd,
+    Error(String),
+    /// A message only the host may send.
+    Other(MsgType),
+}
+
+/// A worker and the threads around it.
+struct Session {
+    child: Child,
+    /// Frames for the writer thread; `None` after BYE.
+    frames: Option<Sender<Vec<u8>>>,
+    events: Receiver<Event>,
+    /// Whether the host waits for frames; the reader checks it.
+    expecting: Arc<AtomicBool>,
+    /// The end of the worker's stderr and how many octets it wrote in all,
+    /// sent when the stream ends.
+    stderr: Receiver<(Vec<u8>, u64)>,
+    /// How many octets of stderr have been read so far.
+    stderr_total: Arc<AtomicU64>,
+    reaped: bool,
+}
+
+/// How a worker ended.
+struct Exit {
+    status: Option<ExitStatus>,
+    /// The host had to kill it.
+    killed: bool,
+    /// The end of stderr.
+    stderr: String,
+    /// The end of stderr that the worker wrote since the mark given to
+    /// [`Session::reap_since`]; what the allocation heuristic reads.
+    recent: String,
+}
+
+/// The way a wait for the worker ended without a message.
+enum Lost {
+    Deadline,
+    Closed(String),
+    Protocol(String),
+}
+
+impl Session {
+    /// Sends a frame that the worker answers: from now on its frames are
+    /// expected.
+    fn send_request(&self, frame: Vec<u8>) {
+        self.expecting.store(true, Ordering::SeqCst);
+        self.send(frame);
+    }
+
+    fn send(&self, frame: Vec<u8>) {
+        if let Some(frames) = &self.frames {
+            // A closed channel means the writer saw the pipe break, which the
+            // reader reports as the end of the output.
+            let _ = frames.send(frame);
+        }
+    }
+
+    fn event(&self, deadline: Instant) -> Result<Event, Lost> {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match self.events.recv_timeout(wait) {
+            Ok(Event::Closed(why)) => Err(Lost::Closed(why)),
+            Ok(Event::Protocol(why)) => Err(Lost::Protocol(why)),
+            Ok(event) => Ok(event),
+            Err(RecvTimeoutError::Timeout) => Err(Lost::Deadline),
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(Lost::Closed("the reader thread ended".to_owned()))
+            }
+        }
+    }
+
+    /// Waits for the preamble of the worker until `deadline`.
+    fn preamble(&self, deadline: Instant) -> Result<u16, Lost> {
+        match self.event(deadline)? {
+            Event::Preamble(version) => Ok(version),
+            _ => Err(Lost::Protocol("no preamble first".to_owned())),
+        }
+    }
+
+    /// Waits for the next message until `deadline`.
+    fn next(&self, deadline: Instant) -> Result<Incoming, Lost> {
+        match self.event(deadline)? {
+            Event::Message(message) => Ok(message),
+            _ => Err(Lost::Protocol("a second preamble".to_owned())),
+        }
+    }
+
+    fn kill(&mut self) {
+        if !self.reaped {
+            // The worker may already be gone, which is the aim.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+
+    /// Waits up to [`GRACE`] for the worker to end by itself, then kills it.
+    fn reap(&mut self) -> Exit {
+        self.reap_since(0)
+    }
+
+    /// How much stderr the worker has written, as far as the host has read
+    /// it: the mark of the start of a request. Output still in the pipe then
+    /// counts to the request.
+    fn stderr_mark(&self) -> u64 {
+        self.stderr_total.load(Ordering::SeqCst)
+    }
+
+    /// [`reap`](Self::reap), telling the stderr written after `mark`.
+    fn reap_since(&mut self, mark: u64) -> Exit {
+        let mut status = None;
+        let mut killed = false;
+        if !self.reaped {
+            let end = Instant::now() + GRACE;
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(s)) => {
+                        status = Some(s);
+                        break;
+                    }
+                    Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(2)),
+                    _ => {
+                        killed = true;
+                        let _ = self.child.kill();
+                        status = self.child.wait().ok();
+                        break;
+                    }
+                }
+            }
+            self.reaped = true;
+        }
+        let (tail, total) = self.stderr.recv_timeout(STDERR_WAIT).unwrap_or_default();
+        let new = usize::try_from(total.saturating_sub(mark)).unwrap_or(usize::MAX);
+        let recent = &tail[tail.len() - tail.len().min(new)..];
+        Exit {
+            status,
+            killed,
+            stderr: String::from_utf8_lossy(&tail).trim().to_owned(),
+            recent: String::from_utf8_lossy(recent).into_owned(),
+        }
+    }
+
+    /// Sends BYE and gives the worker [`GRACE`] to leave.
+    fn shutdown(&mut self) -> Option<ExitStatus> {
+        let mut bye = Vec::new();
+        if codec::encode_message(&Message::Bye, Limits::DEFAULT, &mut bye).is_ok() {
+            self.send(bye);
+        }
+        // Closing the writer's channel closes stdin once BYE is written; a
+        // worker that ignores BYE still sees the end of its input.
+        self.frames = None;
+        self.reap().status
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// What came of the requests sent in one BATCH.
+struct Exchange {
+    /// One outcome per request, in order, up to and including the one that
+    /// failed; all of them when nothing did.
+    outcomes: Vec<Outcome>,
+    /// The worker is gone or cannot be trusted.
+    lost: bool,
+    /// For a crash or resource kill of the last request: the detail to keep
+    /// if its replay does not reproduce it.
+    replayable: Option<String>,
+    /// How the worker ended after its last verdict without ending the batch:
+    /// no request carries it, so it is kept in [`Process::unreproduced`].
+    note: Option<String>,
+}
+
+/// A worker process that speaks the protocol, as a host of a target.
+///
+/// A crash or a hang of the worker is an [`Outcome`], not an error: the worker
+/// is replaced and the run goes on. The handshake taken at
+/// [`spawn`](Process::spawn) is the one every later worker must declare.
+pub struct Process {
+    cmd: Command,
+    limits: ProcessLimits,
+    handshake: Handshake,
+    session: Option<Session>,
+    restarts: usize,
+    /// `restarts` when the current `run` began.
+    run_base: usize,
+    unreproduced: Option<String>,
+}
+
+impl Process {
+    /// Starts the worker and takes its handshake.
+    ///
+    /// `cmd` is started again, as it is, for every replacement; its stdio is
+    /// set here.
+    ///
+    /// # Errors
+    ///
+    /// [`SpawnError`]: the command cannot run, the limits are invalid, the
+    /// worker dies or stays silent before its handshake, or the handshake
+    /// names another contract version, declares inconsistent capabilities or
+    /// breaks the protocol.
+    pub fn spawn(mut cmd: Command, limits: ProcessLimits) -> Result<Self, SpawnError> {
+        limits.wire().validate()?;
+        let (session, handshake) = start(&mut cmd, &limits)?;
+        Ok(Process {
+            cmd,
+            limits,
+            handshake,
+            session: Some(session),
+            restarts: 0,
+            run_base: 0,
+            unreproduced: None,
+        })
+    }
+
+    /// The handshake of the first worker.
+    #[must_use]
+    pub fn handshake(&self) -> &Handshake {
+        &self.handshake
+    }
+
+    /// How many workers were started after the first.
+    #[must_use]
+    pub fn restarts(&self) -> usize {
+        self.restarts
+    }
+
+    /// The crash of the last batch that its replay, alone on a new worker,
+    /// did not reproduce: a crash that needs the state the earlier requests
+    /// left or that is not deterministic. The request is then reported as the
+    /// replay returned, so this is the only trace of the crash. `None` when
+    /// the last batch had no such crash. It also holds how a worker ended
+    /// after the last verdict of a batch without a BATCH_END (it crashed,
+    /// hung or sent something else), which no request carries; the verdicts
+    /// are then real.
+    #[must_use]
+    pub fn unreproduced(&self) -> Option<&str> {
+        self.unreproduced.as_deref()
+    }
+
+    /// Runs a batch and returns one outcome per request, in order.
+    pub fn run(&mut self, batch: &[Request<'_>]) -> Vec<Outcome> {
+        self.run_with(batch, &[])
+    }
+
+    /// Like [`run`](Self::run), with the requirement of each verification
+    /// request, as [`InProcess::run_gated`](super::InProcess::run_gated).
+    ///
+    /// # Panics
+    ///
+    /// When `requirements` and `batch` differ in length.
+    pub fn run_gated(
+        &mut self,
+        batch: &[Request<'_>],
+        requirements: &[Option<Requirement>],
+    ) -> Vec<Outcome> {
+        assert_eq!(
+            batch.len(),
+            requirements.len(),
+            "one requirement per request"
+        );
+        self.run_with(batch, requirements)
+    }
+
+    /// Sends BYE and waits briefly for the worker to leave, killing it if it
+    /// does not. Returns its exit status, or `None` when there was no worker
+    /// or it could not be waited for. Dropping the host does the same.
+    pub fn close(mut self) -> Option<ExitStatus> {
+        self.session.take()?.shutdown()
+    }
+
+    fn run_with(
+        &mut self,
+        batch: &[Request<'_>],
+        requirements: &[Option<Requirement>],
+    ) -> Vec<Outcome> {
+        self.unreproduced = None;
+        self.run_base = self.restarts;
+        let requirement = |i: usize| requirements.get(i).copied().flatten();
+        let mut outcomes: Vec<Outcome> = Vec::with_capacity(batch.len());
+        while outcomes.len() < batch.len() {
+            let done = outcomes.len();
+            if let Err(outcome) = self.ensure_session() {
+                outcomes.resize(batch.len(), outcome);
+                break;
+            }
+            let Some(mut session) = self.session.take() else {
+                break;
+            };
+            let end = batch.len().min(done + max_batch(&self.limits));
+            let reqs: Vec<Option<Requirement>> = (done..end).map(requirement).collect();
+            let exchange = exchange(
+                &mut session,
+                &self.handshake,
+                &self.limits,
+                &batch[done..end],
+                &reqs,
+            );
+            if !exchange.lost {
+                self.session = Some(session);
+            }
+            outcomes.extend(exchange.outcomes);
+            if let Some(note) = exchange.note {
+                self.unreproduced.get_or_insert(note);
+            }
+            if let Some(detail) = exchange.replayable {
+                let at = outcomes.len() - 1;
+                self.replay(&batch[at..=at], &mut outcomes, detail, requirement(at));
+            }
+        }
+        outcomes
+    }
+
+    /// Runs the request that crashed alone on a new worker. The crash stands
+    /// when it crashes again; otherwise what the replay produced replaces it
+    /// and the crash is kept in `unreproduced`.
+    fn replay(
+        &mut self,
+        request: &[Request<'_>],
+        outcomes: &mut [Outcome],
+        detail: String,
+        requirement: Option<Requirement>,
+    ) {
+        if self.ensure_session().is_err() {
+            return;
+        }
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let exchange = exchange(
+            &mut session,
+            &self.handshake,
+            &self.limits,
+            request,
+            &[requirement],
+        );
+        if !exchange.lost {
+            self.session = Some(session);
+        }
+        let Some(outcome) = exchange.outcomes.into_iter().next() else {
+            return;
+        };
+        // A replay that hangs or dies again leaves the crash standing.
+        if !matches!(
+            outcome,
+            Outcome::Crash { .. } | Outcome::Resource { .. } | Outcome::Timeout { .. }
+        ) && let Some(last) = outcomes.last_mut()
+        {
+            *last = outcome;
+            self.unreproduced = Some(detail);
+        }
+    }
+
+    /// Starts a worker if there is none. The outcome to report for the
+    /// requests that cannot run when it fails.
+    fn ensure_session(&mut self) -> Result<(), Outcome> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        if self.restarts - self.run_base >= self.limits.max_restarts {
+            return Err(Outcome::NotRun {
+                reason: format!(
+                    "the worker was restarted {} times in one run",
+                    self.limits.max_restarts
+                ),
+            });
+        }
+        self.restarts += 1;
+        match start(&mut self.cmd, &self.limits) {
+            Ok((session, handshake)) if handshake == self.handshake => {
+                self.session = Some(session);
+                Ok(())
+            }
+            Ok(_) => Err(Outcome::Violation(Violation::HandshakeChanged)),
+            Err(SpawnError::Violation(violation)) => Err(Outcome::Violation(violation)),
+            Err(e) => Err(Outcome::NotRun {
+                reason: format!("the worker could not be restarted: {e}"),
+            }),
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            session.shutdown();
+        }
+    }
+}
+
+fn max_batch(limits: &ProcessLimits) -> usize {
+    usize::try_from(limits.max_batch).unwrap_or(usize::MAX)
+}
+
+/// Starts a worker, sets its limits and reads its handshake.
+fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshake), SpawnError> {
+    if limits.memory_bytes.is_some() && !cfg!(target_os = "linux") {
+        return Err(SpawnError::MemoryLimitUnsupported);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("a pipe of the worker is missing").into());
+    };
+    let (frames_tx, frames_rx) = mpsc::channel::<Vec<u8>>();
+    let (events_tx, events_rx) = mpsc::sync_channel::<Event>(0);
+    let expecting = Arc::new(AtomicBool::new(true));
+    let (stderr_tx, stderr_rx) = mpsc::channel::<(Vec<u8>, u64)>();
+    let stderr_total = Arc::new(AtomicU64::new(0));
+    // From here on, dropping the session kills the worker.
+    let session = Session {
+        child,
+        frames: Some(frames_tx),
+        events: events_rx,
+        expecting: Arc::clone(&expecting),
+        stderr: stderr_rx,
+        stderr_total: Arc::clone(&stderr_total),
+        reaped: false,
+    };
+    if let Some(bytes) = limits.memory_bytes {
+        limit_memory(&session.child, bytes)?;
+    }
+    if !limits.core_dumps {
+        no_core_dumps(&session.child)?;
+    }
+    thread::Builder::new()
+        .name("certfuzz-worker-writer".into())
+        .spawn(move || write_frames(stdin, &frames_rx))?;
+    let wire = limits.wire();
+    thread::Builder::new()
+        .name("certfuzz-worker-reader".into())
+        .spawn(move || read_events(stdout, wire, &events_tx, &expecting))?;
+    thread::Builder::new()
+        .name("certfuzz-worker-stderr".into())
+        .spawn(move || keep_tail(stderr, &stderr_tx, &stderr_total))?;
+
+    let mut session = session;
+    let deadline = Instant::now() + limits.request_timeout;
+    session.send(codec::encode_preamble().to_vec());
+    // The host speaks the version of the worker's preamble, which the reader
+    // has checked to be one it implements; the HELLO names it.
+    let version = match session.preamble(deadline) {
+        Ok(version) => version,
+        Err(Lost::Deadline) => {
+            return Err(SpawnError::Failed(format!(
+                "no preamble within {:?}",
+                limits.request_timeout
+            )));
+        }
+        Err(Lost::Closed(why)) => {
+            return Err(SpawnError::Failed(format!(
+                "{why}{}",
+                exit_note(&session.reap())
+            )));
+        }
+        Err(Lost::Protocol(why)) => return Err(Violation::Protocol(why).into()),
+    };
+    let mut hello = Vec::new();
+    codec::encode_message(
+        &Message::Hello(Hello {
+            protocol_version: version,
+            limits: wire,
+        }),
+        wire,
+        &mut hello,
+    )
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    session.send(hello);
+    let handshake = match session.next(deadline) {
+        Ok(Incoming::Handshake(handshake)) => handshake,
+        Ok(Incoming::Error(text)) => {
+            return Err(SpawnError::Failed(format!(
+                "it reported an error: {text}{}",
+                exit_note(&session.reap())
+            )));
+        }
+        Ok(Incoming::Verdict { .. } | Incoming::BatchEnd) => {
+            return Err(Violation::Protocol("a message before the HANDSHAKE".to_owned()).into());
+        }
+        Ok(Incoming::Other(ty)) => {
+            return Err(Violation::Protocol(format!("{ty:?} from the worker")).into());
+        }
+        Err(Lost::Deadline) => {
+            return Err(SpawnError::Failed(format!(
+                "no handshake within {:?}",
+                limits.request_timeout
+            )));
+        }
+        Err(Lost::Closed(why)) => {
+            return Err(SpawnError::Failed(format!(
+                "{why}{}",
+                exit_note(&session.reap())
+            )));
+        }
+        Err(Lost::Protocol(why)) => return Err(Violation::Protocol(why).into()),
+    };
+    validate_handshake(&handshake)?;
+    Ok((session, handshake))
+}
+
+#[cfg(target_os = "linux")]
+fn limit_memory(child: &Child, bytes: u64) -> Result<(), SpawnError> {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+    let limit = Rlimit {
+        current: Some(bytes),
+        maximum: Some(bytes),
+    };
+    prlimit(Some(Pid::from_child(child)), Resource::As, limit)
+        .map(|_| ())
+        .map_err(|e| SpawnError::Io(e.into()))
+}
+
+#[cfg(target_os = "linux")]
+fn no_core_dumps(child: &Child) -> Result<(), SpawnError> {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+    let zero = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    prlimit(Some(Pid::from_child(child)), Resource::Core, zero)
+        .map(|_| ())
+        .map_err(|e| SpawnError::Io(e.into()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn no_core_dumps(_child: &Child) -> Result<(), SpawnError> {
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_memory(_child: &Child, _bytes: u64) -> Result<(), SpawnError> {
+    Err(SpawnError::MemoryLimitUnsupported)
+}
+
+fn write_frames(mut stdin: impl Write, frames: &Receiver<Vec<u8>>) {
+    for frame in frames {
+        if stdin
+            .write_all(&frame)
+            .and_then(|()| stdin.flush())
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+fn read_events(
+    mut out: impl Read,
+    limits: Limits,
+    events: &SyncSender<Event>,
+    expecting: &AtomicBool,
+) {
+    let mut preamble = [0; codec::PREAMBLE_LEN];
+    if let Err(e) = out.read_exact(&mut preamble) {
+        let _ = events.send(Event::Closed(format!("no preamble: {e}")));
+        return;
+    }
+    match codec::decode_preamble(preamble) {
+        Ok(version) if codec::is_supported_version(version) => {
+            if events.send(Event::Preamble(version)).is_err() {
+                return;
+            }
+        }
+        Ok(other) => {
+            let _ = events.send(Event::Protocol(format!(
+                "protocol version {other}, supported {MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION}"
+            )));
+            return;
+        }
+        Err(e) => {
+            let _ = events.send(Event::Protocol(format!("bad preamble: {e}")));
+            return;
+        }
+    }
+    let mut buf = Vec::new();
+    loop {
+        let event = match codec::read_message(&mut out, limits, &mut buf) {
+            Ok(Some(message)) if !expecting.load(Ordering::SeqCst) => Event::Protocol(format!(
+                "{:?} from the worker when none was expected",
+                message.msg_type()
+            )),
+            Ok(Some(message)) => {
+                // The frames that end an exchange: the HANDSHAKE, BATCH_END
+                // and ERROR. The flag drops before the host can see them, so
+                // that its next request cannot be cleared by this store.
+                if matches!(
+                    message,
+                    Message::Handshake(_) | Message::BatchEnd | Message::Error(_)
+                ) {
+                    expecting.store(false, Ordering::SeqCst);
+                }
+                Event::Message(Incoming::from(message))
+            }
+            Ok(None) => Event::Closed("the output ended".to_owned()),
+            Err(ReadError::Io(e)) => Event::Closed(format!("the output ended: {e}")),
+            Err(ReadError::Decode(DecodeError::Truncated)) => {
+                Event::Closed("the output ended inside a frame".to_owned())
+            }
+            Err(ReadError::Decode(e)) => Event::Protocol(e.to_string()),
+        };
+        let last = !matches!(event, Event::Message(_));
+        if events.send(event).is_err() || last {
+            return;
+        }
+    }
+}
+
+impl From<Message<'_>> for Incoming {
+    fn from(message: Message<'_>) -> Self {
+        match message {
+            Message::Handshake(h) => Incoming::Handshake(h),
+            Message::Verdict { index, verdict } => Incoming::Verdict { index, verdict },
+            Message::BatchEnd => Incoming::BatchEnd,
+            Message::Error(text) => Incoming::Error(text),
+            other => Incoming::Other(other.msg_type()),
+        }
+    }
+}
+
+/// Reads stderr to its end and sends the last [`STDERR_TAIL`] octets and the
+/// number of octets read in all; `total` follows the count while it reads.
+fn keep_tail(mut stderr: ChildStderr, tail: &Sender<(Vec<u8>, u64)>, total: &AtomicU64) {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut chunk = [0; 4096];
+    loop {
+        match stderr.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                total.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::SeqCst);
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > STDERR_TAIL {
+                    kept.drain(..kept.len() - STDERR_TAIL);
+                }
+            }
+        }
+    }
+    let _ = tail.send((kept, total.load(Ordering::SeqCst)));
+}
+
+/// `; ended with <status>; stderr: <tail>` for a crash detail.
+fn exit_note(exit: &Exit) -> String {
+    let mut note = match (exit.killed, exit.status) {
+        (true, _) => "; it had to be killed".to_owned(),
+        (false, Some(status)) => format!("; it ended with {status}"),
+        (false, None) => String::new(),
+    };
+    if !exit.stderr.is_empty() {
+        note.push_str("; stderr: ");
+        note.push_str(&exit.stderr);
+    }
+    note
+}
+
+/// The outcome of a worker that ended on its own, `Resource` when the
+/// heuristic of the module documentation says it ran out of memory.
+fn ended(why: &str, exit: &Exit, memory_limit: bool) -> Outcome {
+    let detail = format!("{why}{}", exit_note(exit));
+    let sigkill = !exit.killed && exit.status.is_some_and(is_sigkill);
+    let alloc = memory_limit && {
+        let lower = exit.recent.to_lowercase();
+        ALLOCATION_FAILURES.iter().any(|m| lower.contains(m))
+    };
+    if sigkill || alloc {
+        Outcome::Resource { detail }
+    } else {
+        Outcome::Crash { detail }
+    }
+}
+
+#[cfg(unix)]
+fn is_sigkill(status: ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(9)
+}
+
+#[cfg(not(unix))]
+fn is_sigkill(_status: ExitStatus) -> bool {
+    false
+}
+
+/// The text of a crash or resource outcome.
+fn detail_of(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Crash { detail } | Outcome::Resource { detail } => detail.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Sends one BATCH of at most `max_batch` requests (fewer when it does not fit
+/// a frame) and reads its answers.
+fn exchange(
+    session: &mut Session,
+    handshake: &Handshake,
+    limits: &ProcessLimits,
+    batch: &[Request<'_>],
+    requirements: &[Option<Requirement>],
+) -> Exchange {
+    let wire = limits.wire();
+    let mut count = batch.len();
+    let frame = loop {
+        let mut frame = Vec::new();
+        let message = Message::Batch(batch[..count].to_vec());
+        match codec::encode_message(&message, wire, &mut frame) {
+            Ok(()) => break frame,
+            Err(_) if count > 1 => count = count.div_ceil(2),
+            Err(e) => {
+                // The configuration, not the worker, is at fault.
+                let reason = format!("a request does not fit in max_frame: {e}");
+                return Exchange {
+                    outcomes: vec![Outcome::NotRun { reason }],
+                    lost: false,
+                    replayable: None,
+                    note: None,
+                };
+            }
+        }
+    };
+    session.send_request(frame);
+
+    let caps = &handshake.capabilities;
+    let timeout = limits.request_timeout;
+    let memory_limit = limits.memory_bytes.is_some();
+    let mut outcomes = Vec::with_capacity(count);
+    let mut started = Instant::now();
+    let mut mark = session.stderr_mark();
+    let fail = |outcomes: Vec<Outcome>, last: Outcome, replayable: bool| {
+        let detail = match &last {
+            Outcome::Crash { detail } | Outcome::Resource { detail } if replayable => {
+                Some(detail.clone())
+            }
+            _ => None,
+        };
+        let mut outcomes = outcomes;
+        outcomes.push(last);
+        Exchange {
+            outcomes,
+            lost: true,
+            replayable: detail,
+            note: None,
+        }
+    };
+    while outcomes.len() < count {
+        let at = outcomes.len();
+        let lost = match session.next(started + timeout) {
+            Ok(Incoming::Verdict { index, verdict }) => {
+                if usize::try_from(index).is_ok_and(|i| i == at) {
+                    outcomes.push(check(caps, &batch[at], verdict, requirements[at]));
+                    started = Instant::now();
+                    mark = session.stderr_mark();
+                    continue;
+                }
+                Lost::Protocol(format!("verdict with index {index}, expected {at}"))
+            }
+            Ok(Incoming::BatchEnd) => {
+                let violation = Violation::WrongVerdictCount {
+                    expected: count,
+                    got: at,
+                };
+                // As for an extra verdict: a worker that cannot count is not
+                // trusted with the next batch.
+                session.kill();
+                return Exchange {
+                    outcomes: vec![Outcome::Violation(violation); count],
+                    lost: true,
+                    replayable: None,
+                    note: None,
+                };
+            }
+            Ok(Incoming::Error(text)) => {
+                let exit = session.reap_since(mark);
+                let why = format!("the worker reported an error: {text}");
+                return fail(outcomes, ended(&why, &exit, memory_limit), true);
+            }
+            Ok(Incoming::Handshake(_)) => Lost::Protocol("a second HANDSHAKE".to_owned()),
+            Ok(Incoming::Other(ty)) => Lost::Protocol(format!("{ty:?} from the worker")),
+            Err(lost) => lost,
+        };
+        return match lost {
+            Lost::Deadline => {
+                session.kill();
+                fail(outcomes, Outcome::Timeout { deadline: timeout }, false)
+            }
+            Lost::Closed(why) => {
+                let exit = session.reap_since(mark);
+                fail(outcomes, ended(&why, &exit, memory_limit), true)
+            }
+            Lost::Protocol(why) => {
+                session.kill();
+                fail(
+                    outcomes,
+                    Outcome::Violation(Violation::Protocol(why)),
+                    false,
+                )
+            }
+        };
+    }
+
+    match session.next(started + timeout) {
+        Ok(Incoming::BatchEnd) => Exchange {
+            outcomes,
+            lost: false,
+            replayable: None,
+            note: None,
+        },
+        Ok(Incoming::Verdict { .. }) => {
+            session.kill();
+            let violation = Violation::WrongVerdictCount {
+                expected: count,
+                got: count + 1,
+            };
+            Exchange {
+                outcomes: vec![Outcome::Violation(violation); count],
+                lost: true,
+                replayable: None,
+                note: None,
+            }
+        }
+        other => {
+            // Every verdict is real; it is the end of the batch that is
+            // wrong, which no request carries.
+            let note = match other {
+                Ok(Incoming::Error(text)) => {
+                    let exit = session.reap_since(mark);
+                    let why =
+                        format!("the worker reported an error after its last verdict: {text}");
+                    detail_of(&ended(&why, &exit, memory_limit))
+                }
+                Ok(_) => "no BATCH_END after the last verdict".to_owned(),
+                Err(Lost::Deadline) => "no BATCH_END after the last verdict in time".to_owned(),
+                Err(Lost::Closed(why)) => {
+                    let exit = session.reap_since(mark);
+                    let why = format!("after its last verdict: {why}");
+                    detail_of(&ended(&why, &exit, memory_limit))
+                }
+                Err(Lost::Protocol(why)) => format!("after its last verdict: {why}"),
+            };
+            session.kill();
+            Exchange {
+                outcomes,
+                lost: true,
+                replayable: None,
+                note: Some(note),
+            }
+        }
+    }
+}

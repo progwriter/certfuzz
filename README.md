@@ -82,6 +82,14 @@ it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns no
 are written from the text. Its tests pin every id and golden byte vector, so a change to the format shows up as a
 failing test and needs a new protocol version.
 
+`certfuzz::host::process::Process` (feature `host-subprocess`) is the host side: it starts a worker over pipes, applies a
+deadline to each verdict (`Outcome::Timeout`, then the worker is killed and replaced), reports a crash with the exit
+status and the end of stderr (`Outcome::Crash`, replayed alone on a new worker and kept in `unreproduced()` if the replay
+does not crash), limits the worker's address space on Linux with `prlimit` (`memory_bytes`; an abort that mentions an
+allocation failure, or a SIGKILL the host did not send, is `Outcome::Resource`) and treats a broken frame, a wrong
+verdict index or a changed handshake as a `Violation`. The feature also builds `cf-test-worker`
+(`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/process.rs`.
+
 ### Spec traceability
 
 Code cites the requirements it implements or tests with Duvet annotations (`//= <spec>#<section>`, optional

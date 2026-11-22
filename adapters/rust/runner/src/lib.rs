@@ -463,7 +463,7 @@ pub fn render(options: &Options, report: &Report, full: bool) -> String {
         for (op, s) in [("parse", &t.parse), ("verify", &t.verify)] {
             let _ = writeln!(
                 out,
-                "  {:<28} {op:<6} accept {} reject {} skipped {} crash {} timeout {} resource {} violation {}",
+                "  {:<28} {op:<6} accept {} reject {} skipped {} crash {} timeout {} resource {} violation {} not run {}",
                 t.target,
                 s.accept,
                 s.reject,
@@ -471,7 +471,8 @@ pub fn render(options: &Options, report: &Report, full: bool) -> String {
                 s.crash,
                 s.timeout,
                 s.resource,
-                s.violation
+                s.violation,
+                s.not_run
             );
         }
     }

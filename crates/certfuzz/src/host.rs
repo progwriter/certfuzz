@@ -2,13 +2,15 @@
 //! Target transports.
 //!
 //! Owns implementations of `certfuzz_target::Target` hosts: the in-process
-//! host ([`InProcess`]), and, later, the forked C-ABI worker with crash and
-//! hang isolation and shared-memory coverage map, and the subprocess driver.
-//! Any `unsafe` lives in small `ffi`/`shm` submodules.
+//! host ([`InProcess`]), the subprocess host (`process::Process`, feature
+//! `host-subprocess`), which talks the protocol of `spec/target-protocol.md`
+//! to a worker over pipes and isolates crashes, hangs and memory use, and,
+//! later, the shared-memory coverage map. Any `unsafe` lives in small
+//! `ffi`/`shm` submodules.
 //!
 //! The in-process host needs no cargo feature: it has no dependency beyond
-//! `certfuzz_target` and no `unsafe`. The `host-worker` and
-//! `host-subprocess` features of design doc 0001 gate the M5 transports only.
+//! `certfuzz_target` and no `unsafe`. The subprocess host has none either,
+//! apart from `rustix` for the memory limit on Linux.
 //!
 //! Must not contain oracle logic: the checks here are the contract's own
 //! (a verdict the contract forbids), never a comparison between targets. May
@@ -31,6 +33,9 @@ use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "host-subprocess")]
+pub mod process;
 
 use certfuzz_target::{
     CONTRACT_VERSION, Capabilities, Capability, Field, FieldView, Handshake, Op, Outcome, Request,
@@ -89,13 +94,7 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
     pub fn new(mut factory: F) -> Result<Self, Violation> {
         let target = factory();
         let handshake = target.handshake();
-        if handshake.contract_version != CONTRACT_VERSION {
-            return Err(Violation::HandshakeVersion {
-                expected: CONTRACT_VERSION,
-                got: handshake.contract_version,
-            });
-        }
-        handshake.capabilities.validate()?;
+        validate_handshake(&handshake)?;
         Ok(InProcess {
             factory,
             target: Some(target),
@@ -383,6 +382,18 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     } else {
         "panic with a non-string payload".to_owned()
     }
+}
+
+/// Checks the contract version and the consistency of the declaration.
+fn validate_handshake(handshake: &Handshake) -> Result<(), Violation> {
+    if handshake.contract_version != CONTRACT_VERSION {
+        return Err(Violation::HandshakeVersion {
+            expected: CONTRACT_VERSION,
+            got: handshake.contract_version,
+        });
+    }
+    handshake.capabilities.validate()?;
+    Ok(())
 }
 
 fn reports(view: &FieldView, field: Field) -> bool {

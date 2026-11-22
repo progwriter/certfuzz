@@ -389,7 +389,11 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
                 )),
                 Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => accepting.push((i, o)),
                 Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => rejecting.push((i, o)),
-                Observed::Ran(Outcome::Returned(Verdict::Unsupported(_)))
+                // Not findings: a skipped or unsupported request, and one that
+                // the host could not run.
+                Observed::Ran(
+                    Outcome::Returned(Verdict::Unsupported(_)) | Outcome::NotRun { .. },
+                )
                 | Observed::Skipped(_) => {}
             }
         }
@@ -813,9 +817,20 @@ mod tests {
     }
 
     #[test]
+    fn a_request_the_host_did_not_run_is_counted_and_is_no_finding_and_no_split() {
+        let a = mock("a", caps(None), |_| Outcome::NotRun {
+            reason: "no worker".into(),
+        });
+        let b = mock("b", caps(None), |_| reject());
+        let (result, _) = run(vec![a, b], Violations::Never);
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
+        assert_eq!(result.targets[0].parse.describe(), "not run: no worker");
+    }
+
+    #[test]
     fn timeouts_and_resource_kills_are_findings_of_their_own_and_no_split() {
         let a = mock("a", caps(None), |_| Outcome::Timeout {
-            elapsed: std::time::Duration::from_millis(1500),
+            deadline: std::time::Duration::from_millis(1500),
         });
         let b = mock("b", caps(None), |_| Outcome::Resource {
             detail: "SIGABRT".into(),

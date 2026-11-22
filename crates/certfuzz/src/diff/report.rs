@@ -171,6 +171,9 @@ pub struct OpStats {
     pub resource: u64,
     /// Broke the contract.
     pub violation: u64,
+    /// Not run because the host could not (a problem of the host, not a
+    /// finding about the target).
+    pub not_run: u64,
 }
 
 impl OpStats {
@@ -184,6 +187,7 @@ impl OpStats {
             Observed::Ran(Outcome::Timeout { .. }) => self.timeout += 1,
             Observed::Ran(Outcome::Resource { .. }) => self.resource += 1,
             Observed::Ran(Outcome::Violation(_)) => self.violation += 1,
+            Observed::Ran(Outcome::NotRun { .. }) => self.not_run += 1,
         }
     }
 }
@@ -295,8 +299,8 @@ impl Report {
 
 impl Observed {
     /// A short description for a report: `accept`, `reject Class: detail`,
-    /// `skipped`, `crash: detail`, `timeout: seconds`, `resource: detail` or
-    /// `violation: text`.
+    /// `skipped`, `crash: detail`, `timeout: seconds`, `resource: detail`,
+    /// `violation: text` or `not run: reason`.
     #[must_use]
     pub fn describe(&self) -> String {
         match self {
@@ -314,11 +318,32 @@ impl Observed {
                 format!("unsupported {c:?}")
             }
             Observed::Ran(Outcome::Crash { detail }) => format!("crash: {detail}"),
-            Observed::Ran(Outcome::Timeout { elapsed }) => {
-                format!("timeout after {:.1}s", elapsed.as_secs_f64())
+            Observed::Ran(Outcome::Timeout { deadline }) => {
+                format!("timeout after {:.1}s", deadline.as_secs_f64())
             }
             Observed::Ran(Outcome::Resource { detail }) => format!("resource: {detail}"),
             Observed::Ran(Outcome::Violation(v)) => format!("violation: {v}"),
+            Observed::Ran(Outcome::NotRun { reason }) => format!("not run: {reason}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_was_not_run_is_counted_apart_from_every_finding() {
+        let mut stats = OpStats::default();
+        stats.count(&Observed::Ran(Outcome::NotRun {
+            reason: "no worker".into(),
+        }));
+        assert_eq!(
+            stats,
+            OpStats {
+                not_run: 1,
+                ..OpStats::default()
+            }
+        );
     }
 }

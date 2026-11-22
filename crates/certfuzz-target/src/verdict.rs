@@ -128,9 +128,10 @@ pub enum Outcome {
     /// The target did not answer within the deadline of the host, which
     /// killed it.
     Timeout {
-        /// How long the host waited, from the start of the request (the end
-        /// of the previous verdict or the batch) to the kill.
-        elapsed: Duration,
+        /// The deadline the host was configured with. Not the time it
+        /// measured: a wall-clock reading would make equal runs differ
+        /// (AGENTS.md 4.1), and a finding is keyed by what was configured.
+        deadline: Duration,
     },
     /// The target ran out of a resource the host limits (memory) and was
     /// stopped by it. Only a transport that limits resources reports it, by a
@@ -143,6 +144,14 @@ pub enum Outcome {
     },
     /// The target broke the contract.
     Violation(Violation),
+    /// The host did not run the request: a replacement worker could not be
+    /// started, or the request does not fit the frame limit of the
+    /// configuration. This is a problem of the host or its configuration, not
+    /// a finding about the target: reports count it and never group it.
+    NotRun {
+        /// What stopped the host.
+        reason: String,
+    },
 }
 
 #[cfg(test)]
