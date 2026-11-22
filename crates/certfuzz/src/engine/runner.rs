@@ -234,6 +234,9 @@ fn execute<T>(
 /// it on the next candidate, and a property that is not robust to that is
 /// not a usable oracle in any case.
 ///
+/// The panic's payload is dropped here, in `drop_payload`, so a property
+/// that panics with a value that owns something does not leak it.
+///
 /// The failure's message is `"panic: "` and the panic's message. Its origin
 /// is the same with every run of ASCII digits replaced by `#`, because a
 /// panic message usually carries the values that caused it (`sum was 1749`,
@@ -250,15 +253,23 @@ fn call_property<T>(
         Ok(result) => result,
         Err(payload) => {
             let message = format!("panic: {}", panic_message(payload.as_ref()));
-            // Dropping a payload runs the code of whatever was thrown, and
-            // that may panic too, out of `run`. A leak of one payload per
-            // panicking case is the price of never running it.
-            std::mem::forget(payload);
+            drop_payload(payload);
             Err(Failure {
                 origin: mask_digits(&message),
                 message,
             })
         }
+    }
+}
+
+/// Drops a panic payload. Dropping runs the code of whatever was thrown,
+/// which may panic too and so must not unwind out of `run`; the drop
+/// happens inside `catch_unwind`. The payload of that second panic is
+/// leaked, not dropped: its drop could panic again, and so on without end.
+/// A payload that drops quietly is never leaked.
+fn drop_payload(payload: Box<dyn Any + Send>) {
+    if let Err(second) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+        std::mem::forget(second);
     }
 }
 
@@ -694,6 +705,22 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_payload_is_dropped_and_not_leaked() {
+        let owned = std::sync::Arc::new(());
+        let held = std::sync::Arc::clone(&owned);
+        let report = run(&cfg(100), &sums(), move |v| {
+            if v.len() >= 2 {
+                std::panic::panic_any(std::sync::Arc::clone(&held));
+            }
+            Ok(())
+        });
+        assert!(report.failure.is_some(), "some vec has two elements");
+        // The property owned one reference, `owned` the other; the payload
+        // of every panicking case was dropped, so none is left over.
+        assert_eq!(std::sync::Arc::strong_count(&owned), 1);
+    }
+
+    #[test]
     fn a_payload_whose_drop_panics_does_not_unwind_out_of_the_run() {
         struct Bomb;
         impl Drop for Bomb {
@@ -709,6 +736,26 @@ mod tests {
         });
         let failure = report.failure.expect("some vec has two elements");
         assert_eq!(failure.origin, "panic: non-string panic payload");
+        assert_eq!(failure.case.choices, flags(&[0, 0]));
+    }
+
+    #[test]
+    fn the_payload_of_a_panicking_drop_is_not_dropped_in_turn() {
+        // A drop that panics with another bomb would panic without end if
+        // each payload were dropped; the second one is leaked instead.
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(Bomb);
+            }
+        }
+        let report = run(&cfg(100), &sums(), |v| {
+            if v.len() >= 2 {
+                std::panic::panic_any(Bomb);
+            }
+            Ok(())
+        });
+        let failure = report.failure.expect("some vec has two elements");
         assert_eq!(failure.case.choices, flags(&[0, 0]));
     }
 
