@@ -56,7 +56,9 @@ Required tools:
 - Optional, for the C workers of `adapters/c`: cmake, ninja and a C compiler (`cc`) with the sanitizer runtimes of its
   `-fsanitize=address,undefined`. Without cmake, ninja or `cc`, `cargo xtask build-c-adapters` skips with a reason and
   `ci` prints `SKIP (... not installed)` for the `c-adapters` step; the tests that run the workers then pass without
-  running them.
+  running them. Building the libraries also needs perl and make (OpenSSL), and fetching them needs network access, curl
+  and tar; without perl or make that library is skipped with a notice. A compiler that cannot link the sanitizers
+  makes it skip the `asan` variant with a notice, and the tests that need it pass without running.
 
 Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands. `cargo xtask adapters` runs fmt,
 clippy, tests and `cargo deny` (with `adapters/rust/deny.toml`) on the separate `adapters/rust` workspace, which the
@@ -88,14 +90,20 @@ bytes of the request say (accept with a field view, reject, crash, hang, break t
 it as the `c-adapters` step before the tests. `crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the
 dummy worker through `host::process`, and feeds the sanitized worker every truncation and single-octet mutation of a
 session and compares what it does with the Rust codec's reading of the same bytes. It skips what is not built.
-`cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (AWS-LC, OpenSSL, BoringSSL: name,
-version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose sha256 differs, and
-extracts it next to it; a verified, extracted library is not fetched again. It needs network access and curl and tar, and
-`ci` never runs it. `release-check` requires the SPDX line of AGENTS.md on the first line
-of every tracked `.rs` (`// SPDX-...`), `.c` and `.h` (`/* SPDX-... */`) file and every `CMakeLists.txt` or `.cmake`
-file (`# SPDX-...`). Maintainers may keep a local, untracked `.release-check-patterns` file that
-`cargo xtask release-check` reads; without it the pattern gate is skipped and `ci` prints
-`SKIP (.release-check-patterns not found)`.
+`cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (AWS-LC, OpenSSL, BoringSSL:
+name, version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose sha256 differs,
+and extracts it next to it; a verified, extracted library is not fetched again. It needs network access and curl and
+tar, and `ci` never runs it. `build-c-adapters` then builds each fetched library from source, in the `plain` variant,
+into `target/c/<lib>/plain/{include,lib/libcrypto.a}` (AWS-LC and BoringSSL with cmake and ninja, OpenSSL with perl and
+`make`), prints how long each took and records it, and runs `certfuzz-probe` (`adapters/c/probe/probe.c`: `d2i_X509` of
+an embedded certificate, with and without a trailing octet) against each, checking the version it prints against
+`probe-version` of the manifest. A library is rebuilt only when its tarball hash or build recipe changes. One that is
+not fetched is skipped with a notice, so an offline `ci` still passes: the `c-adapters` step then prints `SKIP`, and
+`cargo xtask fetch-c-libs` followed by `cargo xtask ci` builds them (cold: about 2 minutes; warm: under a second).
+`release-check` requires the SPDX line of AGENTS.md on the first line of every tracked `.rs` (`// SPDX-...`), `.c` and
+`.h` (`/* SPDX-... */`) file and every `CMakeLists.txt` or `.cmake` file (`# SPDX-...`). Maintainers may keep a local,
+untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without it the pattern gate is skipped
+and `ci` prints `SKIP (.release-check-patterns not found)`.
 
 ### Target protocol
 
@@ -105,7 +113,8 @@ are written from the text. Its tests pin every id and golden byte vector, so a c
 failing test and needs a new protocol version.
 
 `certfuzz::host::process::Process` (feature `host-subprocess`) is the host side: it starts a worker over pipes in its
-own process group (killing a worker kills what it started), applies a deadline to each verdict (`Outcome::Timeout`,
+own process group (killing a worker kills what it started, also when the worker has died and a helper holds its output;
+a helper that calls `setsid()` or double-forks leaves the group and escapes the kill), applies a deadline to each verdict (`Outcome::Timeout`,
 which carries the configured deadline; the worker is killed and replaced), reports a crash with the exit status and the
 end of stderr (`Outcome::Crash`, replayed alone on a new worker and kept in `unreproduced()` if the replay does not
 crash), limits the worker's address space on Linux with `prlimit` (`memory_bytes`; an abort whose own stderr mentions an

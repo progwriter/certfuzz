@@ -8,7 +8,8 @@
  *   abort, segv, exit      crash, or leave, with "boom" on standard error
  *   hang                   never answer
  *   no-verdict, twice      break the sink rules (the worker sends ERROR)
- *   bad-tag         a general name tag above 30
+ *   bad-tag                a general name tag above 30
+ *   overflow               extension lengths whose sum wraps around
  *   stdout-noise           print to standard output, then accept
  *   missing-serial         accept without the Serial the handshake declares
  *   anything else          accept; a parse reports a view computed from the
@@ -118,6 +119,9 @@ static void misbehave_or_answer(cf_sink *sink, const uint8_t *d, size_t n, int p
 	} else if (is(d, n, "twice")) {
 		cf_reject(sink, CF_REJECT_OTHER, "once", 4);
 		cf_reject(sink, CF_REJECT_OTHER, "twice", 5);
+	} else if (is(d, n, "overflow")) {
+		cf_extension(sink, d, SIZE_MAX, 0, d, 1);
+		cf_accept(sink);
 	} else if (is(d, n, "bad-tag")) {
 		cf_san_begin(sink, 1);
 		cf_san_item(sink, 31, d, n);

@@ -23,9 +23,11 @@
  * specification; they are fixed forever and zero is never assigned. The
  * "none" value 0 of the optional ids below is not an id.
  *
- * Calls that break the rules (a second verdict, a field that the handshake
- * does not declare, a view for Verify, a general name tag above 30, no verdict
- * at all) are a bug of the shim: the worker sends ERROR and exits.
+ * Calls that break the rules (a second verdict, a field reported twice, a view
+ * for Verify, a general name tag above 30, no verdict at all) are a bug of the
+ * shim: the worker sends ERROR and exits. The worker does not compare the
+ * fields with the handshake: a field that is declared and left out, or
+ * reported and not declared, is a contract violation that the host reports.
  */
 #ifndef CERTFUZZ_TARGET_H
 #define CERTFUZZ_TARGET_H
@@ -139,6 +141,12 @@ typedef struct cf_sink cf_sink;
 /*
  * The vtable. A newer ABI appends members and raises struct_size; abi_version
  * changes only for an incompatible change.
+ *
+ * Appending a member to cf_handshake, cf_sig_alg_entry or cf_time is an
+ * incompatible change too, whatever the size field of the vtable says: the
+ * worker reads arrays of the first two and the shim passes the last by
+ * pointer, so a shim and a worker that disagree on the size would read each
+ * other's memory. It needs a new abi_version.
  */
 typedef struct certfuzz_target_v1 {
 	uint32_t abi_version; /* CERTFUZZ_TARGET_ABI_VERSION */

@@ -209,12 +209,13 @@ mod tests {
     /// Whether the duvet tests can run. Rust's test harness cannot mark a
     /// test skipped at run time, so without duvet they print this message and
     /// pass vacuously; `cargo test -- --nocapture` shows it.
-    fn have_duvet() -> bool {
-        let ok = installed();
-        if !ok {
+    fn have_duvet() -> Option<std::sync::MutexGuard<'static, ()>> {
+        let exec = crate::exec_lock();
+        if !installed() {
             eprintln!("SKIPPED (counted as passed): duvet {DUVET_VERSION} is not installed");
+            return None;
         }
-        ok
+        Some(exec)
     }
 
     #[test]
@@ -280,9 +281,9 @@ mod tests {
 
     #[test]
     fn snapshot_gate_accepts_an_unchanged_snapshot() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = project("duvet-ok");
         fs::write(dir.join(SOURCE), CITE).unwrap();
         report(&dir, CONFIG, false).unwrap();
@@ -294,9 +295,9 @@ mod tests {
 
     #[test]
     fn snapshot_gate_rejects_a_changed_citation() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = project("duvet-diff");
         fs::write(dir.join(SOURCE), "").unwrap();
         report(&dir, CONFIG, false).unwrap();
@@ -307,9 +308,9 @@ mod tests {
 
     #[test]
     fn the_ci_variable_does_not_change_the_gate() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = project("duvet-ci-var");
         fs::write(dir.join(SOURCE), "").unwrap();
         report(&dir, CONFIG, false).unwrap();
@@ -325,9 +326,9 @@ mod tests {
 
     #[test]
     fn stale_requirements_do_not_reach_the_snapshot() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = project("duvet-stale");
         fs::write(dir.join(SOURCE), CITE).unwrap();
         // A run that configures the spec extracts its requirements.
@@ -366,9 +367,9 @@ mod tests {
 
     #[test]
     fn a_missing_snapshot_fails_the_gate() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = project("duvet-nosnap");
         assert!(report(&dir, CONFIG, true).is_err());
         let _ = fs::remove_dir_all(dir);
@@ -385,9 +386,9 @@ mod tests {
 
     #[test]
     fn itu_annotations_stay_out_of_the_snapshot() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = itu_project("duvet-itu-snap", &format!("{CITE}{ITU_CITE}"));
         // The text may be absent where the snapshot is checked.
         fs::remove_file(dir.join(".duvet/specifications/itu/x.md")).unwrap();
@@ -401,9 +402,9 @@ mod tests {
 
     #[test]
     fn itu_pass_accepts_a_quote_that_is_in_the_text() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = itu_project("duvet-itu-ok", ITU_CITE);
         report(&dir, ITU_CONFIG, false).unwrap();
         assert!(!dir.join(SNAPSHOT).exists());
@@ -412,9 +413,9 @@ mod tests {
 
     #[test]
     fn converted_clauses_are_citable_by_number() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let text = "1 Scope\n2 Rules\n2.3 Integer\n2.3.2 If the first octet and\nthe second octet are ones, it shall fail.\n";
         let cite = "//~ .duvet/specifications/itu/x.md#2-3-2\n//% If the first octet and\n//% the second octet are ones, it shall fail.\n";
         let dir = itu_project("duvet-itu-conv", cite);
@@ -429,9 +430,9 @@ mod tests {
 
     #[test]
     fn itu_pass_rejects_a_quote_that_is_not_in_the_text() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let dir = itu_project("duvet-itu-bad", ITU_BAD_CITE);
         assert!(report(&dir, ITU_CONFIG, false).is_err());
         let _ = fs::remove_dir_all(dir);
@@ -439,9 +440,9 @@ mod tests {
 
     #[test]
     fn duvet_would_write_itu_text_into_the_snapshot_if_cited_with_the_snapshot_style() {
-        if !have_duvet() {
+        let Some(_exec) = have_duvet() else {
             return;
-        }
+        };
         let cite = ITU_CITE.replace("//~", "//=").replace("//%", "//#");
         let dir = itu_project("duvet-itu-leak", &cite);
         fs::write(
@@ -511,6 +512,7 @@ mod tests {
 
     #[test]
     fn run_rejects_an_itu_citation_in_the_snapshot_style_before_running_duvet() {
+        let _exec = crate::exec_lock();
         let cite = ITU_CITE.replace("//~", "//=").replace("//%", "//#");
         let dir = full_project("duvet-run-b1", "");
         fs::write(dir.join(SOURCE), cite).unwrap();
@@ -524,6 +526,7 @@ mod tests {
 
     #[test]
     fn run_rejects_a_committed_snapshot_with_itu_text() {
+        let _exec = crate::exec_lock();
         let dir = full_project("duvet-run-snap", "");
         fs::write(
             dir.join(SNAPSHOT),
@@ -537,6 +540,7 @@ mod tests {
 
     #[test]
     fn run_fails_when_an_itu_annotation_is_deleted_until_update() {
+        let _exec = crate::exec_lock();
         let dir = full_project("duvet-run-inv", ITU_CITE);
         fs::write(dir.join(SOURCE), "").unwrap();
         let e = run(&dir, false).err().expect("must fail");
@@ -546,6 +550,7 @@ mod tests {
 
     #[test]
     fn run_fails_on_an_unannotated_label_and_does_not_rewrite_the_list_for_it() {
+        let _exec = crate::exec_lock();
         let label = "const L: Label = Label {\n    id: \"asn1.x\",\n    clause: &[\".duvet/specifications/itu/x.md#8-3-2\"],\n    kind: LabelKind::InvalidBer,\n};\n";
         let dir = full_project("duvet-run-label", "");
         fs::write(dir.join(SOURCE), label).unwrap();
@@ -563,11 +568,12 @@ mod tests {
 
     #[test]
     fn run_reports_a_skip_instead_of_a_pass_when_a_prerequisite_is_missing() {
+        let _exec = crate::exec_lock();
         let dir = full_project("duvet-run-skip", CITE);
         let outcome = run(&dir, true).unwrap();
         // No ITU texts in this project, and perhaps no duvet either.
         assert!(matches!(outcome, Outcome::Skipped(_)));
-        if have_duvet() {
+        if installed() {
             fs::create_dir_all(dir.join(".duvet/specifications/itu")).unwrap();
             for id in ["x680", "x690"] {
                 fs::write(

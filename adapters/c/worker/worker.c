@@ -13,6 +13,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,7 @@ static const uint8_t MAGIC[4] = { 'C', 'F', 'Z', '1' };
 
 static struct {
 	const certfuzz_target_v1 *target;
+	int in_fd;
 	int out_fd;
 	uint32_t max_frame;
 	uint32_t max_batch;
@@ -82,7 +84,7 @@ static size_t read_full(uint8_t *p, size_t n)
 	size_t got = 0;
 
 	while (got < n) {
-		ssize_t k = read(STDIN_FILENO, p + got, n - got);
+		ssize_t k = read(w.in_fd, p + got, n - got);
 
 		if (k < 0 && errno == EINTR)
 			continue;
@@ -388,11 +390,23 @@ int main(void)
 {
 	uint8_t type;
 	bool first = true;
+	int null_fd;
 
-	/* Whatever the shim or its library prints must not become a frame. */
-	w.out_fd = dup(STDOUT_FILENO);
-	if (w.out_fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+	/*
+	 * Whatever the shim or its library prints must not become a frame, and
+	 * whatever it reads must not be the host's frames: the stream moves to
+	 * private descriptors that a process started by the shim does not
+	 * inherit, and descriptors 0 and 1 become /dev/null and stderr.
+	 */
+	w.out_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+	w.in_fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+	if (w.out_fd < 0 || w.in_fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
 		return 1;
+	null_fd = open("/dev/null", O_RDONLY);
+	if (null_fd < 0 || (null_fd != STDIN_FILENO && dup2(null_fd, STDIN_FILENO) < 0))
+		return 1;
+	if (null_fd != STDIN_FILENO)
+		close(null_fd);
 	atexit(cleanup);
 
 	wb_put(&w.out, MAGIC, sizeof(MAGIC));

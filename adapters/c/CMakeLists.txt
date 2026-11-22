@@ -55,3 +55,23 @@ function(cf_worker lib)
 endfunction()
 
 cf_worker(dummy dummy/shim.c)
+
+# A smoke test per library that `cargo xtask build-c-adapters` has built into
+# <CF_ROOT>/<lib>/<variant>/{include,lib/libcrypto.a}.
+find_package(Threads REQUIRED)
+foreach(lib aws-lc openssl boringssl)
+  set(prefix "${CF_ROOT}/${lib}/${CF_VARIANT}")
+  if(EXISTS "${prefix}/lib/libcrypto.a")
+    add_executable(probe_${lib} probe/probe.c)
+    set_target_properties(probe_${lib} PROPERTIES
+      OUTPUT_NAME certfuzz-probe
+      RUNTIME_OUTPUT_DIRECTORY "${prefix}")
+    target_include_directories(probe_${lib} SYSTEM PRIVATE "${prefix}/include")
+    target_compile_options(probe_${lib} PRIVATE ${CF_WARNINGS} ${CF_SANITIZE})
+    target_link_options(probe_${lib} PRIVATE ${CF_SANITIZE} ${CF_SANITIZE_LINK})
+    target_link_libraries(probe_${lib} PRIVATE "${prefix}/lib/libcrypto.a" Threads::Threads ${CMAKE_DL_LIBS})
+    if(lib STREQUAL "boringssl")
+      target_link_libraries(probe_${lib} PRIVATE stdc++)
+    endif()
+  endif()
+endforeach()

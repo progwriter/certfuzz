@@ -76,6 +76,16 @@ static bool room(cf_sink *s, size_t n)
 	return true;
 }
 
+/* [room] for two lengths, checked one by one so that their sum cannot wrap. */
+static bool room2(cf_sink *s, size_t a, size_t b)
+{
+	if (a > s->max_frame || b > s->max_frame) {
+		misuse(s, "the verdict does not fit max_frame");
+		return false;
+	}
+	return room(s, a + b);
+}
+
 /* The stage of a field that is reported now, or NULL. */
 static cf_stage *open_field(cf_sink *s, cf_field field)
 {
@@ -157,7 +167,7 @@ void cf_validity(cf_sink *s, const cf_time *nb, const cf_time *na)
 		misuse(s, "a validity without its times");
 		return;
 	}
-	if (!room(s, nb->tlv_len + na->tlv_len))
+	if (!room2(s, nb->tlv_len, na->tlv_len))
 		return;
 	st = open_field(s, CF_FIELD_VALIDITY);
 	if (st == NULL)
@@ -176,17 +186,17 @@ void cf_extension(cf_sink *s, const uint8_t *oid, size_t oid_len, int critical,
 {
 	cf_stage *st;
 
-	if (!usable(s) || !room(s, oid_len + value_len))
+	if (!usable(s) || !room2(s, oid_len, value_len))
 		return;
 	st = &s->stage[CF_FIELD_EXTENSIONS];
 	if (!st->set)
 		st = open_field(s, CF_FIELD_EXTENSIONS);
 	if (st == NULL)
 		return;
-	st->count++;
 	wb_bytes(&st->buf, oid, oid_len);
 	wb_bool(&st->buf, critical != 0);
 	wb_bytes(&st->buf, value, value_len);
+	st->count++;
 }
 
 void cf_basic_constraints(cf_sink *s, int present, int ca, const uint8_t *path_len,
@@ -244,8 +254,8 @@ void cf_eku_item(cf_sink *s, const uint8_t *oid, size_t n)
 	st = list_field(s, CF_FIELD_EXT_KEY_USAGE);
 	if (st == NULL)
 		return;
-	st->count++;
 	wb_bytes(&st->buf, oid, n);
+	st->count++;
 }
 
 void cf_san_begin(cf_sink *s, int present)
@@ -266,9 +276,9 @@ void cf_san_item(cf_sink *s, unsigned tag, const uint8_t *p, size_t n)
 	st = list_field(s, CF_FIELD_SUBJECT_ALT_NAME);
 	if (st == NULL)
 		return;
-	st->count++;
 	wb_u8(&st->buf, (uint8_t)tag);
 	wb_bytes(&st->buf, p, n);
+	st->count++;
 }
 
 /* The octets that follow the length of a field's item. */
@@ -347,6 +357,12 @@ void cf_accept(cf_sink *s)
 
 	if (!usable(s))
 		return;
+	for (int i = 1; i <= CF_FIELD_MAX; i++) {
+		if (s->stage[i].buf.failed) {
+			misuse(s, "out of memory");
+			return;
+		}
+	}
 	if (s->op == CF_OP_VERIFY) {
 		for (int i = 1; i <= CF_FIELD_MAX; i++) {
 			if (s->stage[i].set) {

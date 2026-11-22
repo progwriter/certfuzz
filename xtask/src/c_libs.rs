@@ -25,6 +25,8 @@ pub struct Library {
     pub url: String,
     pub sha256: String,
     pub license: String,
+    /// What the version line printed by the probe must contain, if anything.
+    pub probe_version: Option<String>,
 }
 
 impl Library {
@@ -65,6 +67,10 @@ pub fn parse_manifest(text: &str) -> Result<Vec<Library>, String> {
             url: string_field(t, "url", &at)?,
             sha256: string_field(t, "sha256", &at)?,
             license: string_field(t, "license", &at)?,
+            probe_version: match t.get("probe-version") {
+                None => None,
+                Some(_) => Some(string_field(t, "probe-version", &at)?),
+            },
         };
         if !specs::is_sha256(&lib.sha256) {
             return Err(format!("{at}: `sha256` is not 64 hexadecimal digits"));
@@ -213,6 +219,7 @@ version = "1"
 url = "https://example.org/a.tar.gz"
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 license = "Apache-2.0"
+probe-version = "1.0"
 
 [[library]]
 name = "b"
@@ -235,6 +242,8 @@ license = "ISC"
         let libs = parse_manifest(GOOD).unwrap();
         assert_eq!(libs.len(), 2);
         assert_eq!(libs[0].name, "a");
+        assert_eq!(libs[0].probe_version.as_deref(), Some("1.0"));
+        assert_eq!(libs[1].probe_version, None);
         assert_eq!(libs[1].license, "ISC");
     }
 
@@ -333,11 +342,13 @@ license = "ISC"
             url: format!("file://{}", file.display()),
             sha256: sha256.to_owned(),
             license: "Apache-2.0".to_owned(),
+            probe_version: None,
         }
     }
 
     #[test]
     fn a_download_with_the_wrong_hash_is_refused_and_leaves_nothing() {
+        let _exec = crate::exec_lock();
         let dir = scratch("mismatch");
         let (file, _) = archive(&dir);
         let root = dir.join("root");
@@ -351,6 +362,7 @@ license = "ISC"
 
     #[test]
     fn fetching_downloads_extracts_and_then_skips() {
+        let _exec = crate::exec_lock();
         let dir = scratch("fetch");
         let (file, sha) = archive(&dir);
         let root = dir.join("root");

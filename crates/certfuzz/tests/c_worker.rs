@@ -365,12 +365,14 @@ fn a_shim_that_breaks_the_sink_rules_gets_an_error_frame() {
             parse(b"no-verdict"),
             parse(b"twice"),
             parse(b"bad-tag"),
+            parse(b"overflow"),
             parse(b"x"),
         ]);
         let messages = [
             "the shim returned without a verdict",
             "the shim called the sink after its verdict",
             "a general name tag above 30",
+            "the verdict does not fit max_frame",
         ];
         for (outcome, message) in outcomes.iter().zip(messages) {
             assert!(
@@ -378,7 +380,7 @@ fn a_shim_that_breaks_the_sink_rules_gets_an_error_frame() {
                 "{outcome:?}"
             );
         }
-        assert_eq!(outcomes[3], accepted(expected_view(b"x")));
+        assert_eq!(outcomes[4], accepted(expected_view(b"x")));
     });
 }
 

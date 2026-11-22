@@ -16,6 +16,17 @@ mod layers;
 mod release;
 mod specs;
 
+/// Held by every test that writes an executable or starts a process: a
+/// process started while another thread has an executable open for writing
+/// inherits that descriptor until it execs, and the other thread's exec then
+/// fails with "Text file busy".
+#[cfg(test)]
+pub(crate) fn exec_lock() -> std::sync::MutexGuard<'static, ()> {
+    static EXEC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    EXEC.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 const IMPLEMENTED: &[(&str, &str)] = &[
     ("check-layers", "verify module and crate dependency rules"),
     ("release-check", "pre-release gates"),
@@ -30,7 +41,7 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     ),
     (
         "build-c-adapters",
-        "build the C workers of adapters/c (plain and ASan variants)",
+        "build the C workers of adapters/c and the fetched C libraries",
     ),
     (
         "fetch-c-libs",

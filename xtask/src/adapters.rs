@@ -392,6 +392,7 @@ mod tests {
         /// fixtures share a package name, so shared artifacts would clash
         /// when `CARGO_TARGET_DIR` is set.
         fn run(&self) -> Result<Outcome, String> {
+            let _exec = crate::exec_lock();
             run_with(&self.0, Some(&self.0.join("target")))
         }
 
