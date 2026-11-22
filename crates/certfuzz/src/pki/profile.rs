@@ -22,6 +22,10 @@ use crate::engine::{Choice, Generator, Stop, TestCase, integers, just, map, weig
 /// The profile id of [`Rfc5280`].
 pub const RFC5280: &str = "rfc5280";
 
+/// The subject's key and the issuer's key of a certificate, each as its kind
+/// and index in the [`KeyPool`].
+pub type KeyPair = ((KeyKind, u8), (KeyKind, u8));
+
 /// A generated certificate, with what is needed to make it again and to
 /// judge what a stack does with it.
 ///
@@ -37,6 +41,13 @@ pub struct Case {
     pub profile: String,
     /// The seed of the [`KeyPool`] the keys came from.
     pub pool_seed: u64,
+    /// The kind and pool index of the subject's key, whose public key is in
+    /// the certificate.
+    pub subject: (KeyKind, u8),
+    /// The kind and pool index of the key that signed the certificate,
+    /// which is what a verifier needs to check it. After a violation that
+    /// swaps keys this is the key after the swap.
+    pub issuer: (KeyKind, u8),
     /// The choices the generator drew.
     pub choices: Vec<Choice>,
     /// The certificate.
@@ -83,12 +94,15 @@ pub(super) fn make_case(
     pool: &KeyPool,
     tc: &mut TestCase,
     certificate: &Node,
+    (subject, issuer): KeyPair,
 ) -> Result<Case, Stop> {
     let der = encode(certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
     Ok(Case {
         certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
         profile: profile.to_owned(),
         pool_seed: pool.seed(),
+        subject,
+        issuer,
         choices: tc.choices().to_vec(),
         der,
         labels: collect_labels(certificate),
@@ -310,6 +324,11 @@ impl Profile for Rfc5280 {
             not_after: signing.add_days(days).map_err(|_| tc.reject())?,
         };
         parts.tbs.validity = validity.to_node();
+        // No violation of the catalog changes which keys the parts name.
+        let keys = (
+            (self.subject, parts.subject_index),
+            (self.issuer, parts.issuer_index),
+        );
         let entries = catalog();
         let picked = match self.violations {
             Violations::Never => None,
@@ -329,7 +348,7 @@ impl Profile for Rfc5280 {
                 entry.build(tc, pool, self.issuer, parts)?
             }
         };
-        make_case(&self.config(), pool, tc, &certificate)
+        make_case(&self.config(), pool, tc, &certificate, keys)
     }
 
     fn check(&self, cert: &Node) -> Vec<Label> {
@@ -344,8 +363,8 @@ mod tests {
     use super::*;
     use crate::asn1::{Limits, parse};
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
-    use crate::pki::CHECKED;
     use crate::pki::testing::{facts, python_loads};
+    use crate::pki::{CHECKED, Signer};
     use std::collections::BTreeSet;
 
     const SEEDS: u64 = 300;
@@ -431,6 +450,27 @@ mod tests {
         let pool = KeyPool::new(case.pool_seed);
         let mut tc = TestCase::replay(case.choices.clone(), Tail::Simplest, Budget::default());
         profile.generate(&mut tc, &pool).expect("replays")
+    }
+
+    #[test]
+    fn a_case_names_the_keys_of_its_subject_and_its_issuer() {
+        let pool = KeyPool::new(3);
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
+        for seed in 0..20 {
+            let case = case_of(&profile, &pool, seed).expect("generates");
+            let (kind, index) = case.subject;
+            assert_eq!(kind, KeyKind::Ed25519);
+            assert_eq!(case.issuer.0, KeyKind::Ed25519);
+            let spki = pool
+                .signer(kind, index)
+                .expect("a key")
+                .subject_public_key_info();
+            let spki = encode(&spki, &EncodeLimits::default()).expect("encodes");
+            assert!(
+                case.der.windows(spki.len()).any(|w| w == spki),
+                "seed {seed}: the subject's key is not in the certificate"
+            );
+        }
     }
 
     #[test]

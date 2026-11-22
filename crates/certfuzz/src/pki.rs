@@ -165,7 +165,9 @@ pub use policies::{
     CertificatePolicies, DisplayText, NoticeReference, PolicyInformation, PolicyQualifier,
     UserNotice,
 };
-pub use profile::{Case, ConfigError, Profile, RFC5280, Rfc5280, Violations, profile_from_config};
+pub use profile::{
+    Case, ConfigError, KeyPair, Profile, RFC5280, Rfc5280, Violations, profile_from_config,
+};
 pub use rng::SeedRng;
 #[cfg(feature = "rsa")]
 pub use rsa::{RsaPublicKey, RsaSigner};

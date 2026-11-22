@@ -44,7 +44,7 @@ use super::keys::{KeyKind, KeyPool, key_indices};
 use super::name::{Attribute, Name, Rdn};
 use super::oid;
 use super::policies::{CertificatePolicies, PolicyInformation};
-use super::profile::{Case, Profile, Violations, config_string, make_case, signing_times};
+use super::profile::{Case, KeyPair, Profile, Violations, config_string, make_case, signing_times};
 use super::signer::Signer;
 use super::time::{Time, Validity};
 use super::{Tbs, ViolationError};
@@ -212,6 +212,15 @@ impl BrParts {
     /// [`Stop`] if the key is missing or the certificate cannot be built.
     pub fn sign(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Node, Stop> {
         Ok(sign_parts_node(tc, pool, self.issuer_kind, &self.parts)?.0)
+    }
+
+    /// The subject's key and the issuer's key, each as its kind and pool
+    /// index.
+    pub fn keys(&self) -> KeyPair {
+        (
+            (self.subject_kind, self.parts.subject_index),
+            (self.issuer_kind, self.parts.issuer_index),
+        )
     }
 }
 
@@ -604,6 +613,16 @@ impl BrProfile {
         config_string(self.id(), self.subject, self.issuer, self.violations)
     }
 
+    #[cfg_attr(
+        not(any(
+            feature = "ed25519",
+            feature = "ec",
+            feature = "rsa",
+            feature = "ml-dsa",
+            feature = "dsa"
+        )),
+        expect(unreachable_code, reason = "without a family there is no key kind")
+    )]
     fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
         let b = br_parts(tc, pool, self.role, (self.subject, self.issuer), None)?;
         let entries = br_catalog();
@@ -628,8 +647,8 @@ impl BrProfile {
                 weighted(&[(1, &none), (1, &one)]).draw(tc)?
             }
         };
-        let (mut certificate, claims) = match picked {
-            None => (b.sign(tc, pool)?, Vec::new()),
+        let (mut certificate, claims, keys) = match picked {
+            None => (b.sign(tc, pool)?, Vec::new(), b.keys()),
             Some(index) => {
                 let entry = entries.get(index).ok_or_else(|| tc.reject())?;
                 if !entry.roles.contains(&self.role) {
@@ -639,7 +658,7 @@ impl BrProfile {
             }
         };
         label_br(self.role, &mut certificate, &claims);
-        make_case(&self.config(), pool, tc, &certificate)
+        make_case(&self.config(), pool, tc, &certificate, keys)
     }
 }
 

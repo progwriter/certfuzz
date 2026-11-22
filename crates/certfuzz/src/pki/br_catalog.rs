@@ -33,6 +33,7 @@ use super::keys::KeyPool;
 use super::name::{Attribute, Name, Rdn};
 use super::oid;
 use super::policies::{CertificatePolicies, PolicyInformation, PolicyQualifier, UserNotice};
+use super::profile::KeyPair;
 use super::serial::{Serial, SerialViolation};
 #[cfg(any(feature = "ed25519", feature = "rsa"))]
 use super::signer::Signer;
@@ -69,18 +70,33 @@ impl BrEntry {
     ///
     /// [`Stop`] if the case ends, or is rejected because the violation
     /// does not apply to these parts or the certificate cannot be built.
+    #[cfg_attr(
+        not(any(
+            feature = "ed25519",
+            feature = "ec",
+            feature = "rsa",
+            feature = "ml-dsa",
+            feature = "dsa"
+        )),
+        expect(
+            unreachable_code,
+            unused_variables,
+            reason = "without a family there is no key kind"
+        )
+    )]
     pub fn build(
         &self,
         tc: &mut TestCase,
         pool: &KeyPool,
         mut parts: BrParts,
-    ) -> Result<(Node, Vec<Label>), Stop> {
+    ) -> Result<(Node, Vec<Label>, KeyPair), Stop> {
         (self.apply)(&mut parts, tc, pool).map_err(|e| match e {
             ViolationError::Draw(stop) => stop,
             _ => tc.reject(),
         })?;
         let certificate = parts.sign(tc, pool)?;
-        Ok((certificate, parts.claims))
+        let keys = parts.keys();
+        Ok((certificate, parts.claims, keys))
     }
 }
 
