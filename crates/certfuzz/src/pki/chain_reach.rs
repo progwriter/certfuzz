@@ -56,6 +56,19 @@ impl ChainGraph {
         context: &ChainContext,
         limit: usize,
     ) -> Result<Vec<usize>, Vec<Label>> {
+        self.search(context, limit, true)
+    }
+
+    /// The search of [`reachable_within`](Self::reachable_within), with
+    /// `distinct_subjects` false letting a path come back to an entity
+    /// through another of its certificates, as before RFC 4158 5.2 loop
+    /// detection was applied; kept to compare the two.
+    fn search(
+        &self,
+        context: &ChainContext,
+        limit: usize,
+        distinct_subjects: bool,
+    ) -> Result<Vec<usize>, Vec<Label>> {
         let steps = (0..self.edges.len())
             .map(|edge| {
                 self.issuer_candidates(edge)
@@ -69,6 +82,14 @@ impl ChainGraph {
             context,
             steps,
             visited: vec![false; self.edges.len()],
+            subjects: vec![
+                false;
+                if distinct_subjects {
+                    self.entities.len()
+                } else {
+                    0
+                }
+            ],
             path: Vec::new(),
             blocked: Vec::new(),
             left: limit,
@@ -229,6 +250,9 @@ struct Search<'a> {
     /// For each edge, its issuer candidates with what stops each step.
     steps: Vec<Vec<(usize, Vec<Label>)>>,
     visited: Vec<bool>,
+    /// The entities that are the subject of a certificate on the current
+    /// path; empty when repeats are allowed.
+    subjects: Vec<bool>,
     path: Vec<usize>,
     blocked: Vec<Label>,
     /// The visits left before the search gives up.
@@ -260,6 +284,19 @@ impl Search<'_> {
         if std::mem::replace(seen, true) {
             return false;
         }
+        // RFC 4158 5.2: a path that comes back to an entity (a name and a
+        // key) through another of its certificates is a loop. A valid path
+        // never needs one: cutting the loop out leaves a valid path, with
+        // no more CAs below any certificate and fewer constraints.
+        let subject = self.graph.edges.get(edge).map(|e| e.subject);
+        if let Some(slot) = subject.and_then(|s| self.subjects.get_mut(s))
+            && std::mem::replace(slot, true)
+        {
+            if let Some(seen) = self.visited.get_mut(edge) {
+                *seen = false;
+            }
+            return false;
+        }
         self.path.push(edge);
         if self.graph.is_anchor(edge) {
             let blocks = self.graph.path_blocks(&self.path, self.context);
@@ -287,6 +324,9 @@ impl Search<'_> {
         if let Some(seen) = self.visited.get_mut(edge) {
             *seen = false;
         }
+        if let Some(slot) = subject.and_then(|s| self.subjects.get_mut(s)) {
+            *slot = false;
+        }
         false
     }
 }
@@ -294,7 +334,61 @@ impl Search<'_> {
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
     use crate::engine::{Budget, TestCase};
-    use crate::pki::{ChainProfile, KeyKind, KeyPool};
+    use crate::pki::{ChainProfile, Expectation, KeyKind, KeyPool, PathCase};
+
+    fn subjects_repeat(case: &PathCase, path: &[u32]) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        path.iter().any(|&at| {
+            let edge = case.graph.pool[usize::try_from(at).expect("an index")];
+            !seen.insert(case.graph.edges[edge].subject)
+        })
+    }
+
+    /// Loop detection by entity changes no answer and no reason on a
+    /// sample of the largest graphs, and no expected path has an entity
+    /// twice.
+    #[test]
+    fn no_path_comes_back_to_an_entity_and_the_answers_stay() {
+        let pool = KeyPool::new(31);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_depth_max(crate::pki::DEPTH_LIMIT)
+            .with_defects_max(3)
+            .with_extras_max(crate::pki::EXTRAS_LIMIT);
+        let (mut reachable, mut loops) = (0, 0);
+        for seed in 0..300 {
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            let with = case.graph.search(&case.context, super::SEARCH_STEPS, true);
+            let without = case.graph.search(&case.context, super::SEARCH_STEPS, false);
+            assert_eq!(with.is_ok(), without.is_ok(), "seed {seed}");
+            if let (Err(a), Err(b)) = (&with, &without) {
+                assert_eq!(a, b, "seed {seed}");
+            }
+            if let Ok(path) = &without {
+                let path: Vec<u32> = path
+                    .iter()
+                    .map(|&e| {
+                        let at = case
+                            .graph
+                            .pool
+                            .iter()
+                            .position(|&p| p == e)
+                            .expect("in the pool");
+                        u32::try_from(at).expect("an index")
+                    })
+                    .collect();
+                loops += usize::from(subjects_repeat(&case, &path));
+            }
+            if let Expectation::Reachable(path) = &case.expected {
+                reachable += 1;
+                assert!(!subjects_repeat(&case, path), "seed {seed}: {path:?}");
+            }
+        }
+        assert!(reachable > 50, "{reachable}");
+        eprintln!("paths with a repeated entity without loop detection: {loops}");
+    }
 
     #[test]
     fn a_dead_path_does_not_hide_a_valid_one_through_the_same_issuer() {
