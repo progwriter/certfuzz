@@ -3,8 +3,8 @@
 
 #include <string.h>
 
-enum { MSG_VERDICT = 4 };
-enum { KIND_PARSED = 1, KIND_VERIFIED = 2, KIND_REJECT = 3, KIND_UNSUPPORTED = 4, KIND_PATH_OK = 5 };
+#include "ids.h"
+
 enum { MAX_GENERAL_NAME_TAG = 30 };
 enum { UNSUPPORTED_SIG_ALG = 1, UNSUPPORTED_KEY_BITS = 2, UNSUPPORTED_FEATURE = 4 };
 /* The slack the item headers of a field take beyond its bytes. */
@@ -325,7 +325,7 @@ static cf_wbuf *start_frame(cf_sink *s, uint8_t kind)
 	w->len = 0;
 	w->failed = false;
 	wb_u32(w, 0);
-	wb_u8(w, MSG_VERDICT);
+	wb_u8(w, CF_MSG_VERDICT);
 	wb_u32(w, s->index);
 	wb_u8(w, kind);
 	return w;
@@ -374,9 +374,9 @@ void cf_accept(cf_sink *s)
 				return;
 			}
 		}
-		w = start_frame(s, KIND_VERIFIED);
+		w = start_frame(s, CF_KIND_VERIFIED);
 	} else {
-		w = start_frame(s, KIND_PARSED);
+		w = start_frame(s, CF_KIND_PARSED);
 		for (int i = 1; i <= CF_FIELD_MAX; i++) {
 			if (s->stage[i].set)
 				put_item(w, (cf_field)i, &s->stage[i]);
@@ -403,7 +403,7 @@ void cf_path_ok(cf_sink *s, const uint32_t *chain, size_t len)
 		misuse(s, "the verdict does not fit max_frame");
 		return;
 	}
-	w = start_frame(s, KIND_PATH_OK);
+	w = start_frame(s, CF_KIND_PATH_OK);
 	wb_bool(w, chain != NULL);
 	if (chain != NULL) {
 		wb_u32(w, (uint32_t)len);
@@ -428,7 +428,7 @@ void cf_reject(cf_sink *s, cf_reject_class cls, const char *detail, size_t detai
 		misuse(s, "the verdict does not fit max_frame");
 		return;
 	}
-	w = start_frame(s, KIND_REJECT);
+	w = start_frame(s, CF_KIND_REJECT);
 	wb_u8(w, (uint8_t)cls);
 	wb_u32(w, 0);
 	start = w->len;
@@ -462,7 +462,7 @@ void cf_unsupported(cf_sink *s, cf_sig_alg sig_alg, const uint32_t *key_bits,
 		flags |= UNSUPPORTED_KEY_BITS;
 	if (feature != 0)
 		flags |= UNSUPPORTED_FEATURE;
-	w = start_frame(s, KIND_UNSUPPORTED);
+	w = start_frame(s, CF_KIND_UNSUPPORTED);
 	wb_u8(w, s->op);
 	wb_u8(w, flags);
 	if (sig_alg != 0)

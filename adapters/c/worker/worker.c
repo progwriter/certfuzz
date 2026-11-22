@@ -24,6 +24,7 @@
 #endif
 
 #include "certfuzz_target.h"
+#include "ids.h"
 #include "sink.h"
 #include "wire.h"
 
@@ -42,16 +43,6 @@ enum {
 	HARD_MAX_BATCH = 1 << 20,
 	DEFAULT_MAX_FRAME = 1 << 24,
 	DEFAULT_MAX_BATCH = 4096,
-};
-
-enum msg_type {
-	MSG_HELLO = 1,
-	MSG_HANDSHAKE = 2,
-	MSG_BATCH = 3,
-	MSG_VERDICT = 4,
-	MSG_BATCH_END = 5,
-	MSG_ERROR = 6,
-	MSG_BYE = 7,
 };
 
 static const uint8_t MAGIC[4] = { 'C', 'F', 'Z', '1' };
@@ -99,7 +90,7 @@ static bool write_all(const uint8_t *p, size_t n)
  * write is not fatal: the host then falls back to a guess. */
 static void stderr_marker(void)
 {
-	static const uint8_t marker[10] = { 0, 'c', 'e', 'r', 't', 'f', 'u', 'z', 'z', 0 };
+	static const uint8_t marker[] = CF_STDERR_MARKER;
 	const uint8_t *p = marker;
 	size_t n = sizeof(marker);
 
@@ -159,7 +150,7 @@ static void fatal(const char *msg)
 	w.out.len = 0;
 	w.out.failed = false;
 	wb_u32(&w.out, (uint32_t)n);
-	wb_u8(&w.out, MSG_ERROR);
+	wb_u8(&w.out, CF_MSG_ERROR);
 	wb_put(&w.out, msg, n);
 	if (!w.out.failed) {
 		stderr_marker();
@@ -210,11 +201,11 @@ static bool read_frame(uint8_t *type, bool first)
 	len = (uint32_t)h[0] | (uint32_t)h[1] << 8 | (uint32_t)h[2] << 16 |
 	      (uint32_t)h[3] << 24;
 	*type = h[4];
-	if (*type < MSG_HELLO || *type > MSG_BYE)
+	if (*type < CF_MSG_HELLO || *type > CF_MSG_BYE)
 		fatal("unknown message type");
 	if (len > w.max_frame)
 		fatal("frame exceeds max_frame");
-	if (first && (*type != MSG_HELLO || len != HELLO_LEN))
+	if (first && (*type != CF_MSG_HELLO || len != HELLO_LEN))
 		fatal("the first frame is not a valid HELLO");
 
 	while (have < len) {
@@ -344,7 +335,7 @@ static void send_handshake(void)
 	put_sig_algs(h);
 	put_id_list(h->fields, CF_FIELD_SUBJECT_ALT_NAME);
 	put_id_list(h->features, CF_FEATURE_AKID_ISSUER_MATCHING);
-	send_out_frame(MSG_HANDSHAKE);
+	send_out_frame(CF_MSG_HANDSHAKE);
 }
 
 typedef struct request {
@@ -454,7 +445,7 @@ static void read_context_item(unsigned id, cf_reader *v, request *q, bool run)
 	uint8_t kind;
 
 	switch (id) {
-	case 1:
+	case CF_ITEM_PURPOSE:
 		kind = rd_u8(v);
 		if (v->err == NULL && (kind < CF_PURPOSE_SERVER_AUTH || kind > CF_PURPOSE_OID))
 			v->err = "an unassigned purpose";
@@ -464,7 +455,7 @@ static void read_context_item(unsigned id, cf_reader *v, request *q, bool run)
 			c->purpose_oid = rd_take(v, c->purpose_oid_len);
 		}
 		break;
-	case 2:
+	case CF_ITEM_PEER_NAME:
 		kind = rd_u8(v);
 		if (v->err == NULL && (kind < CF_PEER_DNS || kind > CF_PEER_EMAIL))
 			v->err = "an unassigned peer name kind";
@@ -474,11 +465,11 @@ static void read_context_item(unsigned id, cf_reader *v, request *q, bool run)
 		if (v->err == NULL)
 			check_peer_name(v, c);
 		break;
-	case 3:
+	case CF_ITEM_MAX_DEPTH:
 		c->has_max_depth = 1;
 		c->max_depth = rd_u8(v);
 		break;
-	default:
+	default: /* CF_ITEM_POLICY: read_context checked the range */
 		read_policy(v, q, run);
 		break;
 	}
@@ -509,7 +500,7 @@ static void read_context(cf_reader *r, request *q, bool run)
 			r->err = items.err;
 			return;
 		}
-		if (id < 1 || id > 4) {
+		if (id < CF_ITEM_PURPOSE || id > CF_ITEM_POLICY) {
 			r->err = "an unassigned context item";
 			return;
 		}
@@ -640,7 +631,7 @@ static void on_batch(void)
 		free_path_mem();
 	}
 	start_out_frame();
-	send_out_frame(MSG_BATCH_END);
+	send_out_frame(CF_MSG_BATCH_END);
 }
 
 static void load_target(void)
@@ -712,20 +703,20 @@ int main(int argc, char **argv)
 	read_preamble();
 	while (read_frame(&type, first)) {
 		switch (type) {
-		case MSG_HELLO:
+		case CF_MSG_HELLO:
 			if (!first)
 				fatal("unexpected HELLO");
 			on_hello();
 			send_handshake();
 			break;
-		case MSG_BATCH:
+		case CF_MSG_BATCH:
 			on_batch();
 			break;
-		case MSG_BYE:
+		case CF_MSG_BYE:
 			if (w.in.len != 0)
 				fatal("BYE with a payload");
 			return 0;
-		case MSG_ERROR:
+		case CF_MSG_ERROR:
 			if (!utf8_valid(w.in.p, w.in.len))
 				fatal("the text of ERROR is not UTF-8");
 			fputs("certfuzz-worker: the host sent ERROR: ", stderr);
