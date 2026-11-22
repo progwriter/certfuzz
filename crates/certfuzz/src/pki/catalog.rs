@@ -165,12 +165,12 @@ const fn signed(label: Label, applies_to: Scope, apply: SignedFn) -> CatalogEntr
 
 /// Replaces the extension with the `extnID` of `extension`, in its place,
 /// or adds it last.
-fn set(parts: &mut CertParts, extension: &Extension) -> Result<(), ViolationError> {
+pub(super) fn set(parts: &mut CertParts, extension: &Extension) -> Result<(), ViolationError> {
     set_node(parts, &extension.oid, extension.to_node()?);
     Ok(())
 }
 
-fn set_node(parts: &mut CertParts, arcs: &[u64], node: Node) {
+pub(super) fn set_node(parts: &mut CertParts, arcs: &[u64], node: Node) {
     let list = &mut parts.tbs.extensions;
     match list.iter_mut().find(|e| extension_flags(e, arcs).is_some()) {
         Some(slot) => *slot = node,
@@ -178,14 +178,14 @@ fn set_node(parts: &mut CertParts, arcs: &[u64], node: Node) {
     }
 }
 
-fn remove(parts: &mut CertParts, arcs: &[u64]) {
+pub(super) fn remove(parts: &mut CertParts, arcs: &[u64]) {
     parts
         .tbs
         .extensions
         .retain(|e| extension_flags(e, arcs).is_none());
 }
 
-fn opaque(tc: &mut TestCase) -> Result<Extension, ViolationError> {
+pub(super) fn opaque(tc: &mut TestCase) -> Result<Extension, ViolationError> {
     let value = octet_string(&bytes(0..=8).draw(tc)?);
     Ok(Extension::new(OPAQUE_EXTENSION, false, value))
 }

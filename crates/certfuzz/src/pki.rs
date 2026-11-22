@@ -106,6 +106,8 @@ mod rules;
 mod serial;
 mod signer;
 mod tbs_view;
+#[cfg(all(test, feature = "ed25519"))]
+mod testing;
 mod time;
 
 pub use aia::{AccessDescription, AuthorityInfoAccess, AuthorityInfoAccessViolation};

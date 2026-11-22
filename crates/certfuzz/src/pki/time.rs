@@ -190,6 +190,53 @@ impl Time {
         })
     }
 
+    /// Seconds since 1970-01-01T00:00:00Z, without the fraction of a
+    /// second.
+    pub fn unix_seconds(&self) -> i64 {
+        let CivilTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            ..
+        } = self.civil;
+        let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+    }
+
+    /// The time `seconds` after 1970-01-01T00:00:00Z.
+    ///
+    /// # Errors
+    ///
+    /// [`TimeError::Year`] if the year is outside 1950..=9999.
+    pub fn from_unix_seconds(seconds: i64) -> Result<Self, TimeError> {
+        let days = seconds.div_euclid(86_400);
+        let rest = seconds.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(days);
+        let narrow = |value: i64| u8::try_from(value).map_err(|_| TimeError::Second(u8::MAX));
+        Self::new(CivilTime {
+            year: u16::try_from(year).map_err(|_| TimeError::Year(u16::MAX))?,
+            month: narrow(month)?,
+            day: narrow(day)?,
+            hour: narrow(rest / 3600)?,
+            minute: narrow(rest % 3600 / 60)?,
+            second: narrow(rest % 60)?,
+            nanos: 0,
+        })
+    }
+
+    /// This time `seconds` later (earlier if negative), without a
+    /// fraction of a second.
+    ///
+    /// # Errors
+    ///
+    /// [`TimeError::Year`] if the result is outside 1950..=9999.
+    pub fn add_seconds(&self, seconds: i64) -> Result<Self, TimeError> {
+        Self::from_unix_seconds(self.unix_seconds() + seconds)
+    }
+
     fn whole_seconds(&self) -> CivilTime {
         CivilTime {
             nanos: 0,
@@ -318,6 +365,41 @@ mod tests {
             nanos,
         })
         .expect("year in range")
+    }
+
+    #[test]
+    fn unix_seconds_and_back_follow_the_gregorian_calendar() {
+        // Timestamps from python's datetime.
+        let cases: [(u16, u8, u8, u8, u8, u8, i64); 6] = [
+            (1970, 1, 1, 0, 0, 0, 0),
+            (2000, 3, 1, 0, 0, 0, 951_868_800),
+            (2026, 3, 15, 0, 0, 0, 1_773_532_800),
+            (2038, 1, 19, 3, 14, 8, 2_147_483_648),
+            (1999, 12, 31, 23, 59, 59, 946_684_799),
+            (2100, 2, 28, 12, 0, 1, 4_107_499_201),
+        ];
+        for (year, month, day, hour, minute, second, seconds) in cases {
+            let civil = CivilTime {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+                nanos: 0,
+            };
+            let time = Time::new(civil).expect("a date");
+            assert_eq!(time.unix_seconds(), seconds, "{civil:?}");
+            assert_eq!(Time::from_unix_seconds(seconds), Ok(time));
+        }
+        let time = at(2024, 0);
+        assert_eq!(time.add_seconds(86_400 * 366), time.add_days(366));
+        assert_eq!(
+            time.add_seconds(-1).map(|t| t.civil().second),
+            Ok(44),
+            "a second back"
+        );
+        assert!(Time::from_unix_seconds(-1_000_000_000_000).is_err());
     }
 
     #[test]

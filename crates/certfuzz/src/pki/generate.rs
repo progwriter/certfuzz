@@ -64,9 +64,13 @@ const ATTRIBUTES: &[Arcs] = &[
 ];
 
 /// Characters that every string type of an attribute can hold.
-const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+pub(super) const ALPHABET: &[u8] =
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-fn text(len: std::ops::RangeInclusive<usize>, alphabet: &'static [u8]) -> impl Generator<String> {
+pub(super) fn text(
+    len: std::ops::RangeInclusive<usize>,
+    alphabet: &'static [u8],
+) -> impl Generator<String> {
     let last = u64::try_from(alphabet.len() - 1).expect("alphabets are short");
     crate::engine::map(vec(len, integers(0..=last)), move |indices| {
         indices
@@ -447,7 +451,7 @@ pub fn name_constraints() -> impl Generator<NameConstraints> {
     })
 }
 
-fn http_uri() -> impl Generator<GeneralName> {
+pub(super) fn http_uri() -> impl Generator<GeneralName> {
     |tc: &mut TestCase| {
         let host = host_name().draw(tc)?;
         let local = text(1..=8, ALPHABET).draw(tc)?;

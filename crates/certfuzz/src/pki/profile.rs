@@ -64,6 +64,29 @@ pub trait Profile {
     fn check(&self, cert: &Node) -> Vec<Label>;
 }
 
+/// The [`Case`] of the Certificate SEQUENCE `certificate`, which the
+/// profile `profile` generated from `tc` and `pool`.
+///
+/// # Errors
+///
+/// [`Stop`] if the certificate cannot be encoded.
+pub(super) fn make_case(
+    profile: &str,
+    pool: &KeyPool,
+    tc: &mut TestCase,
+    certificate: &Node,
+) -> Result<Case, Stop> {
+    let der = encode(certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
+    Ok(Case {
+        certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
+        profile: profile.to_owned(),
+        pool_seed: pool.seed(),
+        choices: tc.choices().to_vec(),
+        der,
+        labels: collect_labels(certificate),
+    })
+}
+
 /// Which violation [`Rfc5280`] applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Violations {
@@ -122,14 +145,15 @@ impl Rfc5280 {
     }
 }
 
-/// Signing times from 2000 to 2060, whole seconds, shrinking to the first
-/// second of 2000. Years from 2050 make a GeneralizedTime notAfter.
-fn signing_times() -> impl Generator<Time> {
-    |tc: &mut TestCase| {
+/// Signing times of the years `years`, whole seconds, shrinking to the
+/// first second of the first year. Years from 2050 make a GeneralizedTime
+/// notAfter.
+pub(super) fn signing_times(years: std::ops::RangeInclusive<u64>) -> impl Generator<Time> {
+    move |tc: &mut TestCase| {
         let mut field = |lo: u64, hi: u64| integers(lo..=hi).draw(tc);
         let narrow = |value: u64| u8::try_from(value).map_err(|_| Stop::Invalid);
         let civil = CivilTime {
-            year: u16::try_from(field(2000, 2060)?).map_err(|_| Stop::Invalid)?,
+            year: u16::try_from(field(*years.start(), *years.end())?).map_err(|_| Stop::Invalid)?,
             month: narrow(field(1, 12)?)?,
             day: narrow(field(1, 28)?)?,
             hour: narrow(field(0, 23)?)?,
@@ -151,7 +175,7 @@ impl Profile for Rfc5280 {
         let mut parts = tbs_parts(pool, self.subject, (self.issuer, issuer_index)).draw(tc)?;
         // The validity is relative to a signing time of the case, not the
         // one tbs_parts drew, whose two times are unrelated.
-        let signing = signing_times().draw(tc)?;
+        let signing = signing_times(2000..=2060).draw(tc)?;
         let days = u32::try_from(integers(1..=825).draw(tc)?).map_err(|_| Stop::Invalid)?;
         let validity = Validity {
             not_before: signing,
@@ -177,15 +201,7 @@ impl Profile for Rfc5280 {
                 entry.build(tc, pool, self.issuer, parts)?
             }
         };
-        let der = encode(&certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
-        Ok(Case {
-            certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
-            profile: self.id().to_owned(),
-            pool_seed: pool.seed(),
-            choices: tc.choices().to_vec(),
-            der,
-            labels: collect_labels(&certificate),
-        })
+        make_case(self.id(), pool, tc, &certificate)
     }
 
     fn check(&self, cert: &Node) -> Vec<Label> {
@@ -197,14 +213,12 @@ impl Profile for Rfc5280 {
 // key to sign with.
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     use super::*;
     use crate::asn1::{Limits, parse};
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
     use crate::pki::CHECKED;
+    use crate::pki::testing::{facts, python_loads};
+    use std::collections::BTreeSet;
 
     const SEEDS: u64 = 300;
 
@@ -252,67 +266,12 @@ mod tests {
             .expect("one root")
     }
 
-    fn facts(der: &[u8]) -> usize {
-        let parsed = parse(der, Limits::default()).expect("parses");
-        parsed.nodes().iter().map(|n| n.facts.len()).sum()
-    }
-
     fn ids(labels: &[Label]) -> BTreeSet<&'static str> {
         labels.iter().map(|l| l.id).collect()
     }
 
     fn claimed(case: &Case) -> BTreeSet<&'static str> {
         case.labels.iter().map(|(_, l)| l.id).collect()
-    }
-
-    const PYTHON: &str = "
-import sys
-from cryptography import x509
-n = 0
-for line in sys.stdin:
-    try:
-        c = x509.load_der_x509_certificate(bytes.fromhex(line.strip()))
-        c.subject, c.issuer, c.serial_number, c.not_valid_before, c.not_valid_after
-        for e in c.extensions:
-            e.oid, e.value
-    except Exception as e:
-        print('FAIL', n, repr(e))
-        sys.exit(1)
-    n += 1
-print('OK', n)
-";
-
-    /// What python `cryptography` makes of `ders`, one per line of its
-    /// input, or `None` if python or the library is not there.
-    fn python_loads(ders: &[&[u8]]) -> Option<Result<usize, String>> {
-        let probe = Command::new("python3")
-            .args(["-I", "-c", "import cryptography.x509"])
-            .output()
-            .ok()?;
-        if !probe.status.success() {
-            return None;
-        }
-        let mut child = Command::new("python3")
-            .args(["-I", "-c", PYTHON])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
-        let mut input = String::new();
-        for der in ders {
-            for byte in *der {
-                input.push_str(&format!("{byte:02x}"));
-            }
-            input.push('\n');
-        }
-        child.stdin.take()?.write_all(input.as_bytes()).ok()?;
-        let out = child.wait_with_output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        Some(match text.strip_prefix("OK ").map(|n| n.trim().parse()) {
-            Some(Ok(count)) => Ok(count),
-            _ => Err(format!("{text}{}", String::from_utf8_lossy(&out.stderr))),
-        })
     }
 
     #[test]
