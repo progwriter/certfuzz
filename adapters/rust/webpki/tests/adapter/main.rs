@@ -57,12 +57,29 @@ fn expected(der: &[u8]) -> Expected {
 }
 
 #[test]
-fn declaration_is_valid_and_parse_only() {
+fn declaration_is_valid_and_has_parse_and_path_only() {
     let c = caps();
     assert_eq!(c.validate(), Ok(()));
-    assert_eq!(c.ops.iter().copied().collect::<Vec<_>>(), [Op::Parse]);
-    assert!(c.sig_algs.is_empty());
-    assert!(c.has(Feature::RejectsTrailingData));
+    assert_eq!(
+        c.ops.iter().copied().collect::<Vec<_>>(),
+        [Op::Parse, Op::Path]
+    );
+    assert!(c.sig_algs.keys().all(|(op, _)| *op == Op::Path));
+    assert_eq!(
+        c.features.iter().copied().collect::<Vec<_>>(),
+        [
+            Feature::RejectsTrailingData,
+            Feature::PeerNameDns,
+            Feature::PeerNameIp,
+            Feature::PurposeCheck,
+            Feature::NameConstraintsDns,
+            Feature::NameConstraintsIp,
+            Feature::AnchorOfferedAsIntermediate,
+            Feature::CaCertAsAnchor,
+            Feature::BacktrackingPathBuilder,
+            Feature::ReportsChain,
+        ]
+    );
 }
 
 #[test]

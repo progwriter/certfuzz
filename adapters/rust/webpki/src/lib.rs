@@ -3,18 +3,25 @@
 //!
 //! It owns the declaration of what webpki can do, the translation of a parsed
 //! certificate into a [`FieldView`](certfuzz_target::FieldView) and of the
-//! crate's errors into [`Reject`]s. It must not contain anything that decides
-//! whether a result is right: that is the harness's job. webpki verifies
-//! signatures only against a trust anchor or a TLS signature scheme, so the
-//! adapter declares no [`Op::Verify`].
+//! crate's errors into [`Reject`]s, and the mapping of a path request to
+//! `EndEntityCert::verify_for_usage` (module `path`). It must not contain
+//! anything that decides whether a result is right: that is the harness's
+//! job. webpki verifies signatures only against a trust anchor or a TLS
+//! signature scheme, so the adapter declares no [`Op::Verify`]; it declares
+//! [`Op::Path`].
 
+mod path;
 mod reject;
 mod tlv;
 mod view;
 
+pub use path::{
+    BUILD_BUDGET_DETAIL, DEPTH_CAP_DETAIL, NAME_CONSTRAINT_BUDGET_DETAIL, SIGNATURE_BUDGET_DETAIL,
+};
+
 use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, Op, Request, Response,
-    Target, Verdict,
+    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, KeySizes, Op, Request,
+    Response, Target, Verdict,
 };
 use rustls_pki_types::CertificateDer;
 use webpki::EndEntityCert;
@@ -33,12 +40,46 @@ pub struct WebpkiTarget;
 /// the extension list are private to the crate. The subject alternative names
 /// come only through `valid_dns_names` and `valid_uri_names`, which drop what
 /// they cannot validate, and the other typed extensions are private too.
+///
+/// For a path, the features are those webpki 0.103.17 honours in its source:
+/// DNS and IP peer names (`verify_is_valid_for_subject_name`), the standard
+/// purposes (`KeyUsage::server_auth`/`client_auth`, and no restriction for
+/// Any), dNSName and iPAddress name constraints, trust anchors tried before
+/// intermediates at every step (so an anchor offered as an intermediate ends
+/// the path, and an anchor is a subject, a key and the anchor certificate's
+/// nameConstraints, which webpki enforces, whoever issued it), backtracking
+/// over every candidate issuer, and the chain it built. Backtracking holds
+/// only within webpki's budgets (100 signature checks, 200 000 build calls,
+/// 250 000 name-constraint comparisons per request): running out is fatal,
+/// so at the budget the order of the pool can decide the verdict; such a
+/// reject has a detail of its own ([`SIGNATURE_BUDGET_DETAIL`] and the
+/// others) and is webpki's behaviour, not a missing backtracking. Not
+/// declared: email peer names and purposes as OIDs (no API for a run-time
+/// OID), a depth limit (webpki's own is six intermediates), policies,
+/// keyUsage (webpki ignores it), the anchor checks (an anchor is not a
+/// certificate to webpki), and name constraints on email, directory and URI
+/// names, which webpki fails closed on or does not read.
 fn capabilities() -> Capabilities {
     let mut caps = Capabilities::default();
-    caps.ops.insert(Op::Parse);
+    caps.ops.extend([Op::Parse, Op::Path]);
     caps.fields
         .extend([Field::Serial, Field::Issuer, Field::Subject, Field::Spki]);
-    caps.features.insert(Feature::RejectsTrailingData);
+    caps.features.extend([
+        Feature::RejectsTrailingData,
+        Feature::PeerNameDns,
+        Feature::PeerNameIp,
+        Feature::PurposeCheck,
+        Feature::NameConstraintsDns,
+        Feature::NameConstraintsIp,
+        Feature::AnchorOfferedAsIntermediate,
+        Feature::CaCertAsAnchor,
+        Feature::BacktrackingPathBuilder,
+        Feature::ReportsChain,
+    ]);
+    for (alg, sizes) in path::ALGORITHMS {
+        let sizes = sizes.map(|(min_bits, max_bits)| KeySizes { min_bits, max_bits });
+        caps.sig_algs.insert((Op::Path, alg), sizes);
+    }
     caps
 }
 
@@ -64,8 +105,8 @@ impl Target for WebpkiTarget {
         }
     }
 
-    // `Unsupported` only for Verify and Path, which are not declared; the
-    // harness does not send them.
+    // `Unsupported` only for Verify, which is not declared, and for the path
+    // context items that are not; the harness sends neither.
     fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>) {
         out.extend(batch.iter().map(|request| match *request {
             Request::Parse { der } => parse(der),
@@ -75,13 +116,13 @@ impl Target for WebpkiTarget {
                 key_bits: None,
                 feature: None,
             }),
-            // Not declared, so the harness does not send it.
-            Request::Path { .. } => Verdict::Unsupported(Capability {
-                op: Op::Path,
-                sig_alg: None,
-                key_bits: None,
-                feature: None,
-            }),
+            Request::Path {
+                certs,
+                leaf,
+                intermediates,
+                anchors,
+                context,
+            } => path::path(certs, leaf, intermediates, anchors, context),
         }));
     }
 }

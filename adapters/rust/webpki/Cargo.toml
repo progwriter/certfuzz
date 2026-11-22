@@ -2,7 +2,7 @@
 
 [package]
 name = "certfuzz-adapter-webpki"
-description = "certfuzz adapter for the rustls-webpki crate (parse only, aws-lc-rs provider)"
+description = "certfuzz adapter for the rustls-webpki crate (parse and path, aws-lc-rs provider)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
