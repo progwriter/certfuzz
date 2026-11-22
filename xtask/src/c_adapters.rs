@@ -4,7 +4,10 @@
 //!
 //! The variants are `plain` and `asan` (AddressSanitizer and UBSan, which the
 //! tests run the codec under; a compiler that cannot link the sanitizers
-//! skips it with a notice). Only the dummy shim exists so far.
+//! skips it with a notice). The dummy shim is built for both; the shim of each
+//! library (`adapters/c/<lib>/shim.c`) is built in the `plain` variant only,
+//! against the library of the same variant, into
+//! `target/c/<lib>/plain/certfuzz-worker`.
 //!
 //! It also builds the libraries that `fetch-c-libs` has extracted, in the
 //! `plain` variant only, into `target/c/<lib>/plain/{include,lib/libcrypto.a}`,

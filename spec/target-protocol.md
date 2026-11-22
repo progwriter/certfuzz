@@ -167,7 +167,10 @@ a field view means, what a capability gates). The host refuses a worker whose co
 
 `ops` are the operations the target performs. Each `sig_algs` entry declares an algorithm the target verifies; only
 `Verify` entries are meaningful. `min_bits` and `max_bits` give, inclusive, the key sizes in bits the target accepts
-(the RSA modulus or the DSA `p`) and are present only for algorithms whose key size varies (RSA and DSA). `fields` are
+(the RSA modulus or the DSA `p`) and are present only for algorithms whose key size varies (RSA and DSA). A `min_bits`
+is the smallest key size for which the target verifies a valid signature, not a policy minimum below which it would
+reject a key: a signature does not fit in a smaller modulus, so for the keys that a host can make the two coincide, and
+a target that accepts keys smaller than that declares the size at which signatures begin to fit. `fields` are
 the fields of table 6.4 that the target reports completely and exactly in every accepted parse; `features` are the
 behaviours it declares. The host validates the semantics (an entry for an operation that is not in `ops`, an entry for
 `Parse`, sizes on an algorithm of fixed size, `min_bits > max_bits`) and refuses an inconsistent declaration; the codec
@@ -204,8 +207,9 @@ u8   kind                  id, table 6.7
 
 Parsed and Verified are the "accept" answers of `Parse` and `Verify`. A Reject's `detail` is the stack's own message or
 error name; it is kept verbatim, so a worker whose library produces text that is not UTF-8 MUST convert it (for example
-by replacing invalid octets with U+FFFD). The class is for grouping only: two stacks that reject with different classes
-do not diverge.
+by replacing invalid octets with U+FFFD). A rejection that the adapter itself makes, not the library (it cannot find a
+part of the input that the library decoded, say), has a detail that starts with `shim:`, and the host marks it in the
+report. The class is for grouping only: two stacks that reject with different classes do not diverge.
 
 ### 5.5 The field view
 

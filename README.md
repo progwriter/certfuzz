@@ -85,11 +85,22 @@ the file. `adapters/c` holds the C side of the process transport: `include/certf
 generic worker (`worker/`: the framing loop in `worker.c`, the verdict encoder behind the sink API in `sink.c`, the byte
 primitives in `wire.c`) and a shim for one library, and `dummy/shim.c` is a shim that wraps no library and does what the
 bytes of the request say (accept with a field view, reject, crash, hang, break the sink rules).
+`aws-lc/`, `openssl/` and `boringssl/` each hold a `shim.c`, the declaration of one library (name, version, the
+algorithms and RSA sizes it verifies, the fields it reports) and the few calls that differ between them, over
+`common/ossl.c`, the target the three share: `d2i_X509` with the trailing bytes rejected, the field view read from the
+`X509` and from the input (the octets of the SPKI and of the times are found in the input, since the libraries re-encode
+them), and `X509_verify` against `d2i_PUBKEY` of the issuer SPKI. The typed extensions are not declared: the libraries
+decode them on use, so a certificate whose extension does not decode is still parsed, and there is nothing exact to
+report. The worker of a library is built when its library is, into `target/c/<lib>/plain/certfuzz-worker`.
 `cargo xtask build-c-adapters` builds each worker with cmake and ninja (`-Wall -Wextra -Werror -std=c11`) into
 `target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan) variant; `ci` runs
 it as the `c-adapters` step before the tests. `crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the
 dummy worker through `host::process`, and feeds the sanitized worker every truncation and single-octet mutation of a
 session and compares what it does with the Rust codec's reading of the same bytes. It skips what is not built.
+`adapters/rust/runner/tests/c_targets.rs` runs the worker of each built library through `host::process` on certificates
+of every key kind (field view against `certfuzz::asn1`, every declared algorithm and RSA size bound, trailing data, the
+behaviours X1 to X13 of the findings, and a mutation loop whose length `CERTIFUZZ_C_MUTATIONS` raises); it skips a
+library that is not built.
 `cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (AWS-LC, OpenSSL, BoringSSL:
 name, version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose sha256 differs,
 and extracts it next to it; a verified, extracted library is not fetched again. It needs network access and curl and

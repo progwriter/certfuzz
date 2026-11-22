@@ -135,7 +135,10 @@ impl SigAlg {
 /// are declared with `None` sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeySizes {
-    /// The smallest key size accepted, in bits.
+    /// The smallest key size for which the target verifies a valid
+    /// signature, in bits. It is not a policy minimum: a signature does not
+    /// fit in a smaller modulus, so for the keys a host makes the two
+    /// coincide.
     pub min_bits: u32,
     /// The largest key size accepted, in bits.
     pub max_bits: u32,

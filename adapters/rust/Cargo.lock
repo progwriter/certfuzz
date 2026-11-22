@@ -177,6 +177,7 @@ dependencies = [
  "certfuzz-adapter-x509-cert",
  "certfuzz-adapter-x509-parser",
  "certfuzz-target",
+ "rand_core",
  "sha2",
 ]
 

@@ -28,6 +28,9 @@ certfuzz = { path = "../../../crates/certfuzz", default-features = false, featur
 ] }
 
 [dev-dependencies]
+# `SeedableRng`, to seed the generator of the odd-sized RSA keys that the
+# tests of the C shims make.
+rand_core = { version = "0.10", default-features = false }
 # The digest of the parity test (the same crate, version and features as the
 # core crate's own).
 sha2 = { version = "0.11", default-features = false }

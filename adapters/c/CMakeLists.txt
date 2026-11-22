@@ -56,12 +56,26 @@ endfunction()
 
 cf_worker(dummy dummy/shim.c)
 
-# A smoke test per library that `cargo xtask build-c-adapters` has built into
-# <CF_ROOT>/<lib>/<variant>/{include,lib/libcrypto.a}.
+# For each library that `cargo xtask build-c-adapters` has built into
+# <CF_ROOT>/<lib>/<variant>/{include,lib/libcrypto.a}: a smoke test and the
+# worker of its shim (<lib>/shim.c over common/ossl.c).
 find_package(Threads REQUIRED)
+
+# The version of a library from fetch.toml, for the one that has no version
+# macro (BoringSSL).
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/fetch.toml" CF_FETCH_TOML)
+function(cf_library_version lib out)
+  if(CF_FETCH_TOML MATCHES "name = \"${lib}\"\nversion = \"([^\"]*)\"")
+    set(${out} "${CMAKE_MATCH_1}" PARENT_SCOPE)
+  else()
+    message(FATAL_ERROR "no version of ${lib} in fetch.toml")
+  endif()
+endfunction()
+
 foreach(lib aws-lc openssl boringssl)
   set(prefix "${CF_ROOT}/${lib}/${CF_VARIANT}")
   if(EXISTS "${prefix}/lib/libcrypto.a")
+    cf_library_version(${lib} lib_version)
     add_executable(probe_${lib} probe/probe.c)
     set_target_properties(probe_${lib} PROPERTIES
       OUTPUT_NAME certfuzz-probe
@@ -70,8 +84,21 @@ foreach(lib aws-lc openssl boringssl)
     target_compile_options(probe_${lib} PRIVATE ${CF_WARNINGS} ${CF_SANITIZE})
     target_link_options(probe_${lib} PRIVATE ${CF_SANITIZE} ${CF_SANITIZE_LINK})
     target_link_libraries(probe_${lib} PRIVATE "${prefix}/lib/libcrypto.a" Threads::Threads ${CMAKE_DL_LIBS})
+
     if(lib STREQUAL "boringssl")
+      # BoringSSL's libcrypto has C++ parts.
       target_link_libraries(probe_${lib} PRIVATE stdc++)
+    endif()
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${lib}/shim.c")
+      cf_worker(${lib} ${lib}/shim.c common/ossl.c)
+      target_include_directories(worker_${lib} SYSTEM PRIVATE "${prefix}/include")
+      target_compile_definitions(worker_${lib} PRIVATE
+        "CF_VARIANT=\"${CF_VARIANT}\"" "CF_LIB_VERSION=\"${lib_version}\"")
+      target_link_libraries(worker_${lib} PRIVATE "${prefix}/lib/libcrypto.a" Threads::Threads ${CMAKE_DL_LIBS})
+      if(lib STREQUAL "boringssl")
+        target_link_libraries(worker_${lib} PRIVATE stdc++)
+      endif()
     endif()
   endif()
 endforeach()

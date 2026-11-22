@@ -108,7 +108,9 @@ typedef enum cf_provenance {
  * An algorithm the target verifies. Entries of the table must be strictly
  * ascending by (op, sig_alg). min_bits and max_bits (inclusive; the RSA
  * modulus or the DSA p) are for the algorithms whose key size varies (RSA
- * and DSA) and are used only if has_sizes is nonzero.
+ * and DSA) and are used only if has_sizes is nonzero. min_bits is the
+ * smallest size for which the target verifies a valid signature (the
+ * smallest modulus the signature fits in), not a policy minimum.
  */
 typedef struct cf_sig_alg_entry {
 	uint8_t op;
