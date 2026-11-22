@@ -13,7 +13,13 @@ use certfuzz_target::{
     Outcome, PathContext, Reject, RejectClass, Request, Response, Verdict, Violation,
 };
 
+/// The deadline of the tests that wait for a hang to time out.
 const TIMEOUT: Duration = Duration::from_millis(400);
+
+/// The deadline of every other test. A crash is seen when the worker's
+/// output closes, which can be late under load: these tests are about what
+/// the host does with an answer or a crash, not about its timing.
+const GENEROUS: Duration = Duration::from_secs(20);
 
 fn worker(args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cf-test-worker"));
@@ -22,6 +28,16 @@ fn worker(args: &[&str]) -> Command {
 }
 
 fn limits() -> ProcessLimits {
+    ProcessLimits {
+        request_timeout: GENEROUS,
+        ..ProcessLimits::default()
+    }
+}
+
+/// The limits of a test that waits for a hang: the deadline is short, so
+/// that the test is quick, and long enough that a crash before the hang is
+/// seen in time (the test worker does not dump core, see `tests/bin`).
+fn hang_limits() -> ProcessLimits {
     ProcessLimits {
         request_timeout: TIMEOUT,
         ..ProcessLimits::default()
@@ -148,7 +164,7 @@ fn a_worker_of_a_version_the_host_does_not_implement_is_refused() {
 
 #[test]
 fn a_hang_is_a_timeout_and_the_rest_runs_on_a_new_worker() {
-    let mut host = host(&[]);
+    let mut host = Process::spawn(worker(&[]), hang_limits()).expect("starts");
     let start = Instant::now();
     let outcomes = host.run(&[
         parse(b"accept"),
@@ -626,7 +642,8 @@ fn a_worker_cannot_dump_core_unless_asked() {
 #[test]
 fn a_replay_that_hangs_leaves_the_crash_standing() {
     let state = State::new("hang-replay");
-    let mut host = host(&["--state", state.arg()]);
+    let mut host =
+        Process::spawn(worker(&["--state", state.arg()]), hang_limits()).expect("starts");
     let outcomes = host.run(&[parse(b"abort-then-hang"), parse(b"accept")]);
     assert!(
         crash_detail(&outcomes[0]).contains("boom first"),

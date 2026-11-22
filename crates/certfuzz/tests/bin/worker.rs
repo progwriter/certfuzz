@@ -154,6 +154,14 @@ fn flood(state: &Path, out: &mut impl Write) -> ! {
 }
 
 fn main() {
+    // The tests abort this worker on purpose, many at once. Where
+    // core_pattern is a pipe (systemd-coredump), the kernel hands every
+    // abort's core to the helper whatever RLIMIT_CORE says, and the worker's
+    // output closes only when the helper has read it: 100 ms or more each,
+    // and seconds under load. A worker that is not dumpable is not dumped.
+    #[cfg(target_os = "linux")]
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .expect("sets the worker not dumpable");
     let args = parse_args();
     let launch = args.state.as_deref().map_or(1, launches);
     if args.fail_from_launch.is_some_and(|n| launch >= n) {

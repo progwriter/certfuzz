@@ -24,7 +24,13 @@ use certfuzz_target::{
 };
 
 const VARIANTS: [&str; 2] = ["plain", "asan"];
+/// The deadline of the test that waits for a hang to time out.
 const TIMEOUT: Duration = Duration::from_millis(500);
+/// The deadline of every other test. A crash is seen when the worker's
+/// output closes, which for an abort or a fault can wait for the kernel's
+/// core handler (systemd-coredump takes 100 ms or more per dump, and seconds
+/// under load), so a short deadline would turn a crash into a timeout.
+const GENEROUS: Duration = Duration::from_secs(20);
 /// What the sanitizers exit with, so that it cannot be taken for an ERROR (1).
 const SANITIZER_EXIT: i32 = 86;
 
@@ -59,7 +65,7 @@ fn command(path: &PathBuf) -> Command {
 
 fn limits() -> ProcessLimits {
     ProcessLimits {
-        request_timeout: TIMEOUT,
+        request_timeout: GENEROUS,
         ..ProcessLimits::default()
     }
 }
@@ -366,7 +372,11 @@ fn a_segfault_and_a_silent_exit_are_crashes() {
 #[test]
 fn a_hang_is_a_timeout_and_the_rest_runs_on_a_new_worker() {
     each_variant(|path| {
-        let mut host = host(path);
+        let limits = ProcessLimits {
+            request_timeout: TIMEOUT,
+            ..ProcessLimits::default()
+        };
+        let mut host = Process::spawn(command(path), limits).expect("the worker starts");
         let outcomes = host.run(&[parse(b"x"), parse(b"hang"), parse(b"y")]);
         assert_eq!(outcomes[0], accepted(expected_view(b"x")));
         assert!(
