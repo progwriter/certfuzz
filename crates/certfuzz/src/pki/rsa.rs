@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! RSA keys and signatures (RFC 8017) on the RustCrypto `rsa` crate.
 //!
+//! RSASSA-PSS needs a salt per signature (BR 7.1.3.2.1: as long as the
+//! digest). Here it comes from `SeedRng`, never from the OS: [`Signer::sign`]
+//! derives a source from the key and the message, so that signing stays a
+//! function of its inputs, and [`RsaSigner::sign_pss_with_rng`] takes the
+//! source from the caller, whose stream then decides the salt.
+//!
 //! The `rsa` crate does the big-integer arithmetic, the key generation, the
 //! padding and the hashes: it is built without its `encoding` feature, so
 //! the SubjectPublicKeyInfo and the `RSAPublicKey` inside it are encoded
@@ -8,13 +14,16 @@
 //! so nothing here can draw OS randomness.
 
 use super::algorithm::{Hash, PublicKeyAlgorithm, SignatureAlgorithm};
+use super::rng::SeedRng;
 use super::signer::{SignError, Signer, unsigned};
 use super::{public_key_algorithm, signature_algorithm};
 use crate::asn1::{EncodeLimits, Node, bit_string, encode, sequence};
+use ::rsa::sha2::digest::FixedOutputReset;
 use ::rsa::sha2::digest::const_oid::AssociatedOid;
 use ::rsa::sha2::{Digest, Sha256, Sha384, Sha512};
 use ::rsa::traits::PublicKeyParts;
-use ::rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey};
+use ::rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey, Pss};
+use rand_core::SeedableRng as _;
 
 /// The two integers of an `RSAPublicKey`, as big-endian magnitudes, so that
 /// the encoding of each is chosen by whoever builds the INTEGERs.
@@ -48,7 +57,7 @@ impl RsaPublicKey {
 }
 
 /// An RSA key with the signature algorithm it signs with, by default
-/// RSASSA-PKCS1-v1_5 with SHA-256.
+/// RSASSA-PKCS1-v1_5 with SHA-256; RSASSA-PSS is the other family.
 ///
 /// Signatures are the raw `k` octets of the signature representative (`k`
 /// is the length of the modulus), as the signatureValue BIT STRING holds
@@ -169,10 +178,84 @@ impl RsaSigner {
             SignatureAlgorithm::RsaPkcs1(Hash::Sha256) => self.pkcs1v15::<Sha256>(message),
             SignatureAlgorithm::RsaPkcs1(Hash::Sha384) => self.pkcs1v15::<Sha384>(message),
             SignatureAlgorithm::RsaPkcs1(Hash::Sha512) => self.pkcs1v15::<Sha512>(message),
+            SignatureAlgorithm::RsaPss(hash) => {
+                let mut rng = self.salt_rng(hash, message);
+                self.sign_pss_with_rng(hash, message, &mut rng)
+            }
             other => Err(SignError::Failed(format!(
                 "{other:?} is not signed by RSA keys"
             ))),
         }
+    }
+
+    /// A salt source for one PSS signature, seeded from a hash of the
+    /// modulus, the digest length and the message: the signatures of a key
+    /// over a message are reproducible, those over other messages (or of
+    /// other keys) have other salts.
+    fn salt_rng(&self, hash: Hash, message: &[u8]) -> SeedRng {
+        let mut seed = Sha256::new();
+        seed.update(b"certfuzz rsa-pss salt v1");
+        seed.update(self.public_key().modulus);
+        seed.update(hash.digest_len().to_be_bytes());
+        seed.update(message);
+        SeedRng::from_seed(seed.finalize().into())
+    }
+
+    /// RSASSA-PSS with MGF-1 on `hash` and a salt as long as the digest
+    /// (BR 7.1.3.2.1), whose octets are the first octets `rng` yields.
+    ///
+    /// Nothing else is drawn from `rng`: blinding, which would consume more
+    /// of it and does not change the signature, is off.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError`] if the key is too small for the hash and the salt, or
+    /// `rng` fails.
+    pub fn sign_pss_with_rng(
+        &self,
+        hash: Hash,
+        message: &[u8],
+        rng: &mut impl rand_core::TryCryptoRng,
+    ) -> Result<Vec<u8>, SignError> {
+        match hash {
+            Hash::Sha256 => self.pss::<Sha256>(message, rng),
+            Hash::Sha384 => self.pss::<Sha384>(message, rng),
+            Hash::Sha512 => self.pss::<Sha512>(message, rng),
+        }
+    }
+
+    fn pss<D: Digest + FixedOutputReset>(
+        &self,
+        message: &[u8],
+        rng: &mut impl rand_core::TryCryptoRng,
+    ) -> Result<Vec<u8>, SignError> {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-8.1.1
+        //= type=implementation
+        //# c.  Convert the signature representative s to a signature S of
+        //#     length k octets (see Section 4.1):
+        //#
+        //#        S = I2OSP (s, k).
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-9.1.1
+        //= type=implementation
+        //# 4.   Generate a random octet string salt of length sLen; if sLen =
+        //#      0, then salt is the empty string.
+        // The encoded message is emLen = ceil((modBits - 1) / 8) octets
+        // (RFC 8017 section 8.1.1) and must hold hash, salt and 2 more
+        // octets (section 9.1.1, step 3); `rsa` reports the shortfall only
+        // as an internal error.
+        let needed = 2 * <D as Digest>::output_size() + 2;
+        let modulus = self.public_key().modulus;
+        let leading = modulus.first().map_or(0, |b| b.leading_zeros() as usize);
+        let bits = modulus.len() * 8 - leading;
+        let available = bits.saturating_sub(1).div_ceil(8);
+        if available < needed {
+            return Err(SignError::KeyTooSmall { needed, available });
+        }
+        let mut scheme = Pss::<D>::new();
+        scheme.blinded = false;
+        self.key
+            .sign_with_rng(rng, scheme, &D::digest(message))
+            .map_err(failed)
     }
 
     /// RSASSA-PKCS1-v1_5: deterministic, and without blinding, which would
@@ -319,6 +402,20 @@ mod tests {
         encode(node, &EncodeLimits::default()).expect("encodes")
     }
 
+    // The PSS signature of "sample" under SHA-256 with the salt that
+    // Signer::sign derives; python3 cryptography verifies it with a 32-octet
+    // salt. It pins the derivation, which a replayed case depends on.
+    const PSS_SHA256: &str = concat!(
+        "22535b61b78ece46ced01ee7f7e4beedcb43c9b10576c2af9ba7bee7132997ec",
+        "8939a6202d699a40c00f6d3e96968da28c4c85fdb31ddff0a276195da718df02",
+        "68c129793e0ab946f739a8c2a96c2700282f1866239811c5a7867933fe1ac3d8",
+        "87c2997c7cfc5744f963b7456388247a5148772ec6b20fdfb86a513ca8576494",
+        "ff4788605fbc51a03ca911a4bd6ec9e41cd65a24aa1201ce5e7af95aee2c172e",
+        "a6194e8277887a93faef65cb8f9bddc44e4d02146336c8b0d8ca8bb3917c183d",
+        "78c2d58349d9fc9c6a640ec241a486c472dd5fc23c9e0aec8400766c0e40812c",
+        "f6e18948d293d3e21aea2310d5b763800dfdfe18dbde36f71bd03f751bde309b",
+    );
+
     fn fixed() -> RsaSigner {
         RsaSigner::from_components(&hex(N), &hex(E), &hex(D), &hex(P), &hex(Q)).expect("valid key")
     }
@@ -405,6 +502,163 @@ mod tests {
         let spki = der(&fixed().subject_public_key_info());
         let parsed = parse(&spki, Limits::default()).expect("parses");
         assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+    }
+
+    /// Yields `salt`, then `rest` forever.
+    struct Fixed {
+        salt: Vec<u8>,
+        rest: u8,
+    }
+
+    impl rand_core::TryRng for Fixed {
+        type Error = std::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            unreachable!("PSS reads bytes only")
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            unreachable!("PSS reads bytes only")
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            for byte in dst {
+                *byte = if self.salt.is_empty() {
+                    self.rest
+                } else {
+                    self.salt.remove(0)
+                };
+            }
+            Ok(())
+        }
+    }
+
+    impl rand_core::TryCryptoRng for Fixed {}
+
+    fn pss_verifies<D: Digest + FixedOutputReset>(
+        key: &RsaSigner,
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        let salt_len = <D as Digest>::output_size();
+        key.key
+            .to_public_key()
+            .verify(
+                Pss::<D>::new_with_salt(salt_len),
+                &D::digest(message),
+                signature,
+            )
+            .is_ok()
+    }
+
+    #[test]
+    fn pss_signatures_verify_with_the_rsa_crates_verifier_with_a_digest_long_salt() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-8.1.1
+        //= type=test
+        //# c.  Convert the signature representative s to a signature S of
+        //#     length k octets (see Section 4.1):
+        //#
+        //#        S = I2OSP (s, k).
+        let key = fixed();
+        let algorithm = |hash| SignatureAlgorithm::RsaPss(hash);
+        let sha256 = key
+            .sign_as(algorithm(Hash::Sha256), b"sample")
+            .expect("signs");
+        let sha384 = key
+            .sign_as(algorithm(Hash::Sha384), b"sample")
+            .expect("signs");
+        let sha512 = key
+            .sign_as(algorithm(Hash::Sha512), b"sample")
+            .expect("signs");
+        for signature in [&sha256, &sha384, &sha512] {
+            assert_eq!(signature.len(), key.size());
+        }
+        assert!(pss_verifies::<Sha256>(&key, b"sample", &sha256));
+        assert!(pss_verifies::<Sha384>(&key, b"sample", &sha384));
+        assert!(pss_verifies::<Sha512>(&key, b"sample", &sha512));
+        assert!(!pss_verifies::<Sha256>(&key, b"samples", &sha256));
+        assert!(!pss_verifies::<Sha384>(&key, b"sample", &sha256));
+        // The salt length is part of what verifies: a key signing with
+        // another one would not pass.
+        let other_salt = key.key.to_public_key().verify(
+            Pss::<Sha256>::new_with_salt(20),
+            &Sha256::digest(b"sample"),
+            &sha256,
+        );
+        assert!(other_salt.is_err());
+    }
+
+    #[test]
+    fn the_pss_salt_of_signer_sign_is_a_function_of_key_and_message() {
+        let key = fixed().with_algorithm(SignatureAlgorithm::RsaPss(Hash::Sha256));
+        let first = key.sign(b"sample").expect("signs");
+        assert_eq!(first, hex(PSS_SHA256));
+        assert_eq!(key.sign(b"sample").expect("signs"), first);
+        assert_ne!(key.sign(b"other").expect("signs"), first);
+        assert_eq!(
+            der(&key.signature_algorithm()),
+            hex(
+                "304106092a864886f70d01010a3034a00f300d0609608648016503040201
+                 0500a11c301a06092a864886f70d010108300d0609608648016503040201
+                 0500a203020120"
+            )
+        );
+    }
+
+    #[test]
+    fn the_pss_salt_is_the_first_digest_length_octets_of_the_rng_and_nothing_else_is_drawn() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-9.1.1
+        //= type=test
+        //# 4.   Generate a random octet string salt of length sLen; if sLen =
+        //#      0, then salt is the empty string.
+        let key = fixed();
+        let sign = |salt: u8, rest: u8| {
+            let mut rng = Fixed {
+                salt: vec![salt; 32],
+                rest,
+            };
+            key.sign_pss_with_rng(Hash::Sha256, b"sample", &mut rng)
+                .expect("signs")
+        };
+        assert_eq!(sign(1, 0), sign(1, 0));
+        assert_eq!(
+            sign(1, 0),
+            sign(1, 0xFF),
+            "octets after the salt are not read"
+        );
+        assert_ne!(sign(1, 0), sign(2, 0));
+        let mut seeded = crate::pki::SeedRng::from_seed([7; 32]);
+        let one = key
+            .sign_pss_with_rng(Hash::Sha256, b"sample", &mut seeded)
+            .expect("signs");
+        let mut again = crate::pki::SeedRng::from_seed([7; 32]);
+        let two = key
+            .sign_pss_with_rng(Hash::Sha256, b"sample", &mut again)
+            .expect("signs");
+        assert_eq!(one, two);
+        assert!(pss_verifies::<Sha256>(&key, b"sample", &one));
+    }
+
+    #[test]
+    fn a_key_too_small_for_pss_is_a_named_error_and_a_fitting_one_signs() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-9.1.1
+        //= type=test
+        //# 3.   If emLen < hLen + sLen + 2, output "encoding error" and stop.
+        // 1024 bits are 128 octets: SHA-384 needs 2 * 48 + 2 = 98, SHA-512
+        // 2 * 64 + 2 = 130.
+        let key = RsaSigner::generate(1024, &mut crate::pki::SeedRng::from_seed([4; 32]))
+            .expect("1024 bits is the smallest size of `generate`");
+        assert_eq!(
+            key.sign_as(SignatureAlgorithm::RsaPss(Hash::Sha512), b"x"),
+            Err(SignError::KeyTooSmall {
+                needed: 130,
+                available: 128
+            })
+        );
+        let signature = key
+            .sign_as(SignatureAlgorithm::RsaPss(Hash::Sha384), b"x")
+            .expect("98 octets fit in 128");
+        assert!(pss_verifies::<Sha384>(&key, b"x", &signature));
     }
 
     #[test]

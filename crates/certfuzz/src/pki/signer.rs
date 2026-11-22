@@ -9,6 +9,15 @@ pub enum SignError {
     /// The key or the backend refused to sign.
     #[error("signing failed: {0}")]
     Failed(String),
+    /// The key is too small for the padding of the signature scheme, which
+    /// needs `needed` octets where the key has `available`.
+    #[error("key too small: the encoded message needs {needed} octets, the key gives {available}")]
+    KeyTooSmall {
+        /// The octets the encoded message needs.
+        needed: usize,
+        /// The octets the key's modulus allows for it.
+        available: usize,
+    },
 }
 
 /// A key that signs and describes itself, so that a certificate can be built

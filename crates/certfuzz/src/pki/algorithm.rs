@@ -28,7 +28,7 @@ impl Hash {
 
     /// The digest length in octets, which is also the PSS salt length the
     /// Baseline Requirements prescribe.
-    fn digest_len(self) -> u64 {
+    pub(super) fn digest_len(self) -> u64 {
         match self {
             Hash::Sha256 => 32,
             Hash::Sha384 => 48,

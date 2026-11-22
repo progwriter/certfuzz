@@ -27,8 +27,8 @@
 //!   only; Ed25519 (RFC 8410) behind the `ed25519` feature, and ECDSA on
 //!   P-256, P-384 and P-521 (RFC 5480, RFC 6979, `EcdsaSigner`) behind
 //!   `ec`, which also gives the signature value as two integers; RSA
-//!   (RFC 8017, `RsaSigner`) behind `rsa`: PKCS#1 v1.5 signatures with
-//!   SHA-256, SHA-384 and SHA-512.
+//!   (RFC 8017, `RsaSigner`) behind `rsa`: PKCS#1 v1.5 and PSS signatures
+//!   with SHA-256, SHA-384 and SHA-512.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.

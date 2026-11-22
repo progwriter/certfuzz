@@ -40,10 +40,20 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
     TEXT[implementation,test]:    compressed form of the ECC public key.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
+  SECTION: [Signature Generation Operation](#section-8.1.1)
+    TEXT[implementation,test]:           c.  Convert the signature representative s to a signature S of
+    TEXT[implementation,test]:               length k octets (see Section 4.1):
+    TEXT[implementation,test]:                  S = I2OSP (s, k).
+
   SECTION: [Signature Generation Operation](#section-8.2.1)
     TEXT[implementation,test]:           c.  Convert the signature representative s to a signature S of
     TEXT[implementation,test]:               length k octets (see Section 4.1):
     TEXT[implementation,test]:                  S = I2OSP (s, k).
+
+  SECTION: [Encoding Operation](#section-9.1.1)
+    TEXT[test]:       3.   If emLen < hLen + sLen + 2, output "encoding error" and stop.
+    TEXT[implementation,test]:       4.   Generate a random octet string salt of length sLen; if sLen =
+    TEXT[implementation,test]:            0, then salt is the empty string.
 
   SECTION: [RSA Public Key Syntax](#appendix-A.1.1)
     TEXT[implementation,test]:          RSAPublicKey ::= SEQUENCE {
