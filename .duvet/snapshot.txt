@@ -60,6 +60,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
     TEXT[implementation,test]:              modulus           INTEGER,  -- n
     TEXT[implementation,test]:              publicExponent    INTEGER   -- e
 
+  SECTION: [RSASSA-PSS](#appendix-A.2.3)
+    TEXT[implementation,test]:    RSASSA-PSS-params ::= SEQUENCE {
+    TEXT[implementation,test]:        hashAlgorithm      [0] HashAlgorithm      DEFAULT sha1,
+    TEXT[implementation,test]:        maskGenAlgorithm   [1] MaskGenAlgorithm   DEFAULT mgf1SHA1,
+    TEXT[implementation,test]:        saltLength         [2] INTEGER            DEFAULT 20,
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8410
   SECTION: [Curve25519 and Curve448 Algorithm Identifiers](#section-3)
     TEXT[implementation,test]:    all of the OIDs, the parameters MUST be absent.
@@ -99,6 +105,7 @@ SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
     TEXT[test]:   304106092a864886f70d01010a3034a00f300d0609608648016503040203
     TEXT[test]:   0500a11c301a06092a864886f70d010108300d0609608648016503040203
     TEXT[test]:   0500a203020140
+    TEXT[test]:   `300d06092a864886f70d0101050500`
 
   SECTION: [7.1.3.2.2 ECDSA](#7-1-3-2-2-ecdsa)
     TEXT[implementation]: The CA SHALL use the appropriate signature algorithm and encoding based upon the signing key used.

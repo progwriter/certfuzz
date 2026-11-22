@@ -30,6 +30,13 @@ ec = ["dep:p256", "dep:p384", "dep:p521", "dep:primeorder"]
 # crate brings a big-integer and a prime-generation stack.
 rsa = ["dep:rsa"]
 
+# Material the Baseline Requirements forbid or that is broken, to build
+# certificates that must be rejected: SHA-1 signatures, RSA keys of 512 and
+# 1024 bits and RSA with the public exponent 3. It turns on `rsa`. Off by
+# default. `rsa/hazmat` is the key generator without a minimum size or
+# exponent check.
+weak-crypto = ["rsa", "rsa/hazmat", "dep:sha1"]
+
 [[bin]]
 name = "certfuzz"
 path = "src/main.rs"
@@ -43,6 +50,7 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "preco
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
 p521 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], optional = true }
+sha1 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]

@@ -38,10 +38,14 @@ pub enum KeyKind {
     #[cfg(feature = "ec")]
     Ecdsa(Curve),
     /// RSA with a modulus of this many bits and the public exponent 65537.
-    /// The pool holds 2048, 3072 and 4096; any other size is
-    /// [`PoolError::UnknownKind`].
+    /// The pool holds 2048, 3072 and 4096, and with `weak-crypto` also 512
+    /// and 1024; any other size is [`PoolError::UnknownKind`].
     #[cfg(feature = "rsa")]
     Rsa(u16),
+    /// RSA with the public exponent 3, which the Baseline Requirements
+    /// forbid, and a modulus of 1024 or 2048 bits.
+    #[cfg(feature = "weak-crypto")]
+    RsaExponent3(u16),
 }
 
 impl KeyKind {
@@ -61,6 +65,14 @@ impl KeyKind {
         Self::Rsa(3072),
         #[cfg(feature = "rsa")]
         Self::Rsa(4096),
+        #[cfg(feature = "weak-crypto")]
+        Self::Rsa(512),
+        #[cfg(feature = "weak-crypto")]
+        Self::Rsa(1024),
+        #[cfg(feature = "weak-crypto")]
+        Self::RsaExponent3(1024),
+        #[cfg(feature = "weak-crypto")]
+        Self::RsaExponent3(2048),
     ];
 
     /// A stable name, which keys are derived from: it changes only with the
@@ -81,8 +93,18 @@ impl KeyKind {
             Self::Rsa(3072) => "rsa-3072",
             #[cfg(feature = "rsa")]
             Self::Rsa(4096) => "rsa-4096",
+            #[cfg(feature = "weak-crypto")]
+            Self::Rsa(512) => "rsa-512",
+            #[cfg(feature = "weak-crypto")]
+            Self::Rsa(1024) => "rsa-1024",
             #[cfg(feature = "rsa")]
             Self::Rsa(_) => "rsa-other",
+            #[cfg(feature = "weak-crypto")]
+            Self::RsaExponent3(1024) => "rsa-e3-1024",
+            #[cfg(feature = "weak-crypto")]
+            Self::RsaExponent3(2048) => "rsa-e3-2048",
+            #[cfg(feature = "weak-crypto")]
+            Self::RsaExponent3(_) => "rsa-e3-other",
         }
     }
 }
@@ -137,11 +159,26 @@ fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
         #[cfg(feature = "ec")]
         KeyKind::Ecdsa(curve) => KeySigner::Ecdsa(EcdsaSigner::generate(curve, rng)),
         #[cfg(feature = "rsa")]
-        KeyKind::Rsa(bits) => KeySigner::Rsa(
-            RsaSigner::generate(usize::from(bits), rng)
-                .expect("the sizes in KeyKind::ALL are valid and SeedRng does not fail"),
-        ),
+        KeyKind::Rsa(bits) => KeySigner::Rsa(rsa_key(bits, 65_537, rng)),
+        #[cfg(feature = "weak-crypto")]
+        KeyKind::RsaExponent3(bits) => KeySigner::Rsa(rsa_key(bits, 3, rng)),
     }
+}
+
+/// An RSA key of a size in [`KeyKind::ALL`]. With `weak-crypto` every key
+/// goes through the unchecked generator, which makes the same key as the
+/// checked one for the sizes and the exponent the latter accepts, so
+/// enabling the feature does not change the keys of a pool seed.
+#[cfg(feature = "rsa")]
+fn rsa_key(bits: u16, exponent: u32, rng: &mut SeedRng) -> RsaSigner {
+    #[cfg(feature = "weak-crypto")]
+    let key = RsaSigner::generate_weak(usize::from(bits), exponent, rng);
+    #[cfg(not(feature = "weak-crypto"))]
+    let key = {
+        debug_assert_eq!(exponent, 65_537, "only weak-crypto has other exponents");
+        RsaSigner::generate(usize::from(bits), rng)
+    };
+    key.expect("the sizes in KeyKind::ALL are valid and SeedRng does not fail")
 }
 
 /// The keys of a run. Nothing is global: the pool is passed to whoever

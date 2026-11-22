@@ -25,6 +25,13 @@ pub const SHA256: Arcs = &[2, 16, 840, 1, 101, 3, 4, 2, 1];
 pub const SHA384: Arcs = &[2, 16, 840, 1, 101, 3, 4, 2, 2];
 /// id-sha512.
 pub const SHA512: Arcs = &[2, 16, 840, 1, 101, 3, 4, 2, 3];
+/// sha1WithRSAEncryption (RFC 8017 appendix A.2.4), which the Baseline
+/// Requirements no longer permit.
+#[cfg(feature = "weak-crypto")]
+pub const SHA1_WITH_RSA: Arcs = &[1, 2, 840, 113_549, 1, 1, 5];
+/// id-sha1 (RFC 8017 appendix B.1).
+#[cfg(feature = "weak-crypto")]
+pub const SHA1: Arcs = &[1, 3, 14, 3, 2, 26];
 /// id-ecPublicKey. The key and curve identifiers through [`SECP521R1`] are
 /// from RFC 5480 2.1.1; the ECDSA signature identifiers after them, from
 /// RFC 5758 3.2.

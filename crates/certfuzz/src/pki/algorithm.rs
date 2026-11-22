@@ -6,9 +6,14 @@
 use super::oid::{self, Arcs};
 use crate::asn1::{Class, Node, Tag, explicit, integer_u64, null, oid as oid_node, sequence};
 
-/// A hash function of the permitted signature algorithms.
+/// A hash function of the signature algorithms the Baseline Requirements
+/// permit, and SHA-1 with `weak-crypto`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hash {
+    /// SHA-1, which the Baseline Requirements no longer permit in
+    /// certificates (BR 7.1.3.2.1, sunset 2026-09-15).
+    #[cfg(feature = "weak-crypto")]
+    Sha1,
     /// SHA-256.
     Sha256,
     /// SHA-384.
@@ -20,6 +25,8 @@ pub enum Hash {
 impl Hash {
     fn arcs(self) -> Arcs {
         match self {
+            #[cfg(feature = "weak-crypto")]
+            Hash::Sha1 => oid::SHA1,
             Hash::Sha256 => oid::SHA256,
             Hash::Sha384 => oid::SHA384,
             Hash::Sha512 => oid::SHA512,
@@ -30,6 +37,8 @@ impl Hash {
     /// Baseline Requirements prescribe.
     pub(super) fn digest_len(self) -> u64 {
         match self {
+            #[cfg(feature = "weak-crypto")]
+            Hash::Sha1 => 20,
             Hash::Sha256 => 32,
             Hash::Sha384 => 48,
             Hash::Sha512 => 64,
@@ -141,6 +150,8 @@ pub fn public_key_algorithm(algorithm: PublicKeyAlgorithm) -> Node {
 //# The CA SHALL use one of the following signature algorithms and encodings. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the specified hex-encoded bytes.
 fn rsa_pkcs1(hash: Hash) -> Node {
     with_null(match hash {
+        #[cfg(feature = "weak-crypto")]
+        Hash::Sha1 => oid::SHA1_WITH_RSA,
         Hash::Sha256 => oid::SHA256_WITH_RSA,
         Hash::Sha384 => oid::SHA384_WITH_RSA,
         Hash::Sha512 => oid::SHA512_WITH_RSA,
@@ -148,8 +159,23 @@ fn rsa_pkcs1(hash: Hash) -> Node {
 }
 
 // PSS-params of RFC 4055 with the hash, MGF-1 with the same hash and the
-// salt length of the digest; the default trailerField is omitted.
+// salt length of the digest; the default trailerField is omitted. With SHA-1
+// all three fields are the defaults, so the parameters are an empty SEQUENCE.
 fn rsa_pss(hash: Hash) -> Node {
+    //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3
+    //= type=implementation
+    //# RSASSA-PSS-params ::= SEQUENCE {
+    //#     hashAlgorithm      [0] HashAlgorithm      DEFAULT sha1,
+    //#     maskGenAlgorithm   [1] MaskGenAlgorithm   DEFAULT mgf1SHA1,
+    //#     saltLength         [2] INTEGER            DEFAULT 20,
+    //~ .duvet/specifications/itu/x690.md#11-5
+    //~ type=implementation
+    //% The encoding of a set value or sequence value shall not include an encoding for any component value which is equal to its
+    //% default value.
+    #[cfg(feature = "weak-crypto")]
+    if hash == Hash::Sha1 {
+        return sequence(vec![oid_node(oid::RSASSA_PSS), sequence(Vec::new())]);
+    }
     let hash_algorithm = explicit(context(0), hash_identifier(hash));
     let mask_generation = explicit(
         context(1),
@@ -315,6 +341,23 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "weak-crypto")]
+    #[test]
+    fn pss_with_sha1_omits_the_default_parameters() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3
+        //= type=test
+        //# RSASSA-PSS-params ::= SEQUENCE {
+        //#     hashAlgorithm      [0] HashAlgorithm      DEFAULT sha1,
+        //#     maskGenAlgorithm   [1] MaskGenAlgorithm   DEFAULT mgf1SHA1,
+        //#     saltLength         [2] INTEGER            DEFAULT 20,
+        //~ .duvet/specifications/itu/x690.md#11-5
+        //~ type=test
+        //% The encoding of a set value or sequence value shall not include an encoding for any component value which is equal to its
+        //% default value.
+        let node = signature_algorithm(SignatureAlgorithm::RsaPss(Hash::Sha1));
+        assert_eq!(der(&node), hex("300d06092a864886f70d01010a3000"));
+    }
+
     //= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
     //= type=test
     //# If the signing key is P-256, the signature MUST use ECDSA with SHA-256. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040302`.
@@ -361,7 +404,14 @@ mod tests {
             nodes.push(public_key_algorithm(PublicKeyAlgorithm::Ecdsa(curve)));
             nodes.push(signature_algorithm(SignatureAlgorithm::Ecdsa(curve)));
         }
-        for hash in [Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+        let hashes = [
+            #[cfg(feature = "weak-crypto")]
+            Hash::Sha1,
+            Hash::Sha256,
+            Hash::Sha384,
+            Hash::Sha512,
+        ];
+        for hash in hashes {
             nodes.push(signature_algorithm(SignatureAlgorithm::RsaPkcs1(hash)));
             nodes.push(signature_algorithm(SignatureAlgorithm::RsaPss(hash)));
         }

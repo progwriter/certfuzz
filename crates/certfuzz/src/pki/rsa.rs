@@ -24,6 +24,8 @@ use ::rsa::sha2::{Digest, Sha256, Sha384, Sha512};
 use ::rsa::traits::PublicKeyParts;
 use ::rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey, Pss};
 use rand_core::SeedableRng as _;
+#[cfg(feature = "weak-crypto")]
+use sha1::Sha1;
 
 /// The two integers of an `RSAPublicKey`, as big-endian magnitudes, so that
 /// the encoding of each is chosen by whoever builds the INTEGERs.
@@ -127,6 +129,29 @@ impl RsaSigner {
         Ok(Self::new(key))
     }
 
+    /// A key of `bits` bits, however small, and the public exponent
+    /// `exponent` (3 is the classic broken one), from `rng`: material the
+    /// Baseline Requirements forbid (keys below 2048 bits, exponents below
+    /// 65537), for certificates that must be rejected. With the exponent
+    /// 65537 and a size [`Self::generate`] accepts, the key is the one it
+    /// makes.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError`] if `rsa` cannot make a key of that size and exponent
+    /// (the exponent must be odd, and the size at least 16 bits).
+    #[cfg(feature = "weak-crypto")]
+    pub fn generate_weak(
+        bits: usize,
+        exponent: u32,
+        rng: &mut impl rand_core::TryCryptoRng,
+    ) -> Result<Self, SignError> {
+        let key =
+            PrivateKey::new_with_exp_unchecked(rng, bits, BoxedUint::from(u64::from(exponent)))
+                .map_err(failed)?;
+        Ok(Self::new(key))
+    }
+
     fn new(key: PrivateKey) -> Self {
         Self {
             key,
@@ -175,6 +200,8 @@ impl RsaSigner {
         message: &[u8],
     ) -> Result<Vec<u8>, SignError> {
         match algorithm {
+            #[cfg(feature = "weak-crypto")]
+            SignatureAlgorithm::RsaPkcs1(Hash::Sha1) => self.pkcs1v15::<Sha1>(message),
             SignatureAlgorithm::RsaPkcs1(Hash::Sha256) => self.pkcs1v15::<Sha256>(message),
             SignatureAlgorithm::RsaPkcs1(Hash::Sha384) => self.pkcs1v15::<Sha384>(message),
             SignatureAlgorithm::RsaPkcs1(Hash::Sha512) => self.pkcs1v15::<Sha512>(message),
@@ -218,6 +245,8 @@ impl RsaSigner {
         rng: &mut impl rand_core::TryCryptoRng,
     ) -> Result<Vec<u8>, SignError> {
         match hash {
+            #[cfg(feature = "weak-crypto")]
+            Hash::Sha1 => self.pss::<Sha1>(message, rng),
             Hash::Sha256 => self.pss::<Sha256>(message, rng),
             Hash::Sha384 => self.pss::<Sha384>(message, rng),
             Hash::Sha512 => self.pss::<Sha512>(message, rng),
@@ -716,5 +745,174 @@ mod tests {
             pool.signer(KeyKind::Rsa(1000), 0).err(),
             Some(crate::pki::PoolError::UnknownKind(KeyKind::Rsa(1000)))
         );
+    }
+
+    #[cfg(feature = "weak-crypto")]
+    mod weak {
+        use super::*;
+        use crate::pki::SeedRng;
+
+        // python3 cryptography's PKCS1v15 signature of "sample" under
+        // SHA-1 with the fixed key.
+        const PKCS1_SHA1: &str = concat!(
+            "95f2c8b41bb621c3732a1df26c7cc74dbd8a3b12065e11d193ba3c61fb21ca5e",
+            "3932205b567dc961813e90bb77cfd36c55e62df677113a6716ae12a5c4db7c81",
+            "d058492e953fa1e3daf98e2a9a6beb5e184408f319d82bec6792f143c3424d27",
+            "51105480eb7a1eb00245d7b6ca9128bf4159785134c548cc3df3a3906dc0a598",
+            "72ec355ffbf922d1c6fcf540f066d8407952838b4be2d8a809a67f44b6858a5b",
+            "3d81fdcc3463a1df825111a5196dac9fd84989386316bf746f8d008f6c4746e2",
+            "c177d14d0a1240662161634e93f9578dfc2af606c4cb16e759c1dd1ad66d1d85",
+            "6c393fa20fb3705121b62d7b3f4d98116e4907a159a99b1c35680b4e8a8a9c31",
+        );
+
+        fn weak_key(bits: usize, exponent: u32) -> RsaSigner {
+            let mut rng = SeedRng::from_seed([3; 32]);
+            RsaSigner::generate_weak(bits, exponent, &mut rng).expect("key")
+        }
+
+        fn verifies(key: &RsaSigner, hash: Hash, message: &[u8], signature: &[u8]) -> bool {
+            let Hash::Sha256 = hash else {
+                panic!("only SHA-256 is checked here");
+            };
+            key.key
+                .to_public_key()
+                .verify(
+                    Pkcs1v15Sign::new::<Sha256>(),
+                    &Sha256::digest(message),
+                    signature,
+                )
+                .is_ok()
+        }
+
+        #[test]
+        fn pkcs1_v1_5_with_sha1_equals_an_independent_implementation() {
+            //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+            //= type=test
+            //# `300d06092a864886f70d0101050500`
+            let key = fixed().with_algorithm(SignatureAlgorithm::RsaPkcs1(Hash::Sha1));
+            assert_eq!(key.sign(b"sample").expect("signs"), hex(PKCS1_SHA1));
+            assert_eq!(
+                der(&key.signature_algorithm()),
+                hex("300d06092a864886f70d0101050500")
+            );
+        }
+
+        #[test]
+        fn pss_with_sha1_signs_and_verifies() {
+            let key = fixed();
+            let signature = key
+                .sign_as(SignatureAlgorithm::RsaPss(Hash::Sha1), b"sample")
+                .expect("signs");
+            assert!(
+                key.key
+                    .to_public_key()
+                    .verify(
+                        Pss::<Sha1>::new_with_salt(20),
+                        &Sha1::digest(b"sample"),
+                        &signature
+                    )
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn small_keys_sign_when_the_hash_fits() {
+            for (bits, size) in [(512, 64), (1024, 128)] {
+                let key = weak_key(bits, 65_537);
+                assert_eq!(key.size(), size);
+                let signature = key.sign(b"tbs").expect("SHA-256 PKCS#1 fits");
+                assert!(verifies(&key, Hash::Sha256, b"tbs", &signature));
+                assert!(!verifies(&key, Hash::Sha256, b"other", &signature));
+            }
+            // PSS with SHA-512 needs 2 * 64 + 2 = 130 octets of encoded
+            // message, more than a 512-bit key has.
+            let key = weak_key(512, 65_537);
+            assert_eq!(
+                key.sign_as(SignatureAlgorithm::RsaPss(Hash::Sha512), b"x"),
+                Err(SignError::KeyTooSmall {
+                    needed: 130,
+                    available: 64
+                })
+            );
+            assert!(
+                key.sign_as(SignatureAlgorithm::RsaPss(Hash::Sha1), b"x")
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn exponent_3_keys_have_the_exponent_3_in_the_public_key_info() {
+            for bits in [1024, 2048] {
+                let key = weak_key(bits, 3);
+                assert_eq!(key.public_key().exponent, [3]);
+                let spki = der(&key.subject_public_key_info());
+                assert_eq!(spki[spki.len() - 3..], [0x02, 0x01, 0x03]);
+                let signature = key.sign(b"tbs").expect("signs");
+                assert!(verifies(&key, Hash::Sha256, b"tbs", &signature));
+            }
+        }
+
+        #[test]
+        fn the_pool_holds_the_weak_kinds() {
+            let pool = KeyPool::new(3);
+            for (kind, modulus_octets, exponent_tail) in [
+                (KeyKind::Rsa(512), 64, [0x01, 0x00, 0x01]),
+                (KeyKind::Rsa(1024), 128, [0x01, 0x00, 0x01]),
+                (KeyKind::RsaExponent3(1024), 128, [0x02, 0x01, 0x03]),
+                (KeyKind::RsaExponent3(2048), 256, [0x02, 0x01, 0x03]),
+            ] {
+                let key = pool.signer(kind, 0).expect("in range");
+                assert_eq!(key.sign(b"tbs").expect("signs").len(), modulus_octets);
+                let spki = der(&key.subject_public_key_info());
+                assert_eq!(spki[spki.len() - 3..], exponent_tail, "{kind:?}");
+            }
+            assert_eq!(
+                pool.signer(KeyKind::RsaExponent3(4096), 0).err(),
+                Some(crate::pki::PoolError::UnknownKind(KeyKind::RsaExponent3(
+                    4096
+                )))
+            );
+        }
+
+        #[test]
+        fn weak_key_zero_of_pool_zero_is_pinned() {
+            // As `key_zero_of_pool_zero_is_pinned`: the SHA-256 of the
+            // SubjectPublicKeyInfo, which changes only if key derivation does.
+            let pool = KeyPool::new(0);
+            for (kind, want) in [
+                (
+                    KeyKind::Rsa(512),
+                    "c0e02fd5f69121e29c7063d94745962e9d1a88b0c1ff0a6b6f61eaa6aef5dd43",
+                ),
+                (
+                    KeyKind::RsaExponent3(1024),
+                    "0f21ee365ccb7520185452d630a753a0d8a9ae8b1a905edd1b1c2a17d964aec4",
+                ),
+            ] {
+                let key = pool.signer(kind, 0).expect("in range");
+                let digest = Sha256::digest(der(&key.subject_public_key_info()));
+                let got: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                assert_eq!(got, want, "{kind:?}");
+            }
+        }
+
+        #[test]
+        fn the_unchecked_generator_makes_the_key_of_the_checked_one() {
+            let checked = RsaSigner::generate(1024, &mut SeedRng::from_seed([5; 32])).expect("key");
+            let unchecked =
+                RsaSigner::generate_weak(1024, 65_537, &mut SeedRng::from_seed([5; 32]))
+                    .expect("key");
+            assert_eq!(checked.public_key(), unchecked.public_key());
+            assert!(RsaSigner::generate(512, &mut SeedRng::from_seed([5; 32])).is_err());
+        }
+
+        #[test]
+        fn weak_keys_read_back_as_minimal_der_without_facts() {
+            for key in [weak_key(512, 65_537), weak_key(1024, 3)] {
+                let spki = der(&key.subject_public_key_info());
+                let parsed = parse(&spki, Limits::default()).expect("parses");
+                assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+            }
+        }
     }
 }
