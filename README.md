@@ -111,9 +111,10 @@ session and compares what it does with the Rust codec's reading of the same byte
 of every key kind (field view against `certfuzz::asn1`, every declared algorithm and RSA size bound, trailing data, the
 behaviours X1 to X13 of the findings, and a mutation loop whose length `CERTIFUZZ_C_MUTATIONS` raises); it skips a
 library that is not built. `adapters/rust/runner/tests/c_path.rs` runs their path operation the same way on chain cases:
-the declaration, 1000 generated chains against the generator's expectation (greedy issuer choices counted, the rest
-asserted; `--nocapture` prints the numbers), each edge defect, each context item, the anchor checks, the BetterTLS trust
-graphs and the effect of the order of the intermediates.
+the declaration, 1000 generated chains against the generator's expectation (greedy issuer choices and AKIs that name a
+decoy counted, the rest asserted; `--nocapture` prints the numbers), each edge defect, each context item, the anchor
+checks, issuer matching by key identifier, BetterTLS's explicit path-building cases (none accepted that BetterTLS
+expects to fail) and the effect of the order of the intermediates.
 `cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (AWS-LC, OpenSSL, BoringSSL:
 name, version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose sha256 differs,
 and extracts it next to it; a verified, extracted library is not fetched again. It needs network access and curl and
