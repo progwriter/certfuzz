@@ -165,6 +165,7 @@ dependencies = [
 name = "certfuzz-rust"
 version = "0.0.0"
 dependencies = [
+ "certfuzz",
  "certfuzz-adapter-webpki",
  "certfuzz-adapter-x509-cert",
  "certfuzz-adapter-x509-parser",

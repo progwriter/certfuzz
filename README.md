@@ -58,6 +58,10 @@ Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subco
 system one: `adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`. `cargo xtask adapters` passes that file
 to the clippy and test steps; a manual `cargo` run picks it up from `adapters/rust` or below, not from the repository
 root.
+`certfuzz-rust` (`adapters/rust/runner`) runs the parse and verify differential over the Rust adapters and prints the
+per-target counts and the divergences, crashes and violations it found, grouped, with one replayable example each:
+`cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- --profile rfc5280 --kind rsa-2048
+--violations random --seed 1 --cases 1000` (also `--show-choices` and `--list-targets`; an unknown flag prints the usage).
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without
 it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
 

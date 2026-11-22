@@ -15,6 +15,16 @@ certfuzz-adapter-webpki = { path = "../webpki" }
 certfuzz-adapter-x509-cert = { path = "../x509-cert" }
 certfuzz-adapter-x509-parser = { path = "../x509-parser" }
 certfuzz-target = { path = "../../../crates/certfuzz-target" }
+# Every key family, so that the runner can generate for any key kind;
+# `weak-crypto` is for the 512 and 1024-bit RSA kinds and SHA-1.
+certfuzz = { path = "../../../crates/certfuzz", default-features = false, features = [
+    "ed25519",
+    "ec",
+    "rsa",
+    "ml-dsa",
+    "dsa",
+    "weak-crypto",
+] }
 
 [lints]
 workspace = true
