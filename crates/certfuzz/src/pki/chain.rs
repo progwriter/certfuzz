@@ -23,13 +23,14 @@ use super::chain_extra::{
     draw_extras,
 };
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
-use super::generate::{CertParts, serials, sign_parts};
+use super::generate::{CertParts, sign_parts};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KEY_SLOTS, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
 use super::name_constraints::{GeneralSubtree, NameConstraints};
 use super::oid;
 use super::profile::{ConfigError, signing_times};
+use super::serial::Serial;
 use super::signer::{SignedWith, Signer};
 use super::time::{Time, Validity};
 use crate::asn1::{Label, Node, sequence};
@@ -596,7 +597,7 @@ pub(super) fn build_graph(
     for (at, link) in topology.links.iter().enumerate() {
         let subject = entity_ref(&topology.entities, link.subject, tc)?;
         let issuer = entity_ref(&topology.entities, link.issuer, tc)?;
-        let mut parts = edge_parts(tc, pool, subject.key, issuer.key)?;
+        let mut parts = edge_parts(tc, pool, at, subject.key, issuer.key)?;
         parts.tbs.issuer = issuer.name.to_node();
         parts.tbs.subject = subject.name.to_node();
         let mut edge_build = EdgeBuild {
@@ -767,18 +768,28 @@ pub fn chain_cases<'a>(
 }
 
 /// The parts of a certificate for the key `subject` signed by the key
-/// `issuer`, with only a serial number drawn: the names, the validity and
-/// the extensions are the chain's to set, so drawing them would leave dead
+/// `issuer`, the certificate of `link`: the names, the validity and the
+/// extensions are the chain's to set, so drawing them would leave dead
 /// choices (and a deep chain over the choice budget).
+///
+/// The serial number is derived from the link, not drawn: no two
+/// certificates of a case share one, so an issuer (or a namesake) never
+/// repeats a serial (RFC 5280 4.1.2.2), also when a shrunk case would
+/// have drawn the same simplest serial for all. It is 01 then the link
+/// index in eight octets, nine octets like the simplest drawn serial.
 fn edge_parts(
     tc: &mut TestCase,
     pool: &KeyPool,
+    link: usize,
     subject: (KeyKind, u8),
     issuer: (KeyKind, u8),
 ) -> Result<CertParts, Stop> {
     let subject_key = pool.signer(subject.0, subject.1).map_err(|_| tc.reject())?;
     let issuer_key = pool.signer(issuer.0, issuer.1).map_err(|_| tc.reject())?;
-    let serial = serials().draw(tc)?;
+    let link = u64::try_from(link).map_err(|_| Stop::Invalid)?;
+    let mut magnitude = vec![1];
+    magnitude.extend(link.to_be_bytes());
+    let serial = Serial::from_magnitude(&magnitude).map_err(|_| Stop::Invalid)?;
     let empty = Name(Vec::new()).to_node();
     let tbs = Tbs::new(
         issuer_key.signature_algorithm(),
@@ -1266,6 +1277,52 @@ mod tests {
         let failure = report.failure.expect("the case comes up");
         let mut tc = TestCase::replay(failure.case.choices, Tail::Simplest, Budget::default());
         profile.generate(&mut tc, pool).expect("replays")
+    }
+
+    /// The (issuer name, serial) pairs of a case's pool, with repeats.
+    fn repeated_serials(case: &PathCase) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut repeats = Vec::new();
+        for edge in &case.graph.edges {
+            let encode =
+                |node: &Node| crate::asn1::encode(node, &crate::asn1::EncodeLimits::default());
+            let key = (
+                encode(&edge.parts.tbs.issuer).expect("encodes"),
+                encode(&edge.parts.tbs.serial).expect("encodes"),
+            );
+            if !seen.insert(key.clone()) {
+                repeats.push(key);
+            }
+        }
+        repeats
+    }
+
+    /// RFC 5280 4.1.2.2: an issuer gives each certificate its own serial.
+    /// Shrunk cases and fixtures, which draw the simplest of everything,
+    /// would otherwise repeat one.
+    #[test]
+    fn no_issuer_repeats_a_serial_even_shrunk() {
+        let pool = KeyPool::new(9);
+        let profile = profile(kinds()).with_extras_max(4).with_defects_max(2);
+        for seed in 0..100 {
+            let case = random(&profile, &pool, seed);
+            assert_eq!(repeated_serials(&case), [], "seed {seed}");
+        }
+        let deep = shrunk(&profile, &pool, |c| c.intermediates.len() >= 3);
+        assert_eq!(repeated_serials(&deep), []);
+        let decoy = shrunk(&profile, &pool, |c| {
+            c.graph
+                .extras
+                .iter()
+                .any(|e| matches!(e, Extra::Decoy { .. }))
+        });
+        assert_eq!(repeated_serials(&decoy), []);
+        assert_eq!(repeated_serials(&simplest(&profile, &pool)), []);
+        for graph in crate::pki::TrustGraph::ALL {
+            let case =
+                crate::pki::trust_graph_case(graph, &pool, KeyKind::Ed25519).expect("builds");
+            assert_eq!(repeated_serials(&case), [], "{graph:?}");
+        }
     }
 
     #[test]

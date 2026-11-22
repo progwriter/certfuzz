@@ -83,9 +83,9 @@ pub(super) fn node_name(node: &str) -> Name {
 /// The case of `graph` with every key of `kind`: each node an entity, each
 /// anchor a root that signs itself, then one certificate per edge, in the
 /// order of the edges, every one valid at the validation time and with the
-/// simplest of everything a chain draws (serials, signing time, an empty
-/// context but for the time, the pool in edge order). The same pool gives
-/// the same bytes.
+/// simplest of everything a chain draws (signing time, an empty context
+/// but for the time, the pool in edge order), and serials from the edge
+/// index as in every chain. The same pool gives the same bytes.
 ///
 /// # Errors
 ///
