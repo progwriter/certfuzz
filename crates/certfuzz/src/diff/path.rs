@@ -68,7 +68,9 @@ pub fn path_requirements(case: &PathCase) -> PathRequirements {
 /// a target should answer `case`, for the differential to classify a
 /// divergence: a target that does not declare one of them may answer either
 /// way. A nameConstraints exclusion of a dNSName needs
-/// [`Feature::NameConstraintsDns`], a CA certificate offered as a trust
+/// [`Feature::NameConstraintsDns`], a CA certificate whose keyUsage lacks
+/// keyCertSign [`Feature::KeyUsageCheck`] (webpki, for one, ignores
+/// keyUsage), a CA certificate offered as a trust
 /// anchor [`Feature::CaCertAsAnchor`], and a certificate with more than one
 /// candidate issuer (label `pki.chain.ambiguous-issuer`)
 /// [`Feature::BacktrackingPathBuilder`], since a builder that takes the
@@ -84,6 +86,7 @@ pub fn exercised_features(case: &PathCase) -> BTreeSet<Feature> {
         .flat_map(|edge| &edge.defects)
         .filter_map(|defect| match defect {
             EdgeDefect::NameConstraintsExclude => Some(Feature::NameConstraintsDns),
+            EdgeDefect::NoKeyCertSign => Some(Feature::KeyUsageCheck),
             _ => None,
         });
     let anchors = case
@@ -216,13 +219,13 @@ mod tests {
     }
 
     #[test]
-    fn a_name_constraints_exclusion_exercises_the_dns_feature() {
+    fn name_constraints_and_key_usage_defects_exercise_their_features() {
         let pool = KeyPool::new(4);
         let profile = ChainProfile::new(vec![KeyKind::Ed25519])
             .expect("kinds")
             .with_defects_max(2)
             .with_extras_max(0);
-        let mut both = [false; 2];
+        let mut seen = [[false; 2]; 2];
         for seed in 0..400 {
             let case = profile
                 .generate(&mut TestCase::random(seed, Budget::default()), &pool)
@@ -232,21 +235,27 @@ mod tests {
                 .edges
                 .iter()
                 .any(|e| e.defects.contains(&EdgeDefect::NameConstraintsExclude));
-            let expected = if excludes {
-                BTreeSet::from([Feature::NameConstraintsDns])
-            } else {
-                BTreeSet::new()
-            };
+            let no_cert_sign = case
+                .graph
+                .edges
+                .iter()
+                .any(|e| e.defects.contains(&EdgeDefect::NoKeyCertSign));
+            let mut expected = BTreeSet::new();
+            if excludes {
+                expected.insert(Feature::NameConstraintsDns);
+            }
+            if no_cert_sign {
+                expected.insert(Feature::KeyUsageCheck);
+            }
             assert_eq!(exercised_features(&case), expected, "seed {seed}");
-            both[usize::from(excludes)] = true;
+            seen[0][usize::from(excludes)] = true;
+            seen[1][usize::from(no_cert_sign)] = true;
             // Descriptive: the requirements that gate the case do not change.
-            assert!(
-                !path_requirements(&case)
-                    .features
-                    .contains(&Feature::NameConstraintsDns)
-            );
+            let gating = path_requirements(&case).features;
+            assert!(!gating.contains(&Feature::NameConstraintsDns));
+            assert!(!gating.contains(&Feature::KeyUsageCheck));
         }
-        assert_eq!(both, [true; 2]);
+        assert_eq!(seen, [[true; 2]; 2]);
     }
 
     #[test]
