@@ -385,19 +385,6 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-const ALL_FIELDS: [Field; 10] = [
-    Field::Serial,
-    Field::Issuer,
-    Field::Subject,
-    Field::Validity,
-    Field::Spki,
-    Field::Extensions,
-    Field::BasicConstraints,
-    Field::KeyUsage,
-    Field::ExtKeyUsage,
-    Field::SubjectAltName,
-];
-
 fn reports(view: &FieldView, field: Field) -> bool {
     match field {
         Field::Serial => view.serial.is_some(),
@@ -422,7 +409,7 @@ fn check(
 ) -> Outcome {
     let violation = match &verdict {
         Verdict::Accept(response) => match (request, response) {
-            (Request::Parse { .. }, Response::Parsed(view)) => ALL_FIELDS
+            (Request::Parse { .. }, Response::Parsed(view)) => Field::ALL
                 .into_iter()
                 .find(|&f| caps.reports(f) != reports(view, f))
                 .map(Violation::FieldViewMismatch),

@@ -21,18 +21,7 @@ use certfuzz_target::{Bytes, Field, FieldView, Provenance, Time};
 use std::fmt::Write as _;
 
 /// The fields in the order a report lists them.
-pub(super) const FIELDS: [Field; 10] = [
-    Field::Serial,
-    Field::Issuer,
-    Field::Subject,
-    Field::Validity,
-    Field::Spki,
-    Field::Extensions,
-    Field::BasicConstraints,
-    Field::KeyUsage,
-    Field::ExtKeyUsage,
-    Field::SubjectAltName,
-];
+pub(super) const FIELDS: [Field; 10] = Field::ALL;
 
 /// The normalised text of `field` for each view that reports it, with the
 /// index of the view in `views`. Empty or one entry when fewer than two

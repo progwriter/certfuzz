@@ -179,6 +179,22 @@ pub enum Field {
     SubjectAltName,
 }
 
+impl Field {
+    /// Every variant, in declaration order.
+    pub const ALL: [Field; 10] = [
+        Field::Serial,
+        Field::Issuer,
+        Field::Subject,
+        Field::Validity,
+        Field::Spki,
+        Field::Extensions,
+        Field::BasicConstraints,
+        Field::KeyUsage,
+        Field::ExtKeyUsage,
+        Field::SubjectAltName,
+    ];
+}
+
 /// A behaviour a target declares beyond operations and algorithms.
 ///
 /// This list grows by need: a variant is added together with the code that
@@ -488,6 +504,30 @@ mod tests {
             MlDsa87 => 14,
             DsaSha256 => 15,
         }
+    }
+
+    /// Exhaustive on purpose: adding a variant fails to compile here until
+    /// it is also added to `Field::ALL`.
+    fn field_index(f: Field) -> usize {
+        use Field::*;
+        match f {
+            Serial => 0,
+            Issuer => 1,
+            Subject => 2,
+            Validity => 3,
+            Spki => 4,
+            Extensions => 5,
+            BasicConstraints => 6,
+            KeyUsage => 7,
+            ExtKeyUsage => 8,
+            SubjectAltName => 9,
+        }
+    }
+
+    #[test]
+    fn field_all_lists_every_variant_once_in_order() {
+        let indices: Vec<usize> = Field::ALL.iter().map(|&f| field_index(f)).collect();
+        assert_eq!(indices, (0..Field::ALL.len()).collect::<Vec<_>>());
     }
 
     #[test]
