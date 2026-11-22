@@ -1058,7 +1058,7 @@ mod tests {
                 let der = encode(&certificate, &EncodeLimits::default()).expect("encodes");
                 parse(&der, Limits::default()).expect("parses");
             }
-            assert!(built >= 30, "{} built {built} of 40", entry.label.id);
+            assert_eq!(built, 40, "{} built {built} of 40", entry.label.id);
         }
     }
 }

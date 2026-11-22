@@ -402,26 +402,23 @@ mod tests {
         case.labels.iter().map(|(_, l)| l.id).collect()
     }
 
-    #[test]
-    fn conforming_certificates_load_in_python_and_have_no_label_fact_or_check() {
+    fn conforming(kind: KeyKind) {
         let pool = KeyPool::new(1);
         let mut ders = Vec::new();
-        for kind in kinds() {
-            let profile = Rfc5280::new(kind).with_violations(Violations::Never);
-            for seed in 0..seeds_for(kind) {
-                let case = case_of(&profile, &pool, seed).expect("generates");
-                let at = format!("{kind:?} seed {seed}");
-                assert!(case.labels.is_empty(), "{at}");
-                assert_eq!(facts(&case.der), 0, "{at}");
-                assert!(profile.check(&tree(&case)).is_empty(), "{at}");
-                assert_eq!(case.profile, profile.config());
-                assert_eq!(case.pool_seed, 1);
-                ders.push(case.der);
-            }
+        let profile = Rfc5280::new(kind).with_violations(Violations::Never);
+        for seed in 0..seeds_for(kind) {
+            let case = case_of(&profile, &pool, seed).expect("generates");
+            let at = format!("{kind:?} seed {seed}");
+            assert!(case.labels.is_empty(), "{at}");
+            assert_eq!(facts(&case.der), 0, "{at}");
+            assert!(profile.check(&tree(&case)).is_empty(), "{at}");
+            assert_eq!(case.profile, profile.config());
+            assert_eq!(case.pool_seed, 1);
+            ders.push(case.der);
         }
         let refs: Vec<&[u8]> = ders.iter().map(Vec::as_slice).collect();
         match python_loads(&refs) {
-            Some(result) => assert_eq!(result, Ok(ders.len())),
+            Some(result) => assert_eq!(result, Ok(ders.len()), "{kind:?}"),
             None => eprintln!("python3 cryptography is not available: skipped"),
         }
     }
@@ -547,75 +544,99 @@ mod tests {
         assert!(utc && generalized, "both time types come up");
     }
 
-    #[test]
-    fn a_forced_violation_is_labeled_and_check_agrees_on_the_certificate_level() {
+    /// Every entry, forced, on `seeds` seeds of keys of `kind`.
+    fn forced(kind: KeyKind, seeds: u64) {
         let pool = KeyPool::new(1);
-        for (position, kind) in kinds().into_iter().enumerate() {
-            // The first kind gets many seeds; the others, whose keys are
-            // slower, enough to show that no entry depends on the kind.
-            let seeds = if position == 0 { 6 } else { 2 };
-            for (index, entry) in catalog().iter().enumerate() {
-                let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
-                let mut built = 0;
-                for seed in 0..seeds {
-                    let Ok(case) = case_of(&profile, &pool, seed) else {
-                        continue;
-                    };
-                    built += 1;
-                    let at = format!("{kind:?} {} seed {seed}", entry.label.id);
-                    assert!(claimed(&case).contains(entry.label.id), "{at}");
-                    // The profile's own checker finds the certificate-level
-                    // labels, and only those the tree claims.
-                    let found = ids(&profile.check(&tree(&case)));
-                    let wanted: BTreeSet<&str> = claimed(&case)
-                        .into_iter()
-                        .filter(|id| CHECKED.contains(id))
-                        .collect();
-                    assert_eq!(found, wanted, "{at}");
-                }
-                assert!(
-                    built >= seeds - 1,
-                    "{kind:?} {} built {built}",
-                    entry.label.id
-                );
+        for (index, entry) in catalog().iter().enumerate() {
+            let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
+            for seed in 0..seeds {
+                let at = format!("{kind:?} {} seed {seed}", entry.label.id);
+                let case = case_of(&profile, &pool, seed).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                assert!(claimed(&case).contains(entry.label.id), "{at}");
+                // The profile's own checker finds the certificate-level
+                // labels, and only those the tree claims.
+                let found = ids(&profile.check(&tree(&case)));
+                let wanted: BTreeSet<&str> = claimed(&case)
+                    .into_iter()
+                    .filter(|id| CHECKED.contains(id))
+                    .collect();
+                assert_eq!(found, wanted, "{at}");
             }
         }
     }
 
-    #[test]
-    fn the_engine_runs_the_profile_and_a_conforming_case_passes_every_oracle() {
+    /// The engine runs 30 cases of keys of `kind`.
+    fn engine(kind: KeyKind) {
         let pool = KeyPool::new(7);
-        for kind in kinds() {
-            let profile = Rfc5280::new(kind).with_violations(Violations::Never);
-            let cfg = RunConfig {
-                seed: 11,
-                max_cases: seeds_for(kind),
-                ..RunConfig::default()
-            };
-            let report = run(
-                &cfg,
-                &|tc: &mut TestCase| profile.generate(tc, &pool),
-                |case: &Case| {
-                    let fail = |what: &str| Failure {
-                        message: format!("{what}: {case:?}"),
-                        origin: what.to_owned(),
-                    };
-                    if facts(&case.der) != 0 {
-                        return Err(fail("the reader found a fact"));
-                    }
-                    if !profile.check(&tree(case)).is_empty() {
-                        return Err(fail("check found a label"));
-                    }
-                    if !case.labels.is_empty() {
-                        return Err(fail("the tree has a label"));
-                    }
-                    Ok(())
-                },
-            );
-            assert_eq!(report.stop_reason, StopReason::Completed, "{kind:?}");
-            assert_eq!(report.cases_run, seeds_for(kind));
-            assert_eq!(report.invalid + report.overrun, 0, "{kind:?}");
-        }
+        let profile = Rfc5280::new(kind).with_violations(Violations::Never);
+        let cfg = RunConfig {
+            seed: 11,
+            max_cases: 30,
+            ..RunConfig::default()
+        };
+        let report = run(
+            &cfg,
+            &|tc: &mut TestCase| profile.generate(tc, &pool),
+            |case: &Case| {
+                let fail = |what: &str| Failure {
+                    message: format!("{what}: {case:?}"),
+                    origin: what.to_owned(),
+                };
+                if facts(&case.der) != 0 {
+                    return Err(fail("the reader found a fact"));
+                }
+                if !profile.check(&tree(case)).is_empty() {
+                    return Err(fail("check found a label"));
+                }
+                if !case.labels.is_empty() {
+                    return Err(fail("the tree has a label"));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(report.stop_reason, StopReason::Completed, "{kind:?}");
+        assert_eq!(report.cases_run, 30);
+        assert_eq!(report.invalid + report.overrun, 0, "{kind:?}");
+    }
+
+    /// One module of tests per key family, each behind the feature of the
+    /// family, so that the slow ones run in parallel and a failure names
+    /// its family. The entries have only the kind of the key to depend on,
+    /// so the first family gets many seeds and the others enough to show
+    /// that none depends on it.
+    macro_rules! per_family {
+        ($($family:ident: $kind:expr, $seeds:expr $(, #[$cfg:meta])?;)+) => {$(
+            $(#[$cfg])?
+            mod $family {
+                use super::*;
+
+                #[test]
+                fn conforming_certificates_load_in_python_and_have_no_label_fact_or_check() {
+                    conforming($kind);
+                }
+
+                #[test]
+                fn a_forced_violation_is_labeled_and_check_agrees_on_the_certificate_level() {
+                    forced($kind, $seeds);
+                }
+
+                #[test]
+                fn the_engine_runs_the_profile_and_a_conforming_case_passes_every_oracle() {
+                    engine($kind);
+                }
+            }
+        )+};
+    }
+
+    per_family! {
+        ed25519: KeyKind::Ed25519, 6;
+        p256: KeyKind::Ecdsa(crate::pki::Curve::P256), 2, #[cfg(feature = "ec")];
+        p384: KeyKind::Ecdsa(crate::pki::Curve::P384), 2, #[cfg(feature = "ec")];
+        p521: KeyKind::Ecdsa(crate::pki::Curve::P521), 2, #[cfg(feature = "ec")];
+        rsa_2048: KeyKind::Rsa(2048), 2, #[cfg(feature = "rsa")];
+        ml_dsa_44: KeyKind::MlDsa(crate::pki::Level::L44), 2, #[cfg(feature = "ml-dsa")];
+        ml_dsa_87: KeyKind::MlDsa(crate::pki::Level::L87), 2, #[cfg(feature = "ml-dsa")];
+        dsa: KeyKind::Dsa, 2, #[cfg(feature = "dsa")];
     }
 
     #[test]
