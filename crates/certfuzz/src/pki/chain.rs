@@ -2,10 +2,11 @@
 //! The chain backbone: an entity graph whose edges are certificates, and the
 //! [`PathCase`] built from it (design 0007 section 3).
 //!
-//! Owns the entities and edges of a chain, the reachability that says what a
+//! Owns the entities and edges of a chain, the [`PathCase`] with what a
 //! validator should answer, and the generator of a straight chain from a root
 //! to a leaf. It must not contain the context types ([`ChainContext`] and what
-//! it holds, which `chain_context` owns) or anything that talks to a target.
+//! it holds, which `chain_context` owns), the reachability search
+//! (`chain_reach`) or anything that talks to a target.
 
 use super::alt_name::GeneralName;
 use super::alt_name::SubjectAltName;
@@ -187,9 +188,11 @@ pub struct PathCase {
 
 /// The profile that generates straight chains from a root to a leaf.
 ///
-/// Every certificate is valid at the validation time, names its issuer as the
-/// subject of its parent and carries the parent's key identifier, so a
-/// validator should find the path.
+/// Without defects every certificate is valid at the validation time, names
+/// its issuer as the subject of its parent and carries the parent's key
+/// identifier, so a validator should find the path. Up to `defects_max`
+/// [`EdgeDefect`]s then change single certificates (or the context), and
+/// [`PathCase::expected`] says whether a path is still valid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainProfile {
     kinds: Vec<KeyKind>,
@@ -286,8 +289,9 @@ impl ChainProfile {
         )
     }
 
-    /// A chain drawn from `tc`: a depth, the key kind of each entity, the leaf's
-    /// names, a validation context, then every certificate, signed last.
+    /// A chain drawn from `tc`: a depth, the key kind of each entity, the
+    /// leaf's names, the edge defects, a validation context, then every
+    /// certificate with its defects applied, signed last.
     ///
     /// # Errors
     ///

@@ -89,7 +89,8 @@
 //!   profiles, each of which makes one rule fail.
 //! - the chain backbone ([`ChainGraph`] of [`Entity`]s and [`Edge`]s, a
 //!   certificate each) and [`ChainProfile`], which generates a straight
-//!   chain from a root through up to four CAs to a leaf as a [`PathCase`],
+//!   chain from a root through CAs (up to four by default, [`DEPTH_LIMIT`]
+//!   at most) to a leaf as a [`PathCase`],
 //!   with the reachability a validator should find ([`Expectation`]) and the
 //!   [`ChainContext`] to ask it in (time, purpose, peer name, depth, policy).
 //!   [`EdgeDefect`]s change one edge each, most of them to break a step of

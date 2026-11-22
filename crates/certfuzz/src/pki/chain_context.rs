@@ -97,10 +97,12 @@ pub(super) fn mismatching(like: Option<&PeerName>) -> PeerName {
     }
 }
 
-/// Policy OIDs a context can ask for: anyPolicy and a private one.
+/// Policy OIDs a context can ask for: anyPolicy and 1.3.6.1.4.1.99999.2,
+/// under the arbitrary private arc of the generated certificates
+/// (`generate::OPAQUE_EXTENSION` is .1 of it), which no one has assigned.
 const POLICY_OIDS: [&[u8]; 2] = [
     &[0x55, 0x1d, 0x20, 0x00],
-    &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x01],
+    &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02],
 ];
 
 /// The most days after the signing time that a validation time is drawn:
@@ -166,4 +168,20 @@ pub(super) fn draw_context(
         max_depth,
         policy,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asn1::{EncodeLimits, encode, oid};
+
+    #[test]
+    fn the_private_policy_is_under_the_project_arc() {
+        let der = encode(
+            &oid(&[1, 3, 6, 1, 4, 1, 99999, 2]),
+            &EncodeLimits::default(),
+        )
+        .expect("encodes");
+        assert_eq!(der.get(2..), Some(POLICY_OIDS[1]));
+    }
 }
