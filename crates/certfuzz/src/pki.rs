@@ -180,7 +180,8 @@ pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
 pub use chain_defect::EdgeDefect;
 pub use chain_extra::{DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra};
 pub use chain_fixture::{
-    BETTERTLS_CASES, BetterTlsCase, InvalidReason, TrustGraph, bettertls_case, bettertls_cases,
+    BETTERTLS, BETTERTLS_CASES, BetterTlsCase, InvalidReason, TrustGraph, bettertls_case,
+    bettertls_case_from_config, bettertls_cases,
 };
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]

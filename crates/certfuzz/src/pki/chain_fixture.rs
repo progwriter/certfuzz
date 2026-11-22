@@ -2,8 +2,9 @@
 //! Fixed chain graphs: the explicit test cases of the path-building suite of
 //! BetterTLS (Netflix, Apache-2.0), built as chain cases.
 //!
-//! Owns [`TrustGraph`], [`BetterTlsCase`], [`InvalidReason`] and the
-//! functions that build them. The graphs and cases are implemented from
+//! Owns [`TrustGraph`], [`BetterTlsCase`], [`InvalidReason`], the
+//! functions that build them and the reading of the configuration a built
+//! case records ([`bettertls_case_from_config`]). The graphs and cases are implemented from
 //! BetterTLS's description (its trust graphs, `EXPLICIT_TEST_CASES` and how
 //! `generate_certs.go` invalidates an edge), not from its code. It must not
 //! contain generation from a test case's choices (`chain`) or reachability
@@ -25,7 +26,7 @@ use super::chain_defect::EdgeDefect;
 use super::keys::{KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
 use super::oid;
-use super::profile::signing_times;
+use super::profile::{ConfigError, signing_times};
 use crate::engine::{Budget, Generator, Stop, Tail, TestCase};
 
 /// A trust graph of BetterTLS's path-building suite.
@@ -327,6 +328,66 @@ pub fn bettertls_case(
     Ok(built)
 }
 
+/// The id of the BetterTLS fixtures, the start of the configuration that
+/// [`bettertls_case`] records as [`PathCase::profile`].
+pub const BETTERTLS: &str = "bettertls";
+
+/// The case of [`bettertls_case`] whose [`PathCase::profile`] is `config`,
+/// `bettertls;graph=G;src=S;invalid=I>S,...;reason=R;kind=K`, built with
+/// `pool`: the same pool gives the same bytes, so this replays a fixture
+/// from its configuration alone (a fixture draws no choices of its own).
+///
+/// # Errors
+///
+/// [`ConfigError::Malformed`] if `config` is not such a configuration or
+/// names no case of [`BETTERTLS_CASES`] with a reason it builds,
+/// [`ConfigError::KeyKind`] for a key kind this build does not have.
+pub fn bettertls_case_from_config(config: &str, pool: &KeyPool) -> Result<PathCase, ConfigError> {
+    let malformed = || ConfigError::Malformed(config.to_owned());
+    let mut fields = config.split(';');
+    if fields.next() != Some(BETTERTLS) {
+        return Err(malformed());
+    }
+    let mut value = |name: &str| {
+        fields
+            .next()
+            .and_then(|field| field.strip_prefix(name))
+            .and_then(|field| field.strip_prefix('='))
+            .ok_or_else(malformed)
+    };
+    let (graph, src, invalid, reason, kind) = (
+        value("graph")?,
+        value("src")?,
+        value("invalid")?,
+        value("reason")?,
+        value("kind")?,
+    );
+    if fields.next().is_some() {
+        return Err(malformed());
+    }
+    let invalid: Vec<(&str, &str)> = invalid
+        .split(',')
+        .filter(|edge| !edge.is_empty())
+        .map(|edge| edge.split_once('>').ok_or_else(malformed))
+        .collect::<Result<_, _>>()?;
+    let case = BETTERTLS_CASES
+        .iter()
+        .find(|case| case.graph.name() == graph && case.src == src && case.invalid == invalid)
+        .ok_or_else(malformed)?;
+    let reason = match reason {
+        "" => None,
+        name => Some(
+            InvalidReason::ALL
+                .into_iter()
+                .find(|r| r.name() == name)
+                .ok_or_else(malformed)?,
+        ),
+    };
+    let kind =
+        KeyKind::from_config_name(kind).ok_or_else(|| ConfigError::KeyKind(kind.to_owned()))?;
+    bettertls_case(case, reason, pool, kind).map_err(|_| malformed())
+}
+
 /// Every case of [`BETTERTLS_CASES`] that is built, with `kind`: a case
 /// without invalid edges once, one with them once per reason that has a
 /// defect.
@@ -456,6 +517,51 @@ mod tests {
             "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=Trust Anchor>ICA;\
              reason=NOT_A_CA;kind=ed25519"
         );
+    }
+
+    /// Every built case is made again from its configuration, byte for
+    /// byte; what is not a fixture's configuration is refused.
+    #[test]
+    fn every_case_is_built_again_from_its_configuration() {
+        let pool = KeyPool::new(31);
+        for (case, reason, built) in all() {
+            let again = bettertls_case_from_config(&built.profile, &pool)
+                .unwrap_or_else(|e| panic!("{case:?} {reason:?}: {e}"));
+            assert_eq!(again, built, "{}", built.profile);
+        }
+        let other = KeyPool::new(32);
+        let first = &all()[0].2;
+        let again = bettertls_case_from_config(&first.profile, &other).expect("builds");
+        assert_ne!(again.certs, first.certs, "another pool, other keys");
+        for bad in [
+            "",
+            "bettertls",
+            "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519",
+            "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=;reason=;kind=ed25519;x=1",
+            "bettertls;graph=BRIDGE_CA_PKI;src=Trust Anchor;invalid=;reason=;kind=ed25519",
+            "bettertls;graph=LINEAR_TRUST_GRAPH;src=ICA;invalid=;reason=;kind=ed25519",
+            "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=Trust Anchor-ICA;reason=EXPIRED;kind=ed25519",
+            "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=Trust Anchor>ICA;reason=;kind=ed25519",
+            "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=Trust Anchor>ICA;reason=BAD_EKU;kind=ed25519",
+            "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=Trust Anchor>ICA;reason=SLOW;kind=ed25519",
+            "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=;reason=EXPIRED;kind=ed25519",
+            "bettertls;src=Trust Anchor;graph=LINEAR_TRUST_GRAPH;invalid=;reason=;kind=ed25519",
+        ] {
+            assert!(
+                matches!(
+                    bettertls_case_from_config(bad, &pool),
+                    Err(ConfigError::Malformed(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(matches!(
+            bettertls_case_from_config(
+                "bettertls;graph=LINEAR_TRUST_GRAPH;src=Trust Anchor;invalid=;reason=;kind=no-such-kind",
+                &pool
+            ),
+            Err(ConfigError::KeyKind(_))
+        ));
     }
 
     const VERIFY_PAIRS: &str = "
