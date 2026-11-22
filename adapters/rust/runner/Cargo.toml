@@ -26,5 +26,10 @@ certfuzz = { path = "../../../crates/certfuzz", default-features = false, featur
     "weak-crypto",
 ] }
 
+[dev-dependencies]
+# The digest of the parity test (the same crate, version and features as the
+# core crate's own).
+sha2 = { version = "0.11", default-features = false }
+
 [lints]
 workspace = true

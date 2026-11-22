@@ -170,6 +170,7 @@ dependencies = [
  "certfuzz-adapter-x509-cert",
  "certfuzz-adapter-x509-parser",
  "certfuzz-target",
+ "sha2",
 ]
 
 [[package]]

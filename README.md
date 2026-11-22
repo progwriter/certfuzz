@@ -62,6 +62,8 @@ root.
 per-target counts and the divergences, crashes and violations it found, grouped, with one replayable example each:
 `cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- --profile rfc5280 --kind rsa-2048
 --violations random --seed 1 --cases 1000` (also `--show-choices` and `--list-targets`; an unknown flag prints the usage).
+Its `parity` test checks that generation there matches `crates/certfuzz/tests/parity.golden`; after an intended change
+to generation run `cargo test -p certfuzz --all-features --test parity -- --ignored bless` and commit the file.
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without
 it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
 
