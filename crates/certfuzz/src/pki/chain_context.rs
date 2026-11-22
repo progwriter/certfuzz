@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The validation context of a chain case (design 0007 section 3).
+//!
+//! Owns what a validator is asked besides the certificates: the time, the
+//! purpose, the peer name, a depth limit and the policy inputs, and the
+//! generator that draws them. `pki` cannot name the contract's
+//! `PathContext`, so these types mirror it and `diff::path_context` maps
+//! them. It must not contain the edge defects or reachability.
+
+use super::alt_name::GeneralName;
+use crate::engine::{Generator, Stop, TestCase, booleans, integers, vec};
+
+/// What the chain must be valid for (RFC 5280 4.2.1.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// TLS server authentication.
+    ServerAuth,
+    /// TLS client authentication.
+    ClientAuth,
+    /// Any purpose: no extended key usage restriction.
+    Any,
+}
+
+/// A name the leaf certificate is checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerName {
+    /// A DNS name as ASCII octets.
+    Dns(Vec<u8>),
+    /// An IP address: 4 or 16 octets.
+    Ip(Vec<u8>),
+}
+
+impl PeerName {
+    /// The subjectAltName entry that names the same thing.
+    pub(super) fn general_name(&self) -> GeneralName {
+        match self {
+            Self::Dns(name) => GeneralName::Dns(name.clone()),
+            Self::Ip(address) => GeneralName::Ip(address.clone()),
+        }
+    }
+}
+
+/// The certificate policy inputs of RFC 5280 6.1.1 (c) to (g).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyInput {
+    /// user-initial-policy-set as OID content octets; empty is anyPolicy.
+    pub initial: Vec<Vec<u8>>,
+    /// initial-explicit-policy.
+    pub explicit: bool,
+    /// initial-any-policy-inhibit.
+    pub inhibit_any: bool,
+    /// initial-policy-mapping-inhibit.
+    pub inhibit_map: bool,
+}
+
+/// What a validator is asked besides the certificates. Every field but the
+/// time is optional and shrinks to `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainContext {
+    /// The validation time in seconds since the Unix epoch.
+    pub time: i64,
+    /// The purpose the chain must be valid for.
+    pub purpose: Option<Purpose>,
+    /// The name the leaf must match.
+    pub peer_name: Option<PeerName>,
+    /// The most intermediates the chain may have.
+    pub max_depth: Option<u8>,
+    /// The policy inputs.
+    pub policy: Option<PolicyInput>,
+}
+
+/// The names of the leaf's subjectAltName: one DNS name, and an IP address
+/// if `with_ip`.
+pub(super) fn leaf_names(with_ip: bool) -> Vec<PeerName> {
+    let mut names = vec![PeerName::Dns(LEAF_DNS.to_vec())];
+    if with_ip {
+        names.push(PeerName::Ip(LEAF_IP.to_vec()));
+    }
+    names
+}
+
+/// The DNS name of the leaf.
+const LEAF_DNS: &[u8] = b"leaf.example.com";
+/// The IP address of the leaf.
+const LEAF_IP: [u8; 4] = [192, 0, 2, 1];
+
+/// Policy OIDs a context can ask for: anyPolicy and a private one.
+const POLICY_OIDS: [&[u8]; 2] = [
+    &[0x55, 0x1d, 0x20, 0x00],
+    &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x01],
+];
+
+/// The most days after the signing time that a validation time is drawn:
+/// inside the validity of every certificate of the chain.
+const TIME_DAYS_MAX: u64 = 364;
+
+/// The deepest `max_depth` drawn.
+const MAX_DEPTH_DRAWN: u64 = 6;
+
+/// A context drawn from `tc` for a chain signed at `signing` whose leaf has
+/// the SAN names `names`. Every option is a draw whose smallest value is
+/// "not set", and the time is the signing time at its smallest.
+///
+/// # Errors
+///
+/// [`Stop`] if the case ends.
+pub(super) fn draw_context(
+    tc: &mut TestCase,
+    signing: i64,
+    names: &[PeerName],
+) -> Result<ChainContext, Stop> {
+    let days = integers(0..=TIME_DAYS_MAX).draw(tc)?;
+    let days = i64::try_from(days).map_err(|_| Stop::Invalid)?;
+    let purpose = match integers(0..=3).draw(tc)? {
+        0 => None,
+        1 => Some(Purpose::ServerAuth),
+        2 => Some(Purpose::ClientAuth),
+        _ => Some(Purpose::Any),
+    };
+    let name = integers(0..=u64::try_from(names.len()).map_err(|_| Stop::Invalid)?).draw(tc)?;
+    let peer_name = usize::try_from(name)
+        .map_err(|_| Stop::Invalid)?
+        .checked_sub(1)
+        .and_then(|i| names.get(i))
+        .cloned();
+    let depth = integers(0..=MAX_DEPTH_DRAWN + 1).draw(tc)?;
+    let max_depth = match depth.checked_sub(1) {
+        Some(d) => Some(u8::try_from(d).map_err(|_| Stop::Invalid)?),
+        None => None,
+    };
+    let policy = if booleans().draw(tc)? {
+        let initial = vec(0..=2, |tc: &mut TestCase| {
+            let pick = usize::try_from(integers(0..=1).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            POLICY_OIDS
+                .get(pick)
+                .map(|oid| oid.to_vec())
+                .ok_or(Stop::Invalid)
+        })
+        .draw(tc)?;
+        Some(PolicyInput {
+            initial,
+            explicit: booleans().draw(tc)?,
+            inhibit_any: booleans().draw(tc)?,
+            inhibit_map: booleans().draw(tc)?,
+        })
+    } else {
+        None
+    };
+    Ok(ChainContext {
+        time: signing + days * 86_400,
+        purpose,
+        peer_name,
+        max_depth,
+        policy,
+    })
+}

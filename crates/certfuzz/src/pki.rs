@@ -90,7 +90,8 @@
 //! - the chain backbone ([`ChainGraph`] of [`Entity`]s and [`Edge`]s, a
 //!   certificate each) and [`ChainProfile`], which generates a straight
 //!   chain from a root through up to four CAs to a leaf as a [`PathCase`],
-//!   with the reachability a validator should find ([`Expectation`]).
+//!   with the reachability a validator should find ([`Expectation`]) and the
+//!   [`ChainContext`] to ask it in (time, purpose, peer name, depth, policy).
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -104,6 +105,7 @@ mod br_rules;
 mod catalog;
 mod certificate;
 mod chain;
+mod chain_context;
 mod crl_dp;
 #[cfg(feature = "dsa")]
 mod dsa;
@@ -158,6 +160,7 @@ pub use chain::{
     AkiMode, Anchor, CHAIN, ChainGraph, ChainProfile, DEFAULT_DEPTH_MAX, Edge, Entity, EntityId,
     Expectation, PathCase, Role, chain_cases,
 };
+pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};

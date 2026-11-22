@@ -4,10 +4,12 @@
 //!
 //! Owns the entities and edges of a chain, the reachability that says what a
 //! validator should answer, and the generator of a straight chain from a root
-//! to a leaf. It must not contain a validation context beyond the time, edge
-//! defects or anything that talks to a target.
+//! to a leaf. It must not contain the context types ([`ChainContext`] and what
+//! it holds, which `chain_context` owns) or anything that talks to a target.
 
+use super::alt_name::SubjectAltName;
 use super::certificate::Extension;
+use super::chain_context::{ChainContext, PeerName, draw_context, leaf_names};
 use super::extensions::{BasicConstraints, KeyUsage};
 use super::generate::{CertParts, sign_parts, tbs_parts_with};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
@@ -18,7 +20,7 @@ use super::profile::{ConfigError, signing_times};
 use super::signer::{SignedWith, Signer};
 use super::time::Validity;
 use crate::asn1::Label;
-use crate::engine::{Choice, Generator, Stop, TestCase, integers, vec};
+use crate::engine::{Choice, Generator, Stop, TestCase, booleans, integers, vec};
 
 /// The id of the chain profile, the start of its configuration.
 pub const CHAIN: &str = "chain";
@@ -75,6 +77,8 @@ pub struct Edge {
     pub parts: CertParts,
     /// What its authorityKeyIdentifier says.
     pub aki: AkiMode,
+    /// `notBefore` and `notAfter` in seconds since the Unix epoch.
+    pub validity: (i64, i64),
     /// The labels of the signed certificate's tree; empty until signed.
     pub labels: Vec<Label>,
 }
@@ -97,6 +101,8 @@ pub struct ChainGraph {
     pub leaf: usize,
     /// The trust anchors.
     pub anchors: Vec<Anchor>,
+    /// The names in the subjectAltName of the leaf certificate.
+    pub leaf_names: Vec<PeerName>,
     /// The order of the certificates in the pool a target sees: the edge at
     /// each position.
     pub pool: Vec<usize>,
@@ -176,10 +182,10 @@ pub struct PathCase {
     pub intermediates: Vec<u32>,
     /// The indices in `certs` of the trust anchors.
     pub anchors: Vec<u32>,
-    /// The validation time in seconds since the Unix epoch. The context a
-    /// validator is given has more fields, which a later generator adds;
-    /// this crate layer cannot name the contract's type.
-    pub time: i64,
+    /// What a validator is asked besides the certificates. This layer
+    /// cannot name the contract's `PathContext`; `diff::path_context` maps
+    /// it.
+    pub context: ChainContext,
     /// What a validator should answer.
     pub expected: Expectation,
     /// What signed each certificate of `certs`, which gates targets.
@@ -265,8 +271,8 @@ impl ChainProfile {
         )
     }
 
-    /// A chain drawn from `tc`: a depth, the key of each entity, a validation
-    /// time, then every certificate, signed last.
+    /// A chain drawn from `tc`: a depth, the key kind of each entity, the leaf's
+    /// names, a validation context, then every certificate, signed last.
     ///
     /// # Errors
     ///
@@ -289,6 +295,7 @@ impl ChainProfile {
             .collect();
         let count = kinds.len();
         let signing = signing_times(2000..=2060).draw(tc)?;
+        let names = leaf_names(booleans().draw(tc)?);
         let validity = Validity {
             not_before: signing.add_seconds(-86_400).map_err(|_| tc.reject())?,
             not_after: signing.add_days(365).map_err(|_| tc.reject())?,
@@ -323,12 +330,16 @@ impl ChainProfile {
             parts.tbs.issuer = issuer_name;
             parts.tbs.subject = entity.name.to_node();
             parts.tbs.validity = validity.to_node();
-            parts.tbs.extensions = extensions(&parts, role, tc)?;
+            parts.tbs.extensions = extensions(&parts, role, &names, tc)?;
             edges.push(Edge {
                 issuer: issuer_id,
                 subject: id,
                 parts,
                 aki: AkiMode::Match,
+                validity: (
+                    validity.not_before.unix_seconds(),
+                    validity.not_after.unix_seconds(),
+                ),
                 labels: Vec::new(),
             });
             entities.push(entity);
@@ -338,10 +349,12 @@ impl ChainProfile {
             leaf: edges.len() - 1,
             anchors: vec![Anchor::SelfSigned(0)],
             pool: (0..edges.len()).collect(),
+            leaf_names: names,
             entities,
             edges,
         };
-        self.sign(tc, pool, graph, signing.unix_seconds())
+        let context = draw_context(tc, signing.unix_seconds(), &graph.leaf_names)?;
+        self.sign(tc, pool, graph, context)
     }
 
     fn sign(
@@ -349,7 +362,7 @@ impl ChainProfile {
         tc: &mut TestCase,
         pool: &KeyPool,
         mut graph: ChainGraph,
-        time: i64,
+        context: ChainContext,
     ) -> Result<PathCase, Stop> {
         let mut signed = Vec::new();
         for edge in &mut graph.edges {
@@ -418,7 +431,7 @@ impl ChainProfile {
             leaf,
             intermediates,
             anchors,
-            time,
+            context,
             expected,
             requirements,
             labels,
@@ -457,11 +470,13 @@ fn entity_name(role: Role, id: EntityId) -> Name {
 }
 
 /// The extensions of a certificate of `role`: a CA has basicConstraints cA
-/// and keyCertSign, every certificate has the subject's key identifier and
+/// and keyCertSign, the leaf has the subjectAltName `names` so that a peer
+/// name can match, every certificate has the subject's key identifier and
 /// the issuer's.
 fn extensions(
     parts: &CertParts,
     role: Role,
+    names: &[PeerName],
     tc: &mut TestCase,
 ) -> Result<Vec<crate::asn1::Node>, Stop> {
     let mut list: Vec<Extension> = Vec::new();
@@ -473,7 +488,13 @@ fn extensions(
                     .to_extension(),
             );
         }
-        Role::Leaf => list.push(KeyUsage::DIGITAL_SIGNATURE.to_extension()),
+        Role::Leaf => {
+            list.push(KeyUsage::DIGITAL_SIGNATURE.to_extension());
+            let san = SubjectAltName {
+                names: names.iter().map(PeerName::general_name).collect(),
+            };
+            list.push(san.to_extension(false));
+        }
     }
     list.extend(SubjectKeyIdentifier::from_spki(&parts.tbs.spki).map(|v| v.to_extension()));
     list.extend(
@@ -601,6 +622,64 @@ mod tests {
         let keys: Vec<u8> = case.graph.entities.iter().map(|e| e.key.1).collect();
         assert_eq!(keys, [0, 1]);
     }
+
+    #[test]
+    fn the_simplest_context_asks_for_nothing_and_peer_names_come_from_the_san() {
+        let pool = KeyPool::new(6);
+        let profile = profile(kinds());
+        let context = simplest(&profile, &pool).context;
+        assert_eq!(
+            (
+                context.purpose,
+                context.peer_name,
+                context.max_depth,
+                context.policy
+            ),
+            (None, None, None, None)
+        );
+        let mut seen = [false; 5];
+        for seed in 0..120 {
+            let case = random(&profile, &pool, seed);
+            assert!(!case.graph.leaf_names.is_empty());
+            if let Some(name) = &case.context.peer_name {
+                assert!(case.graph.leaf_names.contains(name), "seed {seed}");
+            }
+            seen[0] |= matches!(case.context.peer_name, Some(PeerName::Dns(_)));
+            seen[1] |= matches!(case.context.peer_name, Some(PeerName::Ip(_)));
+            seen[2] |= case.context.purpose.is_some();
+            seen[3] |= case.context.max_depth.is_some();
+            seen[4] |= case.context.policy.is_some();
+        }
+        assert_eq!(seen, [true; 5]);
+    }
+
+    #[test]
+    fn the_validation_time_is_inside_every_validity_and_the_san_loads_in_python() {
+        let pool = KeyPool::new(8);
+        let profile = profile(kinds());
+        for seed in 0..40 {
+            let case = random(&profile, &pool, seed);
+            let leaf = &case.certs[case.leaf as usize];
+            if let Some(result) = python_runs(SAN, &[], &[leaf.as_slice()]) {
+                let count = case.graph.leaf_names.len();
+                assert_eq!(result, Ok(count), "seed {seed}");
+            }
+            let at = case.context.time;
+            for edge in &case.graph.edges {
+                let (not_before, not_after) = edge.validity;
+                assert!(not_before <= at && at <= not_after, "seed {seed}");
+            }
+        }
+    }
+
+    const SAN: &str = "
+import sys
+from cryptography import x509
+for line in sys.stdin:
+    c = x509.load_der_x509_certificate(bytes.fromhex(line.strip()))
+    san = c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    print('OK', len(list(san)))
+";
 
     const VERIFY: &str = "
 import sys
