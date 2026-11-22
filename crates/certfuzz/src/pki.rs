@@ -71,7 +71,13 @@
 //! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,
 //!   DER, labels) and [`Rfc5280`], which generates conforming v3
 //!   certificates with a signing time of the case and at most one violation
-//!   of the catalog, picked by one engine choice.
+//!   of the catalog, picked by one engine choice;
+//! - the Baseline Requirements (v2.3.1) profiles [`BrRoot`],
+//!   [`BrIntermediate`] and [`BrLeaf`], which draw a signing time from the
+//!   case and generate certificates that conform at every level
+//!   ([`BrLevel`]), [`check_br`], which decides the `br.*` rules of
+//!   [`BR_LABELS`] from a tree, and [`br_catalog`], the violations of the
+//!   profiles, each of which makes one rule fail.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -79,6 +85,9 @@
 mod aia;
 mod algorithm;
 mod alt_name;
+mod br;
+mod br_catalog;
+mod br_rules;
 mod catalog;
 mod certificate;
 mod crl_dp;
@@ -116,6 +125,14 @@ pub use algorithm::{
     signature_algorithm,
 };
 pub use alt_name::{GeneralName, SubjectAltName, label_missing_san, label_noncritical_san};
+pub use br::{
+    BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrError, BrIntermediate, BrLeaf, BrParts, BrRoot, LeafNames,
+    br_parts, ca_name, check_key_kind, label_br, leaf_validity_days,
+};
+pub use br_catalog::{BR_EXCLUDED, BrEntry, BrFn, br_catalog};
+pub use br_rules::{
+    BR_LABELS, BR_NOT_CHECKED, BrLevel, BrRole, br_level, check_br, max_leaf_validity_days,
+};
 pub use catalog::{Apply, CatalogEntry, EXCLUDED, PartsFn, Scope, SignedFn, Signing, catalog};
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,

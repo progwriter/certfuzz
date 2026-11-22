@@ -267,15 +267,191 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9881
     TEXT[implementation,test]:    this raw byte string encoding of the public key.
 
 SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
+  SECTION: [6.1.5 Key sizes](#6-1-5-key-sizes)
+    TEXT[test]: - Ensure that the modulus size, when encoded, is at least 2048 bits, and;
+    TEXT[test]: - Ensure that the modulus size, in bits, is evenly divisible by 8.
+    TEXT[test]: No other algorithms or key sizes are permitted.
+
+  SECTION: [6.3.2 Certificate operational periods and key pair usage periods](#6-3-2-certificate-operational-periods-and-key-pair-usage-periods)
+    TEXT[test]: Subscriber Certificates issued before 2026-03-15 SHOULD NOT have a Validity Period greater than 397 days and MUST NOT have a Validity Period greater than 398 days.
+    TEXT[test]: Subscriber Certificates issued on or after 2026-03-15 and before 2027-03-15 SHOULD NOT have a Validity Period greater than 199 days and MUST NOT have a Validity Period greater than 200 days.
+    TEXT[test]: Subscriber Certificates issued on or after 2027-03-15 and before 2029-03-15 SHOULD NOT have a Validity Period greater than 99 days and MUST NOT have a Validity Period greater than 100 days.
+    TEXT[test]: Subscriber Certificates issued on or after 2029-03-15 SHOULD NOT have a Validity Period greater than 46 days and MUST NOT have a Validity Period greater than 47 days.
+
+  SECTION: [7.1.1 Version number(s)](#7-1-1-version-number-s)
+    TEXT[test]: Certificates MUST be of type X.509 v3.
+
+  SECTION: [7.1.2.1 Root CA Certificate Profile](#7-1-2-1-root-ca-certificate-profile)
+    TEXT[test]: |     `serialNumber`         | MUST be a non-sequential number greater than zero (0) and less than 2¹⁵⁹ containing at least 64 bits of output from a CSPRNG. |
+    TEXT[test]: |     `issuer`               | Encoded value MUST be byte-for-byte identical to the encoded `subject` |
+    TEXT[test]: |     `issuerUniqueID`       | MUST NOT be present |
+    TEXT[test]: |     `subjectUniqueID`      | MUST NOT be present |
+    TEXT[test]: | `signatureAlgorithm`       | Encoded value MUST be byte-for-byte identical to the `tbsCertificate.signature` |
+
+  SECTION: [7.1.2.1.1 Root CA Validity](#7-1-2-1-1-root-ca-validity)
+    TEXT[test]: | `notBefore` | One day prior to the time of signing | The time of signing |
+    TEXT[test]: | `notAfter`  | 2922 days (approx. 8 years) | 9132 days (approx. 25 years) |
+
+  SECTION: [7.1.2.1.2 Root CA Extensions](#7-1-2-1-2-root-ca-extensions)
+    TEXT[test]: | `basicConstraints`                | MUST            | Y            | See [Section 7.1.2.1.4](#71214-root-ca-basic-constraints) |
+    TEXT[test]: | `keyUsage`                        | MUST            | Y            | See [Section 7.1.2.10.7](#712107-ca-certificate-key-usage) |
+    TEXT[test]: | `subjectKeyIdentifier`            | MUST            | N            | See [Section 7.1.2.11.4](#712114-subject-key-identifier) |
+    TEXT[test]: | `extKeyUsage`                     | MUST NOT        | -            | - |
+    TEXT[test]: | `certificatePolicies`             | NOT RECOMMENDED | N            | See [Section 7.1.2.10.5](#712105-ca-certificate-certificate-policies) |
+
+  SECTION: [7.1.2.1.3 Root CA Authority Key Identifier](#7-1-2-1-3-root-ca-authority-key-identifier)
+    TEXT[test]: | `keyIdentifier`             | MUST be present. MUST be identical to the `subjectKeyIdentifier` field. |
+    TEXT[test]: | `authorityCertIssuer`       | MUST NOT be present |
+    TEXT[test]: | `authorityCertSerialNumber` | MUST NOT be present |
+
+  SECTION: [7.1.2.1.4 Root CA Basic Constraints](#7-1-2-1-4-root-ca-basic-constraints)
+    TEXT[test]: | `cA`                | MUST be set TRUE |
+    TEXT[test]: | `pathLenConstraint` | NOT RECOMMENDED |
+
+  SECTION: [7.1.2.6 TLS Subordinate CA Certificate Profile](#7-1-2-6-tls-subordinate-ca-certificate-profile)
+    TEXT[test]: |     `serialNumber`         | MUST be a non-sequential number greater than zero (0) and less than 2¹⁵⁹ containing at least 64 bits of output from a CSPRNG. |
+    TEXT[test]: |     `issuerUniqueID`       | MUST NOT be present |
+    TEXT[test]: |     `subjectUniqueID`      | MUST NOT be present |
+    TEXT[test]: | `signatureAlgorithm`       | Encoded value MUST be byte-for-byte identical to the `tbsCertificate.signature`. |
+
+  SECTION: [7.1.2.6.1 TLS Subordinate CA Extensions](#7-1-2-6-1-tls-subordinate-ca-extensions)
+    TEXT[test]: | `authorityKeyIdentifier`          | MUST            | N                     | See [Section 7.1.2.11.1](#712111-authority-key-identifier) |
+    TEXT[test]: | `basicConstraints`                | MUST            | Y                     | See [Section 7.1.2.10.4](#712104-ca-certificate-basic-constraints) |
+    TEXT[test]: | `certificatePolicies`             | MUST            | N                     | See [Section 7.1.2.10.5](#712105-ca-certificate-certificate-policies) |
+    TEXT[test]: | `keyUsage`                        | MUST            | Y                     | See [Section 7.1.2.10.7](#712107-ca-certificate-key-usage) |
+    TEXT[test]: | `subjectKeyIdentifier`            | MUST            | N                     | See [Section 7.1.2.11.4](#712114-subject-key-identifier) |
+    TEXT[test]: | `extKeyUsage`                     | MUST[^eku_ca]   | N                     | See [Section 7.1.2.10.6](#712106-ca-certificate-extended-key-usage) |
+    TEXT[test]: | `authorityInformationAccess`      | SHOULD          | N                     | See [Section 7.1.2.10.3](#712103-ca-certificate-authority-information-access) |
+
+  SECTION: [7.1.2.7 Subscriber (Server) Certificate Profile](#7-1-2-7-subscriber-server-certificate-profile)
+    TEXT[test]: |     `serialNumber`         | MUST be a non-sequential number greater than zero (0) and less than 2¹⁵⁹ containing at least 64 bits of output from a CSPRNG. |
+    TEXT[test]: |          `notBefore`       | A value within 48 hours of the certificate signing operation. |
+    TEXT[test]: |     `issuerUniqueID`       | MUST NOT be present |
+    TEXT[test]: |     `subjectUniqueID`      | MUST NOT be present |
+    TEXT[test]: | `signatureAlgorithm`       | Encoded value MUST be byte-for-byte identical to the `tbsCertificate.signature`. |
+
+  SECTION: [7.1.2.7.2 Domain Validated](#7-1-2-7-2-domain-validated)
+    TEXT[test]: | `certificatePolicies` | MUST be present. MUST assert the [Reserved Certificate Policy Identifier](#7161-reserved-certificate-policy-identifiers) of `2.23.140.1.2.1` as a `policyIdentifier`. See [Section 7.1.2.7.9](#71279-subscriber-certificate-certificate-policies). |
+    TEXT[test]: | Any other attribute      | MUST NOT        | -           | -                |
+
+  SECTION: [7.1.2.7.6 Subscriber Certificate Extensions](#7-1-2-7-6-subscriber-certificate-extensions)
+    TEXT[test]: | `authorityInformationAccess`      | SHOULD          | N            | See [Section 7.1.2.7.7](#71277-subscriber-certificate-authority-information-access) |
+    TEXT[test]: | `authorityKeyIdentifier`          | MUST            | N            | See [Section 7.1.2.11.1](#712111-authority-key-identifier) |
+    TEXT[test]: | `certificatePolicies`             | MUST            | N            | See [Section 7.1.2.7.9](#71279-subscriber-certificate-certificate-policies) |
+    TEXT[test]: | `extKeyUsage`                     | MUST            | N            | See [Section 7.1.2.7.10](#712710-subscriber-certificate-extended-key-usage) |
+    TEXT[test]: | `nameConstraints`                 | MUST NOT        | -            | - |
+    TEXT[test]: | `keyUsage`                        | SHOULD          | Y            | See [Section 7.1.2.7.11](#712711-subscriber-certificate-key-usage) |
+    TEXT[test]: | `basicConstraints`                | MAY             | Y            | See [Section 7.1.2.7.8](#71278-subscriber-certificate-basic-constraints) |
+    TEXT[test]: | `subjectKeyIdentifier`            | NOT RECOMMENDED | N            | See [Section 7.1.2.11.4](#712114-subject-key-identifier) |
+    TEXT[test]: | Any other extension               | NOT RECOMMENDED | -            | See [Section 7.1.2.11.5](#712115-other-extensions) |
+
+  SECTION: [7.1.2.7.7 Subscriber Certificate Authority Information Access](#7-1-2-7-7-subscriber-certificate-authority-information-access)
+    TEXT[test]: | Any other value                             | -                           | MUST NOT     | -           | No other `accessMethod`s may be used. |
+
+  SECTION: [7.1.2.7.8 Subscriber Certificate Basic Constraints](#7-1-2-7-8-subscriber-certificate-basic-constraints)
+    TEXT[test]: | `cA`                | MUST be FALSE |
+    TEXT[test]: | `pathLenConstraint` | MUST NOT be present |
+
+  SECTION: [7.1.2.7.9 Subscriber Certificate Certificate Policies](#7-1-2-7-9-subscriber-certificate-certificate-policies)
+    TEXT[test]: |     `anyPolicy`          | MUST NOT        | The `anyPolicy` Policy Identifier MUST NOT be present. |
+    TEXT[test]: This Profile RECOMMENDS that the first `PolicyInformation` value within the Certificate Policies extension contains the Reserved Certificate Policy Identifier (see [7.1.6.1](#7161-reserved-certificate-policy-identifiers))[^first_policy_note]. Regardless of the order of `PolicyInformation` values, the Certificate Policies extension MUST contain exactly one Reserved Certificate Policy Identifier.
+    TEXT[test]: | Any other qualifier                  | MUST NOT     | -              | -             |
+
+  SECTION: [7.1.2.7.10 Subscriber Certificate Extended Key Usage](#7-1-2-7-10-subscriber-certificate-extended-key-usage)
+    TEXT[test]: | `id-kp-serverAuth`                 | 1.3.6.1.5.5.7.3.1       | MUST            |
+    TEXT[test]: | `id-kp-codeSigning`                | 1.3.6.1.5.5.7.3.3       | MUST NOT        |
+    TEXT[test]: | `id-kp-emailProtection`            | 1.3.6.1.5.5.7.3.4       | MUST NOT        |
+    TEXT[test]: | `id-kp-timeStamping`               | 1.3.6.1.5.5.7.3.8       | MUST NOT        |
+    TEXT[test]: | `id-kp-OCSPSigning`                | 1.3.6.1.5.5.7.3.9       | MUST NOT        |
+    TEXT[test]: | `anyExtendedKeyUsage`              | 2.5.29.37.0             | MUST NOT        |
+    TEXT[test]: | Precertificate Signing Certificate | 1.3.6.1.4.1.11129.2.4.4 | MUST NOT        |
+    TEXT[test]: | Any other value                    | -                       | NOT RECOMMENDED |
+
+  SECTION: [7.1.2.7.11 Subscriber Certificate Key Usage](#7-1-2-7-11-subscriber-certificate-key-usage)
+    TEXT[test]: **Note**: At least one Key Usage MUST be set for RSA Public Keys. The `digitalSignature` bit is REQUIRED for use with modern protocols, such as TLS 1.3, and secure ciphersuites, while the `keyEncipherment` bit MAY be asserted to support older protocols, such as TLS 1.2, when using insecure ciphersuites. Subscribers MAY wish to ensure key separation to limit the risk from such legacy protocols, and thus a CA MAY issue a Subscriber certificate that only asserts the `keyEncipherment` bit. For most Subscribers, the `digitalSignature` bit is sufficient, while Subscribers that want to mix insecure and secure ciphersuites with the same algorithm may choose to assert both `digitalSignature` and `keyEncipherment` within the same certificate, although this is NOT RECOMMENDED. The `dataEncipherment` bit is currently permitted, although setting it is NOT RECOMMENDED, as it is a Pending Prohibition (<https://github.com/cabforum/servercert/issues/384>).
+    TEXT[test]: | `digitalSignature` | Y             | MUST             |
+    TEXT[test]: **Note**: The `keyAgreement` bit is currently permitted, although setting it is NOT RECOMMENDED, as it is a Pending Prohibition (<https://github.com/cabforum/servercert/issues/384>).
+
+  SECTION: [7.1.2.7.12 Subscriber Certificate Subject Alternative Name](#7-1-2-7-12-subscriber-certificate-subject-alternative-name)
+    TEXT[test]: For Subscriber Certificates, the Subject Alternative Name MUST be present and MUST contain at least one `dNSName` or `iPAddress` `GeneralName`. See below for further requirements about the permitted fields and their validation requirements.
+    TEXT[test]: If the `subject` field of the certificate is an empty SEQUENCE, this extension MUST be marked critical, as specified in [RFC 5280, Section 4.2.1.6](https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.6). Otherwise, this extension MUST NOT be marked critical.
+    TEXT[test]: | `otherName`                 | N             | -              |
+    TEXT[test]: | `rfc822Name`                | N             | -              |
+    TEXT[test]: | `dNSName`                   | Y             | The entry MUST contain either a Fully-Qualified Domain Name or Wildcard Domain Name that the CA has validated in accordance with [Section 3.2.2.4](#3224-validation-of-domain-authorization-or-control). Wildcard Domain Names MUST be validated for consistency with [Section 3.2.2.6](#3226-wildcard-domain-validation). The entry MUST NOT contain an Internal Name. Effective 2026-03-15, the entry MUST NOT contain a Domain Name that ends in an IP Address Reverse Zone Suffix. The Fully-Qualified Domain Name or the FQDN portion of the Wildcard Domain Name contained in the entry MUST be composed entirely of P-Labels or Non-Reserved LDH Labels joined together by a U+002E FULL STOP (".") character. The zero-length Domain Label representing the root zone of the Internet Domain Name System MUST NOT be included (e.g. "example.com" MUST be encoded as "example.com" and MUST NOT be encoded as "example.com."). |
+    TEXT[test]: | `x400Address`               | N             | -              |
+    TEXT[test]: | `directoryName`             | N             | -              |
+    TEXT[test]: | `ediPartyName`              | N             | -              |
+    TEXT[test]: | `uniformResourceIdentifier` | N             | -              |
+    TEXT[test]: | `registeredID`              | N             | -              |
+
+  SECTION: [7.1.2.10.1 CA Certificate Validity](#7-1-2-10-1-ca-certificate-validity)
+    TEXT[test]: | `notBefore` | One day prior to the time of signing | The time of signing |
+    TEXT[test]: | `notAfter`  | The time of signing | Unspecified |
+
+  SECTION: [7.1.2.10.2 CA Certificate Naming](#7-1-2-10-2-ca-certificate-naming)
+    TEXT[test]: | `countryName`            | MUST            | The two-letter ISO 3166-1 country code for the country in which the CA's place of business is located. | [Section 3.2.2.3](#3223-verification-of-country) |
+    TEXT[test]: | `organizationName`       | MUST            | The CA's name or DBA. The CA MAY include information in this field that differs slightly from the verified name, such as common variations or abbreviations, provided that the CA documents the difference and any abbreviations used are locally accepted abbreviations; e.g. if the official record shows "Company Name Incorporated", the CA MAY use "Company Name Inc." or "Company Name". | [Section 3.2.2.2](#3222-dbatradename) |
+    TEXT[test]: | `organizationalUnitName`  | This attribute MUST NOT be included in Root CA Certificates defined in [Section 7.1.2.1](#7121-root-ca-certificate-profile) or TLS Subordinate CA Certificates defined in [Section 7.1.2.5](#7125-technically-constrained-tls-subordinate-ca-certificate-profile) or Technically-Constrained TLS Subordinate CA Certificates defined in [Section 7.1.2.6](#7126-tls-subordinate-ca-certificate-profile). This attribute SHOULD NOT be included in other types of CA Certificates. | -           | -           |
+    TEXT[test]: | `commonName`             | MUST            | The contents SHOULD be an identifier for the certificate such that the certificate's Name is unique across all certificates issued by the issuing certificate. | |
+
+  SECTION: [7.1.2.10.3 CA Certificate Authority Information Access](#7-1-2-10-3-ca-certificate-authority-information-access)
+    TEXT[test]: | Any other value                             | -                           | MUST NOT     | -          | No other `accessMethod`s may be used. |
+
+  SECTION: [7.1.2.10.4 CA Certificate Basic Constraints](#7-1-2-10-4-ca-certificate-basic-constraints)
+    TEXT[test]: | `cA`                | MUST be set TRUE |
+
+  SECTION: [7.1.2.10.5 CA Certificate Certificate Policies](#7-1-2-10-5-ca-certificate-certificate-policies)
+    TEXT[test]: |     `anyPolicy`          | MUST NOT        | The `anyPolicy` Policy Identifier MUST NOT be present. |
+    TEXT[test]: The Policy Restricted profile RECOMMENDS that the first `PolicyInformation` value within the Certificate Policies extension contains the Reserved Certificate Policy Identifier (see [7.1.6.1](#7161-reserved-certificate-policy-identifiers))[^first_policy_note]. Regardless of the order of `PolicyInformation` values, the Certificate Policies extension MUST contain exactly one Reserved Certificate Policy Identifier.
+    TEXT[test]: | Any other qualifier                  | MUST NOT     | -              | -             |
+
+  SECTION: [7.1.2.10.6 CA Certificate Extended Key Usage](#7-1-2-10-6-ca-certificate-extended-key-usage)
+    TEXT[test]: | `id-kp-serverAuth`                 | 1.3.6.1.5.5.7.3.1       | MUST            |
+    TEXT[test]: | `id-kp-codeSigning`                | 1.3.6.1.5.5.7.3.3       | MUST NOT        |
+    TEXT[test]: | `id-kp-emailProtection`            | 1.3.6.1.5.5.7.3.4       | MUST NOT        |
+    TEXT[test]: | `id-kp-timeStamping`               | 1.3.6.1.5.5.7.3.8       | MUST NOT        |
+    TEXT[test]: | `id-kp-OCSPSigning`                | 1.3.6.1.5.5.7.3.9       | MUST NOT        |
+    TEXT[test]: | `anyExtendedKeyUsage`              | 2.5.29.37.0             | MUST NOT        |
+    TEXT[test]: | Precertificate Signing Certificate | 1.3.6.1.4.1.11129.2.4.4 | MUST NOT        |
+    TEXT[test]: | Any other value                    | -                       | NOT RECOMMENDED |
+
+  SECTION: [7.1.2.10.7 CA Certificate Key Usage](#7-1-2-10-7-ca-certificate-key-usage)
+    TEXT[test]: | `digitalSignature` | Y             | N[^ocsp_signing] |
+    TEXT[test]: | `keyEncipherment`  | N             | --               |
+    TEXT[test]: | `keyCertSign`      | Y             | Y                |
+    TEXT[test]: | `cRLSign`          | Y             | Y                |
+
+  SECTION: [7.1.2.11.1 Authority Key Identifier](#7-1-2-11-1-authority-key-identifier)
+    TEXT[test]: | `authorityCertIssuer`       | MUST NOT be present |
+    TEXT[test]: | `authorityCertSerialNumber` | MUST NOT be present |
+
+  SECTION: [7.1.2.11.2 CRL Distribution Points](#7-1-2-11-2-crl-distribution-points)
+    TEXT[test]: - Subordinate CA Certificates; and
+    TEXT[test]: - Subscriber Certificates that 1) do not qualify as "Short-lived Subscriber Certificates" and 2) do not include an Authority Information Access extension with an `id-ad-ocsp` accessMethod.
+    TEXT[test]: The CRL Distribution Points extension SHOULD NOT be present in:
+    TEXT[test]: - Root CA Certificates.
+    TEXT[test]: When present, the CRL Distribution Points extension MUST contain at least one `DistributionPoint`; containing more than one is NOT RECOMMENDED. All `DistributionPoint` items must be formatted as follows:
+    TEXT[test]: | `distributionPoint` | MUST            | The `DistributionPointName` MUST be a `fullName` formatted as described below. |
+    TEXT[test]: | `reasons`           | MUST NOT        |                 |
+    TEXT[test]: | `cRLIssuer`         | MUST NOT        |                 |
+    TEXT[test]: A `fullName` MUST contain at least one `GeneralName`; it MAY contain more than one. All `GeneralName`s MUST be of type `uniformResourceIdentifier`, and the scheme of each MUST be "http". The first `GeneralName` must contain the HTTP URL of the Issuing CA's CRL service for this certificate.
+
+  SECTION: [7.1.3.1 SubjectPublicKeyInfo](#7-1-3-1-subjectpublickeyinfo)
+    TEXT[test]: The following requirements apply to the `subjectPublicKeyInfo` field within a Certificate or Precertificate. No other encodings are permitted.
+
   SECTION: [7.1.3.1.1 RSA](#7-1-3-1-1-rsa)
     TEXT[implementation]: The CA SHALL indicate an RSA key using the `rsaEncryption` (OID: 1.2.840.113549.1.1.1) algorithm identifier. The parameters MUST be present, and MUST be an explicit NULL.
     TEXT[implementation,test]: When encoded, the `AlgorithmIdentifier` for RSA keys MUST be byte-for-byte identical with the following hex-encoded bytes: `300d06092a864886f70d0101010500`
 
   SECTION: [7.1.3.1.2 ECDSA](#7-1-3-1-2-ecdsa)
     TEXT[implementation]: The CA SHALL indicate an ECDSA key using the `id-ecPublicKey` (OID: 1.2.840.10045.2.1) algorithm identifier. The parameters MUST use the `namedCurve` encoding.
+    TEXT[test]: When encoded, the `AlgorithmIdentifier` for ECDSA keys MUST be byte-for-byte identical with the following hex-encoded bytes:
     TEXT[test]: For P-256 keys, `301306072a8648ce3d020106082a8648ce3d030107`.
     TEXT[test]: For P-384 keys, `301006072a8648ce3d020106052b81040022`.
     TEXT[test]: For P-521 keys, `301006072a8648ce3d020106052b81040023`.
+
+  SECTION: [7.1.3.2 Signature AlgorithmIdentifier](#7-1-3-2-signature-algorithmidentifier)
+    TEXT[test]: No other encodings are permitted for these fields.
 
   SECTION: [7.1.3.2.1 RSA](#7-1-3-2-1-rsa)
     TEXT[implementation]: The CA SHALL use one of the following signature algorithms and encodings. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the specified hex-encoded bytes.
@@ -298,3 +474,10 @@ SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
     TEXT[implementation,test]: If the signing key is P-256, the signature MUST use ECDSA with SHA-256. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040302`.
     TEXT[implementation,test]: If the signing key is P-384, the signature MUST use ECDSA with SHA-384. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040303`.
     TEXT[implementation,test]: If the signing key is P-521, the signature MUST use ECDSA with SHA-512. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040304`.
+
+  SECTION: [7.1.4.1 Name Encoding](#7-1-4-1-name-encoding)
+    TEXT[test]: - Each `RelativeDistinguishedName` MUST contain exactly one `AttributeTypeAndValue`.
+    TEXT[test]: - Each `RelativeDistinguishedName`, if present, is encoded within the `RDNSequence` in the order that it appears in [Section 7.1.4.2](#7142-subject-attribute-encoding).
+
+  SECTION: [7.1.4.3 Subscriber Certificate Common Name Attribute](#7-1-4-3-subscriber-certificate-common-name-attribute)
+    TEXT[test]: If present, this attribute MUST contain exactly one entry that is one of the values contained in the Certificate's `subjectAltName` extension (see [Section 7.1.2.7.12](#712712-subscriber-certificate-subject-alternative-name)). The value of the field MUST be encoded as follows:

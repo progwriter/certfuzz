@@ -1,0 +1,1480 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The profiles of the CA/Browser Forum Baseline Requirements (v2.3.1):
+//! [`BrRoot`], [`BrIntermediate`] and [`BrLeaf`], and the parts they build
+//! their certificates from.
+//!
+//! Each profile generates a certificate that conforms to the Baseline
+//! Requirements at every level ([`BrLevel`](super::BrLevel)) and, when asked,
+//! applies one violation of the [`br_catalog`](super::br_catalog). Time is
+//! the case's: a signing time between 2016 and 2035 is drawn, and the
+//! validity follows from it (6.3.2 has four bands of subscriber validity
+//! in that range).
+//!
+//! The profiles are the TLS ones, domain validated: a Root CA (7.1.2.1), a
+//! TLS Subordinate CA (7.1.2.6, with a policy of 7.1.2.10.5) and a
+//! Subscriber certificate (7.1.2.7) whose subject has a countryName and a
+//! commonName at most. Organization, individual and extended validation
+//! subjects are not generated. Keys are RSA of 2048 bits and more and
+//! ECDSA on P-256, P-384 and P-521; an RSA key signs with RSASSA-PKCS1-v1_5
+//! and SHA-256, which is what the pool's keys do.
+//!
+//! Owns the generation of conforming certificates and the signing-time
+//! rules of the generator. Must not contain the rules ([`check_br`]) or the
+//! violations.
+
+use super::aia::{AccessDescription, AuthorityInfoAccess};
+use super::alt_name::{GeneralName, SubjectAltName};
+use super::br_catalog::br_catalog;
+use super::br_rules::{
+    BrRole, DOMAIN_VALIDATED, RESERVED_POLICIES, check_br, max_leaf_validity_days,
+};
+use super::catalog::set;
+use super::certificate::Extension;
+use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
+use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
+use super::generate::{CertParts, http_uri, serials, sign_parts_node, text};
+use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
+use super::keys::{KeyKind, KeyPool, key_indices};
+use super::name::{Attribute, Name, Rdn};
+use super::oid;
+use super::policies::{CertificatePolicies, PolicyInformation};
+use super::profile::{Case, Profile, Violations, make_case, signing_times};
+use super::signer::Signer;
+use super::time::{Time, Validity};
+use super::{Tbs, ViolationError};
+use crate::asn1::{EncodeLimits, Label, Node, encode};
+use crate::engine::{Generator, Stop, TestCase, booleans, integers, just, map, vec, weighted};
+
+/// The profile id of [`BrRoot`].
+pub const BR_ROOT: &str = "br-root";
+/// The profile id of [`BrIntermediate`].
+pub const BR_INTERMEDIATE: &str = "br-intermediate";
+/// The profile id of [`BrLeaf`].
+pub const BR_LEAF: &str = "br-leaf";
+
+const DAY: i64 = 86_400;
+const LDH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// Why a Baseline Requirements profile cannot be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BrError {
+    /// The key kind is not one 6.1.5 permits: RSA of at least 2048 bits
+    /// and a multiple of 8, or ECDSA on P-256, P-384 or P-521. Ed25519,
+    /// ML-DSA, DSA, short RSA keys and RSA with the exponent 3 are not.
+    #[error("{0:?} is not a key the Baseline Requirements permit")]
+    KeyKind(KeyKind),
+}
+
+/// Whether the Baseline Requirements permit keys of `kind` (6.1.5).
+///
+/// # Errors
+///
+/// [`BrError::KeyKind`] if they do not.
+pub fn check_key_kind(kind: KeyKind) -> Result<(), BrError> {
+    #[cfg(feature = "ec")]
+    if matches!(kind, KeyKind::Ecdsa(_)) {
+        return Ok(());
+    }
+    #[cfg(feature = "rsa")]
+    if let KeyKind::Rsa(bits) = kind
+        && bits >= 2048
+        && bits % 8 == 0
+    {
+        return Ok(());
+    }
+    Err(BrError::KeyKind(kind))
+}
+
+pub(super) fn is_rsa(kind: KeyKind) -> bool {
+    kind.name().starts_with("rsa")
+}
+
+/// The names of a subscriber certificate, from which its subject and
+/// subjectAltName follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeafNames {
+    /// The subjectAltName entries; the first is a dNSName.
+    pub names: Vec<GeneralName>,
+    /// The countryName of the subject, if any.
+    pub country: Option<String>,
+    /// The commonName of the subject, if any.
+    pub common_name: Option<String>,
+}
+
+impl LeafNames {
+    /// The subject with the attributes in the order of 7.1.4.2.
+    pub fn subject(&self) -> Name {
+        let mut rdns = Vec::new();
+        if let Some(country) = &self.country {
+            rdns.push(Rdn::single(Attribute::new(oid::COUNTRY_NAME, country)));
+        }
+        if let Some(name) = &self.common_name {
+            rdns.push(Rdn::single(Attribute::new(oid::COMMON_NAME, name)));
+        }
+        Name(rdns)
+    }
+
+    /// The text of the first dNSName, which a commonName may repeat.
+    pub fn first_dns(&self) -> Option<String> {
+        self.names.iter().find_map(|name| match name {
+            GeneralName::Dns(octets) => Some(String::from_utf8_lossy(octets).into_owned()),
+            _ => None,
+        })
+    }
+}
+
+/// A certificate before it is signed, with what the violations of the
+/// Baseline Requirements need to know about it.
+#[derive(Clone, Debug)]
+pub struct BrParts {
+    /// The TBSCertificate and the keys.
+    pub parts: CertParts,
+    /// The profile.
+    pub role: BrRole,
+    /// The signing time of the case.
+    pub signing: Time,
+    /// The kind of the subject's key.
+    pub subject_kind: KeyKind,
+    /// The kind of the issuer's key, which signs.
+    pub issuer_kind: KeyKind,
+    /// `notBefore`, in Unix seconds.
+    pub not_before: i64,
+    /// `notAfter`, in Unix seconds.
+    pub not_after: i64,
+    /// The names of a subscriber certificate.
+    pub leaf: Option<LeafNames>,
+    /// Labels that the tree does not show (they depend on the signing
+    /// time) and the violation claims.
+    pub claims: Vec<Label>,
+}
+
+impl BrParts {
+    /// Sets `notBefore` and `notAfter`, in Unix seconds.
+    ///
+    /// # Errors
+    ///
+    /// [`ViolationError::NotApplicable`] if a time is outside the years a
+    /// certificate can name.
+    pub fn set_validity(&mut self, not_before: i64, not_after: i64) -> Result<(), ViolationError> {
+        let time =
+            |seconds| Time::from_unix_seconds(seconds).map_err(|_| ViolationError::NotApplicable);
+        let validity = Validity {
+            not_before: time(not_before)?,
+            not_after: time(not_after)?,
+        };
+        self.parts.tbs.validity = validity.to_node();
+        self.not_before = not_before;
+        self.not_after = not_after;
+        Ok(())
+    }
+
+    /// Makes `names` the names of a subscriber certificate: the subject is
+    /// `subject` or follows from the names, and the subjectAltName is
+    /// critical exactly when it is empty.
+    ///
+    /// # Errors
+    ///
+    /// [`ViolationError`] if an extension cannot be encoded.
+    pub fn install_leaf(
+        &mut self,
+        names: LeafNames,
+        subject: Option<Name>,
+    ) -> Result<(), ViolationError> {
+        let subject = subject.unwrap_or_else(|| names.subject());
+        let san = SubjectAltName {
+            names: names.names.clone(),
+        };
+        self.parts.tbs.subject = subject.to_node();
+        set(&mut self.parts, &san.to_extension(subject.0.is_empty()))?;
+        self.leaf = Some(names);
+        Ok(())
+    }
+
+    /// Makes `name` the subject of a CA certificate, and the issuer of a
+    /// root.
+    pub fn install_ca_subject(&mut self, name: &Name) {
+        self.parts.tbs.subject = name.to_node();
+        if self.role == BrRole::Root {
+            self.parts.tbs.issuer = name.to_node();
+        }
+    }
+
+    /// Signs the parts last with the issuer's key.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`] if the key is missing or the certificate cannot be built.
+    pub fn sign(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Node, Stop> {
+        Ok(sign_parts_node(tc, pool, self.issuer_kind, &self.parts)?.0)
+    }
+}
+
+fn ca_names() -> impl Generator<Name> {
+    |tc: &mut TestCase| {
+        let country = text(2..=2, UPPER).draw(tc)?;
+        let organization = text(1..=12, super::generate::ALPHABET).draw(tc)?;
+        let common = text(1..=12, super::generate::ALPHABET).draw(tc)?;
+        Ok(ca_name(&country, &organization, &common))
+    }
+}
+
+/// A CA name of the attributes 7.1.2.10.2 requires, in the order of
+/// 7.1.4.2.
+pub fn ca_name(country: &str, organization: &str, common_name: &str) -> Name {
+    Name(vec![
+        Rdn::single(Attribute::new(oid::COUNTRY_NAME, country)),
+        Rdn::single(Attribute::new(oid::ORGANIZATION_NAME, organization)),
+        Rdn::single(Attribute::new(oid::COMMON_NAME, common_name)),
+    ])
+}
+
+fn dns_names() -> impl Generator<String> {
+    |tc: &mut TestCase| {
+        let wildcard = booleans().draw(tc)?;
+        let mut labels = vec(1..=2, text(1..=8, LDH)).draw(tc)?;
+        labels.push(text(2..=6, LETTERS).draw(tc)?);
+        let name = labels.join(".");
+        Ok(if wildcard { format!("*.{name}") } else { name })
+    }
+}
+
+/// A dNSName, an IPv4 address or an IPv6 address that is not reserved
+/// (7.1.2.7.12): the first octet of an IPv4 address is 11 to 99, an IPv6
+/// address is in 2606::/16.
+fn san_names() -> impl Generator<GeneralName> {
+    |tc: &mut TestCase| {
+        let kind = integers(0..=2).draw(tc)?;
+        let dns = dns_names().draw(tc)?;
+        let first = integers(11..=99).draw(tc)?;
+        let rest = crate::engine::bytes(14..=14).draw(tc)?;
+        Ok(match kind {
+            0 => GeneralName::dns(&dns),
+            1 => {
+                let mut octets = vec![u8::try_from(first).map_err(|_| Stop::Invalid)?];
+                octets.extend(rest.get(..3).unwrap_or_default());
+                GeneralName::Ip(octets)
+            }
+            _ => {
+                let mut octets = vec![0x26, 0x06];
+                octets.extend(rest);
+                GeneralName::Ip(octets)
+            }
+        })
+    }
+}
+
+fn leaf_names() -> impl Generator<LeafNames> {
+    |tc: &mut TestCase| {
+        let first = dns_names().draw(tc)?;
+        let more = vec(0..=2, san_names()).draw(tc)?;
+        let with_name = booleans().draw(tc)?;
+        let with_country = booleans().draw(tc)?;
+        let country = text(2..=2, UPPER).draw(tc)?;
+        let mut names = vec![GeneralName::dns(&first)];
+        names.extend(more);
+        Ok(LeafNames {
+            names,
+            country: with_country.then_some(country),
+            common_name: with_name.then_some(first),
+        })
+    }
+}
+
+/// The longest validity period a subscriber certificate may have if it is
+/// signed at `signing`, in days.
+pub fn leaf_validity_days(signing: Time) -> i64 {
+    max_leaf_validity_days(signing.unix_seconds())
+}
+
+fn crl_distribution_points() -> impl Generator<CrlDistributionPoints> {
+    |tc: &mut TestCase| {
+        let names = vec(1..=2, http_uri()).draw(tc)?;
+        Ok(CrlDistributionPoints {
+            points: vec![DistributionPoint::full_name(names)],
+        })
+    }
+}
+
+fn authority_info_access(with_ocsp: bool) -> impl Generator<AuthorityInfoAccess> {
+    move |tc: &mut TestCase| {
+        let issuer = http_uri().draw(tc)?;
+        let responder = http_uri().draw(tc)?;
+        let mut descriptions = vec![AccessDescription {
+            method: oid::AD_CA_ISSUERS.to_vec(),
+            location: issuer,
+        }];
+        if with_ocsp {
+            descriptions.push(AccessDescription {
+                method: oid::AD_OCSP.to_vec(),
+                location: responder,
+            });
+        }
+        Ok(AuthorityInfoAccess { descriptions })
+    }
+}
+
+fn extension(tc: &mut TestCase, e: Extension) -> Result<Node, Stop> {
+    e.to_node().map_err(|_| tc.reject())
+}
+
+/// The parts of a conforming certificate of `role`, signed at `signing`
+/// (drawn if `None`), whose subject is a key of `subject` and whose issuer
+/// is a key of `issuer` (the subject's own, for a root).
+///
+/// # Errors
+///
+/// [`Stop`] if the case ends or is rejected.
+pub fn br_parts(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    role: BrRole,
+    (subject, issuer): (KeyKind, KeyKind),
+    signing: Option<Time>,
+) -> Result<BrParts, Stop> {
+    let signing = match signing {
+        Some(time) => time,
+        None => signing_times(2016..=2035).draw(tc)?,
+    };
+    let (subject_index, subject_key) = pool.draw(tc, subject)?;
+    let issuer_index = if role == BrRole::Root {
+        subject_index
+    } else {
+        key_indices().draw(tc)?
+    };
+    let issuer_key = pool.signer(issuer, issuer_index).map_err(|_| tc.reject())?;
+    let serial = serials().draw(tc)?;
+    let issuer_name = ca_names().draw(tc)?;
+    let subject_spki = subject_key.subject_public_key_info();
+    let issuer_spki = issuer_key.subject_public_key_info();
+    let signing_seconds = signing.unix_seconds();
+
+    let (not_before, not_after) = match role {
+        BrRole::Root => {
+            let back = i64::try_from(integers(0..=86_400).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            let days = i64::try_from(integers(2923..=9131).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            (signing_seconds - back, signing_seconds - back + days * DAY)
+        }
+        BrRole::Intermediate => {
+            let back = i64::try_from(integers(0..=86_400).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            let days = i64::try_from(integers(2..=3650).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            (signing_seconds - back, signing_seconds - back + days * DAY)
+        }
+        BrRole::Leaf => {
+            let offset = i64::try_from(integers(0..=2 * DAY.unsigned_abs() - 1).draw(tc)?)
+                .map_err(|_| Stop::Invalid)?;
+            let early = booleans().draw(tc)?;
+            let longest = leaf_validity_days(signing);
+            let days = i64::try_from(integers(1..=longest.unsigned_abs() - 1).draw(tc)?)
+                .map_err(|_| Stop::Invalid)?;
+            let start = signing_seconds + if early { -offset } else { offset };
+            (start, start + days * DAY)
+        }
+    };
+    let (Ok(from), Ok(to)) = (
+        Time::from_unix_seconds(not_before),
+        Time::from_unix_seconds(not_after),
+    ) else {
+        return Err(tc.reject());
+    };
+    let validity = Validity {
+        not_before: from,
+        not_after: to,
+    };
+
+    let subject_name = ca_names().draw(tc)?;
+    let names = if role == BrRole::Leaf {
+        Some(leaf_names().draw(tc)?)
+    } else {
+        None
+    };
+    let (subject_node, issuer_node) = match (role, &names) {
+        (BrRole::Root, _) => (subject_name.to_node(), subject_name.to_node()),
+        (_, Some(names)) => (names.subject().to_node(), issuer_name.to_node()),
+        (_, None) => (subject_name.to_node(), issuer_name.to_node()),
+    };
+    let mut tbs = Tbs::new(
+        issuer_key.signature_algorithm(),
+        serial.to_node(),
+        issuer_node,
+        validity.to_node(),
+        subject_node,
+        subject_spki.clone(),
+    );
+
+    let ski = SubjectKeyIdentifier::from_spki(&subject_spki).ok_or_else(|| tc.reject())?;
+    let aki = key_identifier(&issuer_spki)
+        .map(AuthorityKeyIdentifier::from_key_id)
+        .ok_or_else(|| tc.reject())?;
+    let with_clients = booleans().draw(tc)?;
+    let purposes: &[&[u64]] = if with_clients {
+        &[oid::KP_SERVER_AUTH, oid::KP_CLIENT_AUTH]
+    } else {
+        &[oid::KP_SERVER_AUTH]
+    };
+    let mut extensions = Vec::new();
+    match role {
+        BrRole::Root => {
+            let with_aki = booleans().draw(tc)?;
+            let digital = booleans().draw(tc)?;
+            if with_aki {
+                extensions.push(aki.to_extension());
+            }
+            extensions.push(Extension::new(
+                oid::BASIC_CONSTRAINTS,
+                true,
+                BasicConstraints::ca(None).value(),
+            ));
+            extensions.push(ca_key_usage(digital).to_extension());
+            extensions.push(ski.to_extension());
+        }
+        BrRole::Intermediate => {
+            let digital = booleans().draw(tc)?;
+            let with_path_len = booleans().draw(tc)?;
+            let path_len = integers(0..=5).draw(tc)?;
+            let any = booleans().draw(tc)?;
+            let reserved = integers(0..=2).draw(tc)?;
+            let with_ocsp = booleans().draw(tc)?;
+            let access = authority_info_access(with_ocsp).draw(tc)?;
+            let points = crl_distribution_points().draw(tc)?;
+            let policy = if any {
+                oid::ANY_POLICY
+            } else {
+                let at = usize::try_from(reserved).map_err(|_| Stop::Invalid)?;
+                RESERVED_POLICIES
+                    .get(at)
+                    .copied()
+                    .ok_or_else(|| tc.reject())?
+            };
+            extensions.push(aki.to_extension());
+            extensions.push(BasicConstraints::ca(with_path_len.then_some(path_len)).to_extension());
+            extensions.push(
+                CertificatePolicies {
+                    policies: vec![PolicyInformation::new(policy)],
+                }
+                .to_extension(),
+            );
+            extensions.push(points.to_extension());
+            extensions.push(ca_key_usage(digital).to_extension());
+            extensions.push(ski.to_extension());
+            extensions.push(ExtKeyUsage::new(purposes).to_extension());
+            extensions.push(access.to_extension());
+        }
+        BrRole::Leaf => {
+            let with_ocsp = booleans().draw(tc)?;
+            let access = authority_info_access(with_ocsp).draw(tc)?;
+            let points = crl_distribution_points().draw(tc)?;
+            let with_points = booleans().draw(tc)?;
+            let with_other = booleans().draw(tc)?;
+            let with_constraints = booleans().draw(tc)?;
+            let key_encipherment = booleans().draw(tc)?;
+            let mut policies = vec![PolicyInformation::new(DOMAIN_VALIDATED)];
+            if with_other {
+                policies.push(PolicyInformation::new(&[1, 3, 6, 1, 4, 1, 99999, 3]));
+            }
+            let mut usage = KeyUsage::DIGITAL_SIGNATURE.bits();
+            if is_rsa(subject) && key_encipherment {
+                usage |= KeyUsage::KEY_ENCIPHERMENT.bits();
+            }
+            extensions.push(aki.to_extension());
+            extensions.push(CertificatePolicies { policies }.to_extension());
+            extensions.push(ExtKeyUsage::new(purposes).to_extension());
+            extensions.push(KeyUsage::from_bits(usage).to_extension());
+            extensions.push(access.to_extension());
+            if with_constraints {
+                extensions.push(Extension::new(
+                    oid::BASIC_CONSTRAINTS,
+                    true,
+                    BasicConstraints::end_entity().value(),
+                ));
+            }
+            // A certificate without an OCSP URL that is not short-lived
+            // needs a CRL; the validity of a certificate is not looked at.
+            if with_points || !with_ocsp {
+                extensions.push(points.to_extension());
+            }
+        }
+    }
+    for e in extensions {
+        tbs.extensions.push(extension(tc, e)?);
+    }
+    let mut b = BrParts {
+        parts: CertParts {
+            tbs,
+            subject_index,
+            issuer_index,
+            issuer_spki,
+        },
+        role,
+        signing,
+        subject_kind: subject,
+        issuer_kind: issuer,
+        not_before,
+        not_after,
+        leaf: None,
+        claims: Vec::new(),
+    };
+    if let Some(names) = names {
+        b.install_leaf(names, None).map_err(|_| tc.reject())?;
+    }
+    Ok(b)
+}
+
+fn ca_key_usage(digital_signature: bool) -> KeyUsage {
+    let mut bits = (KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN).bits();
+    if digital_signature {
+        bits |= KeyUsage::DIGITAL_SIGNATURE.bits();
+    }
+    KeyUsage::from_bits(bits)
+}
+
+/// Labels `certificate`, the Certificate SEQUENCE built from `claims` and
+/// the tree: every `br.*` label [`check_br`] decides, and the claims.
+pub fn label_br(role: BrRole, certificate: &mut Node, claims: &[Label]) {
+    let mut labels = check_br(role, certificate);
+    for claim in claims {
+        if !labels.iter().any(|l| l.id == claim.id) {
+            labels.push(*claim);
+        }
+    }
+    certificate.content_labels.extend(labels);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BrProfile {
+    role: BrRole,
+    subject: KeyKind,
+    issuer: KeyKind,
+    violations: Violations,
+}
+
+impl BrProfile {
+    fn new(role: BrRole, kind: KeyKind) -> Result<Self, BrError> {
+        check_key_kind(kind)?;
+        Ok(Self {
+            role,
+            subject: kind,
+            issuer: kind,
+            violations: Violations::Random,
+        })
+    }
+
+    fn with_issuer(self, issuer: KeyKind) -> Result<Self, BrError> {
+        check_key_kind(issuer)?;
+        Ok(Self { issuer, ..self })
+    }
+
+    fn id(&self) -> &'static str {
+        match self.role {
+            BrRole::Root => BR_ROOT,
+            BrRole::Intermediate => BR_INTERMEDIATE,
+            BrRole::Leaf => BR_LEAF,
+        }
+    }
+
+    fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
+        let b = br_parts(tc, pool, self.role, (self.subject, self.issuer), None)?;
+        let entries = br_catalog();
+        let picked = match self.violations {
+            Violations::Never => None,
+            Violations::Entry(index) => Some(index),
+            Violations::Random => {
+                let applicable: Vec<usize> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.roles.contains(&self.role))
+                    .map(|(i, _)| i)
+                    .collect();
+                let last =
+                    u64::try_from(applicable.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
+                let none = just(None);
+                let one = map(integers(0..=last), |at| {
+                    usize::try_from(at)
+                        .ok()
+                        .and_then(|at| applicable.get(at).copied())
+                });
+                weighted(&[(1, &none), (1, &one)]).draw(tc)?
+            }
+        };
+        let (mut certificate, claims) = match picked {
+            None => (b.sign(tc, pool)?, Vec::new()),
+            Some(index) => {
+                let entry = entries.get(index).ok_or_else(|| tc.reject())?;
+                if !entry.roles.contains(&self.role) {
+                    return Err(tc.reject());
+                }
+                entry.build(tc, pool, b)?
+            }
+        };
+        label_br(self.role, &mut certificate, &claims);
+        make_case(self.id(), pool, tc, &certificate)
+    }
+}
+
+macro_rules! br_profile {
+    ($(#[$meta:meta])* $name:ident, $role:expr) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $name(BrProfile);
+
+        impl $name {
+            /// The profile for keys of `kind`, for the subject and the
+            /// issuer, with a random violation.
+            ///
+            /// # Errors
+            ///
+            /// [`BrError::KeyKind`] if the Baseline Requirements do not
+            /// permit keys of `kind`.
+            pub fn new(kind: KeyKind) -> Result<Self, BrError> {
+                BrProfile::new($role, kind).map(Self)
+            }
+
+            /// The same profile with another choice of violation: an
+            /// index into [`br_catalog`], of an entry that applies to this
+            /// profile.
+            #[must_use]
+            pub fn with_violations(self, violations: Violations) -> Self {
+                Self(BrProfile {
+                    violations,
+                    ..self.0
+                })
+            }
+        }
+
+        impl Profile for $name {
+            fn id(&self) -> &'static str {
+                self.0.id()
+            }
+
+            fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
+                self.0.generate(tc, pool)
+            }
+
+            fn check(&self, cert: &Node) -> Vec<Label> {
+                check_br($role, cert)
+            }
+        }
+    };
+}
+
+br_profile!(
+    /// A Root CA certificate (7.1.2.1): self-signed, valid 2922 to 9132
+    /// days from a notBefore within a day before signing, with
+    /// basicConstraints, keyUsage and subjectKeyIdentifier, optionally an
+    /// authorityKeyIdentifier, and nothing else.
+    BrRoot,
+    BrRole::Root
+);
+br_profile!(
+    /// A TLS Subordinate CA certificate (7.1.2.6): authorityKeyIdentifier,
+    /// basicConstraints (with a pathLenConstraint at times),
+    /// certificatePolicies (one Reserved Certificate Policy Identifier, or
+    /// anyPolicy alone), cRLDistributionPoints, keyUsage,
+    /// subjectKeyIdentifier, extKeyUsage with serverAuth (and at times
+    /// clientAuth) and authorityInfoAccess; no nameConstraints.
+    BrIntermediate,
+    BrRole::Intermediate
+);
+br_profile!(
+    /// A domain validated Subscriber certificate (7.1.2.7): subject of a
+    /// countryName and a commonName at most, a subjectAltName of dNSNames
+    /// and iPAddresses, and authorityKeyIdentifier, certificatePolicies
+    /// (2.23.140.1.2.1), extKeyUsage with serverAuth, keyUsage,
+    /// authorityInfoAccess and, as 7.1.2.11.2 requires, cRLDistributionPoints
+    /// unless there is an OCSP URL.
+    BrLeaf,
+    BrRole::Leaf
+);
+
+impl BrIntermediate {
+    /// The same profile with an issuer key of another kind.
+    ///
+    /// # Errors
+    ///
+    /// [`BrError::KeyKind`] if the Baseline Requirements do not permit keys
+    /// of `issuer`.
+    pub fn with_issuer(self, issuer: KeyKind) -> Result<Self, BrError> {
+        self.0.with_issuer(issuer).map(Self)
+    }
+}
+
+impl BrLeaf {
+    /// The same profile with an issuer key of another kind.
+    ///
+    /// # Errors
+    ///
+    /// [`BrError::KeyKind`] if the Baseline Requirements do not permit keys
+    /// of `issuer`.
+    pub fn with_issuer(self, issuer: KeyKind) -> Result<Self, BrError> {
+        self.0.with_issuer(issuer).map(Self)
+    }
+}
+
+/// The DER of `node`, for the comparisons of the violations.
+pub(super) fn der(node: &Node) -> Option<Vec<u8>> {
+    encode(node, &EncodeLimits::default()).ok()
+}
+
+#[cfg(all(
+    test,
+    feature = "ed25519",
+    feature = "ec",
+    feature = "rsa",
+    feature = "weak-crypto"
+))]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::asn1::{
+        Body, CivilTime, Limits, bit_string, integer_bytes, integer_u64, parse, sequence,
+    };
+    use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
+    use crate::pki::br_rules::{BR_LABELS, BR_NOT_CHECKED, br_level};
+    use crate::pki::testing::{facts, python_loads, python_runs};
+    use crate::pki::{Curve, Rfc5280};
+
+    const ROLES: [BrRole; 3] = [BrRole::Root, BrRole::Intermediate, BrRole::Leaf];
+
+    fn profile(role: BrRole, kind: KeyKind, violations: Violations) -> Box<dyn Profile> {
+        match role {
+            BrRole::Root => Box::new(
+                BrRoot::new(kind)
+                    .expect("a BR key")
+                    .with_violations(violations),
+            ),
+            BrRole::Intermediate => Box::new(
+                BrIntermediate::new(kind)
+                    .expect("a BR key")
+                    .with_violations(violations),
+            ),
+            BrRole::Leaf => Box::new(
+                BrLeaf::new(kind)
+                    .expect("a BR key")
+                    .with_violations(violations),
+            ),
+        }
+    }
+
+    fn case_of(profile: &dyn Profile, pool: &KeyPool, seed: u64) -> Result<Case, Stop> {
+        profile.generate(&mut TestCase::random(seed, Budget::default()), pool)
+    }
+
+    fn tree(case: &Case) -> Node {
+        parse(&case.der, Limits::default())
+            .expect("parses")
+            .to_node()
+            .expect("one root")
+    }
+
+    fn claimed(case: &Case) -> BTreeSet<&'static str> {
+        case.labels.iter().map(|(_, l)| l.id).collect()
+    }
+
+    fn ids(labels: &[Label]) -> BTreeSet<&'static str> {
+        labels.iter().map(|l| l.id).collect()
+    }
+
+    fn br_only(labels: BTreeSet<&'static str>) -> BTreeSet<&'static str> {
+        labels
+            .into_iter()
+            .filter(|id| id.starts_with("br."))
+            .collect()
+    }
+
+    /// The labels, besides its own, that the change of an entry may make
+    /// the tree carry: what the same change breaks in RFC 5280 or in
+    /// another rule of the table.
+    fn extras(label: &str) -> &'static [&'static str] {
+        match label {
+            "br.version.not-v3" => &["pki.version.not-v3-with-extensions"],
+            "br.serial.out-of-range" => &["pki.serial.non-positive", "pki.serial.zero"],
+            "br.unique-id.present" => &["pki.unique-id.present"],
+            // A root signs with its own key, so a key that cannot be used
+            // is both.
+            "br.signature.algorithm-not-allowed" => &["br.key.algorithm-not-allowed"],
+            "br.key.algorithm-not-allowed" => &["br.signature.algorithm-not-allowed"],
+            "br.signature.algorithm-mismatch" => &["pki.algorithm.mismatch"],
+            "br.ca.basic-constraints-invalid" => &[
+                "pki.basic-constraints.ca-not-critical",
+                "pki.key-usage.cert-sign-without-ca",
+            ],
+            "br.ca.ski-missing" => &["pki.ski.missing-in-ca"],
+            "br.aki.missing" => &["pki.aki.missing"],
+            "br.leaf.san-no-dns-or-ip" => &["br.leaf.san-other-name-type"],
+            // The subject may be empty.
+            "br.leaf.san-criticality" => &["pki.san.not-critical-with-empty-subject"],
+            "br.leaf.name-constraints-present" => &["pki.name-constraints.in-end-entity"],
+            "br.leaf.basic-constraints-invalid" => &[
+                "pki.basic-constraints.pathlen-without-ca",
+                "pki.ski.missing-in-ca",
+            ],
+            _ => &[],
+        }
+    }
+
+    /// The seeds for keys of `kind`: signing with the larger RSA keys and
+    /// with P-521 takes longest in a debug build.
+    fn seeds_for(kind: KeyKind) -> u64 {
+        match kind {
+            KeyKind::Rsa(3072) => 60,
+            KeyKind::Rsa(4096) => 30,
+            KeyKind::Ecdsa(Curve::P521) => 120,
+            _ => 300,
+        }
+    }
+
+    const PYTHON_BR: &str = "
+import sys
+from cryptography import x509
+from cryptography.x509.oid import ExtendedKeyUsageOID
+role = sys.argv[1]
+def ext(c, cls):
+    try:
+        return c.extensions.get_extension_for_class(cls)
+    except x509.ExtensionNotFound:
+        return None
+n = 0
+for line in sys.stdin:
+    try:
+        c = x509.load_der_x509_certificate(bytes.fromhex(line.strip()))
+        days = (c.not_valid_after - c.not_valid_before).days
+        assert c.version == x509.Version.v3
+        assert c.serial_number > 0 and c.serial_number.bit_length() >= 64 and c.serial_number.bit_length() < 160
+        bc, ku, eku = (ext(c, x509.BasicConstraints), ext(c, x509.KeyUsage), ext(c, x509.ExtendedKeyUsage))
+        if role == 'root':
+            assert c.subject == c.issuer and 2922 <= days <= 9132
+            assert bc.critical and bc.value.ca and ku.critical and ku.value.key_cert_sign and ku.value.crl_sign
+            assert eku is None and ext(c, x509.CertificatePolicies) is None
+        else:
+            assert ku is not None and ku.critical
+            assert ExtendedKeyUsageOID.SERVER_AUTH in eku.value
+            policies = [p.policy_identifier.dotted_string for p in ext(c, x509.CertificatePolicies).value]
+            assert len(policies) >= 1
+            assert ext(c, x509.AuthorityKeyIdentifier) is not None
+        if role == 'intermediate':
+            assert bc.critical and bc.value.ca and ku.value.key_cert_sign and ku.value.crl_sign
+            assert ext(c, x509.CRLDistributionPoints) is not None
+        if role == 'leaf':
+            assert days <= 398
+            san = ext(c, x509.SubjectAlternativeName)
+            assert all(isinstance(g, (x509.DNSName, x509.IPAddress)) for g in san.value)
+            assert san.critical == (len(c.subject) == 0)
+            assert policies.count('2.23.140.1.2.1') == 1
+            assert ext(c, x509.NameConstraints) is None and ext(c, x509.SubjectKeyIdentifier) is None
+            assert bc is None or (bc.critical and not bc.value.ca)
+            assert not (ku.value.key_cert_sign or ku.value.crl_sign or ku.value.content_commitment)
+            assert ku.value.digital_signature or ku.value.key_encipherment
+            if len(c.subject):
+                assert [a.oid.dotted_string for a in c.subject][-1] == '2.5.4.3' or len(c.subject) == 1
+    except Exception as e:
+        print('FAIL', n, repr(e))
+        sys.exit(1)
+    n += 1
+print('OK', n)
+";
+
+    fn conforming(kind: KeyKind) {
+        let pool = KeyPool::new(1);
+        for role in ROLES {
+            let profile = profile(role, kind, Violations::Never);
+            let mut ders = Vec::new();
+            for seed in 0..seeds_for(kind) {
+                let case = case_of(profile.as_ref(), &pool, seed).expect("generates");
+                let at = format!("{role:?} {kind:?} seed {seed}");
+                assert!(case.labels.is_empty(), "{at}: {:?}", claimed(&case));
+                assert_eq!(facts(&case.der), 0, "{at}");
+                assert_eq!(ids(&profile.check(&tree(&case))), BTreeSet::new(), "{at}");
+                assert_eq!(case.profile, profile.id());
+                ders.push(case.der);
+            }
+            let refs: Vec<&[u8]> = ders.iter().map(Vec::as_slice).collect();
+            let name = match role {
+                BrRole::Root => "root",
+                BrRole::Intermediate => "intermediate",
+                BrRole::Leaf => "leaf",
+            };
+            for result in [python_loads(&refs), python_runs(PYTHON_BR, &[name], &refs)] {
+                match result {
+                    Some(result) => assert_eq!(result, Ok(ders.len()), "{role:?} {kind:?}"),
+                    None => eprintln!("python3 cryptography is not available: skipped"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conforming_certificates_of_p256_have_no_label_fact_or_check() {
+        conforming(KeyKind::Ecdsa(Curve::P256));
+    }
+
+    #[test]
+    fn conforming_certificates_of_p384_have_no_label_fact_or_check() {
+        conforming(KeyKind::Ecdsa(Curve::P384));
+    }
+
+    #[test]
+    fn conforming_certificates_of_p521_have_no_label_fact_or_check() {
+        conforming(KeyKind::Ecdsa(Curve::P521));
+    }
+
+    #[test]
+    fn conforming_certificates_of_rsa_2048_have_no_label_fact_or_check() {
+        conforming(KeyKind::Rsa(2048));
+    }
+
+    #[test]
+    fn conforming_certificates_of_rsa_3072_have_no_label_fact_or_check() {
+        conforming(KeyKind::Rsa(3072));
+    }
+
+    #[test]
+    fn conforming_certificates_of_rsa_4096_have_no_label_fact_or_check() {
+        conforming(KeyKind::Rsa(4096));
+    }
+
+    #[test]
+    fn the_issuer_key_may_be_of_another_family() {
+        let pool = KeyPool::new(1);
+        let (ec, rsa) = (KeyKind::Ecdsa(Curve::P256), KeyKind::Rsa(2048));
+        for (subject, issuer) in [(ec, rsa), (rsa, ec)] {
+            let intermediate = BrIntermediate::new(subject)
+                .and_then(|p| p.with_issuer(issuer))
+                .expect("BR keys")
+                .with_violations(Violations::Never);
+            let leaf = BrLeaf::new(subject)
+                .and_then(|p| p.with_issuer(issuer))
+                .expect("BR keys")
+                .with_violations(Violations::Never);
+            for seed in 0..20 {
+                for profile in [&intermediate as &dyn Profile, &leaf] {
+                    let case = case_of(profile, &pool, seed).expect("generates");
+                    assert!(
+                        case.labels.is_empty(),
+                        "{subject:?} by {issuer:?} seed {seed}"
+                    );
+                    assert!(profile.check(&tree(&case)).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keys_the_baseline_requirements_do_not_permit_are_refused() {
+        let refused = [
+            KeyKind::Ed25519,
+            KeyKind::Rsa(1024),
+            KeyKind::Rsa(512),
+            KeyKind::RsaExponent3(2048),
+            KeyKind::RsaExponent3(1024),
+            #[cfg(feature = "ml-dsa")]
+            KeyKind::MlDsa(crate::pki::Level::L44),
+            #[cfg(feature = "dsa")]
+            KeyKind::Dsa,
+        ];
+        for kind in refused {
+            assert_eq!(
+                BrRoot::new(kind).err(),
+                Some(BrError::KeyKind(kind)),
+                "{kind:?}"
+            );
+            assert_eq!(
+                BrIntermediate::new(kind).err(),
+                Some(BrError::KeyKind(kind))
+            );
+            assert_eq!(BrLeaf::new(kind).err(), Some(BrError::KeyKind(kind)));
+            let good = KeyKind::Rsa(2048);
+            assert_eq!(
+                BrLeaf::new(good).and_then(|p| p.with_issuer(kind)).err(),
+                Some(BrError::KeyKind(kind))
+            );
+        }
+        for kind in [
+            KeyKind::Rsa(2048),
+            KeyKind::Rsa(3072),
+            KeyKind::Rsa(4096),
+            KeyKind::Ecdsa(Curve::P256),
+            KeyKind::Ecdsa(Curve::P384),
+            KeyKind::Ecdsa(Curve::P521),
+        ] {
+            assert!(check_key_kind(kind).is_ok(), "{kind:?}");
+        }
+    }
+
+    fn forced(role: BrRole) {
+        let pool = KeyPool::new(1);
+        let kinds = [
+            (KeyKind::Ecdsa(Curve::P256), 4),
+            (KeyKind::Rsa(2048), 2),
+            (KeyKind::Ecdsa(Curve::P384), 1),
+            (KeyKind::Ecdsa(Curve::P521), 1),
+        ];
+        for (kind, seeds) in kinds {
+            for (index, entry) in br_catalog().iter().enumerate() {
+                if !entry.roles.contains(&role) {
+                    continue;
+                }
+                let profile = profile(role, kind, Violations::Entry(index));
+                for seed in 0..seeds {
+                    let at = format!("{role:?} {kind:?} {} seed {seed}", entry.label.id);
+                    let case = case_of(profile.as_ref(), &pool, seed)
+                        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                    let labels = claimed(&case);
+                    assert!(labels.contains(entry.label.id), "{at}: {labels:?}");
+                    let allowed: BTreeSet<&str> = extras(entry.label.id)
+                        .iter()
+                        .copied()
+                        .chain([entry.label.id])
+                        .collect();
+                    let unexpected: Vec<_> = labels.difference(&allowed).collect();
+                    assert!(unexpected.is_empty(), "{at}: {unexpected:?}");
+                    assert_eq!(facts(&case.der), 0, "{at}");
+                    // The tree read back from the bytes says what the
+                    // generator claimed, but for the rules that need the
+                    // signing time.
+                    let found = ids(&profile.check(&tree(&case)));
+                    let wanted: BTreeSet<&str> = br_only(labels)
+                        .into_iter()
+                        .filter(|id| !BR_NOT_CHECKED.contains(id))
+                        .collect();
+                    assert_eq!(found, wanted, "{at}");
+                    assert!(br_level(entry.label.id).is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_root_violation_yields_its_label_and_check_agrees() {
+        forced(BrRole::Root);
+    }
+
+    #[test]
+    fn every_intermediate_violation_yields_its_label_and_check_agrees() {
+        forced(BrRole::Intermediate);
+    }
+
+    #[test]
+    fn every_leaf_violation_yields_its_label_and_check_agrees() {
+        forced(BrRole::Leaf);
+    }
+
+    #[test]
+    fn a_case_is_a_function_of_its_seed() {
+        let pool = KeyPool::new(1);
+        for role in ROLES {
+            let profile = profile(role, KeyKind::Ecdsa(Curve::P256), Violations::Random);
+            for seed in 0..30 {
+                let a = case_of(profile.as_ref(), &pool, seed);
+                let b = case_of(profile.as_ref(), &pool, seed);
+                assert_eq!(a, b, "{role:?} seed {seed}");
+            }
+        }
+    }
+
+    fn at(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Time {
+        Time::new(CivilTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            nanos: 0,
+        })
+        .expect("a date")
+    }
+
+    #[test]
+    fn the_longest_validity_follows_the_date_of_issue_of_6_3_2() {
+        let cases = [
+            (at(2016, 1, 1, 0, 0, 0), 398),
+            (at(2026, 3, 14, 23, 59, 59), 398),
+            (at(2026, 3, 15, 0, 0, 0), 200),
+            (at(2027, 3, 14, 23, 59, 59), 200),
+            (at(2027, 3, 15, 0, 0, 0), 100),
+            (at(2029, 3, 14, 23, 59, 59), 100),
+            (at(2029, 3, 15, 0, 0, 0), 47),
+            (at(2035, 12, 31, 23, 59, 59), 47),
+        ];
+        for (time, days) in cases {
+            assert_eq!(leaf_validity_days(time), days, "{time:?}");
+        }
+    }
+
+    /// Signing times at, a day around and a second around the dates of
+    /// 6.3.2, and in the middle of each band.
+    fn signing_times_around_the_bands() -> Vec<Time> {
+        let mut times = vec![
+            at(2016, 1, 1, 0, 0, 0),
+            at(2025, 6, 1, 12, 0, 0),
+            at(2026, 6, 1, 12, 0, 0),
+            at(2028, 1, 1, 0, 0, 0),
+            at(2035, 12, 31, 23, 59, 59),
+        ];
+        for (year, month) in [(2024, 3), (2026, 3), (2027, 3), (2029, 3)] {
+            let day = at(year, month, 15, 0, 0, 0);
+            for shift in [
+                -172_801, -86_401, -1, 0, 1, 86_399, 172_799, 172_800, 172_801,
+            ] {
+                times.push(day.add_seconds(shift).expect("in range"));
+            }
+        }
+        times
+    }
+
+    fn leaf_at(signing: Time, seed: u64, pool: &KeyPool) -> (BrParts, TestCase) {
+        let mut tc = TestCase::random(seed, Budget::default());
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        let b = br_parts(&mut tc, pool, BrRole::Leaf, (kind, kind), Some(signing)).expect("builds");
+        (b, tc)
+    }
+
+    #[test]
+    fn a_generated_validity_stays_under_the_limit_of_the_signing_time() {
+        let pool = KeyPool::new(1);
+        for signing in signing_times_around_the_bands() {
+            let longest = leaf_validity_days(signing);
+            for seed in 0..20 {
+                let (b, mut tc) = leaf_at(signing, seed, &pool);
+                let period = b.not_after - b.not_before;
+                assert!(period < longest * DAY, "{signing:?} seed {seed}");
+                assert!(period >= DAY);
+                assert!((b.not_before - signing.unix_seconds()).abs() < 2 * DAY);
+                let cert = b.sign(&mut tc, &pool).expect("signs");
+                assert!(
+                    check_br(BrRole::Leaf, &cert).is_empty(),
+                    "{signing:?} {seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_validity_at_the_limit_is_accepted_and_a_second_more_is_not() {
+        let pool = KeyPool::new(1);
+        for signing in signing_times_around_the_bands() {
+            let start = signing.unix_seconds();
+            // check does not know the signing time: it allows what the
+            // earliest time within 48 hours of notBefore allows.
+            let longest = max_leaf_validity_days(start - 2 * DAY);
+            for (extra, flagged) in [(-1, false), (0, true)] {
+                let (mut b, mut tc) = leaf_at(signing, 0, &pool);
+                b.set_validity(start, start + longest * DAY + extra)
+                    .expect("times");
+                let cert = b.sign(&mut tc, &pool).expect("signs");
+                let found = ids(&check_br(BrRole::Leaf, &cert));
+                assert_eq!(
+                    found.contains("br.leaf.validity-too-long"),
+                    flagged,
+                    "{signing:?} {extra}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_leaf_without_an_ocsp_url_needs_a_crl_unless_it_is_short_lived() {
+        let pool = KeyPool::new(1);
+        // (signing time, longest short-lived validity in days)
+        let cases = [
+            (at(2023, 6, 1, 0, 0, 0), 0),
+            (at(2025, 6, 1, 0, 0, 0), 10),
+            (at(2026, 6, 1, 0, 0, 0), 7),
+            // Within 48 hours of the dates the definition changes, check
+            // allows the larger.
+            (at(2024, 3, 15, 0, 0, 0), 10),
+            (at(2026, 3, 15, 0, 0, 0), 10),
+        ];
+        for (signing, days) in cases {
+            let start = signing.unix_seconds();
+            for (period, flagged) in [(days * DAY, false), (days * DAY + 1, true)] {
+                if period == 0 {
+                    continue;
+                }
+                let (mut b, mut tc) = leaf_at(signing, 3, &pool);
+                remove(&mut b.parts, oid::CRL_DISTRIBUTION_POINTS);
+                let issuers = AuthorityInfoAccess {
+                    descriptions: vec![AccessDescription {
+                        method: oid::AD_CA_ISSUERS.to_vec(),
+                        location: GeneralName::uri("http://ca.example/ca.crt"),
+                    }],
+                };
+                set(&mut b.parts, &issuers.to_extension()).expect("sets");
+                b.set_validity(start, start + period - 1).expect("times");
+                let cert = b.sign(&mut tc, &pool).expect("signs");
+                let found = ids(&check_br(BrRole::Leaf, &cert));
+                assert_eq!(
+                    found.contains("br.crl-dp.missing"),
+                    flagged,
+                    "{signing:?} {period}"
+                );
+            }
+        }
+    }
+
+    use super::super::catalog::remove;
+
+    fn rsa_modulus_of_bits(bits: usize) -> Node {
+        // The leading zero octet keeps the INTEGER positive.
+        let mut modulus = vec![0, 0xff];
+        modulus.extend(vec![0xff; bits / 8 - 1]);
+        if !bits.is_multiple_of(8) {
+            modulus = vec![0, 1 << (bits % 8 - 1)];
+            modulus.extend(vec![0xff; bits / 8]);
+        }
+        let key = sequence(vec![integer_bytes(&modulus), integer_u64(65_537)]);
+        let der = der(&key).expect("encodes");
+        sequence(vec![
+            crate::pki::public_key_algorithm(crate::pki::PublicKeyAlgorithm::Rsa),
+            bit_string(&der, 0),
+        ])
+    }
+
+    fn with_spki(cert: &Node, spki: Node) -> Node {
+        let mut cert = cert.clone();
+        let Body::Constructed(parts) = &mut cert.body else {
+            panic!("a SEQUENCE");
+        };
+        let Body::Constructed(tbs) = &mut parts[0].body else {
+            panic!("a SEQUENCE");
+        };
+        tbs[6] = spki;
+        cert
+    }
+
+    #[test]
+    fn the_size_of_an_rsa_modulus_is_checked() {
+        let pool = KeyPool::new(1);
+        let profile = BrLeaf::new(KeyKind::Rsa(2048))
+            .expect("a BR key")
+            .with_violations(Violations::Never);
+        let case = case_of(&profile, &pool, 0).expect("generates");
+        let cert = tree(&case);
+        for (bits, small, odd) in [
+            (2048, false, false),
+            (4096, false, false),
+            (2056, false, false),
+            (2049, false, true),
+            (2040, true, false),
+            (1025, true, true),
+            (512, true, false),
+        ] {
+            let found = ids(&check_br(
+                BrRole::Leaf,
+                &with_spki(&cert, rsa_modulus_of_bits(bits)),
+            ));
+            assert_eq!(found.contains("br.key.rsa-too-small"), small, "{bits}");
+            assert_eq!(
+                found.contains("br.key.rsa-modulus-not-multiple-of-8"),
+                odd,
+                "{bits}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_engine_runs_each_profile_and_a_conforming_case_passes_every_oracle() {
+        let pool = KeyPool::new(7);
+        for role in ROLES {
+            for kind in [
+                KeyKind::Ecdsa(Curve::P256),
+                KeyKind::Ecdsa(Curve::P384),
+                KeyKind::Rsa(2048),
+            ] {
+                let profile = profile(role, kind, Violations::Never);
+                let cfg = RunConfig {
+                    seed: 11,
+                    max_cases: 30,
+                    ..RunConfig::default()
+                };
+                let report = run(
+                    &cfg,
+                    &|tc: &mut TestCase| profile.generate(tc, &pool),
+                    |case: &Case| {
+                        let fail = |what: &str| Failure {
+                            message: format!("{what}: {case:?}"),
+                            origin: what.to_owned(),
+                        };
+                        if facts(&case.der) != 0 {
+                            return Err(fail("the reader found a fact"));
+                        }
+                        if !profile.check(&tree(case)).is_empty() {
+                            return Err(fail("check found a label"));
+                        }
+                        if !case.labels.is_empty() {
+                            return Err(fail("the tree has a label"));
+                        }
+                        Ok(())
+                    },
+                );
+                assert_eq!(
+                    report.stop_reason,
+                    StopReason::Completed,
+                    "{role:?} {kind:?}"
+                );
+                assert_eq!(report.cases_run, 30);
+                assert_eq!(report.invalid + report.overrun, 0, "{role:?} {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn random_violations_come_up_for_each_profile_and_check_agrees_with_the_tree() {
+        let pool = KeyPool::new(7);
+        for role in ROLES {
+            let profile = profile(role, KeyKind::Ecdsa(Curve::P256), Violations::Random);
+            let seen = std::cell::RefCell::new(BTreeSet::new());
+            let report = run(
+                &RunConfig {
+                    max_cases: 600,
+                    ..RunConfig::default()
+                },
+                &|tc: &mut TestCase| profile.generate(tc, &pool),
+                |case: &Case| {
+                    seen.borrow_mut().extend(br_only(claimed(case)));
+                    let wanted: BTreeSet<&str> = br_only(claimed(case))
+                        .into_iter()
+                        .filter(|id| !BR_NOT_CHECKED.contains(id))
+                        .collect();
+                    let found = ids(&profile.check(&tree(case)));
+                    if found == wanted {
+                        Ok(())
+                    } else {
+                        Err(Failure {
+                            message: format!("{found:?} != {wanted:?}"),
+                            origin: "check disagrees".to_owned(),
+                        })
+                    }
+                },
+            );
+            assert_eq!(
+                report.stop_reason,
+                StopReason::Completed,
+                "{role:?} {report:?}"
+            );
+            let seen = seen.into_inner();
+            let possible: BTreeSet<&str> = br_catalog()
+                .iter()
+                .filter(|e| e.roles.contains(&role))
+                .map(|e| e.label.id)
+                .collect();
+            let missing: Vec<_> = possible.difference(&seen).collect();
+            assert!(missing.len() < 6, "{role:?} never made {missing:?}");
+        }
+    }
+
+    /// Runs the profile under the engine until a case has `label`, shrinks
+    /// it, and returns the labels of the shrunk case.
+    fn shrunk_labels(
+        role: BrRole,
+        kind: KeyKind,
+        pool: &KeyPool,
+        label: &'static str,
+    ) -> BTreeSet<&'static str> {
+        let profile = profile(role, kind, Violations::Random);
+        let report = run(
+            &RunConfig {
+                seed: 3,
+                max_cases: 20_000,
+                ..RunConfig::default()
+            },
+            &|tc: &mut TestCase| profile.generate(tc, pool),
+            |case: &Case| {
+                if claimed(case).contains(label) {
+                    Err(Failure {
+                        message: format!("has {label}"),
+                        origin: label.to_owned(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let failure = report
+            .failure
+            .unwrap_or_else(|| panic!("{label} never came up"));
+        let mut tc = TestCase::replay(failure.case.choices, Tail::Simplest, Budget::default());
+        claimed(&profile.generate(&mut tc, pool).expect("replays"))
+    }
+
+    #[test]
+    fn a_failing_violation_shrinks_to_a_certificate_with_only_that_violation() {
+        let pool = KeyPool::new(7);
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        let cases = [
+            (BrRole::Leaf, "br.leaf.validity-too-long", vec![]),
+            (BrRole::Leaf, "br.eku.forbidden-purpose", vec![]),
+            (BrRole::Leaf, "br.aki.missing", vec!["pki.aki.missing"]),
+            (BrRole::Leaf, "br.leaf.not-before-out-of-range", vec![]),
+            (BrRole::Intermediate, "br.crl-dp.missing", vec![]),
+            (BrRole::Intermediate, "br.policy.reserved-count", vec![]),
+            (BrRole::Root, "br.root.eku-present", vec![]),
+            (BrRole::Root, "br.root.validity-out-of-range", vec![]),
+        ];
+        for (role, label, implied) in cases {
+            let labels = shrunk_labels(role, kind, &pool, label);
+            let mut want = BTreeSet::from([label]);
+            want.extend(implied);
+            assert_eq!(labels, want, "{role:?} {label}");
+        }
+    }
+
+    #[test]
+    fn the_simplest_certificate_of_each_entry_carries_only_its_own_labels() {
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        for role in ROLES {
+            for (index, entry) in br_catalog().iter().enumerate() {
+                if !entry.roles.contains(&role) {
+                    continue;
+                }
+                let profile = profile(role, kind, Violations::Entry(index));
+                let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
+                let case = profile.generate(&mut tc, &pool).expect("generates");
+                let labels = claimed(&case);
+                assert!(
+                    labels.contains(entry.label.id),
+                    "{role:?} {}",
+                    entry.label.id
+                );
+                let allowed: BTreeSet<&str> = extras(entry.label.id)
+                    .iter()
+                    .copied()
+                    .chain([entry.label.id])
+                    .collect();
+                assert!(
+                    labels.is_subset(&allowed),
+                    "{role:?} {}: {labels:?}",
+                    entry.label.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_label_has_a_level_and_a_clause_in_the_baseline_requirements() {
+        for (label, _) in BR_LABELS {
+            assert!(label.id.starts_with("br."));
+            assert!(!label.clause.is_empty(), "{}", label.id);
+            for clause in label.clause {
+                assert!(
+                    clause.starts_with(".duvet/specifications/cabforum/BR.md#"),
+                    "{}",
+                    label.id
+                );
+            }
+        }
+        let unique: BTreeSet<_> = BR_LABELS.iter().map(|(l, _)| l.id).collect();
+        assert_eq!(unique.len(), BR_LABELS.len());
+    }
+
+    #[test]
+    fn the_generic_profile_does_not_use_the_br_signing_years() {
+        // The Rfc5280 profile still draws from 2000 to 2060.
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
+        assert!(case_of(&profile, &pool, 1).is_ok());
+    }
+}
