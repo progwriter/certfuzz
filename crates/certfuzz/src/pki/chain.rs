@@ -9,9 +9,9 @@
 
 use super::certificate::Extension;
 use super::extensions::{BasicConstraints, KeyUsage};
-use super::generate::{CertParts, sign_parts, tbs_parts};
+use super::generate::{CertParts, sign_parts, tbs_parts_with};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
-use super::keys::{KeyKind, KeyPool, key_indices};
+use super::keys::{KEYS_PER_KIND, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
 use super::oid;
 use super::profile::{ConfigError, signing_times};
@@ -25,6 +25,10 @@ pub const CHAIN: &str = "chain";
 
 /// The default most intermediates a generated chain has.
 pub const DEFAULT_DEPTH_MAX: u8 = 4;
+
+/// The most intermediates a chain can have: every entity has a key of its
+/// own, which the pool limits to [`KEYS_PER_KIND`] per kind.
+const DEPTH_LIMIT: u8 = KEYS_PER_KIND - 2;
 
 /// The index of an entity in [`ChainGraph::entities`].
 pub type EntityId = usize;
@@ -276,7 +280,7 @@ impl ChainProfile {
             self.kinds.get(pick).copied().ok_or(Stop::Invalid)
         };
         let root_kind = kind(tc)?;
-        let ca_kinds = vec(0..=usize::from(self.depth_max), kind).draw(tc)?;
+        let ca_kinds = vec(0..=usize::from(self.depth_max.min(DEPTH_LIMIT)), kind).draw(tc)?;
         let leaf_kind = kind(tc)?;
         let kinds: Vec<KeyKind> = [root_kind]
             .into_iter()
@@ -284,7 +288,6 @@ impl ChainProfile {
             .chain([leaf_kind])
             .collect();
         let count = kinds.len();
-        let root_index = key_indices().draw(tc)?;
         let signing = signing_times(2000..=2060).draw(tc)?;
         let validity = Validity {
             not_before: signing.add_seconds(-86_400).map_err(|_| tc.reject())?,
@@ -300,17 +303,14 @@ impl ChainProfile {
                 _ => Role::Ca,
             };
             let name = entity_name(role, id);
-            // The subject's key is the one `tbs_parts` draws, except for the
-            // root, whose key is its own issuer's.
+            // Entity `id` has key `id` of its kind, so no two entities
+            // share a key and a signature by the wrong parent cannot verify.
+            let key_index = u8::try_from(id).map_err(|_| tc.reject())?;
             let (issuer_id, issuer_key) = match id {
-                0 => (0, (kind, root_index)),
+                0 => (0, (kind, key_index)),
                 _ => (id - 1, entity_key(&entities, id - 1, tc)?),
             };
-            let mut parts = tbs_parts(pool, kind, issuer_key).draw(tc)?;
-            if id == 0 {
-                parts.tbs.spki = parts.issuer_spki.clone();
-                parts.subject_index = root_index;
-            }
+            let mut parts = tbs_parts_with(pool, kind, Some(key_index), issuer_key).draw(tc)?;
             let issuer_name = match id {
                 0 => name.to_node(),
                 _ => entity_ref(&entities, issuer_id, tc)?.name.to_node(),
@@ -579,6 +579,27 @@ mod tests {
             assert_eq!(path.first(), Some(&case.leaf));
             assert_eq!(path.last(), case.anchors.first());
         }
+    }
+
+    #[test]
+    fn no_two_entities_share_a_key_even_when_shrunk() {
+        let pool = KeyPool::new(2);
+        let profile = profile(kinds()).with_depth_max(DEPTH_LIMIT);
+        let mut deepest = 0;
+        for seed in 0..80 {
+            let case = random(&profile, &pool, seed);
+            let mut keys: Vec<(KeyKind, u8)> = case.graph.entities.iter().map(|e| e.key).collect();
+            deepest = deepest.max(keys.len());
+            keys.sort_by_key(|&(kind, index)| (kind.config_name(), index));
+            keys.dedup();
+            assert_eq!(keys.len(), case.graph.entities.len(), "seed {seed}");
+        }
+        assert_eq!(deepest, usize::from(DEPTH_LIMIT) + 2, "a full-depth chain");
+        let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
+        let one_kind = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
+        let case = one_kind.generate(&mut tc, &pool).expect("generates");
+        let keys: Vec<u8> = case.graph.entities.iter().map(|e| e.key.1).collect();
+        assert_eq!(keys, [0, 1]);
     }
 
     const VERIFY: &str = "
