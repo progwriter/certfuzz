@@ -132,6 +132,8 @@ struct Tally {
     depth_cap_named: usize,
     /// Asked for a depth limit or policies, which webpki does not declare.
     gated: usize,
+    /// As generated, asking for no context item at all.
+    no_context_feature: usize,
     /// The reachability search gave up; not compared.
     search_limit: usize,
     unexplained: Vec<String>,
@@ -169,6 +171,7 @@ fn generated_chains_agree_with_the_reachability_label() {
         if ask(&mut host, &original).is_none() {
             tally.gated += 1;
         }
+        tally.no_context_feature += usize::from(path_requirements(&original).features.is_empty());
         let mut case = original;
         case.context.max_depth = None;
         case.context.policy = None;

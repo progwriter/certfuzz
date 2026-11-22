@@ -112,6 +112,22 @@ const TIME_DAYS_MAX: u64 = 364;
 /// The deepest `max_depth` drawn.
 const MAX_DEPTH_DRAWN: u64 = 6;
 
+/// How rarely each optional item of a context is drawn: one case in this
+/// many. Every item gates a target that does not declare its feature, so a
+/// target with few path features would otherwise see few cases; with these
+/// weights more than half of the contexts ask for none of them.
+const PURPOSE_ONE_IN: u64 = 7;
+const PEER_NAME_ONE_IN: u64 = 7;
+const MAX_DEPTH_ONE_IN: u64 = 10;
+const POLICY_ONE_IN: u64 = 10;
+
+/// Whether an optional item is drawn: true for one value of `one_in`, the
+/// largest, so the simplest draw leaves it out.
+fn present(tc: &mut TestCase, one_in: u64) -> Result<bool, Stop> {
+    let last = one_in.saturating_sub(1);
+    Ok(integers(0..=last).draw(tc)? == last)
+}
+
 /// A context drawn from `tc` for a chain signed at `signing` whose leaf has
 /// the SAN names `names`. Every option is a draw whose smallest value is
 /// "not set", and the time is the signing time at its smallest.
@@ -126,24 +142,29 @@ pub(super) fn draw_context(
 ) -> Result<ChainContext, Stop> {
     let days = integers(0..=TIME_DAYS_MAX).draw(tc)?;
     let days = i64::try_from(days).map_err(|_| Stop::Invalid)?;
-    let purpose = match integers(0..=3).draw(tc)? {
-        0 => None,
-        1 => Some(Purpose::ServerAuth),
-        2 => Some(Purpose::ClientAuth),
-        _ => Some(Purpose::Any),
+    let purpose = if present(tc, PURPOSE_ONE_IN)? {
+        Some(match integers(0..=2).draw(tc)? {
+            0 => Purpose::ServerAuth,
+            1 => Purpose::ClientAuth,
+            _ => Purpose::Any,
+        })
+    } else {
+        None
     };
-    let name = integers(0..=u64::try_from(names.len()).map_err(|_| Stop::Invalid)?).draw(tc)?;
-    let peer_name = usize::try_from(name)
-        .map_err(|_| Stop::Invalid)?
-        .checked_sub(1)
-        .and_then(|i| names.get(i))
-        .cloned();
-    let depth = integers(0..=MAX_DEPTH_DRAWN + 1).draw(tc)?;
-    let max_depth = match depth.checked_sub(1) {
-        Some(d) => Some(u8::try_from(d).map_err(|_| Stop::Invalid)?),
-        None => None,
+    let peer_name = match names.len().checked_sub(1) {
+        Some(last) if present(tc, PEER_NAME_ONE_IN)? => {
+            let last = u64::try_from(last).map_err(|_| Stop::Invalid)?;
+            let at = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            names.get(at).cloned()
+        }
+        _ => None,
     };
-    let policy = if booleans().draw(tc)? {
+    let max_depth = if present(tc, MAX_DEPTH_ONE_IN)? {
+        Some(u8::try_from(integers(0..=MAX_DEPTH_DRAWN).draw(tc)?).map_err(|_| Stop::Invalid)?)
+    } else {
+        None
+    };
+    let policy = if present(tc, POLICY_ONE_IN)? {
         let initial = vec(0..=2, |tc: &mut TestCase| {
             let pick = usize::try_from(integers(0..=1).draw(tc)?).map_err(|_| Stop::Invalid)?;
             POLICY_OIDS
@@ -174,6 +195,36 @@ pub(super) fn draw_context(
 mod tests {
     use super::*;
     use crate::asn1::{EncodeLimits, encode, oid};
+    use crate::engine::Budget;
+
+    /// More than half of the drawn contexts set no optional item, and each
+    /// item is still drawn.
+    #[test]
+    fn most_contexts_ask_for_no_optional_item() {
+        let names = leaf_names(true);
+        let (mut bare, mut seen) = (0, [0usize; 4]);
+        let runs = 4000;
+        for seed in 0..runs {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let c = draw_context(&mut tc, 0, &names).expect("draws");
+            let set = [
+                c.purpose.is_some(),
+                c.peer_name.is_some(),
+                c.max_depth.is_some(),
+                c.policy.is_some(),
+            ];
+            bare += usize::from(set.iter().all(|s| !s));
+            for (count, s) in seen.iter_mut().zip(set) {
+                *count += usize::from(s);
+            }
+        }
+        eprintln!("no item: {bare} of {runs}; purpose, peer name, depth, policy: {seen:?}");
+        assert!(
+            bare * 2 > usize::try_from(runs).expect("fits"),
+            "{bare} of {runs}"
+        );
+        assert!(seen.iter().all(|&n| n > 200), "{seen:?}");
+    }
 
     #[test]
     fn the_private_policy_is_under_the_project_arc() {
