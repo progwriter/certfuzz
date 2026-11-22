@@ -15,7 +15,8 @@ use super::encoding::Encoding;
 use super::length::LengthForm;
 use super::tag::{Tag, TagForm};
 
-/// Whether a deviation is still valid BER.
+/// What a deviation leaves valid: BER, nothing the model can represent, or
+/// DER (with a rule above the encoding broken).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LabelKind {
     /// Valid BER that DER forbids.
@@ -26,6 +27,10 @@ pub enum LabelKind {
     /// DER but the model cannot represent them (a tag number beyond
     /// `u32`). Checks for DER conformance must ignore these labels.
     Unrepresentable,
+    /// Valid DER: no encoding rule is broken, a rule above the encoding is
+    /// (a profile's, as in `pki`). Checks for DER conformance must ignore
+    /// these labels, and the reader never reports one.
+    ValidDer,
 }
 
 /// Whether a reader can tell a label applies from the bytes alone.
@@ -59,12 +64,14 @@ pub struct Label {
     /// The violated clauses as Duvet targets, e.g.
     /// `.duvet/specifications/itu/x690.md#10-1` for X.690 10.1 (the ITU-T
     /// texts are cited by the converted file and the clause number with `.`
-    /// replaced by `-`). Empty for [`LabelKind::Unrepresentable`], where no
-    /// rule is broken. Each target has a `type=test` annotation, quoting the
-    /// rule, somewhere under `crates/` (by convention in the code that
-    /// produces the label), which `cargo xtask duvet` checks.
+    /// replaced by `-`; an RFC by its URL and section, as in
+    /// `https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2`). Empty for
+    /// [`LabelKind::Unrepresentable`], where no rule is broken. Each target
+    /// has a `type=test` annotation, quoting the rule, somewhere under
+    /// `crates/` (by convention in the code that produces the label), which
+    /// `cargo xtask duvet` checks.
     pub clause: &'static [&'static str],
-    /// Whether the result is still valid BER.
+    /// What the result still is: BER, DER, or outside the model.
     pub kind: LabelKind,
     /// Whether the bytes alone decide the label.
     pub visibility: Visibility,

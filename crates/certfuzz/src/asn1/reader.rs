@@ -381,6 +381,7 @@ impl<'a> Parsed<'a> {
                     LabelKind::Unrepresentable => {
                         unjudged |= node.kind == ParsedKind::Raw;
                     }
+                    LabelKind::ValidDer => {}
                 }
             }
         }
