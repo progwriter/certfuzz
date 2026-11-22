@@ -17,7 +17,7 @@ use super::alt_name::{GeneralName, context};
 use super::certificate::Extension;
 use super::serial::Serial;
 use super::tbs_view::{
-    ca_asserted, extension_flags, extension_list, extensions_mut, find_extension, value_root,
+    ca_asserted, extension_flags, extension_list, extensions_mut, find_extension, is_v3, value_root,
 };
 use super::{ViolationError, oid};
 use crate::asn1::{
@@ -164,10 +164,12 @@ impl AuthorityKeyIdentifierViolation {
 ///
 /// # Errors
 ///
-/// [`ViolationError::NotApplicable`] if `tbs` is not a SEQUENCE or has an
-/// authorityKeyIdentifier.
+/// [`ViolationError::NotApplicable`] if `tbs` is not a SEQUENCE, has an
+/// authorityKeyIdentifier, or is not a v3 TBSCertificate: extensions are a
+/// v3 field, so the lack of one in a v1 or v2 certificate is the version's
+/// matter (`pki.version.not-v3-with-extensions`), not the extension's.
 pub fn label_missing_aki(tbs: &mut Node) -> Result<(), ViolationError> {
-    if !matches!(tbs.body, Body::Constructed(_)) {
+    if !matches!(tbs.body, Body::Constructed(_)) || !is_v3(tbs) {
         return Err(ViolationError::NotApplicable);
     }
     let present = extensions_mut(tbs).is_some_and(|extensions| {
@@ -495,5 +497,20 @@ mod tests {
             Err(ViolationError::NotApplicable)
         );
         assert!(ids(&present).is_empty());
+        // A v1 certificate cannot have extensions, so it lacks none.
+        let mut v1 = Tbs::new(
+            sequence(vec![oid_node(oid::ED25519)]),
+            integer_u64(7),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+        );
+        v1.version = crate::pki::Version::V1;
+        let mut v1 = v1.to_node();
+        assert_eq!(
+            label_missing_aki(&mut v1),
+            Err(ViolationError::NotApplicable)
+        );
     }
 }

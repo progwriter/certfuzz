@@ -67,7 +67,11 @@
 //!   label (or a reason on [`EXCLUDED`]), which applies it to the
 //!   [`generate::CertParts`] of a conforming certificate or to the signed
 //!   certificate, and [`label_certificate_rules`] and [`check_certificate`],
-//!   which decide the labels about a whole certificate from its tree.
+//!   which decide the labels about a whole certificate from its tree;
+//! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,
+//!   DER, labels) and [`Rfc5280`], which generates conforming v3
+//!   certificates with a signing time of the case and at most one violation
+//!   of the catalog, picked by one engine choice.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -94,6 +98,7 @@ mod name;
 mod name_constraints;
 pub mod oid;
 mod policies;
+mod profile;
 mod rng;
 #[cfg(feature = "rsa")]
 mod rsa;
@@ -141,6 +146,7 @@ pub use policies::{
     CertificatePolicies, DisplayText, NoticeReference, PolicyInformation, PolicyQualifier,
     UserNotice,
 };
+pub use profile::{Case, Profile, RFC5280, Rfc5280, Violations};
 pub use rng::SeedRng;
 #[cfg(feature = "rsa")]
 pub use rsa::{RsaPublicKey, RsaSigner};

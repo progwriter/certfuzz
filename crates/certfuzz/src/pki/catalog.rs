@@ -30,7 +30,7 @@ use super::generate::{
 };
 use super::key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
-    SubjectKeyIdentifierViolation,
+    SubjectKeyIdentifierViolation, key_identifier,
 };
 use super::keys::{KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn, empty_issuer};
@@ -248,6 +248,28 @@ fn not_self_issued(parts: &mut CertParts) {
     }
 }
 
+/// The authorityKeyIdentifier a certificate needs once it is not
+/// self-issued, after the parts changed a name: added if it is missing.
+fn restore_aki(parts: &mut CertParts) -> Result<(), ViolationError> {
+    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
+    let self_issued = der(&parts.tbs.subject) == der(&parts.tbs.issuer);
+    let has = parts
+        .tbs
+        .extensions
+        .iter()
+        .any(|e| extension_flags(e, oid::AUTHORITY_KEY_IDENTIFIER).is_some());
+    if let Some(id) = key_identifier(&parts.issuer_spki)
+        && !self_issued
+        && !has
+    {
+        set(
+            parts,
+            &AuthorityKeyIdentifier::from_key_id(id).to_extension(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Replaces `notBefore` (index 0) or `notAfter` (1) of the validity.
 fn set_validity(parts: &mut CertParts, index: usize, time: Node) -> Result<(), ViolationError> {
     let Body::Constructed(children) = &mut parts.tbs.validity.body else {
@@ -399,14 +421,14 @@ static CATALOG: &[CatalogEntry] = &[
     }),
     parts(name::EMPTY_ISSUER, TBS, |p, _| {
         p.tbs.issuer = empty_issuer();
-        Ok(())
+        restore_aki(p)
     }),
     parts(name::EMPTY_RDN, TBS, |p, tc| {
         let name = super::generate::names().draw(tc)?;
         let at = usize::try_from(integers(0..=u64::try_from(name.0.len()).unwrap_or(0)).draw(tc)?)
             .map_err(|_| ViolationError::NotApplicable)?;
         p.tbs.subject = name.to_node_with_empty_rdn(at)?;
-        Ok(())
+        restore_aki(p)
     }),
     parts(certificate::ALGORITHM_MISMATCH, TBS, |p, _| {
         p.tbs.signature = another_algorithm(&p.tbs.signature);
@@ -576,6 +598,7 @@ static CATALOG: &[CatalogEntry] = &[
         Scope::Extension(oid::SUBJECT_ALT_NAME),
         |p, _| {
             p.tbs.subject = Name::default().to_node();
+            restore_aki(p)?;
             set(
                 p,
                 &names_of(vec![GeneralName::dns("a")]).to_extension(false),
@@ -588,7 +611,7 @@ static CATALOG: &[CatalogEntry] = &[
         |p, _| {
             p.tbs.subject = Name::default().to_node();
             remove(p, oid::SUBJECT_ALT_NAME);
-            Ok(())
+            restore_aki(p)
         },
     ),
     // authorityKeyIdentifier and subjectKeyIdentifier.

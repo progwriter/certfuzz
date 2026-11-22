@@ -164,3 +164,23 @@ pub(super) fn key_usage_bits(extensions: &[Node]) -> Option<u16> {
     }
     Some(bits)
 }
+
+/// Whether the version of the built TBSCertificate `tbs` is v3: a `[0]`
+/// holding the INTEGER 2. Extensions are a v3 field (RFC 5280 4.1.2.1), so
+/// the rules about which extensions a certificate has apply to v3
+/// certificates.
+pub(super) fn is_v3(tbs: &Node) -> bool {
+    let Body::Constructed(children) = &tbs.body else {
+        return false;
+    };
+    let Some(Body::Constructed(version)) = children
+        .first()
+        .filter(|c| c.tag == context(0, true))
+        .map(|c| &c.body)
+    else {
+        return false;
+    };
+    version
+        .first()
+        .is_some_and(|n| is_universal(n, 2) && matches!(&n.body, Body::Primitive(c) if c == &[2]))
+}

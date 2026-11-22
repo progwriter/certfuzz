@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Profiles: what a generator makes and which rules it is judged by.
+//!
+//! A [`Profile`] generates a [`Case`] (a certificate as DER and the labels
+//! of what is wrong with it) and checks a certificate tree against its own
+//! rules. [`Rfc5280`] is the generic one: conforming certificates, with at
+//! most one violation of the [`catalog`](super::catalog) that one engine
+//! choice picks. The traits are the public API for a user's own profiles.
+//!
+//! Owns [`Case`], [`Profile`] and the profiles of this crate. Must not
+//! contain I/O, nor the stacks under test.
+
+use super::catalog::catalog;
+use super::generate::{sign_parts_node, tbs_parts};
+use super::keys::{KeyKind, KeyPool, key_indices};
+use super::rules::check_certificate;
+use super::time::{Time, Validity};
+use crate::asn1::{CivilTime, EncodeLimits, Label, Node, Path, collect_labels, encode};
+use crate::engine::{Choice, Generator, Stop, TestCase, integers, just, map, weighted};
+
+/// The profile id of [`Rfc5280`].
+pub const RFC5280: &str = "rfc5280";
+
+/// A generated certificate, with what is needed to make it again and to
+/// judge what a stack does with it.
+///
+/// It holds the choices rather than a seed: the choices alone replay a
+/// case for the same generator, whether it was generated or shrunk, and
+/// the pool seed makes the same keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Case {
+    /// The version of certfuzz that generated it (`CARGO_PKG_VERSION`).
+    pub certfuzz_version: String,
+    /// The id of the profile ([`Profile::id`]).
+    pub profile: String,
+    /// The seed of the [`KeyPool`] the keys came from.
+    pub pool_seed: u64,
+    /// The choices the generator drew.
+    pub choices: Vec<Choice>,
+    /// The certificate.
+    pub der: Vec<u8>,
+    /// Every label of the certificate's tree, with where it sits.
+    /// Empty for a conforming certificate.
+    pub labels: Vec<(Path, Label)>,
+}
+
+/// A rule set that generates certificates and checks them.
+pub trait Profile {
+    /// A stable id, recorded in every [`Case`].
+    fn id(&self) -> &'static str;
+
+    /// A certificate drawn from `tc`, signed with keys of `pool`.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`] if the case ends or is rejected.
+    fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop>;
+
+    /// The labels of the rules of this profile that the Certificate
+    /// SEQUENCE `cert` breaks, decided from the tree alone. It may find
+    /// fewer than [`Profile::generate`] claims (the rules that need the
+    /// signer or the value of an extension), never labels that are not
+    /// broken.
+    fn check(&self, cert: &Node) -> Vec<Label>;
+}
+
+/// Which violation [`Rfc5280`] applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Violations {
+    /// None: every certificate conforms.
+    Never,
+    /// One engine choice picks none or one entry of the catalog, equally
+    /// likely none or one; shrinking moves to none, then to earlier
+    /// entries.
+    Random,
+    /// The entry at this index of the catalog, always.
+    Entry(usize),
+}
+
+/// The generic profile of RFC 5280: a v3 certificate whose validity starts
+/// at a signing time drawn from the case (never the clock), with a random
+/// set of extensions that fit together, and at most one violation.
+///
+/// [`Profile::check`] is [`check_certificate`]: it decides from the tree
+/// the labels of [`CHECKED`](super::CHECKED), which are the version and
+/// unique identifier labels, duplicate extensions and explicit DEFAULT
+/// criticality, the algorithm mismatch, the missing or key-identifier-less
+/// authorityKeyIdentifier, the subjectAltName rules of an empty subject,
+/// name constraints in an end-entity certificate, and the
+/// basicConstraints, keyUsage and subjectKeyIdentifier rules about a CA.
+/// It is the oracle of the profile for a differential run, not a
+/// validator: the labels of one value, the serial number and time labels
+/// and the signature labels are claimed by `generate` only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rfc5280 {
+    subject: KeyKind,
+    issuer: KeyKind,
+    violations: Violations,
+}
+
+impl Rfc5280 {
+    /// The profile for keys of `kind`, subject and issuer, with a random
+    /// violation.
+    pub fn new(kind: KeyKind) -> Self {
+        Self {
+            subject: kind,
+            issuer: kind,
+            violations: Violations::Random,
+        }
+    }
+
+    /// The same profile with an issuer key of another kind.
+    #[must_use]
+    pub fn with_issuer(self, issuer: KeyKind) -> Self {
+        Self { issuer, ..self }
+    }
+
+    /// The same profile with another choice of violation.
+    #[must_use]
+    pub fn with_violations(self, violations: Violations) -> Self {
+        Self { violations, ..self }
+    }
+}
+
+/// Signing times from 2000 to 2060, whole seconds, shrinking to the first
+/// second of 2000. Years from 2050 make a GeneralizedTime notAfter.
+fn signing_times() -> impl Generator<Time> {
+    |tc: &mut TestCase| {
+        let mut field = |lo: u64, hi: u64| integers(lo..=hi).draw(tc);
+        let narrow = |value: u64| u8::try_from(value).map_err(|_| Stop::Invalid);
+        let civil = CivilTime {
+            year: u16::try_from(field(2000, 2060)?).map_err(|_| Stop::Invalid)?,
+            month: narrow(field(1, 12)?)?,
+            day: narrow(field(1, 28)?)?,
+            hour: narrow(field(0, 23)?)?,
+            minute: narrow(field(0, 59)?)?,
+            second: narrow(field(0, 59)?)?,
+            nanos: 0,
+        };
+        Time::new(civil).map_err(|_| Stop::Invalid)
+    }
+}
+
+impl Profile for Rfc5280 {
+    fn id(&self) -> &'static str {
+        RFC5280
+    }
+
+    fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
+        let issuer_index = key_indices().draw(tc)?;
+        let mut parts = tbs_parts(pool, self.subject, (self.issuer, issuer_index)).draw(tc)?;
+        // The validity is relative to a signing time of the case, not the
+        // one tbs_parts drew, whose two times are unrelated.
+        let signing = signing_times().draw(tc)?;
+        let days = u32::try_from(integers(1..=825).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        let validity = Validity {
+            not_before: signing,
+            not_after: signing.add_days(days).map_err(|_| tc.reject())?,
+        };
+        parts.tbs.validity = validity.to_node();
+        let entries = catalog();
+        let picked = match self.violations {
+            Violations::Never => None,
+            Violations::Entry(index) => Some(index),
+            Violations::Random => {
+                let last =
+                    u64::try_from(entries.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
+                let none = just(None);
+                let one = map(integers(0..=last), |index| usize::try_from(index).ok());
+                weighted(&[(1, &none), (1, &one)]).draw(tc)?
+            }
+        };
+        let certificate = match picked {
+            None => sign_parts_node(tc, pool, self.issuer, &parts)?.0,
+            Some(index) => {
+                let entry = entries.get(index).ok_or_else(|| tc.reject())?;
+                entry.build(tc, pool, self.issuer, parts)?
+            }
+        };
+        let der = encode(&certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
+        Ok(Case {
+            certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
+            profile: self.id().to_owned(),
+            pool_seed: pool.seed(),
+            choices: tc.choices().to_vec(),
+            der,
+            labels: collect_labels(&certificate),
+        })
+    }
+
+    fn check(&self, cert: &Node) -> Vec<Label> {
+        check_certificate(cert)
+    }
+}
+
+// Ed25519 is the one family every test can count on; without it there is no
+// key to sign with.
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    use super::*;
+    use crate::asn1::{Limits, parse};
+    use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
+    use crate::pki::CHECKED;
+
+    const SEEDS: u64 = 300;
+
+    /// The seeds to run for `kind`: signing with ML-DSA and DSA takes tens of
+    /// milliseconds in a debug build, so those get a third of them.
+    fn seeds_for(kind: KeyKind) -> u64 {
+        let slow = format!("{kind:?}");
+        if slow.starts_with("MlDsa") || slow.starts_with("Dsa") {
+            SEEDS / 3
+        } else {
+            SEEDS
+        }
+    }
+
+    /// A key kind of each family the build has, which keeps the tests to
+    /// kinds whose keys are cheap to make.
+    fn kinds() -> Vec<KeyKind> {
+        vec![
+            KeyKind::Ed25519,
+            #[cfg(feature = "ec")]
+            KeyKind::Ecdsa(crate::pki::Curve::P256),
+            #[cfg(feature = "ec")]
+            KeyKind::Ecdsa(crate::pki::Curve::P384),
+            #[cfg(feature = "ec")]
+            KeyKind::Ecdsa(crate::pki::Curve::P521),
+            #[cfg(feature = "rsa")]
+            KeyKind::Rsa(2048),
+            #[cfg(feature = "ml-dsa")]
+            KeyKind::MlDsa(crate::pki::Level::L44),
+            #[cfg(feature = "ml-dsa")]
+            KeyKind::MlDsa(crate::pki::Level::L87),
+            #[cfg(feature = "dsa")]
+            KeyKind::Dsa,
+        ]
+    }
+
+    fn case_of(profile: &Rfc5280, pool: &KeyPool, seed: u64) -> Result<Case, Stop> {
+        profile.generate(&mut TestCase::random(seed, Budget::default()), pool)
+    }
+
+    fn tree(case: &Case) -> Node {
+        parse(&case.der, Limits::default())
+            .expect("parses")
+            .to_node()
+            .expect("one root")
+    }
+
+    fn facts(der: &[u8]) -> usize {
+        let parsed = parse(der, Limits::default()).expect("parses");
+        parsed.nodes().iter().map(|n| n.facts.len()).sum()
+    }
+
+    fn ids(labels: &[Label]) -> BTreeSet<&'static str> {
+        labels.iter().map(|l| l.id).collect()
+    }
+
+    fn claimed(case: &Case) -> BTreeSet<&'static str> {
+        case.labels.iter().map(|(_, l)| l.id).collect()
+    }
+
+    const PYTHON: &str = "
+import sys
+from cryptography import x509
+n = 0
+for line in sys.stdin:
+    try:
+        c = x509.load_der_x509_certificate(bytes.fromhex(line.strip()))
+        c.subject, c.issuer, c.serial_number, c.not_valid_before, c.not_valid_after
+        for e in c.extensions:
+            e.oid, e.value
+    except Exception as e:
+        print('FAIL', n, repr(e))
+        sys.exit(1)
+    n += 1
+print('OK', n)
+";
+
+    /// What python `cryptography` makes of `ders`, one per line of its
+    /// input, or `None` if python or the library is not there.
+    fn python_loads(ders: &[&[u8]]) -> Option<Result<usize, String>> {
+        let probe = Command::new("python3")
+            .args(["-I", "-c", "import cryptography.x509"])
+            .output()
+            .ok()?;
+        if !probe.status.success() {
+            return None;
+        }
+        let mut child = Command::new("python3")
+            .args(["-I", "-c", PYTHON])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut input = String::new();
+        for der in ders {
+            for byte in *der {
+                input.push_str(&format!("{byte:02x}"));
+            }
+            input.push('\n');
+        }
+        child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+        let out = child.wait_with_output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        Some(match text.strip_prefix("OK ").map(|n| n.trim().parse()) {
+            Some(Ok(count)) => Ok(count),
+            _ => Err(format!("{text}{}", String::from_utf8_lossy(&out.stderr))),
+        })
+    }
+
+    #[test]
+    fn conforming_certificates_load_in_python_and_have_no_label_fact_or_check() {
+        let pool = KeyPool::new(1);
+        let mut ders = Vec::new();
+        for kind in kinds() {
+            let profile = Rfc5280::new(kind).with_violations(Violations::Never);
+            for seed in 0..seeds_for(kind) {
+                let case = case_of(&profile, &pool, seed).expect("generates");
+                let at = format!("{kind:?} seed {seed}");
+                assert!(case.labels.is_empty(), "{at}");
+                assert_eq!(facts(&case.der), 0, "{at}");
+                assert!(profile.check(&tree(&case)).is_empty(), "{at}");
+                assert_eq!(case.profile, RFC5280);
+                assert_eq!(case.pool_seed, 1);
+                ders.push(case.der);
+            }
+        }
+        let refs: Vec<&[u8]> = ders.iter().map(Vec::as_slice).collect();
+        match python_loads(&refs) {
+            Some(result) => assert_eq!(result, Ok(ders.len())),
+            None => eprintln!("python3 cryptography is not available: skipped"),
+        }
+    }
+
+    #[test]
+    fn the_python_check_rejects_what_is_not_a_certificate() {
+        // A check that never failed has not been tested.
+        let good = {
+            let pool = KeyPool::new(1);
+            let profile = Rfc5280::new(kinds()[0]).with_violations(Violations::Never);
+            case_of(&profile, &pool, 1).expect("generates").der
+        };
+        let mut truncated = good.clone();
+        truncated.truncate(good.len() - 3);
+        match python_loads(&[&good, &truncated]) {
+            Some(result) => assert!(result.is_err(), "{result:?}"),
+            None => eprintln!("python3 cryptography is not available: skipped"),
+        }
+    }
+
+    #[test]
+    fn the_issuer_key_may_be_of_another_kind_than_the_subjects() {
+        let pool = KeyPool::new(1);
+        let all = kinds();
+        for (subject, issuer) in all.iter().zip(all.iter().rev()).take(4) {
+            let profile = Rfc5280::new(*subject)
+                .with_issuer(*issuer)
+                .with_violations(Violations::Never);
+            for seed in 0..20 {
+                let case = case_of(&profile, &pool, seed).expect("generates");
+                assert!(
+                    case.labels.is_empty(),
+                    "{subject:?} by {issuer:?} seed {seed}"
+                );
+                assert!(profile.check(&tree(&case)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn validity_follows_a_signing_time_of_the_case_and_never_the_clock() {
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(kinds()[0]).with_violations(Violations::Never);
+        let (mut utc, mut generalized) = (false, false);
+        for seed in 0..SEEDS {
+            let case = case_of(&profile, &pool, seed).expect("generates");
+            let again = case_of(&profile, &pool, seed).expect("generates");
+            assert_eq!(case, again, "seed {seed}: a case is a function of its seed");
+            let cert = tree(&case);
+            let crate::asn1::Body::Constructed(parts) = &cert.body else {
+                panic!("a SEQUENCE");
+            };
+            let crate::asn1::Body::Constructed(tbs) = &parts[0].body else {
+                panic!("a SEQUENCE");
+            };
+            let crate::asn1::Body::Constructed(times) = &tbs[4].body else {
+                panic!("a SEQUENCE");
+            };
+            utc |= times[0].tag.number == 23 && times[1].tag.number == 23;
+            generalized |= times[1].tag.number == 24;
+            assert!(times[0].tag.number == 23 || times[0].tag.number == 24);
+        }
+        assert!(utc && generalized, "both time types come up");
+    }
+
+    #[test]
+    fn a_forced_violation_is_labeled_and_check_agrees_on_the_certificate_level() {
+        let pool = KeyPool::new(1);
+        for (position, kind) in kinds().into_iter().enumerate() {
+            // The first kind gets many seeds; the others, whose keys are
+            // slower, enough to show that no entry depends on the kind.
+            let seeds = if position == 0 { 6 } else { 2 };
+            for (index, entry) in catalog().iter().enumerate() {
+                let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
+                let mut built = 0;
+                for seed in 0..seeds {
+                    let Ok(case) = case_of(&profile, &pool, seed) else {
+                        continue;
+                    };
+                    built += 1;
+                    let at = format!("{kind:?} {} seed {seed}", entry.label.id);
+                    assert!(claimed(&case).contains(entry.label.id), "{at}");
+                    // The profile's own checker finds the certificate-level
+                    // labels, and only those the tree claims.
+                    let found = ids(&profile.check(&tree(&case)));
+                    let wanted: BTreeSet<&str> = claimed(&case)
+                        .into_iter()
+                        .filter(|id| CHECKED.contains(id))
+                        .collect();
+                    assert_eq!(found, wanted, "{at}");
+                }
+                assert!(
+                    built >= seeds - 1,
+                    "{kind:?} {} built {built}",
+                    entry.label.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_engine_runs_the_profile_and_a_conforming_case_passes_every_oracle() {
+        let pool = KeyPool::new(7);
+        for kind in kinds() {
+            let profile = Rfc5280::new(kind).with_violations(Violations::Never);
+            let cfg = RunConfig {
+                seed: 11,
+                max_cases: seeds_for(kind),
+                ..RunConfig::default()
+            };
+            let report = run(
+                &cfg,
+                &|tc: &mut TestCase| profile.generate(tc, &pool),
+                |case: &Case| {
+                    let fail = |what: &str| Failure {
+                        message: format!("{what}: {case:?}"),
+                        origin: what.to_owned(),
+                    };
+                    if facts(&case.der) != 0 {
+                        return Err(fail("the reader found a fact"));
+                    }
+                    if !profile.check(&tree(case)).is_empty() {
+                        return Err(fail("check found a label"));
+                    }
+                    if !case.labels.is_empty() {
+                        return Err(fail("the tree has a label"));
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(report.stop_reason, StopReason::Completed, "{kind:?}");
+            assert_eq!(report.cases_run, seeds_for(kind));
+            assert_eq!(report.invalid + report.overrun, 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn random_violations_come_up_and_every_claimed_rule_of_the_tree_is_checked() {
+        let pool = KeyPool::new(7);
+        let profile = Rfc5280::new(kinds()[0]);
+        let seen = std::cell::RefCell::new(BTreeSet::new());
+        let report = run(
+            &RunConfig {
+                max_cases: 2000,
+                ..RunConfig::default()
+            },
+            &|tc: &mut TestCase| profile.generate(tc, &pool),
+            |case: &Case| {
+                seen.borrow_mut().extend(claimed(case));
+                let wanted: BTreeSet<&str> = claimed(case)
+                    .into_iter()
+                    .filter(|id| CHECKED.contains(id))
+                    .collect();
+                let found = ids(&profile.check(&tree(case)));
+                if found == wanted {
+                    Ok(())
+                } else {
+                    Err(Failure {
+                        message: format!("{found:?} != {wanted:?}"),
+                        origin: "check disagrees".to_owned(),
+                    })
+                }
+            },
+        );
+        assert_eq!(report.stop_reason, StopReason::Completed, "{report:?}");
+        let seen = seen.into_inner();
+        let labels: BTreeSet<&str> = catalog().iter().map(|e| e.label.id).collect();
+        let missing: Vec<_> = labels.difference(&seen).collect();
+        assert!(
+            missing.len() < 5,
+            "2000 cases never made {missing:?} of {}",
+            labels.len()
+        );
+    }
+
+    /// Runs the profile under the engine until a case has `label`, shrinks
+    /// it, and returns the labels of the shrunk case.
+    fn shrunk_labels(
+        profile: &Rfc5280,
+        pool: &KeyPool,
+        label: &'static str,
+    ) -> BTreeSet<&'static str> {
+        let report = run(
+            &RunConfig {
+                seed: 3,
+                max_cases: 20_000,
+                ..RunConfig::default()
+            },
+            &|tc: &mut TestCase| profile.generate(tc, pool),
+            |case: &Case| {
+                if claimed(case).contains(label) {
+                    Err(Failure {
+                        message: format!("has {label}"),
+                        origin: label.to_owned(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let failure = report
+            .failure
+            .unwrap_or_else(|| panic!("{label} never came up"));
+        let mut tc = TestCase::replay(failure.case.choices, Tail::Simplest, Budget::default());
+        claimed(&profile.generate(&mut tc, pool).expect("replays"))
+    }
+
+    /// The labels besides its own that an entry's simplest certificate
+    /// carries, because the rule it breaks implies them.
+    fn implied(label: &str) -> &'static [&'static str] {
+        match label {
+            "pki.serial.zero" => &["pki.serial.non-positive"],
+            "pki.unique-id.v1" => &["pki.unique-id.present"],
+            "pki.signature.algorithm-not-signer" => &["pki.algorithm.mismatch"],
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn every_entry_on_the_simplest_certificate_carries_only_its_own_labels() {
+        let pool = KeyPool::new(1);
+        for (index, entry) in catalog().iter().enumerate() {
+            let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Entry(index));
+            let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
+            let case = profile.generate(&mut tc, &pool).expect("generates");
+            let mut want: BTreeSet<&str> = BTreeSet::from([entry.label.id]);
+            want.extend(implied(entry.label.id));
+            assert_eq!(claimed(&case), want, "{}", entry.label.id);
+        }
+    }
+
+    #[test]
+    fn a_failing_violation_shrinks_to_a_certificate_with_only_that_violation() {
+        let pool = KeyPool::new(7);
+        let profile = Rfc5280::new(KeyKind::Ed25519);
+        for label in [
+            "pki.aia.empty",
+            "pki.key-usage.cert-sign-without-ca",
+            "pki.serial.too-long",
+            "pki.aki.missing",
+        ] {
+            let labels = shrunk_labels(&profile, &pool, label);
+            let mut want = BTreeSet::from([label]);
+            want.extend(implied(label));
+            assert_eq!(labels, want, "{label}");
+        }
+    }
+}

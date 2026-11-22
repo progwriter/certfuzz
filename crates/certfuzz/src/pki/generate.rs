@@ -509,6 +509,10 @@ pub struct CertParts {
     pub subject_index: u8,
     /// The pool index of the issuer's key, which [`sign_parts`] signs with.
     pub issuer_index: u8,
+    /// The issuer's SubjectPublicKeyInfo, for what depends on the issuer's
+    /// key: the authority key identifier a caller adds when it changes the
+    /// names.
+    pub issuer_spki: Node,
 }
 
 impl CertParts {
@@ -637,6 +641,7 @@ pub fn tbs_parts(
             tbs,
             subject_index,
             issuer_index: issuer.1,
+            issuer_spki,
         })
     })
 }
