@@ -3,8 +3,10 @@
 //! certificates: conforming values only; violations are applied to them
 //! afterwards.
 
+use super::aia::{AccessDescription, AuthorityInfoAccess};
 use super::alt_name::{GeneralName, SubjectAltName};
 use super::certificate::{Extension, Tbs, assemble};
+use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KeyKind, KeyPool, key_indices};
@@ -37,6 +39,8 @@ const AUTHORITY_KEY_IDENTIFIER: SpanLabel = SpanLabel::from_name("pki.authority-
 const SUBJECT_KEY_IDENTIFIER: SpanLabel = SpanLabel::from_name("pki.subject-key-identifier");
 const CERTIFICATE_POLICIES: SpanLabel = SpanLabel::from_name("pki.certificate-policies");
 const NAME_CONSTRAINTS: SpanLabel = SpanLabel::from_name("pki.name-constraints");
+const CRL_DISTRIBUTION_POINTS: SpanLabel = SpanLabel::from_name("pki.crl-dp");
+const AUTHORITY_INFO_ACCESS: SpanLabel = SpanLabel::from_name("pki.authority-info-access");
 const TBS: SpanLabel = SpanLabel::from_name("pki.tbs");
 const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 
@@ -411,6 +415,51 @@ pub fn name_constraints() -> impl Generator<NameConstraints> {
     })
 }
 
+fn http_uri() -> impl Generator<GeneralName> {
+    |tc: &mut TestCase| {
+        let host = host_name().draw(tc)?;
+        let local = text(1..=8, ALPHABET).draw(tc)?;
+        Ok(GeneralName::uri(&format!("http://{host}/{local}")))
+    }
+}
+
+/// cRLDistributionPoints values of one or two points, each with a
+/// `fullName` of one or two HTTP URIs and neither `reasons` nor
+/// `cRLIssuer`.
+pub fn crl_distribution_points() -> impl Generator<CrlDistributionPoints> {
+    labeled(CRL_DISTRIBUTION_POINTS, |tc: &mut TestCase| {
+        let mut points = Vec::new();
+        for names in vec(1..=2, vec(1..=2, http_uri())).draw(tc)? {
+            points.push(DistributionPoint::full_name(names));
+        }
+        Ok(CrlDistributionPoints { points })
+    })
+}
+
+/// authorityInfoAccess values of one to three descriptions, each an
+/// id-ad-ocsp or id-ad-caIssuers method with an HTTP URI.
+pub fn authority_info_access() -> impl Generator<AuthorityInfoAccess> {
+    labeled(AUTHORITY_INFO_ACCESS, |tc: &mut TestCase| {
+        let mut descriptions = Vec::new();
+        for (ocsp, location) in vec(1..=3, |tc: &mut TestCase| {
+            Ok((booleans().draw(tc)?, http_uri().draw(tc)?))
+        })
+        .draw(tc)?
+        {
+            descriptions.push(AccessDescription {
+                method: if ocsp {
+                    oid::AD_OCSP
+                } else {
+                    oid::AD_CA_ISSUERS
+                }
+                .to_vec(),
+                location,
+            });
+        }
+        Ok(AuthorityInfoAccess { descriptions })
+    })
+}
+
 fn optional<T>(tc: &mut TestCase, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
     let present = booleans().draw(tc)?;
     let value = generator.draw(tc)?;
@@ -438,8 +487,10 @@ pub struct CertParts {
 /// ([`key_usages`]), extKeyUsage ([`ext_key_usages`]), subjectAltName
 /// ([`subject_alt_names`]), subjectKeyIdentifier and
 /// authorityKeyIdentifier, certificatePolicies ([`certificate_policies`])
-/// and nameConstraints ([`name_constraints`], for a CA only), drawn so that
-/// they fit together (keyCertSign
+/// nameConstraints ([`name_constraints`], for a CA only),
+/// cRLDistributionPoints ([`crl_distribution_points`]) and
+/// authorityInfoAccess ([`authority_info_access`]), drawn so that they fit
+/// together (keyCertSign
 /// comes with cA, a pathLenConstraint with keyCertSign, a CA has a subject
 /// key identifier, a certificate that is not self-signed has an authority
 /// key identifier of its issuer's key), and a non-critical extension under
@@ -473,6 +524,8 @@ pub fn tbs_parts(
         let san = optional(tc, subject_alt_names())?;
         let policies = optional(tc, certificate_policies())?;
         let constraints = optional(tc, name_constraints())?;
+        let crl_points = optional(tc, crl_distribution_points())?;
+        let access = optional(tc, authority_info_access())?;
         let with_ski = booleans().draw(tc)?;
         let with_aki = booleans().draw(tc)?;
         let opaque = booleans().draw(tc)?;
@@ -512,6 +565,8 @@ pub fn tbs_parts(
                 .filter(|_| basic.is_some_and(|b| b.ca))
                 .map(|v| v.to_extension()),
         );
+        extensions.extend(crl_points.map(|v| v.to_extension()));
+        extensions.extend(access.map(|v| v.to_extension()));
         if opaque {
             extensions.push(Extension::new(OPAQUE_EXTENSION, false, opaque_value));
         }
@@ -575,6 +630,7 @@ mod tests {
         Body, EncodeLimits, Limits, Node, TimeKind, collect_labels, decode_time, encode, parse,
     };
     use crate::engine::Budget;
+    use crate::pki::DistributionPointName;
 
     const SEEDS: u64 = 300;
 
@@ -946,6 +1002,49 @@ mod tests {
     }
 
     #[test]
+    fn generated_crl_distribution_points_are_http_names_and_round_trip() {
+        for seed in 0..SEEDS {
+            let value = crl_distribution_points()
+                .draw(&mut case(seed))
+                .expect("draws");
+            assert!((1..=2).contains(&value.points.len()), "seed {seed}");
+            for point in &value.points {
+                let Some(DistributionPointName::Full(names)) = &point.name else {
+                    panic!("seed {seed}: no full name");
+                };
+                assert!((1..=2).contains(&names.len()));
+                assert!(
+                    names
+                        .iter()
+                        .all(|n| matches!(n, GeneralName::Uri(u) if u.starts_with(b"http://")))
+                );
+                assert!(point.reasons.is_none() && point.crl_issuer.is_none());
+            }
+            assert_round_trips_as_der(&value.value());
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+    }
+
+    #[test]
+    fn generated_authority_info_access_uses_the_two_methods_and_round_trips() {
+        let (mut ocsp, mut issuers) = (false, false);
+        for seed in 0..SEEDS {
+            let value = authority_info_access()
+                .draw(&mut case(seed))
+                .expect("draws");
+            assert!((1..=3).contains(&value.descriptions.len()), "seed {seed}");
+            for description in &value.descriptions {
+                ocsp |= description.method == oid::AD_OCSP;
+                issuers |= description.method == oid::AD_CA_ISSUERS;
+                assert!(matches!(description.location, GeneralName::Uri(_)));
+            }
+            assert_round_trips_as_der(&value.value());
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+        assert!(ocsp && issuers);
+    }
+
+    #[test]
     fn generated_key_identifiers_round_trip() {
         let mut issuer = false;
         for seed in 0..SEEDS {
@@ -1012,8 +1111,8 @@ mod tests {
                 assert_eq!(value.len(), 24, "seed {seed}: {value:x?}");
             }
         }
-        // The eight typed extensions and the opaque one.
-        assert_eq!(seen.len(), 9, "{seen:x?}");
+        // The ten typed extensions and the opaque one.
+        assert_eq!(seen.len(), 11, "{seen:x?}");
         assert!(ca_with_usage, "no CA with a key usage");
         assert!(ca, "no CA");
         assert!(without_aki, "every certificate had an AKI");

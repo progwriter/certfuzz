@@ -126,6 +126,10 @@ pub const ANY_POLICY: Arcs = &[2, 5, 29, 32, 0];
 pub const QT_CPS: Arcs = &[1, 3, 6, 1, 5, 5, 7, 2, 1];
 /// id-qt-unotice, the user notice qualifier.
 pub const QT_UNOTICE: Arcs = &[1, 3, 6, 1, 5, 5, 7, 2, 2];
+/// id-ad-ocsp (RFC 5280 4.2.2.1).
+pub const AD_OCSP: Arcs = &[1, 3, 6, 1, 5, 5, 7, 48, 1];
+/// id-ad-caIssuers.
+pub const AD_CA_ISSUERS: Arcs = &[1, 3, 6, 1, 5, 5, 7, 48, 2];
 
 /// id-kp-serverAuth. The key purposes are from RFC 5280 4.2.1.12.
 pub const KP_SERVER_AUTH: Arcs = &[1, 3, 6, 1, 5, 5, 7, 3, 1];
@@ -202,6 +206,8 @@ mod tests {
         ("ANY_POLICY", ANY_POLICY),
         ("QT_CPS", QT_CPS),
         ("QT_UNOTICE", QT_UNOTICE),
+        ("AD_OCSP", AD_OCSP),
+        ("AD_CA_ISSUERS", AD_CA_ISSUERS),
         ("KP_SERVER_AUTH", KP_SERVER_AUTH),
         ("KP_CLIENT_AUTH", KP_CLIENT_AUTH),
         ("KP_CODE_SIGNING", KP_CODE_SIGNING),

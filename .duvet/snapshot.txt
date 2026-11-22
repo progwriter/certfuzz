@@ -160,6 +160,20 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
   SECTION: [Extended Key Usage](#section-4.2.1.12)
     TEXT[implementation,test]:    ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
 
+  SECTION: [CRL Distribution Points](#section-4.2.1.13)
+    TEXT[implementation,test]: The extension SHOULD be non-critical, but this profile
+    TEXT[implementation,test]:    RECOMMENDS support for this extension by CAs and applications.
+    TEXT[implementation,test]:    While each of these fields is optional, a DistributionPoint MUST NOT
+    TEXT[implementation,test]:    consist of only the reasons field; either distributionPoint or
+    TEXT[implementation,test]:    cRLIssuer MUST be present.
+    TEXT[implementation,test]:    CRLDistributionPoints ::= SEQUENCE SIZE (1..MAX) OF DistributionPoint
+
+  SECTION: [Authority Information Access](#section-4.2.2.1)
+    TEXT[implementation,test]: Conforming CAs MUST mark this
+    TEXT[implementation,test]:    extension as non-critical.
+    TEXT[implementation,test]:    AuthorityInfoAccessSyntax  ::=
+    TEXT[implementation,test]:            SEQUENCE SIZE (1..MAX) OF AccessDescription
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
   SECTION: [Unrestricted Algorithm Identifier and Parameters](#section-2.1.1)
     TEXT[implementation,test]:    The parameter for id-ecPublicKey is as follows and MUST always be

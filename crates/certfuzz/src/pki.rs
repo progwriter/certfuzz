@@ -46,7 +46,9 @@
 //! - certificatePolicies ([`CertificatePolicies`],
 //!   `pki.certificate-policies.*`) and nameConstraints
 //!   ([`NameConstraints`], `pki.name-constraints.*`, with the
-//!   certificate-level [`label_name_constraints_in_end_entity`]), and
+//!   certificate-level [`label_name_constraints_in_end_entity`]),
+//!   cRLDistributionPoints ([`CrlDistributionPoints`], `pki.crl-dp.*`) and
+//!   authorityInfoAccess ([`AuthorityInfoAccess`], `pki.aia.*`), and
 //!   generators for them;
 //! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
 //!   replace, and [`Extension`], with the labels that follow from the fields
@@ -60,9 +62,11 @@
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
 
+mod aia;
 mod algorithm;
 mod alt_name;
 mod certificate;
+mod crl_dp;
 #[cfg(feature = "dsa")]
 mod dsa;
 #[cfg(feature = "ec")]
@@ -86,6 +90,7 @@ mod serial;
 mod signer;
 mod time;
 
+pub use aia::{AccessDescription, AuthorityInfoAccess, AuthorityInfoAccessViolation};
 pub use algorithm::{
     Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
     signature_algorithm,
@@ -94,6 +99,7 @@ pub use alt_name::{GeneralName, SubjectAltName, label_noncritical_san};
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
 };
+pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
 #[cfg(feature = "ec")]
