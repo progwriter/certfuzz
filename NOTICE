@@ -1,2 +1,16 @@
 certfuzz
 Copyright 2026 Victor Heorhiadi
+
+This repository includes text from the CA/Browser Forum Baseline Requirements
+for the Issuance and Management of Publicly-Trusted TLS Server Certificates,
+version 2.3.1, copyright CA/Browser Forum, licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/); source:
+https://github.com/cabforum/servercert/blob/3574ae809e5f909b58ee4c26b7bac4a3b9e78421/docs/BR.md
+(`.duvet/specifications/cabforum/BR.md`, unmodified).
+
+This repository includes the text of RFC 5280, copyright IETF Trust and the
+persons identified as the document authors. RFC 5280 was published before
+2015, so it is reproduced unmodified under BCP 78 (RFC 3978 section 7.1(b));
+see IETF Trust Legal Provisions section 2.c
+(https://trustee.ietf.org/license-info)
+(`.duvet/specifications/www.rfc-editor.org/rfc/rfc5280.txt`, unmodified).
