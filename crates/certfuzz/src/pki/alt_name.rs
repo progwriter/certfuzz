@@ -321,11 +321,11 @@ mod tests {
             // value }.
             (
                 GeneralName::Other {
-                    type_id: vec![1, 3, 6, 1, 4, 1, 99999, 2],
+                    type_id: vec![1, 3, 6, 1, 4, 1, 32473, 2],
                     value: utf8("u"),
                 },
                 &[
-                    0xa0, 0x10, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02,
+                    0xa0, 0x10, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x02,
                     0xa0, 0x03, 0x0c, 0x01, b'u',
                 ],
             ),

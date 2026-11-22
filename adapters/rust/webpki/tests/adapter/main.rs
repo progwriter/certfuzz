@@ -259,10 +259,10 @@ fn unknown_critical_extension_is_a_policy_reject() {
         let Body::Constructed(exts) = &mut list.body else {
             panic!("extensions");
         };
-        // 1.3.6.1.4.1.99999.1, critical, empty SEQUENCE.
+        // 1.3.6.1.4.1.32473.1, critical, empty SEQUENCE.
         let oid = Node::new(
             universal(6),
-            Body::Primitive(vec![0x2b, 6, 1, 4, 1, 0x86, 0x8d, 0x1f, 1]),
+            Body::Primitive(vec![0x2b, 6, 1, 4, 1, 0x81, 0xfd, 0x59, 1]),
         );
         let critical = Node::new(universal(1), Body::Primitive(vec![0xff]));
         let value = Node::new(universal(4), Body::Primitive(vec![0x30, 0]));

@@ -258,7 +258,7 @@ X4	extension 3 (OID 551d0e) twice	accept
 X4	extension 4 (OID 551d23) twice	accept
 X4	extension 5 (OID 551d1e) twice	reject Policy (ExtensionValueInvalid)
 X4	extension 6 (OID 2b06010505070101) twice	accept
-X4	extension 7 (OID 2b06010401868d1f01) twice	accept
+X4	extension 7 (OID 2b0601040181fd5901) twice	accept
 X5	empty Extensions SEQUENCE	accept
 X6	serial tagged [2]	reject Encoding (BadDer)
 X6	serial high-tag form 1f 02	reject Encoding (BadDer)

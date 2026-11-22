@@ -314,7 +314,7 @@ mod tests {
     fn notice_policy(text: DisplayText) -> CertificatePolicies {
         CertificatePolicies {
             policies: vec![PolicyInformation {
-                policy: vec![1, 3, 6, 1, 4, 1, 99999, 3],
+                policy: vec![1, 3, 6, 1, 4, 1, 32473, 3],
                 qualifiers: vec![PolicyQualifier::UserNotice(UserNotice {
                     notice_ref: None,
                     explicit_text: Some(text),
@@ -354,7 +354,7 @@ mod tests {
         );
         let with_reference = CertificatePolicies {
             policies: vec![PolicyInformation {
-                policy: vec![1, 3, 6, 1, 4, 1, 99999, 3],
+                policy: vec![1, 3, 6, 1, 4, 1, 32473, 3],
                 qualifiers: vec![PolicyQualifier::UserNotice(UserNotice {
                     notice_ref: Some(NoticeReference {
                         organization: DisplayText::Utf8("Org".to_owned()),
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(
             extension_der(&with_reference),
             unhex(concat!(
-                "30350603551d20042e302c302a06092b06010401868d1f03301d301b06082b0601",
+                "30350603551d20042e302c302a06092b0601040181fd5903301d301b06082b0601",
                 "0505070202300f300d0c034f72673006020101020102"
             ))
         );

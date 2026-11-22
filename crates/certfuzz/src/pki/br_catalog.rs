@@ -564,7 +564,7 @@ static CATALOG: &[BrEntry] = &[
         purposes(b, &[oid::KP_SERVER_AUTH, forbidden])
     }),
     entry(EKU_OTHER_PURPOSE, NOT_ROOT, |b, _, _| {
-        purposes(b, &[oid::KP_SERVER_AUTH, &[1, 3, 6, 1, 4, 1, 99999, 4]])
+        purposes(b, &[oid::KP_SERVER_AUTH, &[1, 3, 6, 1, 4, 1, 32473, 4]])
     }),
     entry(AIA_MISSING, NOT_ROOT, |b, tc, _| {
         remove(&mut b.parts, oid::AUTHORITY_INFO_ACCESS);

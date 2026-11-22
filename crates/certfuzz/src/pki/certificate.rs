@@ -622,7 +622,7 @@ mod tests {
     };
 
     const ED25519: &[u64] = &[1, 3, 101, 112];
-    const TEST_EXTENSION: &[u64] = &[1, 3, 6, 1, 4, 1, 99999, 1];
+    const TEST_EXTENSION: &[u64] = &[1, 3, 6, 1, 4, 1, 32473, 1];
 
     fn der(node: &Node) -> Vec<u8> {
         encode(node, &EncodeLimits::default()).expect("encodes")
@@ -837,7 +837,7 @@ mod tests {
         let mut t = tbs();
         t.extensions = vec![
             extension(TEST_EXTENSION),
-            extension(&[1, 3, 6, 1, 4, 1, 99999, 2]),
+            extension(&[1, 3, 6, 1, 4, 1, 32473, 2]),
             extension(TEST_EXTENSION),
         ];
         let node = t.to_node();
@@ -908,7 +908,7 @@ mod tests {
 
     #[test]
     fn raw_extensions_carry_their_octets_unchecked() {
-        let e = Extension::raw(&[1, 3, 6, 1, 4, 1, 99999, 1], false, vec![0xff, 0x00, 0x13]);
+        let e = Extension::raw(&[1, 3, 6, 1, 4, 1, 32473, 1], false, vec![0xff, 0x00, 0x13]);
         let bytes = der(&e.to_node().unwrap());
         assert_eq!(bytes[bytes.len() - 5..], [0x04, 0x03, 0xff, 0x00, 0x13]);
     }
@@ -1272,7 +1272,7 @@ mod signing_tests {
         value.encoding.length = LengthForm::Long { octets: 1 };
         let mut t = tbs(&signer);
         t.extensions.push(
-            Extension::new(&[1, 3, 6, 1, 4, 1, 99999, 1], false, value)
+            Extension::new(&[1, 3, 6, 1, 4, 1, 32473, 1], false, value)
                 .to_node()
                 .unwrap(),
         );

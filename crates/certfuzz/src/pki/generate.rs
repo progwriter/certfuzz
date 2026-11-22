@@ -48,8 +48,9 @@ const TBS: SpanLabel = SpanLabel::from_name("pki.tbs");
 const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 
 /// The OID of the extension that generated certificates may carry: under
-/// an arbitrary private arc, so that no profile gives it a meaning.
-pub(super) const OPAQUE_EXTENSION: Arcs = &[1, 3, 6, 1, 4, 1, 99999, 1];
+/// the private enterprise number 32473, which RFC 5612 reserves for
+/// documentation, so that no profile or vendor gives it a meaning.
+pub(super) const OPAQUE_EXTENSION: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 1];
 
 /// The attribute types names are drawn from.
 const ATTRIBUTES: &[Arcs] = &[
@@ -182,8 +183,8 @@ pub fn serials() -> impl Generator<Serial> {
     })
 }
 
-/// The type of an `otherName`, under a private arc.
-const OTHER_NAME_TYPE: Arcs = &[1, 3, 6, 1, 4, 1, 99999, 2];
+/// The type of an `otherName`, under the documentation arc of RFC 5612.
+const OTHER_NAME_TYPE: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 2];
 
 /// The key purposes extKeyUsage values are drawn from.
 const PURPOSES: &[Arcs] = &[
@@ -372,7 +373,7 @@ const POLICIES: &[Arcs] = &[
     oid::ANY_POLICY,
     &[2, 23, 140, 1, 2, 1],
     &[2, 23, 140, 1, 2, 2],
-    &[1, 3, 6, 1, 4, 1, 99999, 3],
+    &[1, 3, 6, 1, 4, 1, 32473, 3],
 ];
 
 fn policy_qualifiers() -> impl Generator<PolicyQualifier> {

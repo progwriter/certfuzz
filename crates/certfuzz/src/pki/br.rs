@@ -513,7 +513,7 @@ pub fn br_parts(
             let with_constraints = booleans().draw(tc)?;
             let mut policies = vec![PolicyInformation::new(DOMAIN_VALIDATED)];
             if with_other {
-                policies.push(PolicyInformation::new(&[1, 3, 6, 1, 4, 1, 99999, 3]));
+                policies.push(PolicyInformation::new(&[1, 3, 6, 1, 4, 1, 32473, 3]));
             }
             // Both bits together are NOT RECOMMENDED for RSA (7.1.2.7.11),
             // and digitalSignature is the one the table says SHOULD be set.
