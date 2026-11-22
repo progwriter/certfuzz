@@ -31,12 +31,16 @@
 //!   with SHA-256, SHA-384 and SHA-512; ML-DSA-44, -65 and -87 (FIPS 204,
 //!   RFC 9881, `MlDsaSigner`) behind `ml-dsa`, deterministic by default;
 //!   DSA with SHA-256 (RFC 3279, RFC 5758, RFC 6979, `DsaSigner`) behind
-//!   `dsa`, on fixed 2048/256 domain parameters.
+//!   `dsa`, on fixed 2048/256 domain parameters;
+//! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
+//!   replace, and [`Extension`], with the labels that follow from the fields
+//!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`).
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
 
 mod algorithm;
+mod certificate;
 #[cfg(feature = "dsa")]
 mod dsa;
 #[cfg(feature = "ec")]
@@ -60,6 +64,7 @@ pub use algorithm::{
     Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
     signature_algorithm,
 };
+pub use certificate::{Extension, Tbs, Version, unique_id};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
 #[cfg(feature = "ec")]

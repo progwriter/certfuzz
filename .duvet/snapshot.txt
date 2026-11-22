@@ -15,6 +15,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc3279
     TEXT[implementation,test]:    data element.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
+  SECTION: [Version](#section-4.1.2.1)
+    TEXT[test]: When
+    TEXT[test]:    extensions are used, as expected in this profile, version MUST be 3
+    TEXT[test]:    (value is 2).
+
   SECTION: [Serial Number](#section-4.1.2.2)
     TEXT[test]:    The serial number MUST be a positive integer assigned by the CA to
     TEXT[test]:    each certificate.
@@ -44,6 +49,19 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:    (i.e., times are YYYYMMDDHHMMSSZ), even where the number of seconds
     TEXT[implementation]:    is zero.
     TEXT[implementation,test]: GeneralizedTime values MUST NOT include fractional seconds.
+
+  SECTION: [Unique Identifiers](#section-4.1.2.8)
+    TEXT[implementation,test]:    These fields MUST only appear if the version is 2 or 3 (Section
+    TEXT[implementation,test]:    4.1.2.1).  These fields MUST NOT appear if the version is 1.
+    TEXT[test]: CAs conforming to this profile MUST NOT generate
+    TEXT[test]:    certificates with unique identifiers.
+
+  SECTION: [Certificate Extensions](#section-4.2)
+    TEXT[implementation]: the OID appears as the field
+    TEXT[implementation]:    extnID and the corresponding ASN.1 DER encoded structure is the value
+    TEXT[implementation]:    of the octet string extnValue.
+    TEXT[test]: A certificate MUST NOT include more
+    TEXT[test]:    than one instance of a particular extension.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
   SECTION: [Unrestricted Algorithm Identifier and Parameters](#section-2.1.1)
