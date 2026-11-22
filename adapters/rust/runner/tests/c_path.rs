@@ -22,8 +22,9 @@ use certfuzz::engine::{Budget, TestCase};
 use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::generate::sign_parts;
 use certfuzz::pki::{
-    CertificatePolicies, ChainProfile, Curve, EdgeDefect, Expectation, Extension, KeyKind, KeyPool,
-    PathCase, PolicyInformation, Role, TrustGraph, bettertls_cases,
+    AkiMode, AuthorityKeyIdentifier, CertificatePolicies, ChainProfile, Curve, EdgeDefect,
+    Expectation, Extension, GeneralName, KeyKind, KeyPool, PathCase, PolicyInformation, Role,
+    Serial, TrustGraph, bettertls_cases,
 };
 use certfuzz_target::{
     Feature, Op, Outcome, PathContext, PathRequirements, PeerName, PolicyInput, Purpose, Reject,
@@ -227,6 +228,7 @@ fn path_features(lib: &str) -> BTreeSet<Feature> {
         Feature::AnchorOfferedAsIntermediate,
         Feature::CaCertAsAnchor,
         Feature::ReportsChain,
+        Feature::AkidIssuerMatching,
     ]);
     if lib != "boringssl" {
         features.insert(Feature::NameConstraintsIp);
@@ -689,6 +691,140 @@ fn with_extension(case: &PathCase, extension: &Extension, on: impl Fn(Role) -> b
         out.certs[at] = sign_parts(&mut tc, &pool, issuer, &parts).expect("signs").0;
     }
     out
+}
+
+/// `case` with the leaf's authorityKeyIdentifier replaced by `aki`, or
+/// left out if `None`, and the leaf signed again.
+fn with_leaf_aki(case: &PathCase, aki: Option<&AuthorityKeyIdentifier>) -> PathCase {
+    // extnID authorityKeyIdentifier (2.5.29.35), after the SEQUENCE header.
+    const AKI_OID: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x23];
+    let pool = KeyPool::new(POOL_SEED);
+    let mut tc = TestCase::random(0, Budget::default());
+    let mut out = case.clone();
+    let leaf = usize::try_from(case.leaf).expect("an index");
+    let edge = &case.graph.edges[case.graph.pool[leaf]];
+    let mut parts = edge.parts.clone();
+    parts.tbs.extensions.retain(|ext| {
+        let der = encode(ext, &EncodeLimits::default()).expect("encodes");
+        der.get(2..2 + AKI_OID.len()) != Some(AKI_OID)
+    });
+    if let Some(aki) = aki {
+        parts
+            .tbs
+            .extensions
+            .push(aki.to_extension().to_node().expect("encodes"));
+    }
+    let issuer = case.graph.entities[edge.issuer].key.0;
+    out.certs[leaf] = sign_parts(&mut tc, &pool, issuer, &parts).expect("signs").0;
+    out
+}
+
+/// The authorityCertIssuer and authorityCertSerialNumber that name the
+/// certificate at pool index `at`: its issuer's name and its serial.
+fn issuer_and_serial(case: &PathCase, at: u32) -> AuthorityKeyIdentifier {
+    let edge = &case.graph.edges[case.graph.pool[usize::try_from(at).expect("an index")]];
+    let serial = encode(&edge.parts.tbs.serial, &EncodeLimits::default()).expect("encodes");
+    AuthorityKeyIdentifier {
+        key_id: None,
+        issuer: Some(vec![GeneralName::Directory(
+            case.graph.entities[edge.issuer].name.clone(),
+        )]),
+        // 02, a one-octet length, then the contents.
+        serial: Some(Serial::from_magnitude(&serial[2..]).expect("a serial")),
+    }
+}
+
+/// AkidIssuerMatching: X509_check_issued() runs X509_check_akid() on every
+/// candidate (aws-lc v3_purp.c:540, openssl v3_purp.c:997 through
+/// ossl_x509_likely_issued, boringssl v3_purp.cc:441), which refuses a
+/// keyIdentifier other than the candidate's subjectKeyIdentifier and an
+/// authorityCertSerialNumber or authorityCertIssuer other than the
+/// candidate's serial and issuer name. So a leaf whose AKI names another key,
+/// or another serial, finds no issuer although its issuer's name and key are
+/// right; an AKI of the right issuer and serial without a keyIdentifier, or
+/// no AKI, finds it by name (OpenSSL's X509_STRICT asks for the
+/// keyIdentifier, finding P5).
+#[test]
+fn an_issuer_the_authority_key_identifier_does_not_name_is_not_taken() {
+    let case = plain_case(1);
+    let path = reachable(&case).expect("a path").to_vec();
+    let right = issuer_and_serial(&case, path[1]);
+    let mut other_serial = right.clone();
+    other_serial.serial = Some(Serial::from_magnitude(&[0x7e; 9]).expect("a serial"));
+    let wrong_key = with_leaf_aki(
+        &case,
+        Some(&AuthorityKeyIdentifier::from_key_id(vec![0x5a; 20])),
+    );
+    let wrong_serial = with_leaf_aki(&case, Some(&other_serial));
+    let issuer_serial = with_leaf_aki(&case, Some(&right));
+    let absent = with_leaf_aki(&case, None);
+    each_lib(|lib, host| {
+        assert_eq!(ask(host, &case), Answer::Accepted(path.clone()), "{lib}");
+        for wrong in [&wrong_key, &wrong_serial] {
+            let answer = ask(host, wrong);
+            assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
+        }
+        for by_name in [&issuer_serial, &absent] {
+            let answer = ask(host, by_name);
+            if lib == "openssl" {
+                assert_eq!(
+                    answer.class(),
+                    Some(RejectClass::Policy),
+                    "{lib}: {answer:?}"
+                );
+            } else {
+                assert_eq!(answer, Answer::Accepted(path.clone()), "{lib}");
+            }
+        }
+    });
+}
+
+/// On generated cases where a certificate's authorityKeyIdentifier names a
+/// decoy (`AkiMode::Wrong`, `pki.chain.aki-names-decoy`), its real issuer
+/// matches by name but not by AKI, and the decoy matches by name and AKI but
+/// did not sign it. A builder that matches by AKI takes the decoy or nothing,
+/// so no accepted chain has such a certificate below its anchor, and cases
+/// whose expected path does (the generator matches by name) are rejected.
+#[test]
+fn a_certificate_whose_aki_names_a_decoy_is_never_chained_to_its_real_issuer() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile().with_defects_max(0).with_extras_max(4);
+    let cases: Vec<PathCase> = (0..3000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .filter(|case| ids(case).contains(&"pki.chain.aki-names-decoy"))
+        .collect();
+    assert!(cases.len() > 20, "{}", cases.len());
+    let victim = |case: &PathCase, at: u32| {
+        let edge = case.graph.pool[usize::try_from(at).expect("an index")];
+        matches!(case.graph.edges[edge].aki, AkiMode::Wrong(_))
+    };
+    each_lib(|lib, host| {
+        let (mut accepted, mut through_victim, mut rejected) = (0, 0, 0);
+        for case in &cases {
+            let answer = ask(host, case);
+            if let Answer::Accepted(chain) = &answer {
+                // An anchor ends the chain, so its own AKI is not matched.
+                let issued = chain.split_last().map_or(&[][..], |(_, below)| below);
+                assert!(
+                    !issued.iter().any(|&at| victim(case, at)),
+                    "{lib}: {chain:?} of {case:?}"
+                );
+                accepted += 1;
+            }
+            let expected = reachable(case).unwrap_or_default();
+            let below = expected.split_last().map_or(&[][..], |(_, below)| below);
+            if below.iter().any(|&at| victim(case, at)) {
+                through_victim += 1;
+                rejected += usize::from(!answer.accepted());
+            }
+        }
+        eprintln!(
+            "{lib}: {} cases, {accepted} accepted; {rejected} of {through_victim} whose expected \
+             path goes through a certificate whose AKI names a decoy rejected",
+            cases.len()
+        );
+        assert!(accepted > 0 && rejected > 0, "{lib}");
+    });
 }
 
 /// `case` with every certificate asserting `policy` and signed again.
