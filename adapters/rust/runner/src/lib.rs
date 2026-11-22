@@ -2,8 +2,9 @@
 //! `certfuzz-rust`: runs the parse and verify differential over the Rust
 //! stack adapters.
 //!
-//! Owns the list of registered targets, the adapter from
-//! `certfuzz::host::InProcess` to `certfuzz::diff::Host`, the command line
+//! Owns the list of registered targets, the adapters from
+//! `certfuzz::host::InProcess` and `certfuzz::host::process::Process` to
+//! `certfuzz::diff::Host`, the command line
 //! and the text report. Wiring this into `certfuzz::cli::run` waits for that
 //! function to exist; the adapters are added to [`targets`] as they land.
 
@@ -16,6 +17,7 @@ use std::rc::Rc;
 use certfuzz::diff::{Differential, Group, GroupKey, Host, Kind, Report, Requirement};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::host::InProcess;
+use certfuzz::host::process::Process;
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
 use certfuzz_adapter_webpki::WebpkiTarget;
 use certfuzz_adapter_x509_cert::X509CertTarget;
@@ -55,6 +57,46 @@ pub struct Hosted {
 }
 
 impl Host for Hosted {
+    fn handshake(&self) -> &Handshake {
+        self.host.handshake()
+    }
+
+    fn run_gated(
+        &mut self,
+        batch: &[Request<'_>],
+        requirements: &[Option<Requirement>],
+    ) -> Vec<Outcome> {
+        let outcomes = self.host.run_gated(batch, requirements);
+        if let Some(detail) = self.host.unreproduced() {
+            let name = self.host.handshake().name.clone();
+            let mut notes = self.unreproduced.borrow_mut();
+            let entry = notes.entry(name).or_insert_with(|| (0, detail.to_owned()));
+            entry.0 += 1;
+        }
+        outcomes
+    }
+}
+
+/// A worker process seen as a `diff::Host`. The crashes of the worker that a
+/// replay did not reproduce are noted in `unreproduced`, under the name of
+/// the worker, like those of [`Hosted`].
+pub struct ProcessHosted {
+    host: Process,
+    unreproduced: Unreproduced,
+}
+
+impl ProcessHosted {
+    /// Wraps a started worker.
+    #[must_use]
+    pub fn new(host: Process, unreproduced: &Unreproduced) -> Self {
+        ProcessHosted {
+            host,
+            unreproduced: Rc::clone(unreproduced),
+        }
+    }
+}
+
+impl Host for ProcessHosted {
     fn handshake(&self) -> &Handshake {
         self.host.handshake()
     }

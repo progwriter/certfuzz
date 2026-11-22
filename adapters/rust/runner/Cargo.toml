@@ -24,6 +24,7 @@ certfuzz = { path = "../../../crates/certfuzz", default-features = false, featur
     "ml-dsa",
     "dsa",
     "weak-crypto",
+    "host-subprocess",
 ] }
 
 [dev-dependencies]
