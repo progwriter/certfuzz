@@ -18,6 +18,12 @@
 //! ECDSA on P-256, P-384 and P-521; an RSA key signs with RSASSA-PKCS1-v1_5
 //! and SHA-256, which is what the pool's keys do.
 //!
+//! The names are valid as names: a dNSName ends in one of a few real
+//! top-level domains ([`TLDS`]) and a countryName is a real ISO 3166-1
+//! alpha-2 code ([`COUNTRIES`]), not random letters, which are mostly not
+//! delegated or assigned. The other labels are random LDH strings, which
+//! the CA is not expected to have validated.
+//!
 //! Owns the generation of conforming certificates and the signing-time
 //! rules of the generator. Must not contain the rules ([`check_br`]) or the
 //! violations.
@@ -54,8 +60,6 @@ pub const BR_LEAF: &str = "br-leaf";
 
 const DAY: i64 = 86_400;
 const LDH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-const LETTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
-const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
 /// Why a Baseline Requirements profile cannot be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -211,12 +215,33 @@ impl BrParts {
     }
 }
 
+/// Real ISO 3166-1 alpha-2 codes: 7.1.4.2.1 asks a CA to check a countryName
+/// against that list, and random letters are mostly not assigned.
+const COUNTRIES: &[&str] = &[
+    "US", "DE", "FR", "GB", "JP", "CA", "AU", "NL", "SE", "CH", "BR", "IN", "IT", "ES", "NO",
+];
+
+/// Real top-level domains: a dNSName must end in a public suffix (3.2.2.4
+/// validates the Domain Name against the Public Suffix List), and random
+/// letters are mostly not delegated.
+const TLDS: &[&str] = &[
+    "com", "net", "org", "io", "de", "uk", "fr", "nl", "jp", "ca",
+];
+
+fn pick(list: &'static [&'static str]) -> impl Generator<&'static str> {
+    move |tc: &mut TestCase| {
+        let last = u64::try_from(list.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
+        let at = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        list.get(at).copied().ok_or(Stop::Invalid)
+    }
+}
+
 fn ca_names() -> impl Generator<Name> {
     |tc: &mut TestCase| {
-        let country = text(2..=2, UPPER).draw(tc)?;
+        let country = pick(COUNTRIES).draw(tc)?;
         let organization = text(1..=12, super::generate::ALPHABET).draw(tc)?;
         let common = text(1..=12, super::generate::ALPHABET).draw(tc)?;
-        Ok(ca_name(&country, &organization, &common))
+        Ok(ca_name(country, &organization, &common))
     }
 }
 
@@ -234,7 +259,7 @@ fn dns_names() -> impl Generator<String> {
     |tc: &mut TestCase| {
         let wildcard = booleans().draw(tc)?;
         let mut labels = vec(1..=2, text(1..=8, LDH)).draw(tc)?;
-        labels.push(text(2..=6, LETTERS).draw(tc)?);
+        labels.push(pick(TLDS).draw(tc)?.to_owned());
         let name = labels.join(".");
         Ok(if wildcard { format!("*.{name}") } else { name })
     }
@@ -271,12 +296,12 @@ fn leaf_names() -> impl Generator<LeafNames> {
         let more = vec(0..=2, san_names()).draw(tc)?;
         let with_name = booleans().draw(tc)?;
         let with_country = booleans().draw(tc)?;
-        let country = text(2..=2, UPPER).draw(tc)?;
+        let country = pick(COUNTRIES).draw(tc)?;
         let mut names = vec![GeneralName::dns(&first)];
         names.extend(more);
         Ok(LeafNames {
             names,
-            country: with_country.then_some(country),
+            country: with_country.then(|| country.to_owned()),
             common_name: with_name.then_some(first),
         })
     }
@@ -1399,6 +1424,22 @@ print('OK', n)
         let cert = b.sign(tc, pool).expect("signs");
         b.claims.clear();
         ids(&check_br(BrRole::Leaf, &cert))
+    }
+
+    #[test]
+    fn generated_names_end_in_a_real_tld_and_use_a_real_country() {
+        for seed in 0..200 {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let name = dns_names().draw(&mut tc).expect("draws");
+            let tld = name.rsplit('.').next().expect("a label");
+            assert!(TLDS.contains(&tld), "{name}");
+            let names = leaf_names().draw(&mut tc).expect("draws");
+            assert!(
+                names
+                    .country
+                    .is_none_or(|c| COUNTRIES.contains(&c.as_str()))
+            );
+        }
     }
 
     #[test]
