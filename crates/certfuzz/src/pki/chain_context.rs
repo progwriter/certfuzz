@@ -100,11 +100,18 @@ pub(super) fn mismatching(like: Option<&PeerName>) -> PeerName {
 /// Policy OIDs a context can ask for: anyPolicy and 1.3.6.1.4.1.32473.2,
 /// under the documentation arc of RFC 5612 that the generated certificates
 /// use (`generate::OPAQUE_EXTENSION` is .1 of it), which no one can be
-/// assigned.
-const POLICY_OIDS: [&[u8]; 2] = [
+/// assigned, and, for a chain whose certificates assert it, the
+/// domain-validated policy 2.23.140.1.2.1, so that a set without anyPolicy
+/// can be met.
+pub(super) const POLICY_OIDS: [&[u8]; 3] = [
     &[0x55, 0x1d, 0x20, 0x00],
     &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x02],
+    &[0x67, 0x81, 0x0c, 0x01, 0x02, 0x01],
 ];
+
+/// How many of [`POLICY_OIDS`] a chain of minimal certificates draws from:
+/// they assert no policy.
+pub(super) const MINIMAL_POLICY_OIDS: usize = 2;
 
 /// The most days after the signing time that a validation time is drawn
 /// for a chain of minimal certificates: inside the validity of every one.
@@ -133,7 +140,8 @@ fn present(tc: &mut TestCase, one_in: u64) -> Result<bool, Stop> {
 /// the SAN names `names`. Every option is a draw whose smallest value is
 /// "not set", and the time is the signing time at its smallest and
 /// `days_max` days after it at most, which is inside the validity of every
-/// certificate.
+/// certificate. The user-initial-policy-set is drawn from the first
+/// `policies` of [`POLICY_OIDS`].
 ///
 /// # Errors
 ///
@@ -143,7 +151,10 @@ pub(super) fn draw_context(
     signing: i64,
     days_max: u64,
     names: &[PeerName],
+    policies: usize,
 ) -> Result<ChainContext, Stop> {
+    let last =
+        u64::try_from(policies.clamp(1, POLICY_OIDS.len()) - 1).map_err(|_| Stop::Invalid)?;
     let days = integers(0..=days_max).draw(tc)?;
     let days = i64::try_from(days).map_err(|_| Stop::Invalid)?;
     let purpose = if present(tc, PURPOSE_ONE_IN)? {
@@ -170,7 +181,7 @@ pub(super) fn draw_context(
     };
     let policy = if present(tc, POLICY_ONE_IN)? {
         let initial = vec(0..=2, |tc: &mut TestCase| {
-            let pick = usize::try_from(integers(0..=1).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            let pick = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
             POLICY_OIDS
                 .get(pick)
                 .map(|oid| oid.to_vec())
@@ -210,7 +221,8 @@ mod tests {
         let runs = 4000;
         for seed in 0..runs {
             let mut tc = TestCase::random(seed, Budget::default());
-            let c = draw_context(&mut tc, 0, TIME_DAYS_MAX, &names).expect("draws");
+            let c = draw_context(&mut tc, 0, TIME_DAYS_MAX, &names, MINIMAL_POLICY_OIDS)
+                .expect("draws");
             let set = [
                 c.purpose.is_some(),
                 c.peer_name.is_some(),
@@ -238,5 +250,15 @@ mod tests {
         )
         .expect("encodes");
         assert_eq!(der.get(2..), Some(POLICY_OIDS[1]));
+    }
+
+    #[test]
+    fn the_third_policy_is_the_domain_validated_one_the_br_certificates_assert() {
+        let der = encode(
+            &oid(crate::pki::br_rules::DOMAIN_VALIDATED),
+            &EncodeLimits::default(),
+        )
+        .expect("encodes");
+        assert_eq!(der.get(2..), Some(POLICY_OIDS[2]));
     }
 }

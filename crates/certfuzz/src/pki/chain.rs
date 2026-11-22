@@ -23,7 +23,8 @@ use super::catalog::{remove, set};
 use super::certificate::Extension;
 use super::certificate::Tbs;
 use super::chain_context::{
-    ChainContext, EXCLUDED_DNS, PeerName, TIME_DAYS_MAX, draw_context, leaf_names, mismatching,
+    ChainContext, EXCLUDED_DNS, MINIMAL_POLICY_OIDS, POLICY_OIDS, PeerName, TIME_DAYS_MAX,
+    draw_context, leaf_names, mismatching,
 };
 use super::chain_defect::{EdgeDefect, Placement};
 use super::chain_extra::{
@@ -492,7 +493,11 @@ impl ChainProfile {
             validity.not_after.unix_seconds(),
         );
         let defects = draw_defects(tc, usize::from(self.defects_max), &topology.placements())?;
-        let mut context = draw_context(tc, signing.unix_seconds(), days_max, &names)?;
+        let policies = match self.edges {
+            EdgeProfile::Minimal => MINIMAL_POLICY_OIDS,
+            EdgeProfile::Br => POLICY_OIDS.len(),
+        };
+        let mut context = draw_context(tc, signing.unix_seconds(), days_max, &names, policies)?;
         if defects.contains(&(topology.leaf, EdgeDefect::LeafPeerNameMismatch)) {
             context.peer_name = Some(mismatching(context.peer_name.as_ref()));
         }
@@ -1455,11 +1460,12 @@ mod tests {
         // A BR chain's certificates assert the domain-validated policy
         // (leaves also another at times), which the context's private
         // policy is not.
-        let any = [0x55, 0x1d, 0x20, 0x00];
         let br = case.profile.contains("profile=br");
-        if context.policy.as_ref().is_some_and(|p| {
-            p.explicit && !(br && (p.initial.is_empty() || p.initial.iter().any(|i| *i == any)))
-        }) {
+        if context
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.explicit && !(br && br_policy_met(&p.initial)))
+        {
             ids.push("pki.chain.explicit-policy-unmet");
         }
         if context
@@ -1470,6 +1476,15 @@ mod tests {
             ids.push("pki.chain.leaf-peer-name-mismatch");
         }
         ids
+    }
+
+    /// Whether a defect-free BR path meets an explicit policy with the
+    /// user-initial-policy-set `initial`: it is any-policy (empty or with
+    /// anyPolicy), or it holds the domain-validated policy every
+    /// certificate asserts.
+    fn br_policy_met(initial: &[Vec<u8>]) -> bool {
+        let (any, dv) = (POLICY_OIDS[0], POLICY_OIDS[2]);
+        initial.is_empty() || initial.iter().any(|p| p == any || p == dv)
     }
 
     fn context_blocks(case: &PathCase) -> usize {
@@ -2254,10 +2269,10 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
     #[test]
     fn a_br_chain_meets_an_explicit_policy_that_a_minimal_one_cannot() {
         let pool = KeyPool::new(22);
-        let mut met = 0;
+        let (mut met, mut literal, mut unmet) = (0, 0, 0);
         for profile in [br_profile(br_kinds()), profile(kinds())] {
             let profile = profile.with_defects_max(0).with_extras_max(0);
-            for seed in 0..300 {
+            for seed in 0..600 {
                 let case = random(&profile, &pool, seed);
                 let Some(policy) = &case.context.policy else {
                     continue;
@@ -2265,13 +2280,27 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
                 let blocked = matches!(&case.expected, Expectation::Unreachable(l)
                     if l.iter().any(|l| l.id == "pki.chain.explicit-policy-unmet"));
                 let br = profile.edge_profile() == EdgeProfile::Br;
-                let any = policy.initial.is_empty()
-                    || policy.initial.contains(&vec![0x55, 0x1d, 0x20, 0x00]);
-                assert_eq!(blocked, policy.explicit && !(br && any), "seed {seed}");
-                met += usize::from(br && policy.explicit && !blocked);
+                let ok = br_policy_met(&policy.initial);
+                assert_eq!(blocked, policy.explicit && !(br && ok), "seed {seed}");
+                if !br {
+                    // A minimal chain's context never asks for the BR policy.
+                    assert!(!policy.initial.iter().any(|p| p == POLICY_OIDS[2]));
+                    continue;
+                }
+                let any =
+                    policy.initial.is_empty() || policy.initial.iter().any(|p| p == POLICY_OIDS[0]);
+                if policy.explicit {
+                    met += usize::from(!blocked);
+                    // Met through the intersection, not any-policy.
+                    literal += usize::from(!blocked && !any);
+                    unmet += usize::from(blocked);
+                }
             }
         }
-        assert!(met > 0);
+        assert!(
+            met > 0 && literal > 0 && unmet > 0,
+            "{met} {literal} {unmet}"
+        );
     }
 
     /// A BR chain's serials are drawn (BR 7.1.2: at least 64 bits from a
