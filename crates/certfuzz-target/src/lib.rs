@@ -19,7 +19,7 @@
 //! - [`Capabilities`] and [`Handshake`]: what a target declares.
 //! - [`Request`]: what the harness sends, and [`Verdict`]: what the adapter
 //!   answers. [`Outcome`] wraps a verdict with the failures only the harness
-//!   can observe.
+//!   can observe: crashes and [`Violation`]s of the contract.
 //! - [`FieldView`]: the fields an accepted parse reports, as DER bytes.
 //! - [`Target`]: the trait an adapter implements.
 //!
@@ -33,10 +33,11 @@ mod target;
 mod verdict;
 
 pub use capability::{
-    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, KeySizes, Op, SigAlg,
+    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, InvalidCapabilities,
+    KeySizes, Op, SigAlg,
 };
 pub use field::{
     BasicConstraints, Bytes, Extension, FieldView, GeneralName, Provenance, Time, Validity,
 };
 pub use target::{Request, Target};
-pub use verdict::{Outcome, Reject, RejectClass, Response, Verdict};
+pub use verdict::{Outcome, Reject, RejectClass, Response, Verdict, Violation};

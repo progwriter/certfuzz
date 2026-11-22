@@ -3,8 +3,12 @@
 //!
 //! [`Verdict`] is what an adapter produces. [`Outcome`] is what the harness
 //! records, which adds the failures an adapter cannot report about itself.
+//!
+//! This module owns the answer types. It must not contain request or
+//! capability declarations, which it only refers to, and no checking logic:
+//! the host decides when an answer is a violation.
 
-use crate::{Capability, FieldView};
+use crate::{Capability, Field, FieldView};
 
 /// The result of an accepted request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,8 +41,6 @@ pub enum RejectClass {
     Usage,
     /// A name error.
     Name,
-    /// A path-building or path-validation error.
-    Path,
     /// Anything else.
     Other,
 }
@@ -64,10 +66,41 @@ pub enum Verdict {
     Unsupported(Capability),
 }
 
+/// A breach of the contract, found by the host.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Violation {
+    /// The target answered `Unsupported` to a request inside its declaration.
+    #[error("unsupported answer to a declared request")]
+    UnsupportedButDeclared,
+    /// `run` appended a number of verdicts different from the batch length.
+    #[error("expected {expected} verdicts, got {got}")]
+    WrongVerdictCount {
+        /// The batch length.
+        expected: usize,
+        /// The number of verdicts appended.
+        got: usize,
+    },
+    /// The accepted response does not match the request: a parse view for a
+    /// verify request or the reverse.
+    #[error("response kind does not match the request")]
+    WrongResponseKind,
+    /// A field was reported although undeclared, or declared and missing.
+    #[error("field {0:?} does not match the declaration")]
+    FieldViewMismatch(Field),
+    /// The handshake names another contract version.
+    #[error("contract version {got}, expected {expected}")]
+    HandshakeVersion {
+        /// [`CONTRACT_VERSION`](crate::CONTRACT_VERSION).
+        expected: u32,
+        /// The version the target sent.
+        got: u32,
+    },
+}
+
 /// What the harness recorded for one request.
 ///
-/// Adapters never construct this type: crashes, timeouts and exhausted
-/// budgets are observed from outside the target.
+/// Adapters never construct this type: crashes and violations are observed
+/// from outside the target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The target returned a verdict.
@@ -77,14 +110,32 @@ pub enum Outcome {
         /// The panic message, signal or exit status.
         detail: String,
     },
-    /// The target did not answer in time.
-    Timeout {
-        /// The time spent, in nanoseconds.
-        elapsed_ns: u64,
-    },
-    /// The target exceeded a resource limit.
-    Resource {
-        /// The budget that was exceeded, for example `memory`.
-        budget: String,
-    },
+    /// The target broke the contract.
+    Violation(Violation),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn violations_describe_themselves() {
+        assert_eq!(
+            Violation::WrongVerdictCount {
+                expected: 3,
+                got: 2
+            }
+            .to_string(),
+            "expected 3 verdicts, got 2"
+        );
+        assert!(
+            Violation::FieldViewMismatch(Field::Serial)
+                .to_string()
+                .contains("Serial")
+        );
+        assert_ne!(
+            Outcome::Violation(Violation::WrongResponseKind),
+            Outcome::Violation(Violation::UnsupportedButDeclared)
+        );
+    }
 }

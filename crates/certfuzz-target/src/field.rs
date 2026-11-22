@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The fields an accepted parse reports.
 //!
-//! Values are DER bytes, never parsed forms, so adapters need no PKI model.
-//! Every [`FieldView`] member is an `Option` where `None` means the target
-//! does not report that field; the nested `Option` of the extension members
-//! means "the extension is absent".
+//! Values are DER bytes or content octets, never parsed forms, so adapters
+//! need no PKI model. Every [`FieldView`] member is an `Option` where `None`
+//! means the target does not declare that field; the nested `Option` of the
+//! extension members means "the extension is absent". A target declares a
+//! field only if it reports it completely and exactly (see
+//! [`Field`](crate::Field)): a declared field is `Some` on every accepted
+//! parse, an undeclared one is always `None`.
+//!
+//! This module owns the view types only. It must not contain decoding,
+//! normalization or comparison logic, and no request, verdict or capability
+//! types.
 
-/// Whether name bytes are the certificate's own or rebuilt by the stack.
+/// Whether name bytes are the certificate's own or rebuilt by the adapter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Provenance {
     /// The bytes were sliced from the input.
     Original,
-    /// The stack decoded the name and encoded it again, so the bytes may
-    /// differ from the input.
+    /// The stack or the adapter decoded the name, or wrapped parts of it, and
+    /// encoded it again, so the bytes may differ from the input.
     Reencoded,
 }
 
@@ -28,9 +35,11 @@ pub struct Bytes {
 /// One end of a validity period.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Time {
-    /// The UTCTime or GeneralizedTime TLV, if the target exposes it.
+    /// The original UTCTime or GeneralizedTime TLV, if the target exposes it.
     pub tlv: Option<Vec<u8>>,
-    /// The instant in seconds since the Unix epoch.
+    /// The instant in seconds since the Unix epoch, as the target interprets
+    /// the time: fractional seconds are floored, and a non-`Z` offset or a
+    /// second of 60 is reported as the target resolves it.
     pub unix: i64,
 }
 
@@ -56,21 +65,27 @@ pub struct Extension {
 }
 
 /// The decoded basicConstraints extension.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BasicConstraints {
     /// The cA flag, `false` when absent from the encoding.
     pub ca: bool,
-    /// pathLenConstraint, if present.
-    pub path_len: Option<u32>,
+    /// The INTEGER content octets of pathLenConstraint, if present. Octets
+    /// rather than a number: a deviation can encode a negative or oversized
+    /// value.
+    pub path_len: Option<Vec<u8>>,
 }
 
 /// One GeneralName of a subjectAltName.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralName {
-    /// The context-specific tag number of the choice, for example 2 for
-    /// dNSName and 7 for iPAddress.
+    /// The context-specific tag number of the choice in low-tag form, for
+    /// example 2 for dNSName and 7 for iPAddress. A name with a higher tag
+    /// number cannot be reported, so a target that meets one rejects the
+    /// certificate or does not declare the field.
     pub tag: u8,
-    /// The content octets of the name, without tag and length.
+    /// The content octets of the name, without tag and length. For a
+    /// constructed choice such as `[4]` directoryName this is the inner
+    /// TLV(s).
     pub value: Vec<u8>,
 }
 
@@ -87,18 +102,21 @@ pub struct FieldView {
     pub validity: Option<Validity>,
     /// The full SubjectPublicKeyInfo TLV.
     pub spki: Option<Vec<u8>>,
-    /// The extensions in encoded order.
+    /// The extensions in encoded order. An absent `[3]` and an empty one both
+    /// report an empty `Vec`. When an extension occurs more than once, the
+    /// typed fields below report the first in encoded order.
     pub extensions: Option<Vec<Extension>>,
     /// basicConstraints: the outer `None` is "not reported", the inner
     /// `None` is "extension absent".
     pub basic_constraints: Option<Option<BasicConstraints>>,
-    /// keyUsage as a bit set where bit `n` of the RFC 5280 KeyUsage
-    /// BIT STRING (digitalSignature is 0, keyCertSign is 5) is bit `n` of
-    /// the `u16`, counted from the least significant bit. The outer `None`
-    /// is "not reported", the inner `None` is "extension absent".
-    pub key_usage: Option<Option<u16>>,
-    /// extKeyUsage as OID content octets: the outer `None` is "not
-    /// reported", the inner `None` is "extension absent".
+    /// keyUsage as the BIT STRING contents: the unused-bits octet followed by
+    /// the bit octets. Octets rather than a bit set: a deviation can encode
+    /// more bits than a `u16` holds. The outer `None` is "not reported", the
+    /// inner `None` is "extension absent".
+    pub key_usage: Option<Option<Vec<u8>>>,
+    /// extKeyUsage as OID content octets, in encoded order with duplicates
+    /// kept: the outer `None` is "not reported", the inner `None` is
+    /// "extension absent".
     pub ext_key_usage: Option<Option<Vec<Vec<u8>>>>,
     /// subjectAltName: the outer `None` is "not reported", the inner `None`
     /// is "extension absent".

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The request type and the trait an adapter implements.
+//!
+//! This module owns what the harness sends and the calling convention. It
+//! must not contain verdict, outcome or capability types, which it only uses,
+//! and no transport, timing or process code.
 
 use crate::{Handshake, Op, Verdict};
 
@@ -37,14 +41,17 @@ impl Request<'_> {
 /// once, then [`run`](Target::run) with batches of requests. It never sends a
 /// request outside the declared [`Capabilities`](crate::Capabilities), so
 /// returning [`Verdict::Unsupported`] for a declared request is a contract
-/// violation. Adapters return [`Verdict`]s only; crashes and timeouts are
-/// recorded by the harness as [`Outcome`](crate::Outcome)s.
+/// violation. Adapters return [`Verdict`]s only; crashes and contract
+/// violations are recorded by the harness as [`Outcome`](crate::Outcome)s.
+/// Elapsed time is not part of the contract: it belongs to the host's report.
 pub trait Target {
     /// Describe the target and what it can do.
     fn handshake(&self) -> Handshake;
 
     /// Answer every request of `batch`, in order, by appending exactly
-    /// `batch.len()` verdicts to `out`. The vector is not cleared first.
+    /// `batch.len()` verdicts to `out`. The vector is not cleared first. If
+    /// the call panics, what `out` holds beyond its original length is
+    /// unspecified and the host truncates it.
     fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>);
 }
 

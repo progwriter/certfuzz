@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a target declares about itself.
 //!
-//! This module owns the declaration types and the checks that compare a
-//! declaration with a request. It must not contain request or verdict types.
+//! This module owns the declaration types and the checks of a declaration
+//! against an operation, an algorithm and a key size. It must not contain
+//! request, verdict or field-view types; it only names them in documentation.
 
 use std::collections::{BTreeMap, BTreeSet};
-
-use crate::Request;
 
 /// The version of this contract, sent in every [`Handshake`]. It changes when
 /// a type or a rule here changes incompatibly.
@@ -25,9 +24,10 @@ pub enum Op {
 
 /// A signature algorithm certfuzz can produce, with its parameters fixed.
 ///
-/// ECDSA is named by curve and hash so that a target can declare any
-/// combination; certfuzz itself signs only the pairs the Baseline
-/// Requirements permit.
+/// A `SigAlg` (and the key size next to it) names the algorithm and the key
+/// the signer actually used, whatever the AlgorithmIdentifier says as
+/// encoded: a deviation that rewrites the identifier does not change it.
+/// ECDSA appears only as the curve and hash pairs certfuzz signs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SigAlg {
     /// RSASSA-PKCS1-v1_5 with SHA-1.
@@ -48,20 +48,8 @@ pub enum SigAlg {
     RsaPssSha512,
     /// ECDSA on P-256 with SHA-256.
     EcdsaP256Sha256,
-    /// ECDSA on P-256 with SHA-384.
-    EcdsaP256Sha384,
-    /// ECDSA on P-256 with SHA-512.
-    EcdsaP256Sha512,
-    /// ECDSA on P-384 with SHA-256.
-    EcdsaP384Sha256,
     /// ECDSA on P-384 with SHA-384.
     EcdsaP384Sha384,
-    /// ECDSA on P-384 with SHA-512.
-    EcdsaP384Sha512,
-    /// ECDSA on P-521 with SHA-256.
-    EcdsaP521Sha256,
-    /// ECDSA on P-521 with SHA-384.
-    EcdsaP521Sha384,
     /// ECDSA on P-521 with SHA-512.
     EcdsaP521Sha512,
     /// Ed25519 in pure mode.
@@ -77,6 +65,26 @@ pub enum SigAlg {
 }
 
 impl SigAlg {
+    /// Every variant, in declaration order.
+    pub const ALL: [SigAlg; 16] = [
+        SigAlg::RsaPkcs1Sha1,
+        SigAlg::RsaPkcs1Sha256,
+        SigAlg::RsaPkcs1Sha384,
+        SigAlg::RsaPkcs1Sha512,
+        SigAlg::RsaPssSha1,
+        SigAlg::RsaPssSha256,
+        SigAlg::RsaPssSha384,
+        SigAlg::RsaPssSha512,
+        SigAlg::EcdsaP256Sha256,
+        SigAlg::EcdsaP384Sha384,
+        SigAlg::EcdsaP521Sha512,
+        SigAlg::Ed25519,
+        SigAlg::MlDsa44,
+        SigAlg::MlDsa65,
+        SigAlg::MlDsa87,
+        SigAlg::DsaSha256,
+    ];
+
     /// The stable name used in reports and replay records.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -90,13 +98,7 @@ impl SigAlg {
             SigAlg::RsaPssSha384 => "rsa-pss-sha384",
             SigAlg::RsaPssSha512 => "rsa-pss-sha512",
             SigAlg::EcdsaP256Sha256 => "ecdsa-p256-sha256",
-            SigAlg::EcdsaP256Sha384 => "ecdsa-p256-sha384",
-            SigAlg::EcdsaP256Sha512 => "ecdsa-p256-sha512",
-            SigAlg::EcdsaP384Sha256 => "ecdsa-p384-sha256",
             SigAlg::EcdsaP384Sha384 => "ecdsa-p384-sha384",
-            SigAlg::EcdsaP384Sha512 => "ecdsa-p384-sha512",
-            SigAlg::EcdsaP521Sha256 => "ecdsa-p521-sha256",
-            SigAlg::EcdsaP521Sha384 => "ecdsa-p521-sha384",
             SigAlg::EcdsaP521Sha512 => "ecdsa-p521-sha512",
             SigAlg::Ed25519 => "ed25519",
             SigAlg::MlDsa44 => "ml-dsa-44",
@@ -109,6 +111,10 @@ impl SigAlg {
 
 /// An inclusive range of public key sizes in bits that a target handles for
 /// an algorithm.
+///
+/// The size is the RSA modulus or the DSA `p` in bits. It is ignored for
+/// ECDSA, Ed25519 and ML-DSA, where the algorithm fixes the size, so those
+/// are declared with `None` sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeySizes {
     /// The smallest key size accepted, in bits.
@@ -126,6 +132,11 @@ impl KeySizes {
 }
 
 /// A certificate field a target reports in a [`FieldView`](crate::FieldView).
+///
+/// A target declares a field only if it reports it completely and exactly. A
+/// declared field is `Some` in the view of every accepted parse and an
+/// undeclared field is always `None`; anything else is a contract violation.
+/// Bytes the adapter wraps or rebuilds are [`Provenance::Reencoded`](crate::Provenance::Reencoded).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Field {
     /// The serial number.
@@ -156,8 +167,8 @@ pub enum Field {
 /// requires it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Feature {
-    /// The parser rejects bytes after the certificate. A target that does not
-    /// declare this accepts them, or the adapter treats them as accepted.
+    /// The target, or its adapter, rejects bytes after the certificate. A
+    /// target that does not declare this accepts them.
     RejectsTrailingData,
 }
 
@@ -169,8 +180,22 @@ pub struct Capability {
     pub op: Op,
     /// The signature algorithm that was not supported, if that was the cause.
     pub sig_alg: Option<SigAlg>,
+    /// The key size in bits that lay outside the declared range for
+    /// `sig_alg`, if that was the cause.
+    pub key_bits: Option<u32>,
     /// The feature that was missing, if that was the cause.
     pub feature: Option<Feature>,
+}
+
+/// An inconsistent [`Capabilities`], from [`Capabilities::validate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidCapabilities {
+    /// `sig_algs` has an entry for an operation missing from `ops`.
+    #[error("sig_algs declares {1:?} for {0:?}, which is not in ops")]
+    UndeclaredOp(Op, SigAlg),
+    /// `sig_algs` has an entry for parsing, which algorithms do not gate.
+    #[error("sig_algs declares {0:?} for parse, which is not gated by algorithm")]
+    ParseAlgorithm(SigAlg),
 }
 
 /// The operations, algorithms, fields and features a target declares.
@@ -181,8 +206,10 @@ pub struct Capability {
 pub struct Capabilities {
     /// The operations the target performs.
     pub ops: BTreeSet<Op>,
-    /// The algorithms the target handles per operation, with the key sizes it
-    /// accepts. `None` means any size.
+    /// The algorithms the target verifies, with the key sizes it accepts;
+    /// `None` means any size. Only [`Op::Verify`] has entries: parsing is not
+    /// gated by algorithm. [`validate`](Capabilities::validate) rejects entries
+    /// of an operation that is not in `ops`, and entries for `Op::Parse`.
     pub sig_algs: BTreeMap<(Op, SigAlg), Option<KeySizes>>,
     /// The fields the target reports in an accepted parse.
     pub fields: BTreeSet<Field>,
@@ -191,25 +218,45 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// Whether the target declares `op` with `sig_alg` for a public key of
-    /// `key_bits` bits.
+    /// Whether the target declares `op` for a certificate signed with
+    /// `sig_alg` over a public key of `key_bits` bits (see [`SigAlg`] and
+    /// [`KeySizes`] for what those mean).
+    ///
+    /// Parsing depends on the declared operation only; the algorithm and the
+    /// key size gate [`Op::Verify`].
     #[must_use]
     pub fn supports(&self, op: Op, sig_alg: SigAlg, key_bits: u32) -> bool {
         if !self.ops.contains(&op) {
             return false;
         }
-        match self.sig_algs.get(&(op, sig_alg)) {
-            None => false,
-            Some(None) => true,
-            Some(Some(sizes)) => sizes.contains(key_bits),
+        match op {
+            Op::Parse => true,
+            Op::Verify => match self.sig_algs.get(&(op, sig_alg)) {
+                None => false,
+                Some(None) => true,
+                Some(Some(sizes)) => sizes.contains(key_bits),
+            },
         }
     }
 
-    /// Whether `request`, whose certificate is signed with `sig_alg` and
-    /// whose signing key has `key_bits` bits, lies inside the declaration.
-    #[must_use]
-    pub fn allows(&self, request: &Request<'_>, sig_alg: SigAlg, key_bits: u32) -> bool {
-        self.supports(request.op(), sig_alg, key_bits)
+    /// Checks that the declaration is consistent. The harness calls it on the
+    /// handshake before sending any request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first inconsistency found: an algorithm entry of an
+    /// operation that is not declared, or an entry for [`Op::Parse`], which
+    /// the algorithm does not gate.
+    pub fn validate(&self) -> Result<(), InvalidCapabilities> {
+        for &(op, sig_alg) in self.sig_algs.keys() {
+            if op == Op::Parse {
+                return Err(InvalidCapabilities::ParseAlgorithm(sig_alg));
+            }
+            if !self.ops.contains(&op) {
+                return Err(InvalidCapabilities::UndeclaredOp(op, sig_alg));
+            }
+        }
+        Ok(())
     }
 
     /// Whether the target reports `field` in an accepted parse.
@@ -249,7 +296,7 @@ mod tests {
         let mut c = Capabilities::default();
         c.ops.insert(Op::Parse);
         c.ops.insert(Op::Verify);
-        c.sig_algs.insert((Op::Parse, SigAlg::Ed25519), None);
+        c.sig_algs.insert((Op::Verify, SigAlg::Ed25519), None);
         c.sig_algs.insert(
             (Op::Verify, SigAlg::RsaPkcs1Sha256),
             Some(KeySizes {
@@ -264,8 +311,8 @@ mod tests {
 
     #[test]
     fn supports_any_key_size_when_unbounded() {
-        assert!(caps().supports(Op::Parse, SigAlg::Ed25519, 256));
-        assert!(caps().supports(Op::Parse, SigAlg::Ed25519, 0));
+        assert!(caps().supports(Op::Verify, SigAlg::Ed25519, 256));
+        assert!(caps().supports(Op::Verify, SigAlg::Ed25519, 0));
     }
 
     #[test]
@@ -281,8 +328,16 @@ mod tests {
     #[test]
     fn supports_is_per_op() {
         let c = caps();
-        assert!(!c.supports(Op::Verify, SigAlg::Ed25519, 256));
-        assert!(!c.supports(Op::Parse, SigAlg::RsaPkcs1Sha256, 2048));
+        assert!(!c.supports(Op::Verify, SigAlg::MlDsa44, 0));
+    }
+
+    #[test]
+    fn parse_is_gated_by_the_op_only() {
+        let mut c = caps();
+        assert!(c.supports(Op::Parse, SigAlg::RsaPkcs1Sha256, 512));
+        assert!(c.supports(Op::Parse, SigAlg::MlDsa44, 0));
+        c.ops.remove(&Op::Parse);
+        assert!(!c.supports(Op::Parse, SigAlg::Ed25519, 256));
     }
 
     #[test]
@@ -293,17 +348,33 @@ mod tests {
     }
 
     #[test]
-    fn allows_uses_the_request_op() {
+    fn validate_accepts_a_consistent_declaration() {
         let c = caps();
-        let parse = Request::Parse { der: &[] };
-        let verify = Request::Verify {
-            cert: &[],
-            issuer_spki: &[],
-        };
-        assert!(c.allows(&parse, SigAlg::Ed25519, 256));
-        assert!(!c.allows(&verify, SigAlg::Ed25519, 256));
-        assert!(c.allows(&verify, SigAlg::RsaPkcs1Sha256, 3072));
-        assert!(!c.allows(&parse, SigAlg::RsaPkcs1Sha256, 3072));
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(Capabilities::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_algorithms_of_an_undeclared_op() {
+        let mut c = caps();
+        c.ops.remove(&Op::Verify);
+        assert_eq!(
+            c.validate(),
+            Err(InvalidCapabilities::UndeclaredOp(
+                Op::Verify,
+                SigAlg::RsaPkcs1Sha256
+            ))
+        );
+    }
+
+    #[test]
+    fn validate_rejects_parse_algorithm_entries() {
+        let mut c = caps();
+        c.sig_algs.insert((Op::Parse, SigAlg::Ed25519), None);
+        assert_eq!(
+            c.validate(),
+            Err(InvalidCapabilities::ParseAlgorithm(SigAlg::Ed25519))
+        );
     }
 
     #[test]
@@ -315,34 +386,50 @@ mod tests {
         assert!(!Capabilities::default().has(Feature::RejectsTrailingData));
     }
 
+    /// Exhaustive on purpose: adding a variant fails to compile here until
+    /// it is also added to `SigAlg::ALL`.
+    fn index(a: SigAlg) -> usize {
+        use SigAlg::*;
+        match a {
+            RsaPkcs1Sha1 => 0,
+            RsaPkcs1Sha256 => 1,
+            RsaPkcs1Sha384 => 2,
+            RsaPkcs1Sha512 => 3,
+            RsaPssSha1 => 4,
+            RsaPssSha256 => 5,
+            RsaPssSha384 => 6,
+            RsaPssSha512 => 7,
+            EcdsaP256Sha256 => 8,
+            EcdsaP384Sha384 => 9,
+            EcdsaP521Sha512 => 10,
+            Ed25519 => 11,
+            MlDsa44 => 12,
+            MlDsa65 => 13,
+            MlDsa87 => 14,
+            DsaSha256 => 15,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_variant_once_in_order() {
+        let indices: Vec<usize> = SigAlg::ALL.iter().map(|&a| index(a)).collect();
+        assert_eq!(indices, (0..SigAlg::ALL.len()).collect::<Vec<_>>());
+    }
+
     #[test]
     fn sig_alg_names_are_unique() {
-        use SigAlg::*;
-        let all = [
-            RsaPkcs1Sha1,
-            RsaPkcs1Sha256,
-            RsaPkcs1Sha384,
-            RsaPkcs1Sha512,
-            RsaPssSha1,
-            RsaPssSha256,
-            RsaPssSha384,
-            RsaPssSha512,
-            EcdsaP256Sha256,
-            EcdsaP256Sha384,
-            EcdsaP256Sha512,
-            EcdsaP384Sha256,
-            EcdsaP384Sha384,
-            EcdsaP384Sha512,
-            EcdsaP521Sha256,
-            EcdsaP521Sha384,
-            EcdsaP521Sha512,
-            Ed25519,
-            MlDsa44,
-            MlDsa65,
-            MlDsa87,
-            DsaSha256,
-        ];
-        let names: BTreeSet<&str> = all.iter().map(|a| a.as_str()).collect();
-        assert_eq!(names.len(), all.len());
+        let names: BTreeSet<&str> = SigAlg::ALL.iter().map(|a| a.as_str()).collect();
+        assert_eq!(names.len(), SigAlg::ALL.len());
+    }
+
+    #[test]
+    fn capability_can_name_an_out_of_range_key_size() {
+        let c = Capability {
+            op: Op::Verify,
+            sig_alg: Some(SigAlg::RsaPkcs1Sha256),
+            key_bits: Some(1024),
+            feature: None,
+        };
+        assert_eq!(c.key_bits, Some(1024));
     }
 }
