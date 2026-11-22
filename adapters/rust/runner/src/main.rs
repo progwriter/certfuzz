@@ -5,12 +5,13 @@
 //! `certfuzz::cli::run` waits for that function to exist; the adapters are
 //! added to [`targets`] as they land.
 
+use certfuzz_adapter_x509_cert::X509CertTarget;
 use certfuzz_adapter_x509_parser::X509ParserTarget;
 use certfuzz_target::{Handshake, Target};
 
 /// The adapters built into this binary.
 fn targets() -> Vec<Box<dyn Target>> {
-    vec![Box::new(X509ParserTarget)]
+    vec![Box::new(X509ParserTarget), Box::new(X509CertTarget)]
 }
 
 /// One line per handshake: name, version, contract version and build.
@@ -56,11 +57,13 @@ mod tests {
     }
 
     #[test]
-    fn registers_x509_parser_with_a_valid_declaration() {
+    fn registers_the_adapters_with_valid_declarations() {
         let handshakes: Vec<Handshake> = targets().iter().map(|t| t.handshake()).collect();
-        assert_eq!(handshakes.len(), 1);
-        assert_eq!(handshakes[0].name, "x509-parser");
-        assert_eq!(handshakes[0].capabilities.validate(), Ok(()));
+        let names: Vec<&str> = handshakes.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["x509-parser", "x509-cert+certfuzz-verify"]);
+        for h in &handshakes {
+            assert_eq!(h.capabilities.validate(), Ok(()), "{}", h.name);
+        }
     }
 
     #[test]

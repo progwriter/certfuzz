@@ -11,6 +11,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+certfuzz-adapter-x509-cert = { path = "../x509-cert" }
 certfuzz-adapter-x509-parser = { path = "../x509-parser" }
 certfuzz-target = { path = "../../../crates/certfuzz-target" }
 
