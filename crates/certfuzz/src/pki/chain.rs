@@ -489,7 +489,8 @@ fn extensions(
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
     use super::*;
-    use crate::engine::{Budget, Tail};
+    use crate::engine::{Budget, Failure, RunConfig, Tail, run};
+    use crate::pki::testing::python_runs;
 
     fn kinds() -> Vec<KeyKind> {
         vec![
@@ -580,6 +581,48 @@ mod tests {
         }
     }
 
+    const VERIFY: &str = "
+import sys
+from cryptography import x509
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+ders = [x509.load_der_x509_certificate(bytes.fromhex(l.strip())) for l in sys.stdin]
+for child, parent in zip(ders, ders[1:] + ders[-1:]):
+    assert child.issuer == parent.subject, 'issuer name'
+    key = parent.public_key()
+    if isinstance(key, ed25519.Ed25519PublicKey):
+        key.verify(child.signature, child.tbs_certificate_bytes)
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        key.verify(child.signature, child.tbs_certificate_bytes, ec.ECDSA(child.signature_hash_algorithm))
+    elif isinstance(key, rsa.RSAPublicKey):
+        key.verify(child.signature, child.tbs_certificate_bytes, padding.PKCS1v15(), child.signature_hash_algorithm)
+    else:
+        raise Exception('unknown key')
+    ski = parent.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
+    aki = child.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier).value
+    assert aki.key_identifier == ski.digest, 'aki'
+print('OK', len(ders))
+";
+
+    #[test]
+    fn every_signature_verifies_with_the_parent_key_and_python_loads_the_chain() {
+        let pool = KeyPool::new(5);
+        let profile = profile(kinds());
+        for seed in 0..40 {
+            let case = random(&profile, &pool, seed);
+            let Expectation::Reachable(path) = &case.expected else {
+                panic!("not reachable");
+            };
+            let ders: Vec<&[u8]> = path
+                .iter()
+                .map(|&i| case.certs[i as usize].as_slice())
+                .collect();
+            match python_runs(VERIFY, &[], &ders) {
+                None => return,
+                Some(result) => assert_eq!(result, Ok(ders.len()), "seed {seed}"),
+            }
+        }
+    }
+
     #[test]
     fn replay_from_config_pool_seed_and_choices_is_byte_identical() {
         let pool = KeyPool::new(9);
@@ -615,5 +658,33 @@ mod tests {
             Err(ConfigError::KeyKind("ed448".to_owned()))
         );
         assert_eq!(ChainProfile::new(Vec::new()), Err(ConfigError::NoKinds));
+    }
+
+    #[test]
+    fn a_property_needing_two_intermediates_shrinks_to_exactly_two() {
+        let pool = KeyPool::new(11);
+        let profile = profile(kinds());
+        let report = run(
+            &RunConfig {
+                seed: 1,
+                max_cases: 2_000,
+                ..RunConfig::default()
+            },
+            &chain_cases(&pool, &profile),
+            |case: &PathCase| {
+                if case.intermediates.len() >= 2 {
+                    Err(Failure {
+                        message: "depth >= 2".into(),
+                        origin: "depth".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let failure = report.failure.expect("a deep chain comes up");
+        let mut tc = TestCase::replay(failure.case.choices, Tail::Simplest, Budget::default());
+        let shrunk = profile.generate(&mut tc, &pool).expect("replays");
+        assert_eq!(shrunk.intermediates.len(), 2);
     }
 }
