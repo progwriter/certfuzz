@@ -553,7 +553,7 @@ fn max_depth_counts_the_intermediates() {
 #[test]
 fn an_explicit_policy_rejects_a_chain_without_policies() {
     let case = plain_case(1);
-    let private = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02];
+    let private = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x02];
     each_lib(|lib, host| {
         for (policy, accepted) in [
             (PolicyInput::default(), true),
@@ -666,10 +666,11 @@ fn an_inconsistent_signature_algorithm_is_openssls_policy_reject() {
     });
 }
 
-/// The private policy of the tests, 1.3.6.1.4.1.99999.2, as arcs and as
+/// The private policy of the tests, 1.3.6.1.4.1.32473.2 (the RFC 5612
+/// documentation arc, as in the generator), as arcs and as
 /// content octets.
-const PRIVATE_POLICY: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 2];
-const PRIVATE_POLICY_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02];
+const PRIVATE_POLICY: &[u64] = &[1, 3, 6, 1, 4, 1, 32_473, 2];
+const PRIVATE_POLICY_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x02];
 
 /// `case` with `extension` added to the certificates whose subject `on`
 /// takes, every one signed again.
@@ -731,7 +732,7 @@ fn a_required_explicit_policy_binds_boringssl_without_a_policy_item() {
 #[test]
 fn an_empty_initial_policy_set_is_any_policy() {
     let case = with_policy(&plain_case(1), PRIVATE_POLICY);
-    let other = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x03];
+    let other = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x03];
     each_lib(|lib, host| {
         assert!(ask(host, &case).accepted(), "{lib}");
         for (initial, accepted) in [
