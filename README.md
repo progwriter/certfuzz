@@ -75,6 +75,13 @@ to generation run `cargo test -p certfuzz --all-features --test parity -- --igno
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without
 it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
 
+### Target protocol
+
+`spec/target-protocol.md` is the normative specification of the wire protocol between the host and a worker process
+(framing, messages, id tables, limits, versioning); `certfuzz_target::codec` implements it, and C, Go and Java workers
+are written from the text. Its tests pin every id and golden byte vector, so a change to the format shows up as a
+failing test and needs a new protocol version.
+
 ### Spec traceability
 
 Code cites the requirements it implements or tests with Duvet annotations (`//= <spec>#<section>`, optional

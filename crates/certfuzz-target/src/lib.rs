@@ -23,11 +23,13 @@
 //! - [`FieldView`]: the fields an accepted parse reports, as DER bytes.
 //! - [`Target`]: the trait an adapter implements.
 //!
-//! The contract has no wire codec; a subprocess transport adds one later.
+//! - [`codec`]: the wire format of the process transport, specified in
+//!   `spec/target-protocol.md`.
 
 #![warn(missing_docs)]
 
 mod capability;
+pub mod codec;
 mod field;
 mod target;
 mod verdict;
