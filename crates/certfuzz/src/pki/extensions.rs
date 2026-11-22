@@ -1,0 +1,637 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The basicConstraints, keyUsage and extKeyUsage extensions (RFC 5280
+//! 4.2.1.9, 4.2.1.3, 4.2.1.12): value builders in RFC 5280 ASN.1, the
+//! [`Extension`] with the criticality a conforming CA uses, and the labeled
+//! violations.
+//!
+//! Labels that follow from the fields of a value (an empty keyUsage, an
+//! empty extKeyUsage, a pathLenConstraint without cA) are added by the
+//! value builder; the others (a criticality, a non-DER encoding of the
+//! same value) are applied by a violation, which returns the whole
+//! `Extension` SEQUENCE so that a label can sit on it.
+
+use std::ops::BitOr;
+
+use super::certificate::Extension;
+use super::{ViolationError, oid};
+use crate::asn1::{
+    Label, LabelKind, Node, Visibility, bit_string, boolean, integer_u64, oid as oid_node, sequence,
+};
+
+const CA_NOT_CRITICAL: Label = Label {
+    id: "pki.basic-constraints.ca-not-critical",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const PATHLEN_WITHOUT_CA: Label = Label {
+    id: "pki.basic-constraints.pathlen-without-ca",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const CA_FALSE_EXPLICIT: Label = Label {
+    id: "pki.basic-constraints.ca-false-explicit",
+    clause: &[".duvet/specifications/itu/x690.md#11-5"],
+    kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
+};
+const KEY_USAGE_EMPTY: Label = Label {
+    id: "pki.key-usage.empty",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const KEY_USAGE_TRAILING_ZERO_BITS: Label = Label {
+    id: "pki.key-usage.trailing-zero-bits",
+    clause: &[".duvet/specifications/itu/x690.md#11-2-2"],
+    kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
+};
+const CERT_SIGN_WITHOUT_CA: Label = Label {
+    id: "pki.key-usage.cert-sign-without-ca",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const EXT_KEY_USAGE_EMPTY: Label = Label {
+    id: "pki.ext-key-usage.empty",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+/// The extension SEQUENCE of `extension` with `label` on it.
+fn labeled(extension: &Extension, label: Label) -> Result<Node, ViolationError> {
+    let mut node = extension.to_node()?;
+    node.content_labels.push(label);
+    Ok(node)
+}
+
+/// The value of a basicConstraints extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BasicConstraints {
+    /// `cA`; FALSE is the DEFAULT and is omitted from the encoding.
+    pub ca: bool,
+    /// `pathLenConstraint`. Without `ca` the value is labeled
+    /// `pki.basic-constraints.pathlen-without-ca`.
+    pub path_len: Option<u64>,
+}
+
+impl BasicConstraints {
+    /// `cA` TRUE with the given `pathLenConstraint`.
+    pub fn ca(path_len: Option<u64>) -> Self {
+        Self { ca: true, path_len }
+    }
+
+    /// The empty value of an end-entity certificate: `cA` FALSE, omitted.
+    pub fn end_entity() -> Self {
+        Self {
+            ca: false,
+            path_len: None,
+        }
+    }
+
+    fn node(&self, explicit_false: bool) -> Node {
+        let mut children = Vec::new();
+        if self.ca {
+            children.push(boolean(true));
+        } else if explicit_false {
+            let mut flag = boolean(false);
+            flag.content_labels.push(CA_FALSE_EXPLICIT);
+            children.push(flag);
+        }
+        if let Some(path_len) = self.path_len {
+            let mut length = integer_u64(path_len);
+            if !self.ca {
+                length.content_labels.push(PATHLEN_WITHOUT_CA);
+            }
+            children.push(length);
+        }
+        sequence(children)
+    }
+
+    /// The `BasicConstraints` SEQUENCE.
+    pub fn value(&self) -> Node {
+        //~ .duvet/specifications/itu/x690.md#11-5
+        //~ type=implementation
+        //% The encoding of a set value or sequence value shall not include an encoding for any component value which is equal to its
+        //% default value.
+        self.node(false)
+    }
+
+    /// The extension, critical when `ca` is set.
+    pub fn to_extension(&self) -> Extension {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=implementation
+        //# Conforming CAs MUST include this extension in all CA certificates
+        //# that contain public keys used to validate digital signatures on
+        //# certificates and MUST mark the extension as critical in such
+        //# certificates.
+        Extension::new(oid::BASIC_CONSTRAINTS, self.ca, self.value())
+    }
+}
+
+/// A way to break a rule on basicConstraints that a value alone cannot
+/// show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BasicConstraintsViolation {
+    /// A CA extension that is not critical, labeled
+    /// `pki.basic-constraints.ca-not-critical`. Needs `ca`.
+    CaNotCritical,
+    /// `cA` FALSE written out although it is the DEFAULT, labeled
+    /// `pki.basic-constraints.ca-false-explicit`; the bytes are BER, not
+    /// DER. Needs `ca` unset.
+    CaFalseExplicit,
+}
+
+impl BasicConstraintsViolation {
+    /// The extension SEQUENCE of `value` with this violation.
+    ///
+    /// # Errors
+    ///
+    /// [`ViolationError::NotApplicable`] if `value.ca` is not what the
+    /// violation needs.
+    pub fn apply(self, value: &BasicConstraints) -> Result<Node, ViolationError> {
+        match self {
+            Self::CaNotCritical if value.ca => labeled(
+                &Extension::new(oid::BASIC_CONSTRAINTS, false, value.value()),
+                CA_NOT_CRITICAL,
+            ),
+            Self::CaFalseExplicit if !value.ca => {
+                Ok(Extension::new(oid::BASIC_CONSTRAINTS, false, value.node(true)).to_node()?)
+            }
+            _ => Err(ViolationError::NotApplicable),
+        }
+    }
+}
+
+/// The bits of a keyUsage extension: digitalSignature is bit 0 of the
+/// named bit list, decipherOnly bit 8.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeyUsage(u16);
+
+impl KeyUsage {
+    /// `digitalSignature (0)`.
+    pub const DIGITAL_SIGNATURE: Self = Self(1);
+    /// `nonRepudiation (1)`.
+    pub const NON_REPUDIATION: Self = Self(1 << 1);
+    /// `keyEncipherment (2)`.
+    pub const KEY_ENCIPHERMENT: Self = Self(1 << 2);
+    /// `dataEncipherment (3)`.
+    pub const DATA_ENCIPHERMENT: Self = Self(1 << 3);
+    /// `keyAgreement (4)`.
+    pub const KEY_AGREEMENT: Self = Self(1 << 4);
+    /// `keyCertSign (5)`.
+    pub const KEY_CERT_SIGN: Self = Self(1 << 5);
+    /// `cRLSign (6)`.
+    pub const CRL_SIGN: Self = Self(1 << 6);
+    /// `encipherOnly (7)`.
+    pub const ENCIPHER_ONLY: Self = Self(1 << 7);
+    /// `decipherOnly (8)`.
+    pub const DECIPHER_ONLY: Self = Self(1 << 8);
+
+    /// No bit set, which RFC 5280 forbids in a keyUsage extension.
+    pub const NONE: Self = Self(0);
+
+    /// The usage with bit `n` of the named bit list set for each set bit
+    /// `n` of `bits`; bits above 8 are dropped.
+    pub fn from_bits(bits: u16) -> Self {
+        Self(bits & 0x1ff)
+    }
+
+    /// The set bits, bit `n` of the named bit list being bit `n` here.
+    pub fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Whether every bit of `other` is set.
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The highest set bit of the named bit list, if any.
+    fn highest(self) -> Option<u8> {
+        (0u8..9).rev().find(|n| self.0 >> n & 1 == 1)
+    }
+
+    /// The octets holding the first `len` octets of the bit list.
+    fn octets(self, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        for n in 0u8..9 {
+            if self.0 >> n & 1 == 1
+                && let Some(octet) = out.get_mut(usize::from(n / 8))
+            {
+                *octet |= 0x80 >> (n % 8);
+            }
+        }
+        out
+    }
+
+    /// The BIT STRING; with `pad` the 16 bits of two octets, trailing zero
+    /// bits included.
+    fn node(self, pad: bool) -> Node {
+        let Some(highest) = self.highest() else {
+            let mut empty = bit_string(&[], 0);
+            empty.content_labels.push(KEY_USAGE_EMPTY);
+            return empty;
+        };
+        if pad {
+            let mut node = bit_string(&self.octets(2), 0);
+            node.content_labels.push(KEY_USAGE_TRAILING_ZERO_BITS);
+            return node;
+        }
+        //~ .duvet/specifications/itu/x690.md#11-2-2
+        //~ type=implementation
+        //% Where Rec. ITU-T X.680 | ISO/IEC 8824-1, 22.7, applies, the bitstring shall have all trailing 0 bits removed before
+        //% it is encoded.
+        bit_string(&self.octets(usize::from(highest / 8) + 1), 7 - highest % 8)
+    }
+
+    /// The `KeyUsage` BIT STRING in DER, trailing zero bits removed; an
+    /// empty usage is `03 01 00`, labeled `pki.key-usage.empty`.
+    pub fn value(self) -> Node {
+        self.node(false)
+    }
+
+    /// The extension, critical.
+    pub fn to_extension(self) -> Extension {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
+        //= type=implementation
+        //# When present, conforming CAs
+        //# SHOULD mark this extension as critical.
+        Extension::new(oid::KEY_USAGE, true, self.value())
+    }
+}
+
+impl BitOr for KeyUsage {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// A way to break a rule on keyUsage that the bits alone do not show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUsageViolation {
+    /// The bit list written as 16 bits, trailing zero bits kept, labeled
+    /// `pki.key-usage.trailing-zero-bits`; the bytes are BER, not DER.
+    /// Needs a bit set.
+    TrailingZeroBits,
+    /// keyCertSign added, labeled `pki.key-usage.cert-sign-without-ca`.
+    /// The label holds only if the certificate has no basicConstraints
+    /// with `cA` asserted, which the caller arranges.
+    CertSignWithoutCa,
+}
+
+impl KeyUsageViolation {
+    /// The extension SEQUENCE of `usage` with this violation.
+    ///
+    /// # Errors
+    ///
+    /// [`ViolationError::NotApplicable`] if `usage` is empty and the
+    /// violation needs a bit.
+    pub fn apply(self, usage: KeyUsage) -> Result<Node, ViolationError> {
+        let value = match self {
+            Self::TrailingZeroBits if usage != KeyUsage::NONE => usage.node(true),
+            Self::TrailingZeroBits => return Err(ViolationError::NotApplicable),
+            Self::CertSignWithoutCa => {
+                let mut node = (usage | KeyUsage::KEY_CERT_SIGN).value();
+                node.content_labels.push(CERT_SIGN_WITHOUT_CA);
+                node
+            }
+        };
+        Ok(Extension::new(oid::KEY_USAGE, true, value).to_node()?)
+    }
+}
+
+/// The value of an extKeyUsage extension.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExtKeyUsage {
+    /// The `KeyPurposeId` arcs in order; none is labeled
+    /// `pki.ext-key-usage.empty`.
+    pub purposes: Vec<Vec<u64>>,
+}
+
+impl ExtKeyUsage {
+    /// The usage for the given purposes, such as [`oid::KP_SERVER_AUTH`].
+    pub fn new(purposes: &[&[u64]]) -> Self {
+        Self {
+            purposes: purposes.iter().map(|p| p.to_vec()).collect(),
+        }
+    }
+
+    /// The `ExtKeyUsageSyntax` SEQUENCE.
+    pub fn value(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+        //= type=implementation
+        //# ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+        let mut node = sequence(self.purposes.iter().map(|p| oid_node(p)).collect());
+        if self.purposes.is_empty() {
+            node.content_labels.push(EXT_KEY_USAGE_EMPTY);
+        }
+        node
+    }
+
+    /// The extension, non-critical.
+    pub fn to_extension(&self) -> Extension {
+        Extension::new(oid::EXT_KEY_USAGE, false, self.value())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asn1::{EncodeLimits, Limits, collect_labels, encode, parse};
+
+    fn der(node: &Node) -> Vec<u8> {
+        encode(node, &EncodeLimits::default()).expect("encodes")
+    }
+
+    fn ids(node: &Node) -> Vec<&'static str> {
+        collect_labels(node).iter().map(|(_, l)| l.id).collect()
+    }
+
+    fn facts(node: &Node) -> usize {
+        let bytes = der(node);
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        parsed.nodes().iter().map(|n| n.facts.len()).sum()
+    }
+
+    fn assert_der_round_trip(node: &Node) {
+        assert!(collect_labels(node).is_empty());
+        let bytes = der(node);
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+        assert_eq!(der(&parsed.to_node().expect("one root")), bytes);
+    }
+
+    fn extension_der(extension: &Extension) -> Vec<u8> {
+        der(&extension.to_node().expect("encodes"))
+    }
+
+    #[test]
+    fn basic_constraints_golden_encodings() {
+        assert_eq!(
+            extension_der(&BasicConstraints::ca(None).to_extension()),
+            [
+                0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03,
+                0x01, 0x01, 0xff
+            ]
+        );
+        assert_eq!(
+            extension_der(&BasicConstraints::ca(Some(0)).to_extension()),
+            [
+                0x30, 0x12, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x08, 0x30, 0x06,
+                0x01, 0x01, 0xff, 0x02, 0x01, 0x00
+            ]
+        );
+        // cA is the DEFAULT, so an end entity has an empty SEQUENCE and the
+        // extension is not critical.
+        assert_eq!(
+            extension_der(&BasicConstraints::end_entity().to_extension()),
+            [
+                0x30, 0x09, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x02, 0x30, 0x00
+            ]
+        );
+    }
+
+    #[test]
+    fn basic_constraints_are_der_and_critical_for_a_ca() {
+        for value in [
+            BasicConstraints::ca(None),
+            BasicConstraints::ca(Some(3)),
+            BasicConstraints::ca(Some(300)),
+            BasicConstraints::end_entity(),
+        ] {
+            assert_der_round_trip(&value.value());
+            let extension = value.to_extension();
+            assert_eq!(extension.critical, value.ca);
+            assert_der_round_trip(&extension.to_node().expect("encodes"));
+        }
+    }
+
+    #[test]
+    fn a_non_critical_ca_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=test
+        //# Conforming CAs MUST include this extension in all CA certificates
+        //# that contain public keys used to validate digital signatures on
+        //# certificates and MUST mark the extension as critical in such
+        //# certificates.
+        let value = BasicConstraints::ca(Some(1));
+        let node = BasicConstraintsViolation::CaNotCritical
+            .apply(&value)
+            .expect("applies");
+        assert_eq!(ids(&node), ["pki.basic-constraints.ca-not-critical"]);
+        assert_eq!(
+            der(&node),
+            [
+                0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x08, 0x30, 0x06, 0x01, 0x01, 0xff,
+                0x02, 0x01, 0x01
+            ]
+        );
+        assert_eq!(facts(&node), 0);
+        assert_eq!(
+            BasicConstraintsViolation::CaNotCritical.apply(&BasicConstraints::end_entity()),
+            Err(ViolationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn a_path_length_without_ca_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=test
+        //# CAs MUST NOT include the pathLenConstraint field unless the cA
+        //# boolean is asserted and the key usage extension asserts the
+        //# keyCertSign bit.
+        let value = BasicConstraints {
+            ca: false,
+            path_len: Some(2),
+        };
+        let node = value.value();
+        assert_eq!(ids(&node), ["pki.basic-constraints.pathlen-without-ca"]);
+        assert_eq!(der(&node), [0x30, 0x03, 0x02, 0x01, 0x02]);
+        assert_eq!(facts(&node), 0);
+        assert_eq!(
+            ids(&value.to_extension().to_node().expect("encodes")),
+            ["pki.basic-constraints.pathlen-without-ca"]
+        );
+    }
+
+    #[test]
+    fn ca_false_can_be_written_out_with_a_label() {
+        //~ .duvet/specifications/itu/x690.md#11-5
+        //~ type=test
+        //% The encoding of a set value or sequence value shall not include an encoding for any component value which is equal to its
+        //% default value.
+        let node = BasicConstraintsViolation::CaFalseExplicit
+            .apply(&BasicConstraints::end_entity())
+            .expect("applies");
+        assert_eq!(ids(&node), ["pki.basic-constraints.ca-false-explicit"]);
+        assert_eq!(
+            der(&node),
+            [
+                0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0x00
+            ]
+        );
+        assert_eq!(
+            BasicConstraintsViolation::CaFalseExplicit.apply(&BasicConstraints::ca(None)),
+            Err(ViolationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn key_usage_golden_encodings() {
+        let cases: [(KeyUsage, &[u8]); 5] = [
+            (KeyUsage::DIGITAL_SIGNATURE, &[0x03, 0x02, 0x07, 0x80]),
+            (
+                KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN,
+                &[0x03, 0x02, 0x01, 0x06],
+            ),
+            (
+                KeyUsage::KEY_AGREEMENT | KeyUsage::DECIPHER_ONLY,
+                &[0x03, 0x03, 0x07, 0x08, 0x80],
+            ),
+            (KeyUsage::DECIPHER_ONLY, &[0x03, 0x03, 0x07, 0x00, 0x80]),
+            (KeyUsage::from_bits(0xffff), &[0x03, 0x03, 0x07, 0xff, 0x80]),
+        ];
+        for (usage, want) in cases {
+            assert_eq!(der(&usage.value()), want, "{usage:?}");
+            assert_der_round_trip(&usage.value());
+        }
+        // keyUsage is critical by default.
+        assert_eq!(
+            extension_der(&KeyUsage::DIGITAL_SIGNATURE.to_extension()),
+            [
+                0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02,
+                0x07, 0x80
+            ]
+        );
+    }
+
+    #[test]
+    fn key_usage_bits_combine_and_are_masked() {
+        let both = KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN;
+        assert_eq!(both.bits(), 0x60);
+        assert!(both.contains(KeyUsage::CRL_SIGN));
+        assert!(!both.contains(KeyUsage::DIGITAL_SIGNATURE));
+        assert_eq!(KeyUsage::from_bits(0xfe00), KeyUsage::NONE);
+    }
+
+    #[test]
+    fn an_empty_key_usage_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
+        //= type=test
+        //# When the
+        //# keyUsage extension appears in a certificate, at least one of the bits
+        //# MUST be set to 1.
+        let node = KeyUsage::NONE.value();
+        assert_eq!(ids(&node), ["pki.key-usage.empty"]);
+        // X.690 11.2.2 NOTE 2: no 1 bits is a length of 1 and a zero octet.
+        assert_eq!(der(&node), [0x03, 0x01, 0x00]);
+        assert_eq!(facts(&node), 0);
+    }
+
+    #[test]
+    fn trailing_zero_bits_are_kept_with_a_label() {
+        //~ .duvet/specifications/itu/x690.md#11-2-2
+        //~ type=test
+        //% Where Rec. ITU-T X.680 | ISO/IEC 8824-1, 22.7, applies, the bitstring shall have all trailing 0 bits removed before
+        //% it is encoded.
+        let node = KeyUsageViolation::TrailingZeroBits
+            .apply(KeyUsage::DIGITAL_SIGNATURE)
+            .expect("applies");
+        assert_eq!(ids(&node), ["pki.key-usage.trailing-zero-bits"]);
+        assert_eq!(
+            der(&node),
+            [
+                0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x05, 0x03, 0x03,
+                0x00, 0x80, 0x00
+            ]
+        );
+        assert_eq!(
+            KeyUsageViolation::TrailingZeroBits.apply(KeyUsage::NONE),
+            Err(ViolationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn cert_sign_is_labeled_as_requiring_ca() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
+        //= type=test
+        //# If the keyCertSign bit is asserted, then the cA bit in the basic
+        //# constraints extension (Section 4.2.1.9) MUST also be asserted.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=test
+        //# If the cA boolean is not asserted,
+        //# then the keyCertSign bit in the key usage extension MUST NOT be
+        //# asserted.
+        let node = KeyUsageViolation::CertSignWithoutCa
+            .apply(KeyUsage::DIGITAL_SIGNATURE)
+            .expect("applies");
+        assert_eq!(ids(&node), ["pki.key-usage.cert-sign-without-ca"]);
+        assert_eq!(
+            der(&node),
+            [
+                0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02,
+                0x02, 0x84
+            ]
+        );
+        assert_eq!(facts(&node), 0);
+    }
+
+    #[test]
+    fn ext_key_usage_golden_encodings() {
+        let usage = ExtKeyUsage::new(&[oid::KP_SERVER_AUTH]);
+        assert_eq!(
+            extension_der(&usage.to_extension()),
+            [
+                0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b,
+                0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01
+            ]
+        );
+        let two = ExtKeyUsage::new(&[oid::KP_SERVER_AUTH, oid::KP_CLIENT_AUTH]);
+        assert_eq!(
+            der(&two.value()),
+            [
+                0x30, 0x14, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01, 0x06, 0x08,
+                0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02
+            ]
+        );
+        assert_der_round_trip(&two.value());
+        assert!(!two.to_extension().critical);
+    }
+
+    #[test]
+    fn an_empty_ext_key_usage_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+        //= type=test
+        //# ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+        let node = ExtKeyUsage::new(&[]).value();
+        assert_eq!(ids(&node), ["pki.ext-key-usage.empty"]);
+        assert_eq!(der(&node), [0x30, 0x00]);
+        assert_eq!(facts(&node), 0);
+    }
+
+    #[test]
+    fn violation_labels_have_their_kind_and_clauses() {
+        for (label, kind) in [
+            (CA_NOT_CRITICAL, LabelKind::ValidDer),
+            (PATHLEN_WITHOUT_CA, LabelKind::ValidDer),
+            (CA_FALSE_EXPLICIT, LabelKind::BerNotDer),
+            (KEY_USAGE_EMPTY, LabelKind::ValidDer),
+            (KEY_USAGE_TRAILING_ZERO_BITS, LabelKind::BerNotDer),
+            (CERT_SIGN_WITHOUT_CA, LabelKind::ValidDer),
+            (EXT_KEY_USAGE_EMPTY, LabelKind::ValidDer),
+        ] {
+            assert_eq!(label.kind, kind, "{}", label.id);
+            assert_eq!(label.visibility, Visibility::Schema);
+            assert!(!label.clause.is_empty());
+        }
+    }
+}

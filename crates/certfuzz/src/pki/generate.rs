@@ -4,6 +4,7 @@
 //! afterwards.
 
 use super::certificate::{Extension, Tbs, assemble};
+use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::keys::{KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn, StringType, preferred_string_type};
 use super::oid::{self, Arcs};
@@ -21,6 +22,9 @@ const ATTRIBUTE: SpanLabel = SpanLabel::from_name("pki.attribute");
 const TIME: SpanLabel = SpanLabel::from_name("pki.time");
 const VALIDITY: SpanLabel = SpanLabel::from_name("pki.validity");
 const SERIAL: SpanLabel = SpanLabel::from_name("pki.serial");
+const BASIC_CONSTRAINTS: SpanLabel = SpanLabel::from_name("pki.basic-constraints");
+const KEY_USAGE: SpanLabel = SpanLabel::from_name("pki.key-usage");
+const EXT_KEY_USAGE: SpanLabel = SpanLabel::from_name("pki.ext-key-usage");
 const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 
 /// The OID of the extension that generated certificates may carry: under
@@ -154,12 +158,87 @@ pub fn serials() -> impl Generator<Serial> {
     })
 }
 
+/// The key purposes extKeyUsage values are drawn from.
+const PURPOSES: &[Arcs] = &[
+    oid::KP_SERVER_AUTH,
+    oid::KP_CLIENT_AUTH,
+    oid::KP_CODE_SIGNING,
+    oid::KP_EMAIL_PROTECTION,
+    oid::KP_TIME_STAMPING,
+    oid::KP_OCSP_SIGNING,
+    oid::ANY_EXTENDED_KEY_USAGE,
+];
+
+/// basicConstraints values: `cA` and, for a CA, sometimes a
+/// `pathLenConstraint` of 0 to 10. Shrinks to the empty end-entity value.
+pub fn basic_constraints() -> impl Generator<BasicConstraints> {
+    labeled(BASIC_CONSTRAINTS, |tc: &mut TestCase| {
+        let ca = booleans().draw(tc)?;
+        let with_length = booleans().draw(tc)?;
+        let length = integers(0..=10).draw(tc)?;
+        Ok(BasicConstraints {
+            ca,
+            path_len: (ca && with_length).then_some(length),
+        })
+    })
+}
+
+/// keyUsage values with at least one bit set, shrinking to digitalSignature.
+/// encipherOnly and decipherOnly come only with keyAgreement, whose absence
+/// leaves their meaning undefined (RFC 5280 4.2.1.3) and which some readers
+/// reject.
+pub fn key_usages() -> impl Generator<KeyUsage> {
+    labeled(KEY_USAGE, |tc: &mut TestCase| {
+        let bits = u16::try_from(integers(1..=0x1ff).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        let usage = KeyUsage::from_bits(bits);
+        if usage.contains(KeyUsage::KEY_AGREEMENT) {
+            return Ok(usage);
+        }
+        let kept = bits & !(KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits();
+        Ok(if kept == 0 {
+            KeyUsage::DIGITAL_SIGNATURE
+        } else {
+            KeyUsage::from_bits(kept)
+        })
+    })
+}
+
+/// extKeyUsage values of one to three distinct purposes, shrinking to
+/// serverAuth.
+pub fn ext_key_usages() -> impl Generator<ExtKeyUsage> {
+    labeled(EXT_KEY_USAGE, |tc: &mut TestCase| {
+        let last = u64::try_from(PURPOSES.len() - 1).expect("a short list");
+        let mut purposes: Vec<Arcs> = Vec::new();
+        for index in vec(1..=3, integers(0..=last)).draw(tc)? {
+            let purpose = usize::try_from(index)
+                .ok()
+                .and_then(|i| PURPOSES.get(i))
+                .copied()
+                .ok_or_else(|| tc.reject())?;
+            if !purposes.contains(&purpose) {
+                purposes.push(purpose);
+            }
+        }
+        Ok(ExtKeyUsage::new(&purposes))
+    })
+}
+
+fn optional<T>(tc: &mut TestCase, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
+    let present = booleans().draw(tc)?;
+    let value = generator.draw(tc)?;
+    Ok(present.then_some(value))
+}
+
 /// Minimal conforming v3 certificates, as DER and the labels of the tree
 /// (none, while only conforming parts are generated): a random serial
 /// number, issuer, validity and subject, the subject's key from the pool and
-/// the signature of another key of the same kind, and either no extension
-/// or one non-critical extension under a private OID with an OCTET STRING
-/// value. Which keys it uses is an index each, shrinking to key 0.
+/// the signature of another key of the same kind, and a random set of
+/// extensions, each at most once: basicConstraints ([`basic_constraints`]),
+/// keyUsage ([`key_usages`]) and extKeyUsage ([`ext_key_usages`]), drawn so
+/// that they fit together (keyCertSign comes with cA, a pathLenConstraint
+/// with keyCertSign), and a non-critical extension under a private OID with
+/// an OCTET STRING value. Which keys it uses is an index each, shrinking to
+/// key 0.
 pub fn certificates(pool: &KeyPool, kind: KeyKind) -> impl Generator<(Vec<u8>, Vec<Label>)> + '_ {
     labeled(CERTIFICATE, move |tc: &mut TestCase| {
         let (_, issuer_key) = pool.draw(tc, kind)?;
@@ -176,9 +255,29 @@ pub fn certificates(pool: &KeyPool, kind: KeyKind) -> impl Generator<(Vec<u8>, V
             subject.to_node(),
             subject_key.subject_public_key_info(),
         );
-        if booleans().draw(tc)? {
-            let value = octet_string(&bytes(0..=8).draw(tc)?);
-            let extension = Extension::new(OPAQUE_EXTENSION, false, value);
+        let mut basic = optional(tc, basic_constraints())?;
+        let usage = optional(tc, key_usages())?;
+        let purposes = optional(tc, ext_key_usages())?;
+        let opaque = booleans().draw(tc)?;
+        let opaque_value = octet_string(&bytes(0..=8).draw(tc)?);
+        // keyCertSign needs cA, and a pathLenConstraint needs keyCertSign
+        // when keyUsage is present (RFC 5280 4.2.1.3, 4.2.1.9).
+        if let Some(usage) = usage {
+            if usage.contains(KeyUsage::KEY_CERT_SIGN) {
+                let path_len = basic.and_then(|b| b.path_len);
+                basic = Some(BasicConstraints::ca(path_len));
+            } else if let Some(b) = basic.as_mut() {
+                b.path_len = None;
+            }
+        }
+        let mut extensions = Vec::new();
+        extensions.extend(basic.map(|v| v.to_extension()));
+        extensions.extend(usage.map(KeyUsage::to_extension));
+        extensions.extend(purposes.map(|v| v.to_extension()));
+        if opaque {
+            extensions.push(Extension::new(OPAQUE_EXTENSION, false, opaque_value));
+        }
+        for extension in extensions {
             tbs.extensions
                 .push(extension.to_node().map_err(|_| Stop::Invalid)?);
         }
@@ -369,6 +468,84 @@ mod tests {
         assert_eq!(serial.contents(), want);
     }
 
+    #[test]
+    fn generated_basic_constraints_conform_and_round_trip() {
+        let (mut ca, mut length, mut end_entity) = (false, false, false);
+        for seed in 0..SEEDS {
+            let value = basic_constraints().draw(&mut case(seed)).expect("draws");
+            assert!(value.ca || value.path_len.is_none(), "seed {seed}");
+            ca |= value.ca;
+            length |= value.path_len.is_some();
+            end_entity |= !value.ca;
+            assert_round_trips_as_der(&value.value());
+        }
+        assert!(ca && length && end_entity);
+        assert_eq!(
+            basic_constraints().draw(&mut simplest()).expect("draws"),
+            BasicConstraints::end_entity()
+        );
+    }
+
+    #[test]
+    fn generated_key_usages_have_a_bit_and_round_trip() {
+        let mut bits = 0;
+        for seed in 0..SEEDS {
+            let value = key_usages().draw(&mut case(seed)).expect("draws");
+            assert_ne!(value, KeyUsage::NONE, "seed {seed}");
+            let only = KeyUsage::ENCIPHER_ONLY.bits() | KeyUsage::DECIPHER_ONLY.bits();
+            assert!(
+                value.contains(KeyUsage::KEY_AGREEMENT) || value.bits() & only == 0,
+                "seed {seed}"
+            );
+            bits |= value.bits();
+            assert_round_trips_as_der(&value.value());
+        }
+        assert_eq!(bits, 0x1ff, "a bit was never set");
+        assert_eq!(
+            key_usages().draw(&mut simplest()).expect("draws"),
+            KeyUsage::DIGITAL_SIGNATURE
+        );
+    }
+
+    #[test]
+    fn generated_ext_key_usages_are_distinct_and_round_trip() {
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS {
+            let value = ext_key_usages().draw(&mut case(seed)).expect("draws");
+            assert!((1..=3).contains(&value.purposes.len()), "seed {seed}");
+            let unique: std::collections::BTreeSet<_> = value.purposes.iter().collect();
+            assert_eq!(unique.len(), value.purposes.len(), "seed {seed}");
+            seen.extend(value.purposes.iter().cloned());
+            assert_round_trips_as_der(&value.value());
+        }
+        assert_eq!(seen.len(), PURPOSES.len());
+        assert_eq!(
+            ext_key_usages().draw(&mut simplest()).expect("draws"),
+            ExtKeyUsage::new(&[oid::KP_SERVER_AUTH])
+        );
+    }
+
+    /// The extnIDs of the extensions of a certificate, in order.
+    fn extension_ids(der: &[u8]) -> Vec<Vec<u8>> {
+        let parsed = parse(der, Limits::default()).expect("parses");
+        let root = parsed.node(parsed.roots()[0]).expect("a root");
+        let tbs = parsed.node(parsed.children(root)[0]).expect("the TBS");
+        let Some(&wrapper) = parsed.children(tbs).get(7) else {
+            return Vec::new();
+        };
+        let wrapper = parsed.node(wrapper).expect("the [3] node");
+        let list = parsed.node(parsed.children(wrapper)[0]).expect("the list");
+        parsed
+            .children(list)
+            .iter()
+            .map(|&e| {
+                let extension = parsed.node(e).expect("an extension");
+                let id = parsed.node(parsed.children(extension)[0]).expect("extnID");
+                parsed.bytes(&id.contents).to_vec()
+            })
+            .collect()
+    }
+
     fn kinds() -> Vec<KeyKind> {
         vec![
             #[cfg(feature = "ed25519")]
@@ -406,6 +583,36 @@ mod tests {
             }
         }
         assert!(extensions.iter().all(|&n| n > 0), "{extensions:?}");
+    }
+
+    #[test]
+    fn certificates_draw_each_extension_at_most_once_and_they_fit_together() {
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        let (mut seen, mut ca_with_usage) = (std::collections::BTreeSet::new(), false);
+        for seed in 0..SEEDS {
+            let (der, labels) = certificates(&pool, kind)
+                .draw(&mut case(seed))
+                .expect("draws");
+            assert!(labels.is_empty(), "seed {seed}");
+            let ids = extension_ids(&der);
+            let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+            assert_eq!(unique.len(), ids.len(), "seed {seed}: {ids:x?}");
+            seen.extend(ids.iter().cloned());
+            let has = |arcs: &[u64]| {
+                let node = crate::asn1::oid(arcs);
+                let Body::Primitive(contents) = &node.body else {
+                    panic!("an OID is primitive");
+                };
+                ids.contains(contents)
+            };
+            ca_with_usage |= has(oid::BASIC_CONSTRAINTS) && has(oid::KEY_USAGE);
+        }
+        // The three typed extensions and the opaque one.
+        assert_eq!(seen.len(), 4, "{seen:x?}");
+        assert!(ca_with_usage);
     }
 
     #[test]

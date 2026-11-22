@@ -33,6 +33,10 @@
 //!   RFC 9881, `MlDsaSigner`) behind `ml-dsa`, deterministic by default;
 //!   DSA with SHA-256 (RFC 3279, RFC 5758, RFC 6979, `DsaSigner`) behind
 //!   `dsa`, on fixed 2048/256 domain parameters;
+//! - typed extensions with the criticality a conforming CA uses and their
+//!   labeled violations (`pki.basic-constraints.*`, `pki.key-usage.*`,
+//!   `pki.ext-key-usage.empty`): [`BasicConstraints`], [`KeyUsage`] and
+//!   [`ExtKeyUsage`], and engine generators for them;
 //! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
 //!   replace, and [`Extension`], with the labels that follow from the fields
 //!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`);
@@ -53,6 +57,7 @@ mod dsa;
 mod ecdsa;
 #[cfg(feature = "ed25519")]
 mod ed25519;
+mod extensions;
 pub mod generate;
 mod keys;
 #[cfg(feature = "ml-dsa")]
@@ -79,6 +84,9 @@ pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
 pub use ecdsa::{EcdsaSignature, EcdsaSigner};
 #[cfg(feature = "ed25519")]
 pub use ed25519::Ed25519Signer;
+pub use extensions::{
+    BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
+};
 pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 #[cfg(feature = "ml-dsa")]
 pub use ml_dsa::MlDsaSigner;
@@ -100,4 +108,7 @@ pub enum ViolationError {
     /// 2049 for [`TimeViolation::UtcAfter2049`].
     #[error("violation does not apply to this value")]
     NotApplicable,
+    /// The result could not be encoded.
+    #[error("{0}")]
+    Encode(#[from] crate::asn1::EncodeError),
 }

@@ -82,6 +82,31 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]: A certificate MUST NOT include more
     TEXT[test]:    than one instance of a particular extension.
 
+  SECTION: [Key Usage](#section-4.2.1.3)
+    TEXT[implementation]: When present, conforming CAs
+    TEXT[implementation]:    SHOULD mark this extension as critical.
+    TEXT[test]: If the
+    TEXT[test]:       keyCertSign bit is asserted, then the cA bit in the basic
+    TEXT[test]:       constraints extension (Section 4.2.1.9) MUST also be asserted.
+    TEXT[test]: When the
+    TEXT[test]:    keyUsage extension appears in a certificate, at least one of the bits
+    TEXT[test]:    MUST be set to 1.
+
+  SECTION: [Basic Constraints](#section-4.2.1.9)
+    TEXT[test]: If the cA boolean is not asserted,
+    TEXT[test]:    then the keyCertSign bit in the key usage extension MUST NOT be
+    TEXT[test]:    asserted.
+    TEXT[implementation,test]:    Conforming CAs MUST include this extension in all CA certificates
+    TEXT[implementation,test]:    that contain public keys used to validate digital signatures on
+    TEXT[implementation,test]:    certificates and MUST mark the extension as critical in such
+    TEXT[implementation,test]:    certificates.
+    TEXT[test]:    CAs MUST NOT include the pathLenConstraint field unless the cA
+    TEXT[test]:    boolean is asserted and the key usage extension asserts the
+    TEXT[test]:    keyCertSign bit.
+
+  SECTION: [Extended Key Usage](#section-4.2.1.12)
+    TEXT[implementation,test]:    ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
   SECTION: [Unrestricted Algorithm Identifier and Parameters](#section-2.1.1)
     TEXT[implementation,test]:    The parameter for id-ecPublicKey is as follows and MUST always be
