@@ -176,7 +176,12 @@ static int misbehave(cf_sink *sink, const uint8_t *d, size_t n, cf_reject_class 
 		state = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
 #endif
 		len = snprintf(detail, sizeof(detail), "dumpable=%d", state);
-		cf_reject(sink, CF_REJECT_OTHER, detail, len > 0 ? (size_t)len : 0);
+		/* snprintf returns the length it would have written. */
+		if (len < 0)
+			len = 0;
+		if ((size_t)len >= sizeof(detail))
+			len = (int)sizeof(detail) - 1;
+		cf_reject(sink, CF_REJECT_OTHER, detail, (size_t)len);
 	} else if (is(d, n, "bad-tag")) {
 		cf_san_begin(sink, 1);
 		cf_san_item(sink, 31, d, n);

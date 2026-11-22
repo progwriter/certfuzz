@@ -653,7 +653,9 @@ static void load_target(void)
  * section 9). RLIMIT_CORE, which the host sets as well, does not stop a
  * core_pattern that pipes to a helper (systemd-coredump), and the crash is
  * seen only once the helper has read the dump; a process that is not
- * dumpable is not dumped. Other arguments are the shim's business.
+ * dumpable is not dumped. Every other argument is ignored: a shim never
+ * sees argv (the ABI passes it none), so a shim is configured at build time
+ * or through its environment.
  */
 static void apply_arguments(int argc, char **argv)
 {

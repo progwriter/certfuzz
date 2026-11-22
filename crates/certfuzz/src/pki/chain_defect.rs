@@ -88,7 +88,7 @@ pub(super) const EKU_MISSING_SERVER_AUTH: Label = Label {
     visibility: Visibility::Schema,
 };
 /// The constraint is recorded at 6.1.4 (g) and the leaf's names are checked
-/// against it at 6.1.3 (b) and (c).
+/// against its excluded subtrees at 6.1.3 (c).
 pub(super) const NAME_CONSTRAINTS_EXCLUDE: Label = Label {
     id: "pki.chain.name-constraints-exclude",
     clause: &[

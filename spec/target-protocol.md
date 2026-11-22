@@ -329,10 +329,11 @@ and the host reads them to know what a divergence means.
 
 A PathOk answer says that the target built and validated a chain. A target that declares `ReportsChain` sends the chain
 it built: `has chain` is 1, and the chain is the indices, in the pool of the request, of its certificates from the leaf
-to the anchor. Every index is below `n`, the first is `leaf`, the last is in `anchors`, every index between them is in
-`intermediates`, and no index occurs twice. So a chain of one index is a leaf that is itself an anchor, and a chain ends
-at the first anchor it reaches: an anchor between the ends is allowed only if it is also offered as an intermediate. The
-host checks all of these, and that the chain is sent exactly when `ReportsChain` is declared. A target that does not
+to the anchor. A target reports the chain up to and including the first anchor it reaches. The host accepts a chain
+whose every index is below `n`, whose first index is `leaf` and last is in `anchors`, whose indices between those are
+in `intermediates` (so an anchor appears between the ends only if it is also offered as an intermediate), and in which
+no index occurs twice; a chain of one index is a leaf that is itself an anchor. The host also checks that the chain is
+sent exactly when `ReportsChain` is declared. A target that does not
 declare it sends `has chain` 0. A rejection is a Reject (class Path, or the class of the cause); the target's own
 message is the detail.
 
@@ -515,8 +516,8 @@ or a feature other than RejectsTrailingData, and MUST treat as a protocol violat
 added (the kind PathOk, the reject class Path, or an Unsupported whose op is Path or whose feature is not
 RejectsTrailingData), since a worker of version 1 cannot know what they mean. The decoders of this document are the same
 for both versions, so the refusal is a check of the host and not of the codec; a worker of version 1 that is run
-against a host of version 2 sees no new id or message. A worker that implements version
-2 only stops at a host whose preamble says 1.
+against a host of version 2 sees no new id or message. A worker that implements version 2 only stops at a host whose
+preamble says 1.
 
 The serve mode planned for a later milestone (certfuzz serving cases to other tools) is not this protocol: it has its
 own magic and its own version line, and the versions of the two are unrelated.

@@ -141,9 +141,11 @@ allocation failure, or a SIGKILL the host did not send, is `Outcome::Resource`; 
 the stderr marker a worker writes before each frame, spec section 9) and its core dumps (off unless
 `core_dumps`: `RLIMIT_CORE` 0 and the last argument `--no-core-dumps`, on which the worker makes itself not dumpable,
 since a `core_pattern` that pipes to systemd-coredump ignores `RLIMIT_CORE`), and treats a broken frame, a frame
-nobody asked for, a wrong verdict index or a changed handshake as a `Violation`. A worker that cannot be restarted,
-more than `max_restarts` restarts in one run, or a request that does not fit `max_frame` give `Outcome::NotRun`, a
-problem of the host that reports count and never group. The feature also builds `cf-test-worker`
+nobody asked for, a wrong verdict index, a changed handshake or, on a version 1 session, a verdict that uses what
+version 2 added as a `Violation`. A worker that cannot be restarted, more than `max_restarts` restarts in one run, a
+request that does not fit `max_frame`, a path request on a version 1 session and a path request the contract does not
+allow (an index outside its pool, two equal certificates in it, an invalid peer name; the in-process host refuses the
+same) give `Outcome::NotRun`, a problem of the host or its caller that reports count and never group. The feature also builds `cf-test-worker`
 (`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/process.rs`.
 
 ### Spec traceability
