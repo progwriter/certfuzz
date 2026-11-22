@@ -1318,10 +1318,10 @@ mod tests {
         });
         assert_eq!(repeated_serials(&decoy), []);
         assert_eq!(repeated_serials(&simplest(&profile, &pool)), []);
-        for graph in crate::pki::TrustGraph::ALL {
-            let case =
-                crate::pki::trust_graph_case(graph, &pool, KeyKind::Ed25519).expect("builds");
-            assert_eq!(repeated_serials(&case), [], "{graph:?}");
+        for (case, reason, built) in
+            crate::pki::bettertls_cases(&pool, KeyKind::Ed25519).expect("builds")
+        {
+            assert_eq!(repeated_serials(&built), [], "{case:?} {reason:?}");
         }
     }
 

@@ -16,8 +16,8 @@ use certfuzz::host::InProcess;
 use certfuzz::pki::Signer as _;
 use certfuzz::pki::{
     ChainContext, ChainProfile, Curve, EdgeDefect, Expectation, Hash, KeyKind, KeyPool, Level,
-    PathCase, PeerName, SigScheme, SignatureAlgorithm, SignedWith, TrustGraph, resign,
-    signature_algorithm, trust_graph_case,
+    PathCase, PeerName, SigScheme, SignatureAlgorithm, SignedWith, bettertls_cases, resign,
+    signature_algorithm,
 };
 use certfuzz_adapter_webpki::{DEPTH_CAP_DETAIL, SIGNATURE_BUDGET_DETAIL, WebpkiTarget};
 use certfuzz_target::{
@@ -446,24 +446,32 @@ fn a_time_before_the_epoch_is_rejected_by_the_shim() {
     assert!(reject.detail.starts_with("shim:"), "{}", reject.detail);
 }
 
+/// BetterTLS's explicit path-building cases: webpki answers as BetterTLS
+/// expects on every case built, and an accepted chain ends at the source
+/// node, the only anchor.
 #[test]
-fn the_bettertls_trust_graphs_are_accepted() {
+fn the_bettertls_explicit_cases_are_answered_as_bettertls_expects() {
     let pool = KeyPool::new(1);
     let mut host = host();
-    for graph in TrustGraph::ALL {
-        for kind in [
-            KeyKind::Ed25519,
-            KeyKind::Ecdsa(Curve::P256),
-            KeyKind::Rsa(2048),
-        ] {
-            let case = trust_graph_case(graph, &pool, kind).expect("builds");
-            let at = format!("{graph:?} {kind:?}");
-            let chain =
-                answer(ask(&mut host, &case), &at).unwrap_or_else(|r| panic!("{at}: {r:?}"));
-            assert!(case.graph.reachable(&case.context).is_ok(), "{at}");
-            assert_eq!(chain.first(), Some(&case.leaf), "{at}");
+    let mut count = 0;
+    for kind in [
+        KeyKind::Ed25519,
+        KeyKind::Ecdsa(Curve::P256),
+        KeyKind::Rsa(2048),
+    ] {
+        for (case, reason, built) in bettertls_cases(&pool, kind).expect("builds") {
+            let at = format!("{case:?} {reason:?} {kind:?}");
+            let got = answer(ask(&mut host, &built), &at);
+            assert_eq!(got.is_err(), case.expect_failure, "{at}: {got:?}");
+            if let Ok(chain) = got {
+                assert_eq!(chain.first(), Some(&built.leaf), "{at}");
+                assert_eq!(chain.last(), built.anchors.first(), "{at}");
+                assert!(issued_in_order(&built, &chain), "{at}: {chain:?}");
+            }
+            count += 1;
         }
     }
+    assert_eq!(count, 3 * 36);
 }
 
 /// A plain chain whose leaf's issuer is also a trust anchor: offered in both

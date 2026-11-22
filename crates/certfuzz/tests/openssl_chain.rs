@@ -13,9 +13,7 @@ use std::path::Path;
 use std::process::Command;
 
 use certfuzz::engine::{Budget, TestCase};
-use certfuzz::pki::{
-    ChainProfile, KeyKind, KeyPool, PathCase, PeerName, Purpose, TrustGraph, trust_graph_case,
-};
+use certfuzz::pki::{ChainProfile, KeyKind, KeyPool, PathCase, PeerName, Purpose, bettertls_cases};
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -157,9 +155,9 @@ fn openssl_finds_a_path_where_the_generator_expects_one() {
             }
         }
     }
-    for graph in TrustGraph::ALL {
-        let case = trust_graph_case(graph, &pool, KeyKind::Ed25519).expect("builds");
-        assert!(openssl_accepts(&case, &dir), "{graph:?}");
+    for (case, reason, built) in bettertls_cases(&pool, KeyKind::Ed25519).expect("builds") {
+        let accepted = openssl_accepts(&built, &dir);
+        assert_eq!(accepted, !case.expect_failure, "{case:?} {reason:?}");
     }
     std::fs::remove_dir_all(&dir).expect("removes the directory");
     eprintln!(
