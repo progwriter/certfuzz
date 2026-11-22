@@ -38,6 +38,7 @@ use super::catalog::Built;
 use super::catalog::set;
 use super::certificate::Extension;
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
+use super::encoding::build as build_encoded;
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, http_uri, serials, sign_parts_node, text};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
@@ -45,12 +46,15 @@ use super::keys::{KeyKind, KeyPool, key_indices};
 use super::name::{Attribute, Name, Rdn};
 use super::oid;
 use super::policies::{CertificatePolicies, PolicyInformation};
-use super::profile::{Case, KeyPair, Profile, Violations, config_string, make_case, signing_times};
+use super::profile::{
+    Case, KeyPair, Picked, Profile, Violations, config_string, make_case, pick_violation,
+    signing_times,
+};
 use super::signer::Signer;
 use super::time::{Time, Validity};
 use super::{Tbs, ViolationError};
 use crate::asn1::{EncodeLimits, Label, Node, encode};
-use crate::engine::{Generator, Stop, TestCase, booleans, integers, just, map, vec, weighted};
+use crate::engine::{Generator, Stop, TestCase, booleans, integers, vec};
 
 /// The profile id of [`BrRoot`].
 pub const BR_ROOT: &str = "br-root";
@@ -622,51 +626,50 @@ impl BrProfile {
             feature = "ml-dsa",
             feature = "dsa"
         )),
-        expect(unreachable_code, reason = "without a family there is no key kind")
+        expect(
+            unreachable_code,
+            unused_variables,
+            reason = "without a family there is no key kind"
+        )
     )]
     fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
         let b = br_parts(tc, pool, self.role, (self.subject, self.issuer), None)?;
         let entries = br_catalog();
-        let picked = match self.violations {
-            Violations::Never => None,
-            Violations::Entry(index) => Some(index),
-            Violations::Random => {
-                let applicable: Vec<usize> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.roles.contains(&self.role))
-                    .map(|(i, _)| i)
-                    .collect();
-                let last =
-                    u64::try_from(applicable.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
-                let none = just(None);
-                let one = map(integers(0..=last), |at| {
-                    usize::try_from(at)
-                        .ok()
-                        .and_then(|at| applicable.get(at).copied())
-                });
-                weighted(&[(1, &none), (1, &one)]).draw(tc)?
-            }
-        };
-        let (mut certificate, claims, keys) = match picked {
-            None => (b.sign(tc, pool)?, Vec::new(), b.keys()),
-            Some(index) => {
-                let entry = entries.get(index).ok_or_else(|| tc.reject())?;
-                if !entry.roles.contains(&self.role) {
-                    return Err(tc.reject());
+        let applicable: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.roles.contains(&self.role))
+            .map(|(i, _)| i)
+            .collect();
+        let (mut certificate, claims, keys, extras) =
+            match pick_violation(tc, self.violations, &applicable, entries.len())? {
+                Picked::Nothing => (b.sign(tc, pool)?, Vec::new(), b.keys(), None),
+                Picked::Entry(index) => {
+                    let entry = entries.get(index).ok_or_else(|| tc.reject())?;
+                    if !entry.roles.contains(&self.role) {
+                        return Err(tc.reject());
+                    }
+                    let (certificate, claims, keys) = entry.build(tc, pool, b)?;
+                    (certificate, claims, keys, None)
                 }
-                entry.build(tc, pool, b)?
+                Picked::Encoding(only) => {
+                    let keys = b.keys();
+                    let built = build_encoded(tc, pool, b.issuer_kind, &b.parts, only)?;
+                    (built.certificate.clone(), Vec::new(), keys, Some(built))
+                }
+            };
+        label_br(self.role, &mut certificate, &claims);
+        let built = match extras {
+            Some(built) => Built {
+                certificate,
+                ..built
+            },
+            None => {
+                let signer = pool.signer(keys.1.0, keys.1.1).map_err(|_| tc.reject())?;
+                Built::plain(certificate, signer)
             }
         };
-        label_br(self.role, &mut certificate, &claims);
-        let signer = pool.signer(keys.1.0, keys.1.1).map_err(|_| tc.reject())?;
-        make_case(
-            &self.config(),
-            pool,
-            tc,
-            Built::plain(certificate, signer),
-            keys,
-        )
+        make_case(&self.config(), pool, tc, built, keys)
     }
 }
 
@@ -795,6 +798,7 @@ mod tests {
     };
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
     use crate::pki::br_rules::{BR_LABELS, BR_NOT_CHECKED, br_level};
+    use crate::pki::encoding::has_encoding_deviation;
     use crate::pki::testing::{facts, python_loads, python_runs};
     use crate::pki::{Curve, Rfc5280, Serial};
 
@@ -1994,6 +1998,9 @@ print('OK', n)
                 &|tc: &mut TestCase| profile.generate(tc, &pool),
                 |case: &Case| {
                     seen.borrow_mut().extend(br_only(claimed(case)));
+                    if has_encoding_deviation(&case.labels) {
+                        return Ok(());
+                    }
                     let wanted: BTreeSet<&str> = br_only(claimed(case))
                         .into_iter()
                         .filter(|id| !BR_NOT_CHECKED.contains(id))
@@ -2042,7 +2049,9 @@ print('OK', n)
             },
             &|tc: &mut TestCase| profile.generate(tc, pool),
             |case: &Case| {
-                if claimed(case).contains(label) {
+                // Another route to the label, an encoding deviation that
+                // leaves nothing to read, is a different case.
+                if claimed(case).contains(label) && !has_encoding_deviation(&case.labels) {
                     Err(Failure {
                         message: format!("has {label}"),
                         origin: label.to_owned(),

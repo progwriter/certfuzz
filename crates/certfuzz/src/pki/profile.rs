@@ -12,6 +12,7 @@
 
 use super::br::{BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrError, BrIntermediate, BrLeaf, BrRoot};
 use super::catalog::{Built, catalog};
+use super::encoding::build as build_encoded;
 use super::generate::{sign_parts_node, tbs_parts};
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::rules::check_certificate;
@@ -128,12 +129,56 @@ pub(super) fn make_case(
 pub enum Violations {
     /// None: every certificate conforms.
     Never,
-    /// One engine choice picks none or one entry of the catalog, equally
-    /// likely none or one; shrinking moves to none, then to earlier
-    /// entries.
+    /// One engine choice picks one of three, equally likely: no violation,
+    /// an entry of the profile's own catalog (of the entries that fit the
+    /// issuer's key), or an encoding deviation at a node of the
+    /// certificate ([`deviations`](super::deviations)); shrinking moves to
+    /// none, then to the catalog, then to earlier entries.
     Random,
-    /// The entry at this index of the catalog, always.
+    /// The entry at this index of the profile's catalog, always. An index
+    /// past the end of the catalog is the deviation of that number, less
+    /// the length of the catalog, in [`deviations`](super::deviations) at a
+    /// node that the case picks.
     Entry(usize),
+}
+
+/// What a profile applies to a case, as [`pick_violation`] decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Picked {
+    Nothing,
+    /// An entry of the catalog of the profile.
+    Entry(usize),
+    /// An encoding deviation, the one of this index or one that fits.
+    Encoding(Option<usize>),
+}
+
+/// The violation of a case: for [`Violations::Random`] one of none, one of
+/// the `applicable` entries of a catalog of `entries`, or an encoding
+/// deviation, with the same weight each.
+pub(super) fn pick_violation(
+    tc: &mut TestCase,
+    violations: Violations,
+    applicable: &[usize],
+    entries: usize,
+) -> Result<Picked, Stop> {
+    Ok(match violations {
+        Violations::Never => Picked::Nothing,
+        Violations::Entry(index) if index < entries => Picked::Entry(index),
+        Violations::Entry(index) => Picked::Encoding(Some(index - entries)),
+        Violations::Random => {
+            let last =
+                u64::try_from(applicable.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
+            let none = just(Picked::Nothing);
+            let own = map(integers(0..=last), |at| {
+                usize::try_from(at)
+                    .ok()
+                    .and_then(|at| applicable.get(at).copied())
+                    .map_or(Picked::Nothing, Picked::Entry)
+            });
+            let encoding = just(Picked::Encoding(None));
+            weighted(&[(1, &none), (1, &own), (1, &encoding)]).draw(tc)?
+        }
+    })
 }
 
 impl Violations {
@@ -254,7 +299,9 @@ pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError
 
 /// The generic profile of RFC 5280: a v3 certificate whose validity starts
 /// at a signing time drawn from the case (never the clock), with a random
-/// set of extensions that fit together, and at most one violation.
+/// set of extensions that fit together, and at most one violation, of the
+/// [`catalog`](super::catalog) or an encoding deviation
+/// ([`deviations`](super::deviations)).
 ///
 /// [`Profile::check`] is [`check_certificate`]: it decides from the tree
 /// the labels of [`CHECKED`](super::CHECKED), which are the version and
@@ -344,42 +391,28 @@ impl Profile for Rfc5280 {
             (self.issuer, parts.issuer_index),
         );
         let entries = catalog();
-        let picked = match self.violations {
-            Violations::Never => None,
-            Violations::Entry(index) => Some(index),
-            Violations::Random => {
-                let applicable: Vec<usize> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.keys.fits(self.issuer))
-                    .map(|(i, _)| i)
-                    .collect();
-                let last =
-                    u64::try_from(applicable.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
-                let none = just(None);
-                let one = map(integers(0..=last), |at| {
-                    usize::try_from(at)
-                        .ok()
-                        .and_then(|at| applicable.get(at).copied())
-                });
-                weighted(&[(1, &none), (1, &one)]).draw(tc)?
-            }
-        };
-        let built = match picked {
-            None => {
+        let applicable: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.keys.fits(self.issuer))
+            .map(|(i, _)| i)
+            .collect();
+        let built = match pick_violation(tc, self.violations, &applicable, entries.len())? {
+            Picked::Nothing => {
                 let signer = pool
                     .signer(self.issuer, parts.issuer_index)
                     .map_err(|_| tc.reject())?;
                 let certificate = sign_parts_node(tc, pool, self.issuer, &parts)?.0;
                 Built::plain(certificate, signer)
             }
-            Some(index) => {
+            Picked::Entry(index) => {
                 let entry = entries.get(index).ok_or_else(|| tc.reject())?;
                 if !entry.keys.fits(self.issuer) {
                     return Err(tc.reject());
                 }
                 entry.build_case(tc, pool, self.issuer, parts)?
             }
+            Picked::Encoding(only) => build_encoded(tc, pool, self.issuer, &parts, only)?,
         };
         make_case(&self.config(), pool, tc, built, keys)
     }
@@ -396,6 +429,7 @@ mod tests {
     use super::*;
     use crate::asn1::{Limits, parse};
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
+    use crate::pki::encoding::has_encoding_deviation;
     use crate::pki::testing::{facts, python_loads};
     use crate::pki::{CHECKED, Signer};
     use std::collections::BTreeSet;
@@ -728,6 +762,9 @@ mod tests {
             &|tc: &mut TestCase| profile.generate(tc, &pool),
             |case: &Case| {
                 seen.borrow_mut().extend(claimed(case));
+                if has_encoding_deviation(&case.labels) {
+                    return Ok(());
+                }
                 let wanted: BTreeSet<&str> = claimed(case)
                     .into_iter()
                     .filter(|id| CHECKED.contains(id))
@@ -773,7 +810,9 @@ mod tests {
             },
             &|tc: &mut TestCase| profile.generate(tc, pool),
             |case: &Case| {
-                if claimed(case).contains(label) {
+                // Another route to the label, an encoding deviation that
+                // leaves nothing to read, is a different case.
+                if claimed(case).contains(label) && !has_encoding_deviation(&case.labels) {
                     Err(Failure {
                         message: format!("has {label}"),
                         origin: label.to_owned(),

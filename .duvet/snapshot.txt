@@ -19,6 +19,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]: For signature
     TEXT[implementation]:    calculation, the data that is to be signed is encoded using the ASN.1
     TEXT[implementation]:    distinguished encoding rules (DER) [X.690].
+    TEXT[test]:    Certificate  ::=  SEQUENCE  {
+    TEXT[test]:         tbsCertificate       TBSCertificate,
+    TEXT[test]:         signatureAlgorithm   AlgorithmIdentifier,
+    TEXT[test]:         signatureValue       BIT STRING  }
+    TEXT[test]:    Extensions  ::=  SEQUENCE SIZE (1..MAX) OF Extension
 
   SECTION: [signatureAlgorithm](#section-4.1.1.2)
     TEXT[test]:    The signatureAlgorithm field contains the identifier for the

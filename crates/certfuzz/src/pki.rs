@@ -69,6 +69,14 @@
 //!   [`generate::CertParts`] of a conforming certificate or to the signed
 //!   certificate, and [`label_certificate_rules`] and [`check_certificate`],
 //!   which decide the labels about a whole certificate from its tree;
+//! - encoding deviations at chosen nodes ([`deviations`], [`build_encoded`]): the
+//!   framing and content deviations of `asn1` applied to one node of the TBS
+//!   before it is signed, so the signature covers the deviant bytes, or of the
+//!   signed certificate, which leaves the signature stale, and three structural
+//!   ones (`pki.sequence.trailing-element`, `pki.extensions.empty`,
+//!   `pki.certificate.trailing-data`); and the catalog entries that need a kind
+//!   of key (`pki.algorithm.pss-params-mismatch`, `pki.signature.ecdsa-hash-mismatch`,
+//!   `pki.spki.algorithm-key-mismatch`, [`KeyFamily`]);
 //! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,
 //!   DER, labels) and [`Rfc5280`], which generates conforming v3
 //!   certificates with a signing time of the case and at most one violation
@@ -98,6 +106,7 @@ mod dsa;
 mod ecdsa;
 #[cfg(feature = "ed25519")]
 mod ed25519;
+mod encoding;
 mod extensions;
 pub mod generate;
 mod key_id;
@@ -134,7 +143,9 @@ pub use br_catalog::{BR_EXCLUDED, BrEntry, BrFn, br_catalog};
 pub use br_rules::{
     BR_LABELS, BR_NOT_CHECKED, BrLevel, BrRole, br_level, check_br, max_leaf_validity_days,
 };
-pub use catalog::{Apply, CatalogEntry, EXCLUDED, PartsFn, Scope, SignedFn, Signing, catalog};
+pub use catalog::{
+    Apply, Built, CatalogEntry, EXCLUDED, KeyFamily, PartsFn, Scope, SignedFn, Signing, catalog,
+};
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
 };
@@ -145,6 +156,7 @@ pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
 pub use ecdsa::{EcdsaSignature, EcdsaSigner};
 #[cfg(feature = "ed25519")]
 pub use ed25519::Ed25519Signer;
+pub use encoding::{Deviation, build as build_encoded, deviations};
 pub use extensions::{
     BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
     label_ca_not_critical, label_cert_sign_without_ca, label_pathlen_without_key_cert_sign,

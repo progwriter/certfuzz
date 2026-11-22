@@ -10,7 +10,7 @@
 use super::alt_name::context;
 use super::certificate::{
     ALGORITHM_MISMATCH, CRITICAL_FALSE_EXPLICIT, EXTENSION_DUPLICATE, NOT_V3_WITH_EXTENSIONS,
-    UNIQUE_ID_PRESENT, UNIQUE_ID_V1, V1_EXPLICIT,
+    UNIQUE_ID_PRESENT, UNIQUE_ID_V1, V1_EXPLICIT, same_algorithm,
 };
 use super::tbs_view::{extension_list, fields};
 use super::{
@@ -222,7 +222,7 @@ pub fn check_certificate(cert: &Node) -> Vec<Label> {
     if let Body::Constructed(fields) = &tbs.body
         && fields
             .get(signature_index)
-            .is_some_and(|field| der(field) != der(algorithm))
+            .is_some_and(|field| !same_algorithm(field, algorithm))
     {
         found.push(ALGORITHM_MISMATCH);
     }

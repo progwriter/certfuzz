@@ -9,10 +9,11 @@
 //! that carry them.
 
 use super::{SignError, Signer, ViolationError};
-use crate::asn1::{Body, Path, node_at_mut};
+use crate::asn1::{Body, Limits, Path, decode_oid, node_at_mut, parse};
 use crate::asn1::{
-    Class, EncodeError, EncodeLimits, Label, LabelKind, Node, Tag, Visibility, bit_string, boolean,
-    collect_labels, encode, explicit, implicit, integer_u64, octet_string, oid, sequence,
+    Class, EncodeError, EncodeLimits, Encoding, Label, LabelKind, Node, Tag, Visibility,
+    bit_string, boolean, collect_labels, encode, explicit, implicit, integer_u64, octet_string,
+    oid, sequence,
 };
 
 pub(super) const NOT_V3_WITH_EXTENSIONS: Label = Label {
@@ -385,10 +386,14 @@ pub fn assemble(tbs: Node, signature_index: usize, signer: &dyn Signer) -> Resul
     assemble_with(tbs, signature_index, signer.signature_algorithm(), signer)
 }
 
-/// Like [`assemble`] with `algorithm` as the `signatureAlgorithm`. If its
-/// encoding differs from the TBS's `signature` field, `algorithm` gets the
-/// label `pki.algorithm.mismatch`; if it differs from the algorithm of
-/// `signer`, which made the signature, `pki.signature.algorithm-not-signer`.
+/// Like [`assemble`] with `algorithm` as the `signatureAlgorithm`. If it
+/// says something else than the TBS's `signature` field (another OID or
+/// other parameters, after the reader has read both, with absent
+/// parameters the same as NULL), `algorithm` gets the label
+/// `pki.algorithm.mismatch`; if it says something else than the algorithm
+/// of `signer`, which made the signature,
+/// `pki.signature.algorithm-not-signer`. A framing deviation of an
+/// identical value keeps only its own label.
 ///
 /// # Errors
 ///
@@ -433,16 +438,69 @@ fn label_algorithm(certificate: &mut Node, signature_index: usize, signer: &dyn 
     algorithm
         .content_labels
         .retain(|l| *l != ALGORITHM_MISMATCH && *l != ALGORITHM_NOT_SIGNER);
-    let claimed = encode_tbs(algorithm).ok();
     let field = match &tbs.body {
         Body::Constructed(fields) => fields.get(signature_index),
         _ => None,
     };
-    if field.is_some_and(|field| encode_tbs(field).ok() != claimed) {
+    if field.is_some_and(|field| !same_algorithm(field, algorithm)) {
         algorithm.content_labels.push(ALGORITHM_MISMATCH);
     }
-    if encode_tbs(&signer.signature_algorithm()).ok() != claimed {
+    if !same_algorithm(&signer.signature_algorithm(), algorithm) {
         algorithm.content_labels.push(ALGORITHM_NOT_SIGNER);
+    }
+}
+
+/// The OID arcs and the encoded parameters of an AlgorithmIdentifier.
+type AlgorithmValue = (Vec<Option<u128>>, Option<Vec<u8>>);
+
+/// The value of an AlgorithmIdentifier as the reader
+/// finds them in its encoding, with the framing and the labels left out and
+/// absent parameters the same as NULL (RFC 4055, 2.1 and 5). `None` if the
+/// bytes do not read as a SEQUENCE that starts with an OID.
+fn algorithm_value(node: &Node) -> Option<AlgorithmValue> {
+    fn plain(node: &mut Node) {
+        node.encoding = Encoding::default();
+        node.content_labels.clear();
+        if let Body::Constructed(children) = &mut node.body {
+            children.iter_mut().for_each(plain);
+        }
+    }
+    let bytes = encode_tbs(node).ok()?;
+    let read = parse(&bytes, Limits::default()).ok()?.to_node()?;
+    let Body::Constructed(children) = &read.body else {
+        return None;
+    };
+    let universal = |n: &Node, number| n.tag.class == Class::Universal && n.tag.number == number;
+    let (first, rest) = children.split_first()?;
+    let Body::Primitive(oid) = &first.body else {
+        return None;
+    };
+    if !universal(&read, 16) || !universal(first, 6) {
+        return None;
+    }
+    let mut parameters: Vec<Node> = rest.to_vec();
+    parameters.iter_mut().for_each(plain);
+    let absent = match parameters.as_slice() {
+        [] => true,
+        [only] => universal(only, 5) && matches!(&only.body, Body::Primitive(c) if c.is_empty()),
+        _ => false,
+    };
+    let encoded = parameters
+        .iter()
+        .map(encode_tbs)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?
+        .concat();
+    Some((decode_oid(oid).arcs, (!absent).then_some(encoded)))
+}
+
+/// Whether two AlgorithmIdentifiers say the same, whatever the framing of
+/// their encodings. Identifiers that do not read as one are the same only
+/// if their encodings are.
+pub(super) fn same_algorithm(a: &Node, b: &Node) -> bool {
+    match (algorithm_value(a), algorithm_value(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => encode_tbs(a).ok() == encode_tbs(b).ok(),
     }
 }
 
@@ -474,14 +532,34 @@ pub fn resign(
     Ok(())
 }
 
+/// The data octets of a BIT STRING node, without the unused-bits octets,
+/// across the segments of a constructed one; `None` if a part is raw.
+pub(super) fn signature_octets(node: &Node) -> Option<Vec<u8>> {
+    match &node.body {
+        Body::Primitive(contents) => contents.split_first().map(|(_, data)| data.to_vec()),
+        Body::Constructed(segments) => {
+            let mut out = Vec::new();
+            for segment in segments {
+                out.extend(signature_octets(segment)?);
+            }
+            Some(out)
+        }
+        Body::Raw(_) => None,
+    }
+}
+
 /// Applies `change` to the node at `path` of an assembled `certificate`
 /// without signing again. The tree encodes afresh, so the change shows in
 /// the next encoding.
 ///
-/// The signature value gets the label `pki.signature.stale` if `path`
-/// starts at it, `[2]`, or the encoding of the TBS is not what it was
-/// before `change`, since the signature no longer covers the bytes; a
-/// change to the algorithm `[1]` alone leaves it as it was. The label
+/// The signature value gets the label `pki.signature.stale` if the data
+/// octets of the BIT STRING at `[2]` (what a reader takes as the
+/// signature, whatever the framing, the unused-bits octet or the segments)
+/// are not what they were before `change`, or the encoding of the TBS is
+/// not what it was before `change`, since the signature no longer covers
+/// the bytes; a change to the algorithm `[1]` alone, or a change of the
+/// framing of the signature value that keeps its octets, leaves it as it
+/// was. The label
 /// stays until [`resign`], even if a later change restores the bytes that
 /// were signed: the tree does not keep them, so it cannot tell. The labels of
 /// the algorithm, `pki.algorithm.mismatch` against the TBS's `signature`
@@ -517,9 +595,13 @@ pub fn deviate_signed(
         Body::Constructed(children) => children.first().and_then(|tbs| encode_tbs(tbs).ok()),
         _ => None,
     };
-    let before = tbs_bytes(certificate);
+    let signature_of = |certificate: &Node| match &certificate.body {
+        Body::Constructed(children) => children.get(2).map(signature_octets),
+        _ => None,
+    };
+    let before = (tbs_bytes(certificate), signature_of(certificate));
     change(node_at_mut(certificate, path).ok_or(ViolationError::NotApplicable)?);
-    let stale = path.0.first() == Some(&2) || tbs_bytes(certificate) != before;
+    let stale = (tbs_bytes(certificate), signature_of(certificate)) != before;
     if let Body::Constructed(children) = &mut certificate.body
         && let Some(value) = children.get_mut(2)
         && stale
@@ -987,6 +1069,43 @@ mod signing_tests {
     }
 
     #[test]
+    fn a_framing_change_of_the_signature_value_is_not_stale() {
+        let signer = signer();
+        let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![2]), |n| {
+            n.encoding.length = LengthForm::Long { octets: 3 };
+        })
+        .unwrap();
+        assert!(!ids(&certificate).contains(&"pki.signature.stale"));
+        let Body::Constructed(children) = &mut certificate.body else {
+            panic!("a SEQUENCE");
+        };
+        let before = signature_octets(&children[2]).unwrap();
+        // Two segments carry the same data octets.
+        let Body::Primitive(contents) = children[2].body.clone() else {
+            panic!("primitive");
+        };
+        let (first, second) = contents[1..].split_at(10);
+        let segment = |data: &[u8]| bit_string(data, 0);
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![2]), |n| {
+            n.body = Body::Constructed(vec![segment(first), segment(second)]);
+        })
+        .unwrap();
+        assert!(!ids(&certificate).contains(&"pki.signature.stale"));
+        let Body::Constructed(children) = &certificate.body else {
+            panic!("a SEQUENCE");
+        };
+        assert_eq!(signature_octets(&children[2]).unwrap(), before);
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![2]), |n| {
+            if let Body::Constructed(segments) = &mut n.body {
+                segments.pop();
+            }
+        })
+        .unwrap();
+        assert!(ids(&certificate).contains(&"pki.signature.stale"));
+    }
+
+    #[test]
     fn a_change_that_leaves_the_tbs_bytes_alone_is_not_stale() {
         let signer = signer();
         let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
@@ -1000,6 +1119,45 @@ mod signing_tests {
 
     fn other_algorithm() -> Node {
         sequence(vec![oid(&[1, 2, 840, 113_549, 1, 1, 11])])
+    }
+
+    #[test]
+    fn an_algorithm_is_compared_by_value_not_by_framing() {
+        let signer = signer();
+        let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![1]), |n| {
+            n.encoding.length = LengthForm::Long { octets: 2 };
+            n.encoding.tag_form = crate::asn1::TagForm::HighForm { padding: 1 };
+            if let Body::Constructed(children) = &mut n.body {
+                children[0].encoding.length = LengthForm::Long { octets: 3 };
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            ids(&certificate),
+            [
+                "asn1.tag.high-form-low-number",
+                "asn1.tag.leading-0x80",
+                "asn1.length.long-form-short",
+                "asn1.length.long-form-short"
+            ]
+        );
+        // Absent parameters are NULL parameters (RFC 4055), others differ.
+        let alg = |parameters: Option<Node>| {
+            let mut children = vec![oid(&[1, 2, 840, 113_549, 1, 1, 11])];
+            children.extend(parameters);
+            sequence(children)
+        };
+        assert!(same_algorithm(&alg(None), &alg(Some(crate::asn1::null()))));
+        assert!(!same_algorithm(&alg(None), &alg(Some(integer_u64(0)))));
+        assert!(!same_algorithm(
+            &alg(None),
+            &sequence(vec![oid(&[1, 3, 101, 112])])
+        ));
+        // A lie about the length is read as it stands: not the same.
+        let mut lie = alg(None);
+        lie.encoding.length = LengthForm::Declared(0);
+        assert!(!same_algorithm(&lie, &alg(None)));
     }
 
     #[test]

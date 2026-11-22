@@ -1207,7 +1207,11 @@ mod tests {
     fn every_pki_label_is_in_the_catalog_or_excluded_with_a_reason() {
         let defined = defined_ids();
         assert!(defined.len() > 50, "found only {}", defined.len());
-        let cataloged: Vec<&str> = catalog().iter().map(|e| e.label.id).collect();
+        let cataloged: Vec<&str> = catalog()
+            .iter()
+            .map(|e| e.label.id)
+            .chain(crate::pki::encoding::LABELS.iter().map(|l| l.id))
+            .collect();
         let unique: BTreeSet<&str> = cataloged.iter().copied().collect();
         assert_eq!(unique.len(), cataloged.len(), "a label has two entries");
         let excluded: BTreeSet<&str> = EXCLUDED.iter().map(|(id, _)| *id).collect();
