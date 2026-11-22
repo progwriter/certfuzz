@@ -6,5 +6,43 @@
 //! shrink predicate, the expectations file, the requirement x stack matrix
 //! and triage weights.
 //!
+//! Implemented so far: the parse and verify differential
+//! ([`Differential`]). It asks every target of a case, skipping the targets
+//! that did not declare what the case needs, and reports
+//!
+//! - a split of accept against reject for an operation,
+//! - a mismatch of a field between targets that both accepted the parse and
+//!   both report the field, compared after normalisation, and
+//! - every crash and contract violation, which are findings of their own.
+//!
+//! Each [`Finding`] carries the labels of the case and what every target
+//! said, and a [`Replay`] record (profile configuration, pool seed, choices)
+//! that makes the case again. [`Report`] counts findings per [`GroupKey`].
+//! The key is the kind, the label set and which of the targets in the
+//! finding agreed with which; it does not name the targets that took no
+//! part, but adding a target that does take part changes the key. A real
+//! grouping (M9) is needed before the counts mean one cause each.
+//!
+//! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
+//! own policy, not the stack's, and its name says so.
+//!
+//! The differential drives targets through [`Host`], which `diff` defines
+//! and the code that owns the hosts implements: `diff` never depends on the
+//! `host` module.
+//!
 //! Must not contain transports. May use `certfuzz_target`, `engine`,
 //! `pki`, `asn1` and `io`.
+
+mod differential;
+mod normalize;
+mod report;
+mod signing;
+
+pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
+pub use report::{
+    Finding, Group, GroupKey, Kind, OpStats, Replay, Report, TargetReport, TargetStats,
+};
+pub use signing::signing;
+
+#[cfg(doc)]
+use certfuzz_target::Op;

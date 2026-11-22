@@ -1,0 +1,689 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The parse and verify differential.
+//!
+//! Owns building the requests of a case, gating them by what each target
+//! declared, and deciding which outcomes disagree. It must not contain
+//! transports, normalisation rules or report counting.
+
+use super::normalize::{FIELDS, values};
+use super::report::{Finding, Kind, Report, TargetReport};
+use super::signing::signing;
+use crate::asn1::{EncodeLimits, encode};
+use crate::engine::{Budget, TestCase};
+use crate::pki::{Case, KeyKind, KeyPool, Profile, Signer};
+use certfuzz_target::{
+    Capability, FieldView, Handshake, Op, Outcome, Request, Response, SigAlg, Verdict,
+};
+use std::collections::BTreeMap;
+
+/// What a verification request needs from the target: the signature
+/// algorithm and the issuer key size in bits.
+pub type Requirement = (SigAlg, u32);
+
+/// A target as the differential sees it: a handshake and a batch call with
+/// requirements. `certfuzz::host::InProcess` is one; the module that owns
+/// the hosts adapts it, because `diff` never depends on `host`.
+pub trait Host {
+    /// The handshake taken when the target was set up.
+    fn handshake(&self) -> &Handshake;
+
+    /// Runs a batch and returns one outcome per request, in order.
+    /// `requirements` has one entry per request: the algorithm and key size
+    /// of a verification, `None` for a parse.
+    fn run_gated(
+        &mut self,
+        batch: &[Request<'_>],
+        requirements: &[Option<Requirement>],
+    ) -> Vec<Outcome>;
+}
+
+impl Host for Box<dyn Host> {
+    fn handshake(&self) -> &Handshake {
+        (**self).handshake()
+    }
+
+    fn run_gated(
+        &mut self,
+        batch: &[Request<'_>],
+        requirements: &[Option<Requirement>],
+    ) -> Vec<Outcome> {
+        (**self).run_gated(batch, requirements)
+    }
+}
+
+/// What happened to one request of one target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observed {
+    /// The harness did not call the target: it did not declare the
+    /// operation, the algorithm or the key size the case needs. The
+    /// capability names what was missing.
+    Skipped(Capability),
+    /// The target was called.
+    Ran(Outcome),
+}
+
+/// What one target did with one case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetResult {
+    /// The handshake name.
+    pub target: String,
+    /// The parse.
+    pub parse: Observed,
+    /// The verification, `None` when the issuer's key is not known.
+    pub verify: Option<Observed>,
+}
+
+/// What a case produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseResult {
+    /// One entry per target, in the order the targets were given.
+    pub targets: Vec<TargetResult>,
+    /// The disagreements, crashes and violations.
+    pub findings: Vec<Finding>,
+}
+
+/// Runs generated cases through several targets and compares what they do.
+pub struct Differential<H: Host> {
+    hosts: Vec<H>,
+    spkis: BTreeMap<(u64, KeyKind, u8), Option<Vec<u8>>>,
+}
+
+/// What a verify request of a case needs.
+struct Verification {
+    requirement: Requirement,
+    issuer_spki: Vec<u8>,
+}
+
+const BATCH: u64 = 32;
+
+impl<H: Host> Differential<H> {
+    /// A differential over `hosts`. Their order is the order of the results.
+    #[must_use]
+    pub fn new(hosts: Vec<H>) -> Self {
+        Self {
+            hosts,
+            spkis: BTreeMap::new(),
+        }
+    }
+
+    /// The handshake names of the targets, in order.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        self.hosts
+            .iter()
+            .map(|h| h.handshake().name.clone())
+            .collect()
+    }
+
+    /// Generates `count` cases of `profile`, the first of seed `first_seed`
+    /// and the others of the seeds after it, signs them with keys of `pool`
+    /// and runs them. A case the profile does not produce is counted in
+    /// [`Report::ungenerated`].
+    pub fn run_profile(
+        &mut self,
+        profile: &dyn Profile,
+        pool: &KeyPool,
+        first_seed: u64,
+        count: u64,
+    ) -> Report {
+        let mut report = Report::new(&self.names());
+        let mut next = 0;
+        while next < count {
+            let upto = (next + BATCH).min(count);
+            let mut cases = Vec::new();
+            for i in next..upto {
+                let mut tc = TestCase::random(first_seed.wrapping_add(i), Budget::default());
+                match profile.generate(&mut tc, pool) {
+                    Ok(case) => cases.push(case),
+                    Err(_) => report.ungenerated += 1,
+                }
+            }
+            for result in self.run_cases(pool, &cases) {
+                report.add(&result);
+            }
+            next = upto;
+        }
+        report
+    }
+
+    /// Runs one case.
+    pub fn run_case(&mut self, pool: &KeyPool, case: &Case) -> CaseResult {
+        self.run_cases(pool, std::slice::from_ref(case))
+            .pop()
+            .expect("one result per case")
+    }
+
+    /// Runs `cases`, one batch per target. A verification is requested only
+    /// when the case's issuer key is a key of `pool` (the pool seed of the
+    /// case is the pool's); otherwise the issuer's key is not known.
+    pub fn run_cases(&mut self, pool: &KeyPool, cases: &[Case]) -> Vec<CaseResult> {
+        let verifications: Vec<Option<Verification>> = cases
+            .iter()
+            .map(|case| self.verification(pool, case))
+            .collect();
+        let mut per_target: Vec<Vec<TargetResult>> = Vec::with_capacity(self.hosts.len());
+        for host in &mut self.hosts {
+            per_target.push(run_host(host, cases, &verifications));
+        }
+        let names = self.names();
+        let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
+        cases
+            .iter()
+            .map(|case| {
+                let targets: Vec<TargetResult> = per_target
+                    .iter_mut()
+                    .map(|results| results.next().expect("one result per case and target"))
+                    .collect();
+                let findings = analyze(case, &names, &targets);
+                CaseResult { targets, findings }
+            })
+            .collect()
+    }
+
+    fn verification(&mut self, pool: &KeyPool, case: &Case) -> Option<Verification> {
+        if case.pool_seed != pool.seed() {
+            return None;
+        }
+        let (kind, index) = case.issuer;
+        let issuer_spki = self
+            .spkis
+            .entry((case.pool_seed, kind, index))
+            .or_insert_with(|| {
+                let spki = pool.signer(kind, index).ok()?.subject_public_key_info();
+                encode(&spki, &EncodeLimits::default()).ok()
+            })
+            .clone()?;
+        Some(Verification {
+            requirement: signing(kind),
+            issuer_spki,
+        })
+    }
+}
+
+/// Where the outcome of a request goes once the batch has run.
+enum Slot {
+    Parse(usize),
+    Verify(usize),
+}
+
+fn run_host<H: Host>(
+    host: &mut H,
+    cases: &[Case],
+    verifications: &[Option<Verification>],
+) -> Vec<TargetResult> {
+    let handshake = host.handshake().clone();
+    let caps = &handshake.capabilities;
+    let mut results: Vec<TargetResult> = cases
+        .iter()
+        .map(|_| TargetResult {
+            target: handshake.name.clone(),
+            parse: Observed::Skipped(Capability {
+                op: Op::Parse,
+                sig_alg: None,
+                key_bits: None,
+                feature: None,
+            }),
+            verify: None,
+        })
+        .collect();
+    let mut batch = Vec::new();
+    let mut requirements = Vec::new();
+    let mut slots = Vec::new();
+    for (i, (case, verification)) in cases.iter().zip(verifications).enumerate() {
+        if caps.ops.contains(&Op::Parse) {
+            batch.push(Request::Parse { der: &case.der });
+            requirements.push(None);
+            slots.push(Slot::Parse(i));
+        }
+        let Some(v) = verification else { continue };
+        let (alg, bits) = v.requirement;
+        if caps.supports(Op::Verify, alg, bits) {
+            batch.push(Request::Verify {
+                cert: &case.der,
+                issuer_spki: &v.issuer_spki,
+            });
+            requirements.push(Some(v.requirement));
+            slots.push(Slot::Verify(i));
+        } else {
+            results[i].verify = Some(Observed::Skipped(missing(caps, alg, bits)));
+        }
+    }
+    let outcomes = host.run_gated(&batch, &requirements);
+    for (slot, outcome) in slots.into_iter().zip(outcomes) {
+        match slot {
+            Slot::Parse(i) => results[i].parse = Observed::Ran(outcome),
+            Slot::Verify(i) => results[i].verify = Some(Observed::Ran(outcome)),
+        }
+    }
+    results
+}
+
+/// What a verification needed that the target did not declare.
+fn missing(caps: &certfuzz_target::Capabilities, alg: SigAlg, bits: u32) -> Capability {
+    let algorithm_declared = caps.sig_algs.contains_key(&(Op::Verify, alg));
+    Capability {
+        op: Op::Verify,
+        sig_alg: (!algorithm_declared).then_some(alg),
+        key_bits: (algorithm_declared && alg.has_key_sizes()).then_some(bits),
+        feature: None,
+    }
+}
+
+fn parsed(observed: &Observed) -> Option<&FieldView> {
+    match observed {
+        Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Parsed(view)))) => Some(view),
+        _ => None,
+    }
+}
+
+/// Every finding of one case: for each operation the crashes, the
+/// violations and the split of accept against reject, then the field
+/// mismatches.
+fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for op in [Op::Parse, Op::Verify] {
+        let observed: Vec<(usize, &Observed)> = targets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match op {
+                Op::Parse => Some((i, &t.parse)),
+                Op::Verify => t.verify.as_ref().map(|v| (i, v)),
+            })
+            .collect();
+        let report = |i: usize, o: &Observed| TargetReport {
+            target: names[i].clone(),
+            observed: o.clone(),
+            value: None,
+        };
+        let (mut accepting, mut rejecting) = (Vec::new(), Vec::new());
+        for &(i, o) in &observed {
+            match o {
+                Observed::Ran(Outcome::Crash { .. }) => findings.push(Finding::new(
+                    case,
+                    Kind::Crash(op),
+                    vec![report(i, o)],
+                    vec![0],
+                )),
+                Observed::Ran(Outcome::Violation(v)) => findings.push(Finding::new(
+                    case,
+                    Kind::Violation(op, v.to_string()),
+                    vec![report(i, o)],
+                    vec![0],
+                )),
+                Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => accepting.push((i, o)),
+                Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => rejecting.push((i, o)),
+                Observed::Ran(Outcome::Returned(Verdict::Unsupported(_)))
+                | Observed::Skipped(_) => {}
+            }
+        }
+        if !accepting.is_empty() && !rejecting.is_empty() {
+            let mut reports = Vec::new();
+            let mut classes = Vec::new();
+            for (class, side) in [&accepting, &rejecting].into_iter().enumerate() {
+                for &(i, o) in side {
+                    reports.push(report(i, o));
+                    classes.push(class);
+                }
+            }
+            findings.push(Finding::new(case, Kind::Split(op), reports, classes));
+        }
+    }
+    findings.extend(field_findings(case, names, targets));
+    findings
+}
+
+fn field_findings(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Finding> {
+    let accepted: Vec<(usize, &FieldView)> = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| parsed(&t.parse).map(|view| (i, view)))
+        .collect();
+    if accepted.len() < 2 {
+        return Vec::new();
+    }
+    let views: Vec<&FieldView> = accepted.iter().map(|(_, v)| *v).collect();
+    let mut findings = Vec::new();
+    for field in FIELDS {
+        let rendered = values(field, &views);
+        if rendered.len() < 2 {
+            continue;
+        }
+        let mut distinct: Vec<&str> = Vec::new();
+        let mut classes = Vec::new();
+        for (_, text) in &rendered {
+            let class = distinct.iter().position(|d| d == text).unwrap_or_else(|| {
+                distinct.push(text);
+                distinct.len() - 1
+            });
+            classes.push(class);
+        }
+        if distinct.len() < 2 {
+            continue;
+        }
+        let reports = rendered
+            .iter()
+            .map(|(at, text)| {
+                let i = accepted[*at].0;
+                TargetReport {
+                    target: names[i].clone(),
+                    observed: targets[i].parse.clone(),
+                    value: Some(text.clone()),
+                }
+            })
+            .collect();
+        findings.push(Finding::new(case, Kind::Field(field), reports, classes));
+    }
+    findings
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use super::*;
+    use crate::diff::GroupKey;
+    use crate::pki::{KeyKind, Rfc5280, Violations};
+    use certfuzz_target::{
+        CONTRACT_VERSION, Capabilities, Field, KeySizes, Reject, RejectClass, Violation,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Seen = Rc<RefCell<Vec<(Op, Option<Vec<u8>>)>>>;
+
+    /// A scripted target: `answer` gives the outcome of each request.
+    struct Mock {
+        handshake: Handshake,
+        answer: Box<dyn Fn(&Request<'_>) -> Outcome>,
+        seen: Seen,
+    }
+
+    fn caps(verify: Option<SigAlg>) -> Capabilities {
+        let mut c = Capabilities::default();
+        c.ops.insert(Op::Parse);
+        c.fields.extend(FIELDS);
+        if let Some(alg) = verify {
+            c.ops.insert(Op::Verify);
+            c.sig_algs.insert((Op::Verify, alg), None);
+        }
+        c
+    }
+
+    fn mock(
+        name: &str,
+        capabilities: Capabilities,
+        answer: impl Fn(&Request<'_>) -> Outcome + 'static,
+    ) -> Mock {
+        Mock {
+            handshake: Handshake {
+                contract_version: CONTRACT_VERSION,
+                name: name.into(),
+                version: "0".into(),
+                build: String::new(),
+                capabilities,
+            },
+            answer: Box::new(answer),
+            seen: Rc::default(),
+        }
+    }
+
+    impl Host for Mock {
+        fn handshake(&self) -> &Handshake {
+            &self.handshake
+        }
+
+        fn run_gated(
+            &mut self,
+            batch: &[Request<'_>],
+            requirements: &[Option<Requirement>],
+        ) -> Vec<Outcome> {
+            assert_eq!(batch.len(), requirements.len());
+            batch
+                .iter()
+                .map(|r| {
+                    let spki = match r {
+                        Request::Verify { issuer_spki, .. } => Some(issuer_spki.to_vec()),
+                        Request::Parse { .. } => None,
+                    };
+                    self.seen.borrow_mut().push((r.op(), spki));
+                    (self.answer)(r)
+                })
+                .collect()
+        }
+    }
+
+    fn accept(view: FieldView) -> Outcome {
+        Outcome::Returned(Verdict::Accept(Response::Parsed(Box::new(view))))
+    }
+
+    fn reject() -> Outcome {
+        Outcome::Returned(Verdict::Reject(Reject {
+            class: RejectClass::Policy,
+            detail: "no".into(),
+        }))
+    }
+
+    fn verified() -> Outcome {
+        Outcome::Returned(Verdict::Accept(Response::Verified))
+    }
+
+    fn accept_all(r: &Request<'_>) -> Outcome {
+        match r {
+            Request::Parse { .. } => accept(FieldView::default()),
+            Request::Verify { .. } => verified(),
+        }
+    }
+
+    fn setup(violations: Violations) -> (KeyPool, Case) {
+        let pool = KeyPool::new(9);
+        let case = Rfc5280::new(KeyKind::Ed25519)
+            .with_violations(violations)
+            .generate(&mut TestCase::random(4, Budget::default()), &pool)
+            .expect("generates");
+        (pool, case)
+    }
+
+    fn run(hosts: Vec<Mock>, violations: Violations) -> (CaseResult, Case) {
+        let (pool, case) = setup(violations);
+        let result = Differential::new(hosts).run_case(&pool, &case);
+        (result, case)
+    }
+
+    #[test]
+    fn a_split_of_accept_and_reject_is_a_finding_with_the_replay_record() {
+        let a = mock("a", caps(None), |_| accept(FieldView::default()));
+        let b = mock("b", caps(None), |_| reject());
+        let c = mock("c", caps(None), |_| accept(FieldView::default()));
+        let (result, case) = run(vec![a, b, c], Violations::Entry(0));
+        let [finding] = result.findings.as_slice() else {
+            panic!("{:?}", result.findings);
+        };
+        assert_eq!(finding.kind, Kind::Split(Op::Parse));
+        assert!(!finding.labels.is_empty());
+        let key = finding.key();
+        assert_eq!(
+            key.partition,
+            [("a".into(), 0), ("b".into(), 1), ("c".into(), 0)]
+        );
+        assert_eq!(finding.replay.profile, case.profile);
+        assert_eq!(finding.replay.pool_seed, 9);
+        assert_eq!(finding.replay.choices, case.choices);
+        assert_eq!(finding.targets[2].observed.describe(), "reject Policy: no");
+    }
+
+    #[test]
+    fn agreement_is_no_finding() {
+        let hosts = vec![
+            mock("a", caps(None), |_| reject()),
+            mock("b", caps(None), |_| reject()),
+        ];
+        assert!(run(hosts, Violations::Never).0.findings.is_empty());
+    }
+
+    #[test]
+    fn a_target_that_did_not_declare_the_algorithm_is_skipped_and_not_called() {
+        let a = mock("a", caps(Some(SigAlg::Ed25519)), accept_all);
+        let b = mock("b", caps(Some(SigAlg::EcdsaP256Sha256)), |r| match r {
+            Request::Parse { .. } => accept(FieldView::default()),
+            Request::Verify { .. } => reject(),
+        });
+        let c = mock("c", caps(None), |_| verified());
+        let (a_seen, b_seen, c_seen) = (a.seen.clone(), b.seen.clone(), c.seen.clone());
+        let (result, _) = run(vec![a, b, c], Violations::Never);
+        assert_eq!(a_seen.borrow().len(), 2);
+        assert_eq!(b_seen.borrow().len(), 1);
+        assert_eq!(c_seen.borrow().len(), 1);
+        let Some(Observed::Skipped(missing)) = &result.targets[1].verify else {
+            panic!("{:?}", result.targets[1]);
+        };
+        assert_eq!(missing.op, Op::Verify);
+        assert_eq!(missing.sig_alg, Some(SigAlg::Ed25519));
+        assert!(matches!(
+            &result.targets[2].verify,
+            Some(Observed::Skipped(_))
+        ));
+        assert!(
+            result.findings.is_empty(),
+            "a skipped target is not a rejection: {:?}",
+            result.findings
+        );
+    }
+
+    #[test]
+    fn a_key_size_outside_the_declared_range_names_the_size() {
+        let mut declared = caps(Some(SigAlg::RsaPkcs1Sha256));
+        declared.sig_algs.insert(
+            (Op::Verify, SigAlg::RsaPkcs1Sha256),
+            Some(KeySizes {
+                min_bits: 1024,
+                max_bits: 2048,
+            }),
+        );
+        let missing = missing(&declared, SigAlg::RsaPkcs1Sha256, 4096);
+        assert_eq!(missing.sig_alg, None);
+        assert_eq!(missing.key_bits, Some(4096));
+    }
+
+    #[test]
+    fn the_verify_request_carries_the_issuers_spki_from_the_pool() {
+        let a = mock("a", caps(Some(SigAlg::Ed25519)), accept_all);
+        let seen = a.seen.clone();
+        let (pool, case) = setup(Violations::Never);
+        Differential::new(vec![a]).run_case(&pool, &case);
+        let (kind, index) = case.issuer;
+        let expected = encode(
+            &pool
+                .signer(kind, index)
+                .expect("a key")
+                .subject_public_key_info(),
+            &EncodeLimits::default(),
+        )
+        .expect("encodes");
+        assert_eq!(
+            seen.borrow().as_slice(),
+            [(Op::Parse, None), (Op::Verify, Some(expected))]
+        );
+    }
+
+    #[test]
+    fn a_case_of_another_pool_gets_no_verify_request() {
+        let a = mock("a", caps(Some(SigAlg::Ed25519)), accept_all);
+        let seen = a.seen.clone();
+        let (_, case) = setup(Violations::Never);
+        let result = Differential::new(vec![a]).run_case(&KeyPool::new(10), &case);
+        assert_eq!(seen.borrow().len(), 1);
+        assert_eq!(result.targets[0].verify, None);
+    }
+
+    #[test]
+    fn a_verify_split_is_found_apart_from_a_parse_agreement() {
+        let a = mock("a", caps(Some(SigAlg::Ed25519)), accept_all);
+        let b = mock("b", caps(Some(SigAlg::Ed25519)), |r| match r {
+            Request::Parse { .. } => accept(FieldView::default()),
+            Request::Verify { .. } => reject(),
+        });
+        let (result, _) = run(vec![a, b], Violations::Never);
+        let kinds: Vec<&Kind> = result.findings.iter().map(|f| &f.kind).collect();
+        assert_eq!(kinds, [&Kind::Split(Op::Verify)]);
+    }
+
+    #[test]
+    fn crashes_and_violations_are_findings_of_their_own_and_no_split() {
+        let a = mock("a", caps(None), |_| Outcome::Crash {
+            detail: "boom".into(),
+        });
+        let b = mock("b", caps(None), |_| {
+            Outcome::Violation(Violation::WrongResponseKind)
+        });
+        let c = mock("c", caps(None), |_| reject());
+        let (result, _) = run(vec![a, b, c], Violations::Never);
+        let kinds: Vec<Kind> = result.findings.iter().map(|f| f.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Crash(Op::Parse),
+                Kind::Violation(Op::Parse, Violation::WrongResponseKind.to_string())
+            ]
+        );
+        assert_eq!(
+            result.findings[0].targets[0].observed.describe(),
+            "crash: boom"
+        );
+    }
+
+    #[test]
+    fn a_field_that_two_accepting_targets_report_differently_is_a_finding() {
+        let with_serial = |serial: &'static [u8]| {
+            move |_: &Request<'_>| {
+                accept(FieldView {
+                    serial: Some(serial.to_vec()),
+                    ..FieldView::default()
+                })
+            }
+        };
+        let a = mock("a", caps(None), with_serial(&[1]));
+        let b = mock("b", caps(None), with_serial(&[1]));
+        let c = mock("c", caps(None), with_serial(&[2]));
+        let (result, _) = run(vec![a, b, c], Violations::Never);
+        let [finding] = result.findings.as_slice() else {
+            panic!("{:?}", result.findings);
+        };
+        assert_eq!(finding.kind, Kind::Field(Field::Serial));
+        assert_eq!(finding.classes, [0, 0, 1]);
+        assert_eq!(finding.targets[2].value.as_deref(), Some("02"));
+    }
+
+    #[test]
+    fn a_field_only_one_target_reports_is_not_compared() {
+        let a = mock("a", caps(None), |_| {
+            accept(FieldView {
+                serial: Some(vec![1]),
+                ..FieldView::default()
+            })
+        });
+        let b = mock("b", caps(None), |_| accept(FieldView::default()));
+        assert!(run(vec![a, b], Violations::Never).0.findings.is_empty());
+    }
+
+    #[test]
+    fn the_group_key_ignores_targets_that_took_no_part() {
+        let pool = KeyPool::new(9);
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Entry(0));
+        let split = |extra: bool| {
+            let mut hosts = vec![
+                mock("a", caps(None), |_| accept(FieldView::default())),
+                mock("b", caps(None), |_| reject()),
+            ];
+            if extra {
+                hosts.push(mock("c", caps(Some(SigAlg::Ed25519)), |_| reject()));
+                hosts[2].handshake.capabilities.ops.remove(&Op::Parse);
+            }
+            Differential::new(hosts).run_profile(&profile, &pool, 0, 6)
+        };
+        let keys = |report: &Report| -> Vec<GroupKey> { report.groups.keys().cloned().collect() };
+        let (small, large) = (split(false), split(true));
+        assert!(!small.groups.is_empty());
+        assert_eq!(keys(&small), keys(&large));
+        let total: u64 = small.groups.values().map(|g| g.count).sum();
+        assert_eq!(total + small.ungenerated, 6);
+        assert_eq!(small.targets[0].parse.accept, 6 - small.ungenerated);
+    }
+}
