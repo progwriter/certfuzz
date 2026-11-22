@@ -32,12 +32,20 @@ pub(super) const EMPTY_SUBTREES: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// The mask of an iPAddress constraint is not a run of one bits followed by
+/// zero bits. RFC 5280 4.2.1.10 asks for the address range to be "encoded
+/// in the style of RFC 4632 (CIDR)", which is a statement of style: it has
+/// no BCP 14 keyword, so this is a style rule, not a MUST.
 pub(super) const IP_MASK_NON_CONTIGUOUS: Label = Label {
     id: "pki.name-constraints.ip-mask-non-contiguous",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// The address of an iPAddress constraint has a bit set that its mask
+/// clears, which a CIDR prefix does not (RFC 4632 3.1). Like
+/// [`IP_MASK_NON_CONTIGUOUS`], a style rule of RFC 5280 4.2.1.10 with no
+/// BCP 14 keyword.
 pub(super) const IP_HOST_BITS_SET: Label = Label {
     id: "pki.name-constraints.ip-host-bits-set",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
@@ -101,7 +109,9 @@ pub fn ip_range(address: &[u8], prefix: u32) -> Option<GeneralName> {
 /// The labels of an iPAddress constraint `address || mask` of eight or 32
 /// octets that is not a CIDR range: a mask that is not a run of one bits
 /// followed by zero bits, and an address with a bit set that the mask
-/// clears (RFC 4632 3.1: a prefix names its network address).
+/// clears (RFC 4632 3.1: a prefix names its network address). Both are
+/// rules of style, as RFC 5280 4.2.1.10 words them, without a BCP 14
+/// keyword.
 fn cidr_labels(octets: &[u8]) -> Vec<Label> {
     let mut labels = Vec::new();
     if !matches!(octets.len(), 8 | 32) {
