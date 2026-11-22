@@ -141,6 +141,30 @@ pub(super) fn value_root(extension: &Node) -> Option<Node> {
         .to_node()
 }
 
+/// The policyIdentifier of each PolicyInformation of the
+/// certificatePolicies among `extensions`, as OID contents octets, in
+/// order; empty without the extension or if its value cannot be read.
+pub(super) fn policy_ids(extensions: &[Node]) -> Vec<Vec<u8>> {
+    let Some(root) = find_extension(extensions, oid::CERTIFICATE_POLICIES)
+        .and_then(|(extension, _)| value_root(extension))
+    else {
+        return Vec::new();
+    };
+    let Body::Constructed(infos) = &root.body else {
+        return Vec::new();
+    };
+    infos
+        .iter()
+        .filter_map(|info| match &info.body {
+            Body::Constructed(parts) => match &parts.first()?.body {
+                Body::Primitive(id) => Some(id.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 /// The octets of a string value, of any tag (an implicitly tagged name,
 /// say): the contents of a primitive node, or the joined segments of a
 /// constructed one (BER). `None` if they cannot be read, so a rule that
@@ -257,4 +281,29 @@ pub(super) fn is_v3(tbs: &Node) -> bool {
     version
         .first()
         .is_some_and(|n| is_universal(n, 2) && matches!(&n.body, Body::Primitive(c) if c == &[2]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pki::{CertificatePolicies, PolicyInformation};
+
+    #[test]
+    fn policy_ids_are_read_in_order_and_absent_without_the_extension() {
+        let policies = CertificatePolicies {
+            policies: vec![
+                PolicyInformation::new(&[2, 23, 140, 1, 2, 1]),
+                PolicyInformation::new(oid::ANY_POLICY),
+            ],
+        };
+        let node = policies.to_extension().to_node().expect("encodes");
+        assert_eq!(
+            policy_ids(&[node]),
+            [
+                vec![0x67, 0x81, 0x0c, 0x01, 0x02, 0x01],
+                vec![0x55, 0x1d, 0x20, 0x00]
+            ]
+        );
+        assert!(policy_ids(&[]).is_empty());
+    }
 }

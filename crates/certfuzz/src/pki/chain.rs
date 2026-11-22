@@ -32,6 +32,7 @@ use super::oid;
 use super::profile::{ConfigError, signing_times};
 use super::serial::Serial;
 use super::signer::{SignedWith, Signer};
+use super::tbs_view::policy_ids;
 use super::time::{Time, Validity};
 use crate::asn1::{Label, Node, sequence};
 use crate::engine::{Choice, Generator, Stop, TestCase, booleans, integers, vec};
@@ -113,6 +114,9 @@ pub struct Edge {
     pub validity: (i64, i64),
     /// The `pathLenConstraint` of the certificate, if it has one.
     pub path_len: Option<u64>,
+    /// The policyIdentifiers of its certificatePolicies, as OID contents
+    /// octets; empty without the extension.
+    pub policies: Vec<Vec<u8>>,
     /// The defects applied to the certificate, in the order applied.
     pub defects: Vec<EdgeDefect>,
     /// The extras that added or changed the certificate.
@@ -629,6 +633,7 @@ pub(super) fn build_graph(
             }
         };
         parts.tbs.extensions = edge_build.shape.extensions(&parts, aki, tc)?;
+        let policies = policy_ids(&parts.tbs.extensions);
         edges.push(Edge {
             issuer: link.issuer,
             subject: link.subject,
@@ -636,6 +641,7 @@ pub(super) fn build_graph(
             aki: link.aki,
             validity: edge_build.validity,
             path_len: edge_build.shape.basic.and_then(|b| b.path_len),
+            policies,
             defects: edge_build.applied,
             extras: link.extras.clone(),
             labels: Vec::new(),

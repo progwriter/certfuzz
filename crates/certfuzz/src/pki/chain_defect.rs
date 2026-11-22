@@ -115,8 +115,8 @@ pub(super) const MAX_DEPTH_EXCEEDED: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-/// The context asks for an explicit policy and no certificate has one
-/// (6.1.3 (f), 6.1.5 (g)).
+/// The context asks for an explicit policy and no policy of the
+/// user-initial-policy-set is valid for the path (6.1.3 (f), 6.1.5 (g)).
 pub(super) const EXPLICIT_POLICY_UNMET: Label = Label {
     id: "pki.chain.explicit-policy-unmet",
     clause: &[

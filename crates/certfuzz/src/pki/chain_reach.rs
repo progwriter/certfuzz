@@ -17,8 +17,14 @@
 //! greedy issuer choice or a lower limit than the RFC's. A trust anchor is
 //! not validated (RFC 5280 6.1.1: its information is an input of path
 //! validation), so its certificate stops nothing. Policy is modelled only
-//! as far as the generated certificates need: none has a
-//! certificatePolicies extension, so initial-explicit-policy cannot be met.
+//! as far as the generated certificates need: no certificate maps policies,
+//! constrains them or asserts anyPolicy, so the policies valid for a path
+//! are those every certificate of it but the anchor asserts (6.1.3 (d),
+//! (e)), and initial-explicit-policy is met when one of them is in the
+//! user-initial-policy-set (6.1.5 (g)). A set that holds anyPolicy is read
+//! as any-policy (6.1.5 (g)(ii)), an interpretation: it is how OpenSSL reads
+//! it, while a literal reading of 6.1.5 (g)(iii) would delete the asserted
+//! policies that are not in such a set.
 
 use super::chain::ChainGraph;
 use super::chain_context::{ChainContext, EXCLUDED_DNS, PeerName};
@@ -215,12 +221,52 @@ impl ChainGraph {
         {
             blocks.push(MAX_DEPTH_EXCEEDED);
         }
-        if context.policy.as_ref().is_some_and(|p| p.explicit) {
+        if context
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.explicit && !self.policy_met(path, &p.initial))
+        {
             blocks.push(EXPLICIT_POLICY_UNMET);
         }
         blocks
     }
 }
+
+impl ChainGraph {
+    /// Whether a policy that every certificate of `path` but the anchor (the
+    /// last) asserts is in `initial`, the user-initial-policy-set as OID
+    /// contents octets, where empty or holding anyPolicy is any-policy.
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+    //= type=implementation
+    //# If the valid_policy_tree is not NULL and the user-
+    //# initial-policy-set is any-policy, the intersection is
+    //# the entire valid_policy_tree.
+    // Interpretation: a set that holds anyPolicy among other policies is
+    // taken as any-policy, as OpenSSL takes it, not intersected by (g)(iii).
+    fn policy_met(&self, path: &[usize], initial: &[Vec<u8>]) -> bool {
+        let mut valid: Option<Vec<&Vec<u8>>> = None;
+        for &edge in path.iter().take(path.len().saturating_sub(1)) {
+            let Some(edge) = self.edges.get(edge) else {
+                return false;
+            };
+            valid = Some(match valid {
+                None => edge.policies.iter().collect(),
+                Some(valid) => valid
+                    .into_iter()
+                    .filter(|p| edge.policies.contains(p))
+                    .collect(),
+            });
+        }
+        let any = initial.is_empty() || initial.iter().any(|p| p.as_slice() == ANY_POLICY);
+        valid
+            .unwrap_or_default()
+            .iter()
+            .any(|p| any || initial.contains(p))
+    }
+}
+
+/// The contents octets of anyPolicy (2.5.29.32.0).
+const ANY_POLICY: &[u8] = &[0x55, 0x1d, 0x20, 0x00];
 
 /// Whether a name is a dNSName within the excluded domain.
 fn excluded(name: &PeerName) -> bool {
@@ -333,8 +379,11 @@ impl Search<'_> {
 
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
+    use super::{ANY_POLICY, EXPLICIT_POLICY_UNMET};
     use crate::engine::{Budget, TestCase};
-    use crate::pki::{ChainProfile, Expectation, KeyKind, KeyPool, PathCase};
+    use crate::pki::{
+        ChainContext, ChainProfile, Expectation, KeyKind, KeyPool, PathCase, PolicyInput,
+    };
 
     fn subjects_repeat(case: &PathCase, path: &[u32]) -> bool {
         let mut seen = std::collections::BTreeSet::new();
@@ -418,5 +467,64 @@ mod tests {
         // Whichever of the two the search tries first.
         graph.edges.swap(2, 4);
         assert_eq!(graph.reachable(&case.context), Ok(vec![3, 2, 0]));
+    }
+
+    #[test]
+    fn an_explicit_policy_is_met_by_a_policy_every_certificate_but_the_anchor_asserts() {
+        let pool = KeyPool::new(1);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_defects_max(0)
+            .with_extras_max(0)
+            .with_depth_max(1);
+        let case = (0..64)
+            .map(|seed| {
+                let mut tc = TestCase::random(seed, Budget::default());
+                profile.generate(&mut tc, &pool).expect("generates")
+            })
+            .find(|case| case.graph.edges.len() == 3)
+            .expect("a root, a CA and a leaf");
+        let mut graph = case.graph.clone();
+        let one = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x03];
+        let two = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02];
+        let context = |initial: Vec<Vec<u8>>| ChainContext {
+            time: case.context.time,
+            purpose: None,
+            peer_name: None,
+            max_depth: None,
+            policy: Some(PolicyInput {
+                initial,
+                explicit: true,
+                inhibit_any: false,
+                inhibit_map: false,
+            }),
+        };
+        let unmet = Err(vec![EXPLICIT_POLICY_UNMET]);
+        // No certificate asserts a policy, as the generator makes them.
+        assert_eq!(graph.reachable(&context(vec![])), unmet);
+        for edge in &mut graph.edges {
+            edge.policies = vec![one.clone()];
+        }
+        assert!(graph.reachable(&context(vec![])).is_ok());
+        assert!(
+            graph
+                .reachable(&context(vec![ANY_POLICY.to_vec(), two.clone()]))
+                .is_ok()
+        );
+        assert!(graph.reachable(&context(vec![one.clone()])).is_ok());
+        assert_eq!(graph.reachable(&context(vec![two.clone()])), unmet);
+        // The anchor's policies are not looked at.
+        graph.edges[0].policies.clear();
+        assert!(graph.reachable(&context(vec![])).is_ok());
+        // A CA that asserts another policy leaves none for the path.
+        graph.edges[1].policies = vec![two.clone()];
+        assert_eq!(graph.reachable(&context(vec![])), unmet);
+        graph.edges[1].policies = vec![two, one];
+        assert!(graph.reachable(&context(vec![])).is_ok());
+        // Without initial-explicit-policy nothing is asked.
+        graph.edges[2].policies.clear();
+        let mut free = context(vec![]);
+        free.policy = Some(PolicyInput::default());
+        assert!(graph.reachable(&free).is_ok());
     }
 }

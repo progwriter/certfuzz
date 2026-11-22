@@ -257,6 +257,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:            keyCertSign bit is set.
 
   SECTION: [Wrap-Up Procedure](#section-6.1.5)
+    TEXT[implementation]: If the valid_policy_tree is not NULL and the user-
+    TEXT[implementation]:                 initial-policy-set is any-policy, the intersection is
+    TEXT[implementation]:                 the entire valid_policy_tree.
     TEXT[test]:    If either (1) the value of explicit_policy variable is greater than
     TEXT[test]:    zero or (2) the valid_policy_tree is not NULL, then path processing
     TEXT[test]:    has succeeded.
