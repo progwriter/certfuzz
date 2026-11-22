@@ -114,8 +114,6 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    certificate policies extension.
     TEXT[implementation,test]: The explicitText field is a string with a
     TEXT[implementation,test]:       maximum size of 200 characters.
-    TEXT[implementation,test]:       Conforming CAs MUST NOT encode explicitText as VisibleString or
-    TEXT[implementation,test]:       BMPString.
     TEXT[implementation,test]:    certificatePolicies ::= SEQUENCE SIZE (1..MAX) OF PolicyInformation
     TEXT[implementation,test]:         ia5String        IA5String      (SIZE (1..200)),
     TEXT[implementation,test]:         visibleString    VisibleString  (SIZE (1..200)),
@@ -206,6 +204,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5758
     TEXT[implementation,test]:    the encoding SHALL omit the parameters field.  That is, the
     TEXT[implementation,test]:    AlgorithmIdentifier SHALL be a SEQUENCE of one component, the OID id-
     TEXT[implementation,test]:    dsa-with-sha224 or id-dsa-with-sha256.
+
+SPECIFICATION: https://www.rfc-editor.org/rfc/rfc6818
+  SECTION: [Update to RFC 5280, Section 4.2.1.4: "Certificate Policies"](#section-3)
+    TEXT[implementation,test]: MUST NOT encode explicitText as IA5String.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
   SECTION: [Signature Generation Operation](#section-8.1.1)

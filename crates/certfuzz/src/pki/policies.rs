@@ -43,9 +43,12 @@ const ORGANIZATION_TOO_LONG: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// RFC 6818 3 replaces the paragraph of RFC 5280 4.2.1.4 on `explicitText`:
+/// IA5String is the type a conforming CA must not use, and VisibleString
+/// and BMPString are acceptable (UTF8String is still recommended).
 const EXPLICIT_TEXT_TYPE: Label = Label {
     id: "pki.certificate-policies.explicit-text-type",
-    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
+    clause: &["https://www.rfc-editor.org/rfc/rfc6818#section-3"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
@@ -58,11 +61,12 @@ const DISPLAY_TEXT_MAX: usize = 200;
 pub enum DisplayText {
     /// UTF8String, which RFC 5280 recommends.
     Utf8(String),
-    /// IA5String, which it allows.
+    /// IA5String, which `explicitText` must not use (RFC 6818 3).
     Ia5(Vec<u8>),
-    /// VisibleString, which `explicitText` must not use.
+    /// VisibleString, an acceptable but less preferred type of
+    /// `explicitText` (RFC 6818 3).
     Visible(Vec<u8>),
-    /// BMPString of UCS-2 code units, which `explicitText` must not use.
+    /// BMPString of UCS-2 code units, acceptable like VisibleString.
     Bmp(Vec<u16>),
 }
 
@@ -123,8 +127,9 @@ pub struct UserNotice {
     pub notice_ref: Option<NoticeReference>,
     /// The `explicitText`: longer than 200 characters is labeled
     /// `pki.certificate-policies.explicit-text-too-long`, empty
-    /// `pki.certificate-policies.display-text-empty`, a VisibleString
-    /// or BMPString `pki.certificate-policies.explicit-text-type`.
+    /// `pki.certificate-policies.display-text-empty`, an IA5String
+    /// `pki.certificate-policies.explicit-text-type` (RFC 6818 3 updates
+    /// RFC 5280 4.2.1.4: VisibleString and BMPString are allowed).
     pub explicit_text: Option<DisplayText>,
 }
 
@@ -158,11 +163,10 @@ impl UserNotice {
             if text.len() > DISPLAY_TEXT_MAX {
                 node.content_labels.push(EXPLICIT_TEXT_TOO_LONG);
             }
-            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+            //= https://www.rfc-editor.org/rfc/rfc6818#section-3
             //= type=implementation
-            //# Conforming CAs MUST NOT encode explicitText as VisibleString or
-            //# BMPString.
-            if matches!(text, DisplayText::Visible(_) | DisplayText::Bmp(_)) {
+            //# MUST NOT encode explicitText as IA5String.
+            if matches!(text, DisplayText::Ia5(_)) {
                 node.content_labels.push(EXPLICIT_TEXT_TYPE);
             }
             children.push(node);
@@ -454,8 +458,8 @@ mod tests {
             // 200 characters of two octets each: characters, not octets.
             (DisplayText::Utf8("\u{e9}".repeat(200)), false),
             (DisplayText::Utf8("\u{e9}".repeat(201)), true),
-            (DisplayText::Ia5(vec![b'a'; 200]), false),
-            (DisplayText::Ia5(vec![b'a'; 201]), true),
+            (DisplayText::Visible(vec![b'a'; 200]), false),
+            (DisplayText::Visible(vec![b'a'; 201]), true),
         ];
         for (text, too_long) in cases {
             let node = notice_policy(text.clone()).value();
@@ -468,35 +472,31 @@ mod tests {
             assert_eq!(facts(&node), 0);
         }
         // The label sits on the string, 201 octets of content.
-        let node = notice_policy(DisplayText::Ia5(vec![b'a'; 201])).value();
+        let node = notice_policy(DisplayText::Visible(vec![b'a'; 201])).value();
         let labels = collect_labels(&node);
         assert_eq!(labels[0].0.0, [0, 1, 0, 1, 0]);
     }
 
     #[test]
-    fn visible_and_bmp_explicit_text_is_labeled() {
-        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+    fn ia5_explicit_text_is_labeled_and_visible_and_bmp_are_not() {
+        //= https://www.rfc-editor.org/rfc/rfc6818#section-3
         //= type=test
-        //# Conforming CAs MUST NOT encode explicitText as VisibleString or
-        //# BMPString.
-        for text in [
-            DisplayText::Visible(b"a".to_vec()),
-            DisplayText::Bmp(vec![97]),
-        ] {
-            let node = notice_policy(text).value();
-            assert_eq!(ids(&node), ["pki.certificate-policies.explicit-text-type"]);
-            assert_eq!(facts(&node), 0);
-        }
+        //# MUST NOT encode explicitText as IA5String.
+        let node = notice_policy(DisplayText::Ia5(b"a".to_vec())).value();
+        assert_eq!(ids(&node), ["pki.certificate-policies.explicit-text-type"]);
+        assert_eq!(facts(&node), 0);
+        // RFC 5280 forbade these two; RFC 6818 allows them.
         for text in [
             DisplayText::Utf8("a".to_owned()),
-            DisplayText::Ia5(b"a".to_vec()),
+            DisplayText::Visible(b"a".to_vec()),
+            DisplayText::Bmp(vec![97]),
         ] {
             assert!(ids(&notice_policy(text).value()).is_empty());
         }
         // The organization of a noticeRef is not explicitText.
         let notice = UserNotice {
             notice_ref: Some(NoticeReference {
-                organization: DisplayText::Visible(b"o".to_vec()),
+                organization: DisplayText::Ia5(b"o".to_vec()),
                 numbers: vec![1],
             }),
             explicit_text: None,

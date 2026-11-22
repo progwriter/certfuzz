@@ -365,7 +365,7 @@ fn policy_qualifiers() -> impl Generator<PolicyQualifier> {
             1 => PolicyQualifier::UserNotice(UserNotice::text(&notice)),
             _ => PolicyQualifier::UserNotice(UserNotice {
                 notice_ref: None,
-                explicit_text: Some(DisplayText::Ia5(notice.into_bytes())),
+                explicit_text: Some(DisplayText::Visible(notice.into_bytes())),
             }),
         })
     }
@@ -373,9 +373,9 @@ fn policy_qualifiers() -> impl Generator<PolicyQualifier> {
 
 /// certificatePolicies values of one to three distinct policies, each with
 /// up to two CPS or user notice qualifiers. A user notice has an
-/// `explicitText` of 1 to 60 characters as a UTF8String or IA5String and
-/// no `noticeRef`, which RFC 5280 asks CAs not to use. Shrinks to
-/// anyPolicy.
+/// `explicitText` of 1 to 60 characters as a UTF8String or VisibleString
+/// (never IA5String, which RFC 6818 forbids) and no `noticeRef`, which RFC
+/// 5280 asks CAs not to use. Shrinks to anyPolicy.
 pub fn certificate_policies() -> impl Generator<CertificatePolicies> {
     labeled(CERTIFICATE_POLICIES, |tc: &mut TestCase| {
         let last = u64::try_from(POLICIES.len() - 1).expect("a short list");
@@ -1022,7 +1022,7 @@ mod tests {
 
     #[test]
     fn generated_certificate_policies_are_distinct_and_round_trip() {
-        let (mut any, mut cps, mut notice, mut ia5) = (false, false, false, false);
+        let (mut any, mut cps, mut notice, mut visible) = (false, false, false, false);
         for seed in 0..SEEDS {
             let value = certificate_policies().draw(&mut case(seed)).expect("draws");
             assert!((1..=3).contains(&value.policies.len()), "seed {seed}");
@@ -1037,7 +1037,8 @@ mod tests {
                         PolicyQualifier::UserNotice(n) => {
                             notice = true;
                             assert!(n.notice_ref.is_none());
-                            ia5 |= matches!(n.explicit_text, Some(DisplayText::Ia5(_)));
+                            assert!(!matches!(n.explicit_text, Some(DisplayText::Ia5(_))));
+                            visible |= matches!(n.explicit_text, Some(DisplayText::Visible(_)));
                         }
                     }
                 }
@@ -1045,7 +1046,7 @@ mod tests {
             assert_round_trips_as_der(&value.value());
             assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
         }
-        assert!(any && cps && notice && ia5);
+        assert!(any && cps && notice && visible);
         assert_eq!(
             certificate_policies().draw(&mut simplest()).expect("draws"),
             CertificatePolicies {
