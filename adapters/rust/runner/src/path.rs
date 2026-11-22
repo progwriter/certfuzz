@@ -19,6 +19,7 @@ use certfuzz::pki::{
     BETTERTLS, CHAIN, ChainContext, ChainProfile, Expectation, KeyKind, KeyPool, PathCase,
     PeerName, Purpose, bettertls_case_from_config, bettertls_cases,
 };
+use certfuzz_target::Op;
 
 use crate::{Options, Stats, Unreproduced, choices_text, cut, differential_for, read_replay};
 
@@ -109,6 +110,12 @@ pub fn run_path(
     stats: &Stats,
 ) -> Result<(Vec<String>, PathReport), String> {
     let mut differential = differential_for(options, unreproduced, stats)?;
+    // x509-parser and x509-cert have no path validation: they would count
+    // every case as gated.
+    differential.retain(|h| h.capabilities.ops.contains(&Op::Path));
+    if differential.names().is_empty() {
+        return Err("--targets selects no target that declares the path operation".to_owned());
+    }
     if let Some(path) = &options.replay {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (profile, pool_seed, choices) = read_replay(&text)?;

@@ -113,6 +113,12 @@ impl<H: Host> Differential<H> {
         &mut self.hosts
     }
 
+    /// Keeps the targets whose handshake `keep` accepts, in order: for the
+    /// path differential, those that declare the path operation.
+    pub fn retain(&mut self, keep: impl Fn(&Handshake) -> bool) {
+        self.hosts.retain(|h| keep(h.handshake()));
+    }
+
     /// The handshakes of the targets, in order.
     #[must_use]
     pub fn handshakes(&self) -> Vec<Handshake> {

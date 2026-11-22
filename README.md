@@ -78,12 +78,16 @@ batch that panicked while its requests one at a time did not, or a factory that 
 counts those batches as returned. `--profile chain`, `br-chain` (Baseline Requirements certificates) or `bettertls`
 (the 36 BetterTLS explicit path-building cases; `--cases` is not used), each with `--kind` for every key, or a chain
 configuration such as `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256` (`chain;profile=br;...`
-for BR certificates), runs the path differential instead: every target that declares the path operation, the
-signatures and the context items a case needs gets it, the others count it as skipped (gated). It reports splits of
+for BR certificates), runs the path differential instead over the targets that declare the path operation (the
+others are left out): a target that declares the signatures and the context items a case needs gets it, the others
+count it as skipped (gated). It reports splits of
 accept against reject, each verdict that is not the case's expectation and each accepted chain that is not a valid
 path of the case's graph, every one classified by a model of the target's path builder (`diff::path_model`: greedy
 issuer choice, an AKI that names a decoy, keyUsage ignored, webpki's depth cap and budgets, OpenSSL's X509_STRICT,
-anchor checks, BoringSSL's policy constraints, a leaf that is an anchor); the unexplained divergences come first.
+anchor checks, BoringSSL's policy constraints, a leaf that is an anchor); the unexplained divergences come first,
+then the flagged ones: a target without a model (models are known by handshake name) is explained from its features
+alone (feature-only), and a model that cannot tell says why (model-undetermined: several matching anchors, or a leaf
+that is an anchor).
 `--stats` adds each target's accept, reject and gated counts and its findings by kind and class; `--der-out DIR` writes
 for each example a replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf,
 the intermediates, the anchors, the context, the expectation, each certificate's labels and each target's answer);

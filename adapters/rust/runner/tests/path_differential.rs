@@ -39,8 +39,10 @@ fn differential() -> Differential<Box<dyn Host>> {
     for note in plan(&options).expect("a plan").skipped {
         eprintln!("skipped: {note}");
     }
-    differential_for(&options, &Unreproduced::default(), &Stats::default())
-        .expect("the targets start")
+    let mut differential = differential_for(&options, &Unreproduced::default(), &Stats::default())
+        .expect("the targets start");
+    differential.retain(|h| h.capabilities.ops.contains(&certfuzz_target::Op::Path));
+    differential
 }
 
 /// What a run found besides the report: per target how many verdicts its
@@ -301,6 +303,12 @@ fn the_runner_runs_a_chain_profile() {
         "{stdout}"
     );
     assert!(stdout.contains("flagged divergences"), "{stdout}");
+    // Targets without path validation are not listed.
+    assert!(stdout.contains("rustls-webpki"), "{stdout}");
+    assert!(
+        !stdout.contains("x509-parser") && !stdout.contains("x509-cert"),
+        "{stdout}"
+    );
     assert!(
         stderr.contains("rustls-webpki") && stderr.contains("gated"),
         "{stderr}"
