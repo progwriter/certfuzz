@@ -4,7 +4,13 @@
 
 #include "../common/ossl.h"
 
-#define BUILD CF_VARIANT ", " __VERSION__ "; " CF_OSSL_PATH_KNOBS
+/* check_policy() runs on every path (X509_verify_cert() in
+ * crypto/x509/x509_vfy.cc), so a policyConstraints extension binds a path
+ * that asks for no policy, which the other two check only under
+ * POLICY_CHECK. */
+#define BUILD                                       \
+	CF_VARIANT ", " __VERSION__ "; " CF_OSSL_PATH_KNOBS \
+	"; policy constraints always enforced"
 
 /*
  * Verified by tests/c_targets.rs. BoringSSL refuses a modulus below 512 bits

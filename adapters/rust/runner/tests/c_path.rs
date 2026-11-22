@@ -22,8 +22,8 @@ use certfuzz::engine::{Budget, TestCase};
 use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::generate::sign_parts;
 use certfuzz::pki::{
-    CertificatePolicies, ChainProfile, Curve, EdgeDefect, Expectation, KeyKind, KeyPool, PathCase,
-    PolicyInformation, TrustGraph, bettertls_cases,
+    CertificatePolicies, ChainProfile, Curve, EdgeDefect, Expectation, Extension, KeyKind, KeyPool,
+    PathCase, PolicyInformation, Role, TrustGraph, bettertls_cases,
 };
 use certfuzz_target::{
     Feature, Op, Outcome, PathContext, PathRequirements, PeerName, PolicyInput, Purpose, Reject,
@@ -242,6 +242,12 @@ fn the_path_declaration_follows_each_librarys_source() {
         assert_eq!(
             h.build.contains("X509_STRICT"),
             lib == "openssl",
+            "{}",
+            h.build
+        );
+        assert_eq!(
+            h.build.contains("policy constraints always enforced"),
+            lib == "boringssl",
             "{}",
             h.build
         );
@@ -665,24 +671,58 @@ fn an_inconsistent_signature_algorithm_is_openssls_policy_reject() {
 const PRIVATE_POLICY: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 2];
 const PRIVATE_POLICY_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02];
 
-/// `case` with every certificate asserting `policy` and signed again.
-fn with_policy(case: &PathCase, policy: &[u64]) -> PathCase {
+/// `case` with `extension` added to the certificates whose subject `on`
+/// takes, every one signed again.
+fn with_extension(case: &PathCase, extension: &Extension, on: impl Fn(Role) -> bool) -> PathCase {
     let pool = KeyPool::new(POOL_SEED);
     let mut tc = TestCase::random(0, Budget::default());
     let mut out = case.clone();
-    let extension = CertificatePolicies {
-        policies: vec![PolicyInformation::new(policy)],
-    }
-    .to_extension()
-    .to_node()
-    .expect("encodes");
+    let extension = extension.to_node().expect("encodes");
     for (at, &edge) in case.graph.pool.iter().enumerate() {
-        let mut parts = case.graph.edges[edge].parts.clone();
-        parts.tbs.extensions.push(extension.clone());
-        let issuer = case.graph.entities[case.graph.edges[edge].issuer].key.0;
+        let edge = &case.graph.edges[edge];
+        let mut parts = edge.parts.clone();
+        if on(case.graph.entities[edge.subject].role) {
+            parts.tbs.extensions.push(extension.clone());
+        }
+        let issuer = case.graph.entities[edge.issuer].key.0;
         out.certs[at] = sign_parts(&mut tc, &pool, issuer, &parts).expect("signs").0;
     }
     out
+}
+
+/// `case` with every certificate asserting `policy` and signed again.
+fn with_policy(case: &PathCase, policy: &[u64]) -> PathCase {
+    let extension = CertificatePolicies {
+        policies: vec![PolicyInformation::new(policy)],
+    }
+    .to_extension();
+    with_extension(case, &extension, |_| true)
+}
+
+/// Finding P10: a CA whose policyConstraints say requireExplicitPolicy 0
+/// over certificates without policies. RFC 5280 6.1.5 (g) fails such a
+/// path whenever policies are processed; BoringSSL always processes them
+/// (check_policy() in X509_verify_cert, the "policy constraints always
+/// enforced" of its build string), so it rejects without a Policy item,
+/// where AWS-LC and OpenSSL check policies only under POLICY_CHECK, which
+/// the shim sets only for a Policy item. With one, all three reject.
+#[test]
+fn a_required_explicit_policy_binds_boringssl_without_a_policy_item() {
+    // policyConstraints, critical: SEQUENCE { [0] IMPLICIT INTEGER 0 }.
+    let constraints = Extension::raw(&[2, 5, 29, 36], true, vec![0x30, 0x03, 0x80, 0x01, 0x00]);
+    let case = with_extension(&plain_case(1), &constraints, |role| role == Role::Ca);
+    let policy = with(&case, |c| c.policy = Some(PolicyInput::default()));
+    each_lib(|lib, host| {
+        let bare = ask(host, &case);
+        eprintln!("{lib}: {bare:?}");
+        if lib == "boringssl" {
+            assert_eq!(bare.class(), Some(RejectClass::Path), "{bare:?}");
+        } else {
+            assert!(bare.accepted(), "{lib}: {bare:?}");
+        }
+        let asked = ask_in(host, &case, &policy);
+        assert_eq!(asked.class(), Some(RejectClass::Path), "{lib}: {asked:?}");
+    });
 }
 
 /// A chain whose certificates assert a policy: with an explicit policy, an
