@@ -658,7 +658,7 @@ impl BrProfile {
             }
         };
         label_br(self.role, &mut certificate, &claims);
-        make_case(&self.config(), pool, tc, &certificate, keys)
+        make_case(&self.config(), pool, tc, &certificate, keys, None)
     }
 }
 

@@ -15,6 +15,7 @@ use super::catalog::catalog;
 use super::generate::{sign_parts_node, tbs_parts};
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::rules::check_certificate;
+use super::signer::{SignedWith, Signer};
 use super::time::{Time, Validity};
 use crate::asn1::{CivilTime, EncodeLimits, Label, Node, Path, collect_labels, encode};
 use crate::engine::{Choice, Generator, Stop, TestCase, integers, just, map, weighted};
@@ -48,6 +49,10 @@ pub struct Case {
     /// which is what a verifier needs to check it. After a violation that
     /// swaps keys this is the key after the swap.
     pub issuer: (KeyKind, u8),
+    /// What the signature was made with and the size of the issuer's key.
+    /// The `signatureAlgorithm` of the certificate may say otherwise; a
+    /// verifier is gated by this.
+    pub signed_with: SignedWith,
     /// The choices the generator drew.
     pub choices: Vec<Choice>,
     /// The certificate.
@@ -95,14 +100,23 @@ pub(super) fn make_case(
     tc: &mut TestCase,
     certificate: &Node,
     (subject, issuer): KeyPair,
+    signed_with: Option<SignedWith>,
 ) -> Result<Case, Stop> {
     let der = encode(certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
+    let signed_with = match signed_with {
+        Some(signed_with) => signed_with,
+        None => pool
+            .signer(issuer.0, issuer.1)
+            .map_err(|_| tc.reject())?
+            .signed_with(),
+    };
     Ok(Case {
         certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
         profile: profile.to_owned(),
         pool_seed: pool.seed(),
         subject,
         issuer,
+        signed_with,
         choices: tc.choices().to_vec(),
         der,
         labels: collect_labels(certificate),
@@ -348,7 +362,7 @@ impl Profile for Rfc5280 {
                 entry.build(tc, pool, self.issuer, parts)?
             }
         };
-        make_case(&self.config(), pool, tc, &certificate, keys)
+        make_case(&self.config(), pool, tc, &certificate, keys, None)
     }
 
     fn check(&self, cert: &Node) -> Vec<Label> {

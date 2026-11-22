@@ -1,75 +1,99 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The signature algorithm and key size of a key kind.
+//! The signature algorithm and key size of a signature scheme.
 //!
-//! Owns the mapping from [`KeyKind`] to what a target must declare to verify
-//! the signature of that key. It must not contain request building or any
+//! Owns the mapping from what a case was signed with to what a target must
+//! declare to verify it. It must not contain request building or any
 //! comparison.
 
-#[cfg(feature = "ec")]
-use crate::pki::Curve;
-use crate::pki::KeyKind;
-#[cfg(feature = "ml-dsa")]
-use crate::pki::Level;
+use crate::pki::{Curve, Hash, Level, SigScheme, SignedWith};
 use certfuzz_target::SigAlg;
 
-/// The [`SigAlg`] a key of `kind` signs with and its size in bits, as
+/// The [`SigAlg`] a certificate signed with `signed_with` needs a target to
+/// declare, and the key size in bits, as
 /// [`Capabilities::supports`](certfuzz_target::Capabilities::supports) takes
 /// them.
 ///
-/// The pool's RSA keys always sign PKCS#1 v1.5 with SHA-256 whatever the
-/// encoded AlgorithmIdentifier says. The size is the modulus or `p` for RSA
-/// and DSA and 0 for the kinds whose size the algorithm fixes.
+/// This is what the signer did, not what the `AlgorithmIdentifier` says. A
+/// [`SigAlg`] names only the curve and hash pairs of the Baseline
+/// Requirements, so ECDSA with another hash is gated as the curve's own
+/// algorithm: the case is meant to show whether a target notices.
 #[must_use]
-pub fn signing(kind: KeyKind) -> (SigAlg, u32) {
-    match kind {
-        #[cfg(feature = "ed25519")]
-        KeyKind::Ed25519 => (SigAlg::Ed25519, 0),
-        #[cfg(feature = "ec")]
-        KeyKind::Ecdsa(Curve::P256) => (SigAlg::EcdsaP256Sha256, 0),
-        #[cfg(feature = "ec")]
-        KeyKind::Ecdsa(Curve::P384) => (SigAlg::EcdsaP384Sha384, 0),
-        #[cfg(feature = "ec")]
-        KeyKind::Ecdsa(Curve::P521) => (SigAlg::EcdsaP521Sha512, 0),
-        #[cfg(feature = "rsa")]
-        KeyKind::Rsa(bits) => (SigAlg::RsaPkcs1Sha256, u32::from(bits)),
+pub fn signing(signed_with: &SignedWith) -> (SigAlg, u32) {
+    let alg = match signed_with.scheme {
         #[cfg(feature = "weak-crypto")]
-        KeyKind::RsaExponent3(bits) => (SigAlg::RsaPkcs1Sha256, u32::from(bits)),
-        #[cfg(feature = "ml-dsa")]
-        KeyKind::MlDsa(Level::L44) => (SigAlg::MlDsa44, 0),
-        #[cfg(feature = "ml-dsa")]
-        KeyKind::MlDsa(Level::L65) => (SigAlg::MlDsa65, 0),
-        #[cfg(feature = "ml-dsa")]
-        KeyKind::MlDsa(Level::L87) => (SigAlg::MlDsa87, 0),
-        #[cfg(feature = "dsa")]
-        KeyKind::Dsa => (SigAlg::DsaSha256, 2048),
-    }
+        SigScheme::RsaPkcs1(Hash::Sha1) => SigAlg::RsaPkcs1Sha1,
+        SigScheme::RsaPkcs1(Hash::Sha256) => SigAlg::RsaPkcs1Sha256,
+        SigScheme::RsaPkcs1(Hash::Sha384) => SigAlg::RsaPkcs1Sha384,
+        SigScheme::RsaPkcs1(Hash::Sha512) => SigAlg::RsaPkcs1Sha512,
+        #[cfg(feature = "weak-crypto")]
+        SigScheme::RsaPss(Hash::Sha1) => SigAlg::RsaPssSha1,
+        SigScheme::RsaPss(Hash::Sha256) => SigAlg::RsaPssSha256,
+        SigScheme::RsaPss(Hash::Sha384) => SigAlg::RsaPssSha384,
+        SigScheme::RsaPss(Hash::Sha512) => SigAlg::RsaPssSha512,
+        SigScheme::Ecdsa(Curve::P256, _) => SigAlg::EcdsaP256Sha256,
+        SigScheme::Ecdsa(Curve::P384, _) => SigAlg::EcdsaP384Sha384,
+        SigScheme::Ecdsa(Curve::P521, _) => SigAlg::EcdsaP521Sha512,
+        SigScheme::Ed25519 => SigAlg::Ed25519,
+        SigScheme::MlDsa(Level::L44) => SigAlg::MlDsa44,
+        SigScheme::MlDsa(Level::L65) => SigAlg::MlDsa65,
+        SigScheme::MlDsa(Level::L87) => SigAlg::MlDsa87,
+        SigScheme::Dsa => SigAlg::DsaSha256,
+    };
+    (alg, signed_with.bits)
 }
 
-#[cfg(all(test, feature = "ed25519"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn ed25519_signs_with_ed25519() {
-        assert_eq!(signing(KeyKind::Ed25519), (SigAlg::Ed25519, 0));
+    fn with(scheme: SigScheme, bits: u32) -> SignedWith {
+        SignedWith { scheme, bits }
     }
 
-    #[cfg(feature = "rsa")]
     #[test]
-    fn rsa_signs_pkcs1_sha256_and_keeps_its_size() {
-        assert_eq!(signing(KeyKind::Rsa(3072)), (SigAlg::RsaPkcs1Sha256, 3072));
-    }
-
-    #[cfg(feature = "ec")]
-    #[test]
-    fn each_curve_signs_with_its_own_hash() {
+    fn the_scheme_and_the_bits_of_the_signer_are_what_a_target_needs() {
+        assert_eq!(signing(&with(SigScheme::Ed25519, 0)), (SigAlg::Ed25519, 0));
         assert_eq!(
-            signing(KeyKind::Ecdsa(Curve::P384)),
+            signing(&with(SigScheme::RsaPkcs1(Hash::Sha256), 3072)),
+            (SigAlg::RsaPkcs1Sha256, 3072)
+        );
+        assert_eq!(
+            signing(&with(SigScheme::RsaPss(Hash::Sha384), 4096)),
+            (SigAlg::RsaPssSha384, 4096)
+        );
+        assert_eq!(
+            signing(&with(SigScheme::Dsa, 2048)),
+            (SigAlg::DsaSha256, 2048)
+        );
+    }
+
+    #[test]
+    fn ecdsa_is_gated_by_its_curve_whatever_the_hash() {
+        assert_eq!(
+            signing(&with(SigScheme::Ecdsa(Curve::P384, Hash::Sha384), 0)),
             (SigAlg::EcdsaP384Sha384, 0)
         );
         assert_eq!(
-            signing(KeyKind::Ecdsa(Curve::P521)),
-            (SigAlg::EcdsaP521Sha512, 0)
+            signing(&with(SigScheme::Ecdsa(Curve::P256, Hash::Sha384), 0)),
+            (SigAlg::EcdsaP256Sha256, 0)
         );
+    }
+
+    #[cfg(all(feature = "ed25519", feature = "rsa"))]
+    #[test]
+    fn a_case_records_what_its_issuer_key_signs_with() {
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};
+
+        let pool = KeyPool::new(1);
+        for (kind, want) in [
+            (KeyKind::Ed25519, (SigAlg::Ed25519, 0)),
+            (KeyKind::Rsa(2048), (SigAlg::RsaPkcs1Sha256, 2048)),
+        ] {
+            let profile = Rfc5280::new(kind).with_violations(Violations::Never);
+            let mut tc = TestCase::random(1, Budget::default());
+            let case = profile.generate(&mut tc, &pool).expect("generates");
+            assert_eq!(signing(&case.signed_with), want, "{kind:?}");
+        }
     }
 }

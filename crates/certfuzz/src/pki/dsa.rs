@@ -16,7 +16,7 @@
 //! `asn1` module, and nothing can draw OS randomness.
 
 use super::algorithm::SignatureAlgorithm;
-use super::signer::{SignError, Signer, magnitude, unsigned};
+use super::signer::{SigScheme, SignError, SignedWith, Signer, magnitude, unsigned};
 use super::{oid, signature_algorithm};
 use crate::asn1::{EncodeLimits, Node, bit_string, encode, oid as oid_node, sequence};
 use ::dsa::{BoxedUint, Components, SigningKey, VerifyingKey};
@@ -252,6 +252,13 @@ impl Signer for DsaSigner {
     /// signature holds.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         self.sign_parts(message)?.to_der()
+    }
+
+    fn signed_with(&self) -> SignedWith {
+        SignedWith {
+            scheme: SigScheme::Dsa,
+            bits: 2048,
+        }
     }
 }
 

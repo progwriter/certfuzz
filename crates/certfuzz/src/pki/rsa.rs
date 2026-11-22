@@ -15,7 +15,7 @@
 
 use super::algorithm::{Hash, PublicKeyAlgorithm, SignatureAlgorithm};
 use super::rng::SeedRng;
-use super::signer::{SignError, Signer, magnitude, unsigned};
+use super::signer::{SigScheme, SignError, SignedWith, Signer, magnitude, unsigned};
 use super::{public_key_algorithm, signature_algorithm};
 use crate::asn1::{EncodeLimits, Node, bit_string, encode, sequence};
 use ::rsa::sha2::digest::FixedOutputReset;
@@ -311,6 +311,18 @@ impl Signer for RsaSigner {
     /// signature holds.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         self.sign_as(self.algorithm, message)
+    }
+
+    fn signed_with(&self) -> SignedWith {
+        let scheme = match self.algorithm {
+            SignatureAlgorithm::RsaPss(hash) => SigScheme::RsaPss(hash),
+            SignatureAlgorithm::RsaPkcs1(hash) => SigScheme::RsaPkcs1(hash),
+            _ => SigScheme::RsaPkcs1(Hash::Sha256),
+        };
+        SignedWith {
+            scheme,
+            bits: u32::try_from(self.size() * 8).unwrap_or(u32::MAX),
+        }
     }
 }
 

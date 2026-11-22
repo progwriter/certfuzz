@@ -24,7 +24,8 @@
 //!   [`generate::tbs_parts`] and [`generate::sign_parts`]);
 //! - [`SeedRng`], a `rand_core` 0.10 source over a 32-byte seed from a
 //!   case, on the engine's pinned PRNG, for key material and signatures;
-//! - the [`Signer`] trait with its [`KeySigner`] enum, and the [`KeyPool`]
+//! - the [`Signer`] trait with its [`KeySigner`] enum, and [`SignedWith`], the
+//!   scheme and key size a signer really signs with, and the [`KeyPool`]
 //!   that derives and keeps the keys, from which a case draws an index
 //!   only; Ed25519 (RFC 8410) behind the `ed25519` feature, and ECDSA on
 //!   P-256, P-384 and P-521 (RFC 5480, RFC 6979, `EcdsaSigner`) behind
@@ -175,7 +176,7 @@ pub use rules::{
     CHECKED, check_certificate, label_certificate_rules, label_certificate_rules_with_keys,
 };
 pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
-pub use signer::{KeySigner, SignError, Signer};
+pub use signer::{KeySigner, SigScheme, SignError, SignedWith, Signer};
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
 
 #[cfg(doc)]

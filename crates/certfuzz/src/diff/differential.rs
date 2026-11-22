@@ -194,7 +194,7 @@ impl<H: Host> Differential<H> {
             })
             .clone()?;
         Some(Verification {
-            requirement: signing(kind),
+            requirement: signing(&case.signed_with),
             issuer_spki,
         })
     }

@@ -14,7 +14,7 @@
 //! SubjectPublicKeyInfo is encoded here and nothing can draw OS randomness.
 
 use super::algorithm::{Level, PublicKeyAlgorithm, SignatureAlgorithm};
-use super::signer::{SignError, Signer};
+use super::signer::{SigScheme, SignError, SignedWith, Signer};
 use super::{public_key_algorithm, signature_algorithm};
 use crate::asn1::{Node, bit_string, sequence};
 use ::ml_dsa::{ExpandedSigningKey, MlDsa44, MlDsa65, MlDsa87, Seed};
@@ -136,6 +136,13 @@ impl Signer for MlDsaSigner {
             .sign_deterministic(message, &[])
             .map(|signature| signature.encode().as_slice().to_vec())
             .map_err(failed))
+    }
+
+    fn signed_with(&self) -> SignedWith {
+        SignedWith {
+            scheme: SigScheme::MlDsa(self.level()),
+            bits: 0,
+        }
     }
 }
 

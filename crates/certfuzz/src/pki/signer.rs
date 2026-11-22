@@ -1,7 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Signing keys behind one trait, and the built-in key families.
 
+use super::algorithm::{Curve, Hash, Level};
 use crate::asn1::Node;
+
+/// What a signature was really made with, whatever the `AlgorithmIdentifier`
+/// of the certificate says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SigScheme {
+    /// RSASSA-PKCS1-v1_5 with this hash.
+    RsaPkcs1(Hash),
+    /// RSASSA-PSS with this hash, MGF-1 on the same hash and a salt as long
+    /// as the digest.
+    RsaPss(Hash),
+    /// ECDSA on this curve with this hash, which is the curve's own unless
+    /// the signer was told otherwise.
+    Ecdsa(Curve, Hash),
+    /// Ed25519 in pure mode.
+    Ed25519,
+    /// ML-DSA of this parameter set.
+    MlDsa(Level),
+    /// DSA with SHA-256.
+    Dsa,
+}
+
+/// The scheme and key size of a signer: what a verifier needs to be able to
+/// check a signature, as opposed to what the certificate claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SignedWith {
+    /// The scheme of the signatures.
+    pub scheme: SigScheme,
+    /// The size of the key in bits: the modulus for RSA, `p` for DSA, 0 for
+    /// the schemes whose key size is fixed.
+    pub bits: u32,
+}
 
 /// Why a signature could not be made.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -45,6 +77,10 @@ pub trait Signer {
     ///
     /// [`SignError`] if the key cannot sign.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError>;
+
+    /// What [`Signer::sign`] signs with, which may differ from what
+    /// [`Signer::signature_algorithm`] says.
+    fn signed_with(&self) -> SignedWith;
 }
 
 /// The INTEGER of a non-negative big-endian magnitude, minimal.
@@ -124,5 +160,9 @@ impl Signer for KeySigner {
 
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         self.key().sign(message)
+    }
+
+    fn signed_with(&self) -> SignedWith {
+        self.key().signed_with()
     }
 }

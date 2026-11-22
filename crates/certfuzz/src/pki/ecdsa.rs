@@ -8,11 +8,13 @@
 //! are built without their `std` feature, which keeps `getrandom` out of the
 //! build, so nothing here can draw OS randomness.
 
-use super::algorithm::{Curve, PublicKeyAlgorithm, SignatureAlgorithm};
-use super::signer::{SignError, Signer, unsigned};
+use super::algorithm::{Curve, Hash, PublicKeyAlgorithm, SignatureAlgorithm};
+use super::signer::{SigScheme, SignError, SignedWith, Signer, unsigned};
 use super::{public_key_algorithm, signature_algorithm};
 use crate::asn1::{EncodeLimits, Node, bit_string, encode, sequence};
+use p256::ecdsa::signature::hazmat::PrehashSigner as _;
 use p256::ecdsa::signature::{RandomizedSigner as _, Signer as _};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 #[derive(Clone, Debug)]
 enum Key {
@@ -90,12 +92,34 @@ fn scalar_width(curve: Curve) -> usize {
     }
 }
 
+/// The hash that goes with `curve` (BR 7.1.3.2.2): SHA-256 for P-256,
+/// SHA-384 for P-384, SHA-512 for P-521.
+pub(super) fn curve_hash(curve: Curve) -> Hash {
+    match curve {
+        Curve::P256 => Hash::Sha256,
+        Curve::P384 => Hash::Sha384,
+        Curve::P521 => Hash::Sha512,
+    }
+}
+
+fn digest(hash: Hash, message: &[u8]) -> Vec<u8> {
+    match hash {
+        #[cfg(feature = "weak-crypto")]
+        Hash::Sha1 => sha1::Sha1::digest(message).to_vec(),
+        Hash::Sha256 => Sha256::digest(message).to_vec(),
+        Hash::Sha384 => Sha384::digest(message).to_vec(),
+        Hash::Sha512 => Sha512::digest(message).to_vec(),
+    }
+}
+
 /// An ECDSA key on one of the curves of the Baseline Requirements. Signing
 /// is deterministic (RFC 6979) with the hash that goes with the curve:
-/// SHA-256 for P-256, SHA-384 for P-384, SHA-512 for P-521.
+/// SHA-256 for P-256, SHA-384 for P-384, SHA-512 for P-521, unless
+/// [`EcdsaSigner::with_hash`] chose another.
 #[derive(Clone, Debug)]
 pub struct EcdsaSigner {
     key: Key,
+    hash: Hash,
 }
 
 impl EcdsaSigner {
@@ -151,7 +175,26 @@ impl EcdsaSigner {
                 Key::P521(p521::ecdsa::SigningKey::from_slice(scalar).map_err(rejected)?)
             }
         };
-        Ok(Self { key })
+        Ok(Self {
+            key,
+            hash: curve_hash(curve),
+        })
+    }
+
+    /// The same key, signing with `hash` from now on, whatever the curve:
+    /// the digest is truncated or left-padded to the field as ECDSA says
+    /// (SEC 1 section 4.1.3), so a P-256 key can sign with SHA-384.
+    /// [`Signer::signature_algorithm`] still names the hash of the curve, so
+    /// a caller that wants the certificate to say what was done replaces it.
+    #[must_use]
+    pub fn with_hash(mut self, hash: Hash) -> Self {
+        self.hash = hash;
+        self
+    }
+
+    /// The hash [`Self::sign_parts`] signs with.
+    pub fn hash(&self) -> Hash {
+        self.hash
     }
 
     /// The curve of the key.
@@ -175,6 +218,16 @@ impl EcdsaSigner {
     ///
     /// [`SignError`] if the backend refuses to sign.
     pub fn sign_parts(&self, message: &[u8]) -> Result<EcdsaSignature, SignError> {
+        if self.hash != curve_hash(self.curve()) {
+            let prehash = digest(self.hash, message);
+            return on_key!(&self.key, key, c => {
+                let signature: c::ecdsa::Signature = key
+                    .sign_prehash(&prehash)
+                    .map_err(|e| SignError::Failed(e.to_string()))?;
+                let (r, s) = signature.split_bytes();
+                Ok(EcdsaSignature { r: r.to_vec(), s: s.to_vec() })
+            });
+        }
         on_key!(&self.key, key, c => {
             let signature: c::ecdsa::Signature = key
                 .try_sign(message)
@@ -184,7 +237,8 @@ impl EcdsaSigner {
         })
     }
 
-    /// A hedged signature of `message`: RFC 6979 with one field element's
+    /// A hedged signature of `message` with the hash of the curve (not
+    /// [`Self::with_hash`]): RFC 6979 with one field element's
     /// worth of octets from `rng` (32, 48 or 66 by curve) mixed into the
     /// nonce derivation (section 3.6), so that the same message gives
     /// another signature whenever `rng` is at another state.
@@ -243,6 +297,13 @@ impl Signer for EcdsaSigner {
     /// signature holds.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
         self.sign_parts(message)?.to_der()
+    }
+
+    fn signed_with(&self) -> SignedWith {
+        SignedWith {
+            scheme: SigScheme::Ecdsa(self.curve(), self.hash),
+            bits: 0,
+        }
     }
 }
 
@@ -317,6 +378,35 @@ mod tests {
 
     fn signer(v: &Vector) -> EcdsaSigner {
         EcdsaSigner::from_scalar(v.curve, &hex(v.scalar)).expect("valid scalar")
+    }
+
+    #[test]
+    fn another_hash_signs_the_truncated_or_padded_digest_and_is_recorded() {
+        use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+        let v = vectors()
+            .into_iter()
+            .find(|v| v.curve == Curve::P256)
+            .expect("a P-256 vector");
+        let own = signer(&v);
+        assert_eq!(
+            own.signed_with().scheme,
+            SigScheme::Ecdsa(Curve::P256, Hash::Sha256)
+        );
+        let other = signer(&v).with_hash(Hash::Sha384);
+        assert_eq!(
+            other.signed_with().scheme,
+            SigScheme::Ecdsa(Curve::P256, Hash::Sha384)
+        );
+        let signature = other.sign(b"sample").expect("signs");
+        let parsed = p256::ecdsa::Signature::from_der(&signature).expect("a DER signature");
+        let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&own.public_point()).expect("a key");
+        key.verify_prehash(&Sha384::digest(b"sample"), &parsed)
+            .expect("the SHA-384 digest verifies");
+        assert!(
+            key.verify(b"sample", &parsed).is_err(),
+            "not the SHA-256 one"
+        );
+        assert_ne!(signature, own.sign(b"sample").expect("signs"));
     }
 
     #[test]

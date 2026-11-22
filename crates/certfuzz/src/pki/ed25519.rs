@@ -2,7 +2,7 @@
 //! Ed25519 keys (RFC 8410) on ed25519-dalek.
 
 use super::algorithm::{PublicKeyAlgorithm, SignatureAlgorithm};
-use super::signer::{SignError, Signer};
+use super::signer::{SigScheme, SignError, SignedWith, Signer};
 use super::{public_key_algorithm, signature_algorithm};
 use crate::asn1::{Node, bit_string, sequence};
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -63,6 +63,13 @@ impl Signer for Ed25519Signer {
             .try_sign(message)
             .map(|signature| signature.to_bytes().to_vec())
             .map_err(|e| SignError::Failed(e.to_string()))
+    }
+
+    fn signed_with(&self) -> SignedWith {
+        SignedWith {
+            scheme: SigScheme::Ed25519,
+            bits: 0,
+        }
     }
 }
 
