@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "certfuzz-adapter-x509-parser"
+description = "certfuzz adapter for the x509-parser crate (ring verification)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+certfuzz-target = { path = "../../../crates/certfuzz-target" }
+# Exact version: the handshake reports it as a constant, which a test checks
+# against this line.
+x509-parser = { version = "=0.18.1", features = ["verify"] }
+
+[dev-dependencies]
+# Generates the test certificates. `weak-crypto` is for SHA-1 signatures and
+# 1024-bit RSA keys, which the declaration covers.
+certfuzz = { path = "../../../crates/certfuzz", default-features = false, features = [
+    "ed25519",
+    "ec",
+    "rsa",
+    "ml-dsa",
+    "dsa",
+    "weak-crypto",
+] }
+
+[lints]
+workspace = true

@@ -6,7 +6,7 @@
 # grow with the adapters.
 [workspace]
 resolver = "3"
-members = ["runner"]
+members = ["runner", "x509-parser"]
 
 [workspace.package]
 version = "0.0.0"
@@ -32,3 +32,9 @@ semicolon_if_nothing_returned = "warn"
 # The panic strategy must stay `unwind`: the host contains a panic in an
 # adapter and reports it as a crash outcome. `cargo xtask adapters` rejects
 # `panic = "abort"` in any profile of either workspace; no profile is set here.
+
+# The tests of the adapters derive RSA, DSA and ML-DSA keys; unoptimized, the
+# big-integer arithmetic of the dependencies dominates the run time. Our own
+# crates stay at opt-level 0.
+[profile.dev.package."*"]
+opt-level = 2
