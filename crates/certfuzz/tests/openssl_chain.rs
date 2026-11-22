@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! An independent check of the chain generator's reachability against the
 //! `openssl verify` command (non-strict, `-partial_chain`, as the limbo
-//! harness runs OpenSSL): on every case the generator expects reachable and
-//! where no certificate has an ambiguous issuer, OpenSSL finds a path.
+//! harness runs OpenSSL): where no certificate has an ambiguous issuer or
+//! an AKI naming a decoy, OpenSSL finds a path exactly when the generator
+//! expects one, and answers BetterTLS's explicit cases as BetterTLS
+//! expects.
 //!
 //! Ignored by default because it needs the `openssl` binary and spawns one
 //! process per case: `cargo test --test openssl_chain -- --ignored`. It
@@ -97,11 +99,17 @@ fn openssl_accepts(case: &PathCase, dir: &Path) -> bool {
     out.status.success()
 }
 
+fn labelled(case: &PathCase, id: &str) -> bool {
+    case.labels.iter().flatten().any(|l| l.id == id)
+}
+
+/// Whether OpenSSL and the generator may differ by design: an issuer step
+/// with more than one candidate by name (OpenSSL takes the first
+/// time-valid, AKID-matching one, trust store first, where the generator
+/// backtracks), or an AKI that names a decoy (OpenSSL matches issuers by
+/// AKID and takes the decoy).
 fn ambiguous(case: &PathCase) -> bool {
-    case.labels
-        .iter()
-        .flatten()
-        .any(|l| l.id == "pki.chain.ambiguous-issuer")
+    labelled(case, "pki.chain.ambiguous-issuer") || labelled(case, "pki.chain.aki-names-decoy")
 }
 
 #[test]
@@ -118,7 +126,7 @@ fn openssl_finds_a_path_where_the_generator_expects_one() {
     .expect("kinds")
     .with_defects_max(2)
     .with_extras_max(2);
-    let (mut agreed, mut unreachable_agreed, mut unreachable) = (0, 0, 0);
+    let (mut agreed, mut unreachable) = (0, 0);
     let (mut ambiguous_cases, mut ambiguous_agreed) = (0, 0);
     let mut differ = std::collections::BTreeMap::new();
     for seed in 0..1_000 {
@@ -150,20 +158,36 @@ fn openssl_finds_a_path_where_the_generator_expects_one() {
                 agreed += 1;
             }
             false => {
+                assert!(!accepted, "seed {seed}: openssl accepts {case:?}");
                 unreachable += 1;
-                unreachable_agreed += usize::from(!accepted);
             }
         }
     }
+    // BetterTLS's explicit cases: as BetterTLS expects, but where an issuer
+    // is ambiguous (TWO_ROOTS, FIGURE_SEVEN), which is counted only.
+    let mut fixtures_differ = Vec::new();
     for (case, reason, built) in bettertls_cases(&pool, KeyKind::Ed25519).expect("builds") {
         let accepted = openssl_accepts(&built, &dir);
+        if ambiguous(&built) {
+            if accepted == case.expect_failure {
+                fixtures_differ.push(format!(
+                    "{} src={} {:?} {reason:?}",
+                    case.graph.name(),
+                    case.src,
+                    case.invalid
+                ));
+            }
+            continue;
+        }
         assert_eq!(accepted, !case.expect_failure, "{case:?} {reason:?}");
     }
     std::fs::remove_dir_all(&dir).expect("removes the directory");
     eprintln!(
         "reachable and accepted: {agreed}; unreachable and rejected: \
-         {unreachable_agreed} of {unreachable}; ambiguous issuer, same answer: \
-         {ambiguous_agreed} of {ambiguous_cases}; differing: {differ:#?}"
+         {unreachable}; ambiguous issuer or AKI naming a decoy, same answer: \
+         {ambiguous_agreed} of {ambiguous_cases}; differing: {differ:#?}; \
+         BetterTLS cases otherwise answered: {fixtures_differ:#?}"
     );
     assert!(agreed > 100, "{agreed}");
+    assert!(unreachable > 100, "{unreachable}");
 }
