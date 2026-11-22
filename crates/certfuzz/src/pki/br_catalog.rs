@@ -359,6 +359,10 @@ static CATALOG: &[BrEntry] = &[
             return Err(ViolationError::NotApplicable);
         };
         algorithm.truncate(1);
+        // A root's key is its issuer's, written the same way.
+        if b.role == BrRole::Root {
+            b.parts.issuer_spki = b.parts.tbs.spki.clone();
+        }
         Ok(())
     }),
     entry(KEY_RSA_TOO_SMALL, ALL, short_rsa_key),

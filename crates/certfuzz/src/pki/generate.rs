@@ -16,7 +16,7 @@ use super::oid::{self, Arcs};
 use super::policies::{
     CertificatePolicies, DisplayText, PolicyInformation, PolicyQualifier, UserNotice,
 };
-use super::rules::label_certificate_rules;
+use super::rules::label_certificate_rules_with_keys;
 use super::serial::Serial;
 use super::signer::Signer;
 use super::time::{Time, Validity};
@@ -521,10 +521,10 @@ pub struct CertParts {
 
 impl CertParts {
     /// The TBSCertificate SEQUENCE, labeled with every certificate-level
-    /// rule that is broken in it ([`label_certificate_rules`]).
+    /// rule that is broken in it ([`label_certificate_rules_with_keys`]).
     pub fn tbs_node(&self) -> Node {
         let mut node = self.tbs.to_node();
-        label_certificate_rules(&mut node);
+        label_certificate_rules_with_keys(&mut node, self.tbs.spki == self.issuer_spki);
         node
     }
 }

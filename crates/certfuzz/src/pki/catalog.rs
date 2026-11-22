@@ -237,22 +237,27 @@ fn ca(parts: &mut CertParts, path_len: Option<u64>, critical: bool) -> Result<()
     Ok(())
 }
 
-/// A subject and issuer that differ, so that the certificate is not
-/// self-issued (and a missing authorityKeyIdentifier is a violation).
+/// Whether the parts are self-signed: the names of the subject and of the
+/// issuer are equal, and so are their keys (RFC 5280 6.1).
+fn self_signed(parts: &CertParts) -> bool {
+    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
+    der(&parts.tbs.subject) == der(&parts.tbs.issuer) && parts.tbs.spki == parts.issuer_spki
+}
+
+/// Makes the certificate not self-signed, so that a missing
+/// authorityKeyIdentifier is a violation: a subject and issuer that differ
+/// (keys that differ already do it).
 fn not_self_issued(parts: &mut CertParts) {
     let named = |value: &str| Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, value))]);
-    let subject = encode(&parts.tbs.subject, &EncodeLimits::default()).ok();
-    let issuer = encode(&parts.tbs.issuer, &EncodeLimits::default()).ok();
-    if subject == issuer {
+    if self_signed(parts) {
         parts.tbs.issuer = named("issuer").to_node();
     }
 }
 
 /// The authorityKeyIdentifier a certificate needs once it is not
-/// self-issued, after the parts changed a name: added if it is missing.
+/// self-signed, after the parts changed a name: added if it is missing.
 fn restore_aki(parts: &mut CertParts) -> Result<(), ViolationError> {
-    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
-    let self_issued = der(&parts.tbs.subject) == der(&parts.tbs.issuer);
+    let self_issued = self_signed(parts);
     let has = parts
         .tbs
         .extensions
@@ -977,6 +982,48 @@ mod tests {
             );
             assert!(!entry.label.clause.is_empty(), "{}", entry.label.id);
         }
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn restoring_the_aki_looks_at_the_keys_as_well_as_the_names() {
+        use crate::engine::Budget;
+        use crate::pki::generate::tbs_parts;
+
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ed25519;
+        let has_aki = |parts: &CertParts| {
+            parts
+                .tbs
+                .extensions
+                .iter()
+                .any(|e| extension_flags(e, oid::AUTHORITY_KEY_IDENTIFIER).is_some())
+        };
+        let mut tc = TestCase::random(1, Budget::default());
+        // Key 0 signs for key 1, under the name of the subject.
+        let mut parts = tbs_parts(&pool, kind, (kind, 0))
+            .draw(&mut tc)
+            .expect("draws");
+        let subject = pool
+            .signer(kind, 1)
+            .expect("a key")
+            .subject_public_key_info();
+        parts.subject_index = 1;
+        parts.tbs.spki = subject;
+        parts.tbs.issuer = parts.tbs.subject.clone();
+        remove(&mut parts, oid::AUTHORITY_KEY_IDENTIFIER);
+        assert!(!self_signed(&parts));
+        restore_aki(&mut parts).expect("restores");
+        assert!(has_aki(&parts), "another key signed it");
+        // With its own key it is self-signed and needs none.
+        parts.issuer_spki = parts.tbs.spki.clone();
+        remove(&mut parts, oid::AUTHORITY_KEY_IDENTIFIER);
+        assert!(self_signed(&parts));
+        restore_aki(&mut parts).expect("restores");
+        assert!(!has_aki(&parts));
+        // Making it not self-signed changes the name only if it was.
+        not_self_issued(&mut parts);
+        assert_ne!(parts.tbs.subject, parts.tbs.issuer);
     }
 
     #[cfg(feature = "ed25519")]

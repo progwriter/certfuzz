@@ -47,11 +47,22 @@ const RULES: &[Rule] = &[
 /// [`label_aki_without_key_id`] and [`label_missing_san`]. A rule that does
 /// not apply is skipped; a rule that does is labeled once.
 ///
-/// Whether the keys of a self-issued certificate match is not decided
-/// here: a caller that builds a certificate with a key that is not its
-/// issuer's, under the name of its subject, and no authorityKeyIdentifier,
-/// has a label to add itself.
+/// The tree does not say whether the keys of a self-issued certificate
+/// match, so it is taken as self-signed. A caller that knows both keys
+/// uses [`label_certificate_rules_with_keys`].
 pub fn label_certificate_rules(tbs: &mut Node) {
+    label_rules(tbs, None);
+}
+
+/// Like [`label_certificate_rules`], for a caller that knows whether the
+/// key of the subject is the key of the issuer: a certificate is
+/// self-signed, and may omit the authorityKeyIdentifier, only if the
+/// names are equal and the keys are the same (RFC 5280 6.1).
+pub fn label_certificate_rules_with_keys(tbs: &mut Node, same_key: bool) {
+    label_rules(tbs, Some(same_key));
+}
+
+fn label_rules(tbs: &mut Node, same_key: Option<bool>) {
     let self_issued = fields(tbs).is_some_and(|f| {
         let Body::Constructed(children) = &tbs.body else {
             return false;
@@ -61,8 +72,9 @@ pub fn label_certificate_rules(tbs: &mut Node) {
             .zip(children.get(f.subject))
             .is_some_and(|(issuer, subject)| der(issuer) == der(subject))
     });
+    let self_signed = self_issued && same_key != Some(false);
     for (index, rule) in RULES.iter().enumerate() {
-        if index == 0 && self_issued {
+        if index == 0 && self_signed {
             continue;
         }
         let _ = rule(tbs);
@@ -515,6 +527,38 @@ mod tests {
             "{:?}",
             ids(&check_certificate(&cert))
         );
+    }
+
+    #[test]
+    fn the_name_of_the_subject_with_another_key_is_not_self_signed() {
+        use crate::pki::Signer;
+        let pool = KeyPool::new(1);
+        let signed = |parts: &CertParts, tc: &mut TestCase| {
+            let (certificate, _) = sign_parts_node(tc, &pool, KIND, parts).expect("signs");
+            ids(&collect_labels(&certificate)
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<_>>())
+        };
+        let (mut tc, mut parts) = (3..)
+            .map(|seed| conforming(&pool, seed))
+            .find(|(_, parts)| parts.issuer_spki != parts.tbs.spki)
+            .expect("a pair of keys that differ");
+        parts.tbs.issuer = parts.tbs.subject.clone();
+        parts.tbs.extensions.retain(|e| {
+            crate::pki::tbs_view::extension_flags(e, crate::pki::oid::AUTHORITY_KEY_IDENTIFIER)
+                .is_none()
+        });
+        // The names are equal and the keys differ: another key signed it.
+        assert!(signed(&parts, &mut tc).contains("pki.aki.missing"));
+        // Signed with the key of the subject, it is self-signed.
+        parts.issuer_index = parts.subject_index;
+        parts.issuer_spki = parts.tbs.spki.clone();
+        parts.tbs.signature = pool
+            .signer(KIND, parts.issuer_index)
+            .expect("a key")
+            .signature_algorithm();
+        assert!(!signed(&parts, &mut tc).contains("pki.aki.missing"));
     }
 
     #[test]

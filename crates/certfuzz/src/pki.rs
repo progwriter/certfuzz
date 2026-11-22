@@ -169,7 +169,9 @@ pub use profile::{Case, ConfigError, Profile, RFC5280, Rfc5280, Violations, prof
 pub use rng::SeedRng;
 #[cfg(feature = "rsa")]
 pub use rsa::{RsaPublicKey, RsaSigner};
-pub use rules::{CHECKED, check_certificate, label_certificate_rules};
+pub use rules::{
+    CHECKED, check_certificate, label_certificate_rules, label_certificate_rules_with_keys,
+};
 pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
 pub use signer::{KeySigner, SignError, Signer};
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
