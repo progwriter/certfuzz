@@ -34,14 +34,34 @@ fn options() -> Options {
 
 /// The differential over every target; the C libraries whose worker is
 /// not built are left out with a note.
+/// The four targets with path validation, each with a model of its own.
+const PATH_TARGETS: [&str; 4] = ["rustls-webpki", "aws-lc", "openssl", "boringssl"];
+
 fn differential() -> Differential<Box<dyn Host>> {
     let options = options();
-    for note in plan(&options).expect("a plan").skipped {
+    let plan = plan(&options).expect("a plan");
+    for note in &plan.skipped {
         eprintln!("skipped: {note}");
     }
     let mut differential = differential_for(&options, &Unreproduced::default(), &Stats::default())
         .expect("the targets start");
     differential.retain(|h| h.capabilities.ops.contains(&certfuzz_target::Op::Path));
+    // Every target that is built is one of the four and has a model; the
+    // C libraries are there unless their worker is not built.
+    let names = differential.names();
+    let want: Vec<&str> = PATH_TARGETS
+        .iter()
+        .copied()
+        .filter(|&t| t == "rustls-webpki" || plan.c.iter().any(|(lib, _)| lib == t))
+        .collect();
+    assert_eq!(names, want);
+    for handshake in differential.handshakes() {
+        assert!(
+            TargetModel::of(&handshake).is_modelled(),
+            "{}",
+            handshake.name
+        );
+    }
     differential
 }
 
@@ -122,6 +142,13 @@ fn check(name: &str, report: &PathReport, model: &Model) {
     }
     for (target, (predicted, unknown)) in &model.predicted {
         eprintln!("  model {target}: {predicted} predicted, {unknown} not told");
+        // Over 1000 deep chains AWS-LC and BoringSSL each had one case
+        // their model could not tell (two matching anchors).
+        assert!(
+            *unknown <= (predicted + unknown) / 100 + 1,
+            "{name}: {target}: {unknown} of {} not told",
+            predicted + unknown
+        );
     }
     assert_eq!(report.crashes().count(), 0, "{name}: crashes");
     assert_eq!(

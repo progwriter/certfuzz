@@ -218,6 +218,7 @@ pub struct TargetModel {
     key_cert_sign_in_match: bool,
     key_type_in_match: bool,
     trusts_leaf_anchor: bool,
+    modelled: bool,
 }
 
 /// What a model says a target answers, and why that differs from the
@@ -307,7 +308,16 @@ impl TargetModel {
             key_cert_sign_in_match: matches!(name, "aws-lc" | "boringssl"),
             key_type_in_match: name == "openssl",
             trusts_leaf_anchor: name == "boringssl",
+            modelled: name == WEBPKI || selection.is_some(),
         }
+    }
+
+    /// Whether the target has a model of its own (its handshake name is
+    /// one the classifier knows); otherwise its divergences are explained
+    /// from its features alone ([`Explanation::FeatureOnly`]).
+    #[must_use]
+    pub fn is_modelled(&self) -> bool {
+        self.modelled
     }
 
     /// The explanation of a verdict that is not the expectation of
@@ -1157,6 +1167,10 @@ mod tests {
         // A target without a model is explained by its declaration and the
         // case's labels.
         let other = TargetModel::of(&handshake("other", "", &[]));
+        assert!(!other.is_modelled());
+        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+            assert!(model.is_modelled());
+        }
         assert_eq!(other.predicts_accept(&case), None);
         assert_eq!(
             other.explain_verdict(&case, Some(&predicted(&other, &case))),
