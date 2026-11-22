@@ -238,10 +238,24 @@ fn allowed_usage(kind: KeyKind) -> u16 {
 /// readers reject it) and never both (RFC 5480 3), and an Ed25519 value
 /// has digitalSignature or nonRepudiation unless it has keyCertSign (RFC
 /// 8410 5, which asks it of end-entity certificates).
+///
+/// An EC value follows RFC 5480 3: keyCertSign is what makes a certificate
+/// a CA here (`tbs_parts` gives it cA), a CA has no keyAgreement,
+/// encipherOnly or decipherOnly (a SHOULD NOT), and an end-entity
+/// certificate has none of keyCertSign and cRLSign.
 pub fn key_usages(kind: KeyKind) -> impl Generator<KeyUsage> {
     labeled(KEY_USAGE, move |tc: &mut TestCase| {
         let drawn = u16::try_from(integers(1..=0x1ff).draw(tc)?).map_err(|_| Stop::Invalid)?;
         let mut bits = drawn & allowed_usage(kind);
+        if kind.name().starts_with("ecdsa") {
+            if bits & KeyUsage::KEY_CERT_SIGN.bits() != 0 {
+                bits &=
+                    !(KeyUsage::KEY_AGREEMENT | KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY)
+                        .bits();
+            } else {
+                bits &= !KeyUsage::CRL_SIGN.bits();
+            }
+        }
         if bits & KeyUsage::KEY_AGREEMENT.bits() == 0 {
             bits &= !(KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits();
         } else if bits & (KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits()
@@ -927,6 +941,14 @@ mod tests {
                 }
                 if !name.starts_with("Ecdsa") {
                     assert_eq!(used & (both | KeyUsage::KEY_AGREEMENT.bits()), 0, "{at}");
+                } else if value.contains(KeyUsage::KEY_CERT_SIGN) {
+                    // RFC 5480 3: a CA should not have these.
+                    let agreement = both | KeyUsage::KEY_AGREEMENT.bits();
+                    assert_eq!(used & agreement, 0, "{at}");
+                } else {
+                    // RFC 5480 3: an end-entity certificate may have only
+                    // digitalSignature, nonRepudiation and keyAgreement.
+                    assert!(!value.contains(KeyUsage::CRL_SIGN), "{at}");
                 }
                 if name == "Ed25519" {
                     let signs = (KeyUsage::DIGITAL_SIGNATURE
