@@ -25,3 +25,11 @@ cast_lossless = "warn"
 cast_possible_wrap = "warn"
 manual_let_else = "warn"
 semicolon_if_nothing_returned = "warn"
+
+# The tests derive RSA keys and sign with them thousands of times; in an
+# unoptimized build the big-integer arithmetic of the dependencies is most of
+# the run time (the test step of `cargo xtask ci`: 29 s down to 14.5 s). Our own crates stay at
+# opt-level 0, so debug assertions, overflow checks and debugging are
+# unchanged for them.
+[profile.dev.package."*"]
+opt-level = 2
