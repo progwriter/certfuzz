@@ -22,7 +22,9 @@
 //! targets are present; which of them agreed with which is the
 //! [`Partition`] of a finding, counted inside the group
 //! ([`Group::partitions`]). A rejection of a verification by a target that
-//! rejected the parse of the case is marked ([`TargetReport::rejected_parse`]).
+//! rejected the parse of the case is marked ([`TargetReport::rejected_parse`]),
+//! and so is a rejection that the adapter made itself rather than the
+//! library ([`TargetReport::adapter_reject`]).
 //! A real grouping (M9) is needed before the counts mean one cause each.
 //!
 //! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
@@ -43,7 +45,8 @@ mod signing;
 
 pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
 pub use report::{
-    Finding, Group, GroupKey, Kind, OpStats, Partition, Replay, Report, TargetReport, TargetStats,
+    ADAPTER_DETAIL_PREFIX, Finding, Group, GroupKey, Kind, OpStats, Partition, Replay, Report,
+    TargetReport, TargetStats,
 };
 pub use signing::signing;
 

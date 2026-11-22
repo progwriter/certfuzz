@@ -74,6 +74,24 @@ pub struct TargetReport {
     /// The target rejected the parse of the case, so a rejection of the
     /// verification says nothing more than that the parse failed.
     pub rejected_parse: bool,
+    /// The target's rejection is the adapter's own (its detail starts with
+    /// [`ADAPTER_DETAIL_PREFIX`]), not the library's, so a split it is in
+    /// may be the shim's and not the library's.
+    pub adapter_reject: bool,
+}
+
+/// What the detail of a rejection that the adapter made itself starts with
+/// (for example a part of the input it could not find), as against the
+/// library's own message.
+pub const ADAPTER_DETAIL_PREFIX: &str = "shim:";
+
+/// Whether `observed` is a rejection that the adapter made itself.
+pub(super) fn is_adapter_reject(observed: &Observed) -> bool {
+    matches!(
+        observed,
+        Observed::Ran(Outcome::Returned(Verdict::Reject(reject)))
+            if reject.detail.starts_with(ADAPTER_DETAIL_PREFIX)
+    )
 }
 
 /// The identity of a group of findings: the kind and the labels of the

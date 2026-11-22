@@ -6,7 +6,7 @@
 //! transports, normalisation rules or report counting.
 
 use super::normalize::{FIELDS, values};
-use super::report::{Finding, Kind, Report, TargetReport};
+use super::report::{Finding, Kind, Report, TargetReport, is_adapter_reject};
 use super::signing::{extra_hash, signing};
 use crate::asn1::{EncodeLimits, encode};
 use crate::engine::{Budget, TestCase};
@@ -354,6 +354,7 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
             target: names[i].clone(),
             observed: o.clone(),
             value: None,
+            adapter_reject: is_adapter_reject(o),
             rejected_parse: op == Op::Verify
                 && matches!(
                     targets[i].parse,
@@ -450,6 +451,7 @@ fn field_findings(case: &Case, names: &[String], targets: &[TargetResult]) -> Ve
                     observed: targets[i].parse.clone(),
                     value: Some(text.clone()),
                     rejected_parse: false,
+                    adapter_reject: false,
                 }
             })
             .collect();
@@ -627,6 +629,42 @@ mod tests {
             .expect("a parse split");
         assert!(parse.targets.iter().all(|t| !t.rejected_parse));
         assert_eq!(parse.replay.issuer_spki, None);
+    }
+
+    #[test]
+    fn a_rejection_that_the_adapter_made_is_marked() {
+        let own = |detail: &'static str| {
+            move |r: &Request<'_>| match r {
+                Request::Parse { .. } => Outcome::Returned(Verdict::Reject(Reject {
+                    class: RejectClass::Other,
+                    detail: detail.into(),
+                })),
+                Request::Verify { .. } => verified(),
+            }
+        };
+        let a = mock("a", caps(Some(SigAlg::Ed25519)), accept_all);
+        let b = mock(
+            "b",
+            caps(Some(SigAlg::Ed25519)),
+            own("shim: cannot find the SPKI"),
+        );
+        let c = mock(
+            "c",
+            caps(Some(SigAlg::Ed25519)),
+            own("error: shim: not at the start"),
+        );
+        let (result, _) = run(vec![a, b, c], Violations::Never);
+        let split = result
+            .findings
+            .iter()
+            .find(|f| f.kind == Kind::Split(Op::Parse))
+            .expect("a parse split");
+        let marked: Vec<_> = split
+            .targets
+            .iter()
+            .map(|t| (t.target.as_str(), t.adapter_reject))
+            .collect();
+        assert_eq!(marked, [("a", false), ("b", true), ("c", false)]);
     }
 
     #[test]

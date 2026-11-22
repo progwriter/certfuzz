@@ -67,13 +67,13 @@ root workspace excludes, and fails if any profile of either workspace sets `pani
 `adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`. `cargo xtask adapters` passes that file to the clippy
 and test steps and fails if another `AWS_LC_SYS_*` variable is set in the environment; a manual `cargo` run picks the
 file up from `adapters/rust` or below, not from the repository root. `certfuzz-rust` (`adapters/rust/runner`) runs the
-parse and verify differential over the Rust adapters and prints the per-target counts and the divergences, crashes and
+parse and verify differential over the Rust adapters and, with `--targets`, the C workers, and prints the per-target counts and the divergences, crashes and
 violations it found, grouped, with one replayable example each:
 `cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- --profile rfc5280 --kind rsa-2048 --violations
 random --seed 1 --cases 1000`
 (also `--show-choices`, `--list-targets`, `--violations never|random|entry=N`, `--der-out DIR`, which writes the DER, a
 replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each example, and `--replay FILE`, which
-runs one; an unknown flag prints the usage). After the groups it lists the panics that a replay did not reproduce (a
+runs one; an unknown flag prints the usage). `--targets rust|c|all|aws-lc|openssl|boringssl,...` (default `rust`) picks the targets; `c` and `all` skip a C worker that is not built, with a note on stderr, and naming a library is an error when its worker is missing. The workers are read from `target/c/<lib>/plain/certfuzz-worker` or `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`; `--request-timeout SECS` (5) and `--memory-mib MIB` (1024, 0 for none) limit each C worker, and `--stats` prints the batches, requests and time per request of every target on stderr. After the groups it lists the panics that a replay did not reproduce (a
 batch that panicked while its requests one at a time did not, or a factory that panicked during the replay); the report
 counts those batches as returned. With `random`, a third of the cases are conforming, a third carry one violation of the
 profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS before it is

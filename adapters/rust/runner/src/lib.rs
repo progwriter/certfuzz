@@ -12,12 +12,14 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use certfuzz::diff::{Differential, Group, GroupKey, Host, Kind, Report, Requirement};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::host::InProcess;
-use certfuzz::host::process::Process;
+use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
 use certfuzz_adapter_webpki::WebpkiTarget;
 use certfuzz_adapter_x509_cert::X509CertTarget;
@@ -134,7 +136,11 @@ pub fn differential() -> Result<Differential<Hosted>, String> {
 ///
 /// As [`differential`].
 pub fn differential_noting(unreproduced: &Unreproduced) -> Result<Differential<Hosted>, String> {
-    let hosts = factories()
+    rust_hosts(unreproduced).map(Differential::new)
+}
+
+fn rust_hosts(unreproduced: &Unreproduced) -> Result<Vec<Hosted>, String> {
+    factories()
         .into_iter()
         .map(|f| {
             InProcess::new(f)
@@ -144,7 +150,163 @@ pub fn differential_noting(unreproduced: &Unreproduced) -> Result<Differential<H
                 })
                 .map_err(|violation| format!("handshake refused: {violation}"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+/// The C libraries, in the order of the report, with the directory name
+/// their worker is built into (`<dir>/<lib>/plain/certfuzz-worker`).
+pub const C_LIBS: [&str; 3] = ["aws-lc", "openssl", "boringssl"];
+
+/// The targets a run uses, as [`plan`] resolves them from the options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Whether the Rust adapters take part.
+    pub rust: bool,
+    /// The C libraries whose worker exists, with the path of the worker.
+    pub c: Vec<(String, PathBuf)>,
+    /// One message per C library that was asked for as part of a group and
+    /// whose worker is not built.
+    pub skipped: Vec<String>,
+}
+
+/// The directory of the C workers when `--c-workers` is not given: the
+/// `target/c` of the repository this binary was built in.
+fn default_workers_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/c")
+}
+
+/// Resolves `options.targets` to the targets of this run.
+///
+/// # Errors
+///
+/// A message when a C library that `--targets` names on its own has no
+/// worker: a group (`c`, `all`) skips such a library instead.
+pub fn plan(options: &Options) -> Result<Plan, String> {
+    let wants = |name: &str| options.targets.iter().any(|t| t == name);
+    let dir = options
+        .c_workers
+        .clone()
+        .unwrap_or_else(default_workers_dir);
+    let mut plan = Plan {
+        rust: wants("rust") || wants("all"),
+        c: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for lib in C_LIBS {
+        let named = wants(lib);
+        if !(named || wants("c") || wants("all")) {
+            continue;
+        }
+        let path = dir.join(lib).join("plain/certfuzz-worker");
+        if path.exists() {
+            plan.c.push((lib.to_owned(), path));
+        } else {
+            let message = format!(
+                "{lib}: the worker {} is not built (cargo xtask fetch-c-libs, then cargo xtask build-c-adapters, or give --c-workers)",
+                path.display()
+            );
+            if named {
+                return Err(message);
+            }
+            plan.skipped.push(message);
+        }
+    }
+    Ok(plan)
+}
+
+/// What a host did over a run, by target: the batches it was given, the
+/// requests in them and the time it took to answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostStats {
+    /// How many `run_gated` calls.
+    pub batches: u64,
+    /// How many requests in them.
+    pub requests: u64,
+    /// The time spent in them.
+    pub time: Duration,
+}
+
+/// The [`HostStats`] of every target of a run.
+pub type Stats = Rc<RefCell<BTreeMap<String, HostStats>>>;
+
+/// A host that adds its batches to a [`Stats`].
+struct Measured {
+    inner: Box<dyn Host>,
+    stats: Stats,
+}
+
+impl Host for Measured {
+    fn handshake(&self) -> &Handshake {
+        self.inner.handshake()
+    }
+
+    fn run_gated(
+        &mut self,
+        batch: &[Request<'_>],
+        requirements: &[Option<Requirement>],
+    ) -> Vec<Outcome> {
+        let start = Instant::now();
+        let outcomes = self.inner.run_gated(batch, requirements);
+        let elapsed = start.elapsed();
+        let mut stats = self.stats.borrow_mut();
+        let entry = stats
+            .entry(self.inner.handshake().name.clone())
+            .or_default();
+        entry.batches += 1;
+        entry.requests += batch.len() as u64;
+        entry.time += elapsed;
+        outcomes
+    }
+}
+
+/// The limits the options give a C worker.
+fn process_limits(options: &Options) -> ProcessLimits {
+    ProcessLimits {
+        request_timeout: Duration::from_secs(options.request_timeout_secs),
+        memory_bytes: (options.memory_mib > 0)
+            .then_some(options.memory_mib.saturating_mul(1 << 20)),
+        ..ProcessLimits::default()
+    }
+}
+
+/// The differential over the targets of [`plan`]: the Rust adapters, then
+/// the C workers, each C worker started with the limits of the options.
+/// The hosts note unreproduced crashes in `unreproduced` and their batches
+/// in `stats`.
+///
+/// # Errors
+///
+/// The plan's error, or a message when a handshake is refused or a worker
+/// does not start.
+pub fn differential_for(
+    options: &Options,
+    unreproduced: &Unreproduced,
+    stats: &Stats,
+) -> Result<Differential<Box<dyn Host>>, String> {
+    let plan = plan(options)?;
+    let measured = |inner: Box<dyn Host>| -> Box<dyn Host> {
+        Box::new(Measured {
+            inner,
+            stats: Rc::clone(stats),
+        })
+    };
+    let mut hosts: Vec<Box<dyn Host>> = Vec::new();
+    if plan.rust {
+        for host in rust_hosts(unreproduced)? {
+            hosts.push(measured(Box::new(host)));
+        }
+    }
+    for (lib, path) in &plan.c {
+        let process = Process::spawn(Command::new(path), process_limits(options))
+            .map_err(|e| format!("{lib}: {}: {e}", path.display()))?;
+        hosts.push(measured(Box::new(ProcessHosted::new(
+            process,
+            unreproduced,
+        ))));
+    }
+    if hosts.is_empty() {
+        return Err("--targets selects no target that can run".to_owned());
+    }
     Ok(Differential::new(hosts))
 }
 
@@ -187,12 +349,27 @@ pub struct Options {
     /// SPKI of the example of every group of divergences, crashes and
     /// violations to this directory.
     pub der_out: Option<PathBuf>,
+    /// The targets: `rust`, `c`, `all`, or the name of a C library
+    /// (`aws-lc`, `openssl`, `boringssl`). A C worker that is not built is
+    /// skipped when it is part of `c` or `all` and an error when named.
+    pub targets: Vec<String>,
+    /// The directory the C workers are built into (`<dir>/<lib>/plain`).
+    pub c_workers: Option<PathBuf>,
+    /// The deadline of a C worker's handshake and of each verdict, in seconds.
+    pub request_timeout_secs: u64,
+    /// The address-space limit of a C worker in MiB; 0 for none.
+    pub memory_mib: u64,
+    /// Report the batches and the time per request of every target on
+    /// stderr.
+    pub stats: bool,
 }
 
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root] \
-[--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR]
-defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100
+[--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
+[--targets rust|c|all|aws-lc|openssl|boringssl,...] [--c-workers DIR] [--request-timeout SECS] [--memory-mib MIB] [--stats]
+defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
+--c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --memory-mib 0 sets no limit.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.";
 
 impl Default for Options {
@@ -207,6 +384,11 @@ impl Default for Options {
             list_targets: false,
             replay: None,
             der_out: None,
+            targets: vec!["rust".to_owned()],
+            c_workers: None,
+            request_timeout_secs: 5,
+            memory_mib: 1024,
+            stats: false,
         }
     }
 }
@@ -244,6 +426,33 @@ impl Options {
                 "--list-targets" => options.list_targets = true,
                 "--replay" => options.replay = Some(PathBuf::from(value("--replay")?)),
                 "--der-out" => options.der_out = Some(PathBuf::from(value("--der-out")?)),
+                "--targets" => {
+                    let list = value("--targets")?;
+                    options.targets = list.split(',').map(str::to_owned).collect();
+                    if let Some(bad) = options.targets.iter().find(|t| {
+                        !["rust", "c", "all"].contains(&t.as_str()) && !C_LIBS.contains(&t.as_str())
+                    }) {
+                        return Err(format!(
+                            "{bad:?} is not a target: rust, c, all, aws-lc, openssl or boringssl"
+                        ));
+                    }
+                }
+                "--c-workers" => options.c_workers = Some(PathBuf::from(value("--c-workers")?)),
+                "--request-timeout" => {
+                    options.request_timeout_secs = value("--request-timeout")?
+                        .parse()
+                        .ok()
+                        .filter(|secs| *secs > 0)
+                        .ok_or_else(|| {
+                            "--request-timeout needs a positive number of seconds".to_owned()
+                        })?;
+                }
+                "--memory-mib" => {
+                    options.memory_mib = value("--memory-mib")?
+                        .parse()
+                        .map_err(|_| "--memory-mib needs an unsigned integer".to_owned())?;
+                }
+                "--stats" => options.stats = true,
                 _ => return Err(format!("unknown argument {flag:?}")),
             }
         }
@@ -281,21 +490,39 @@ impl Options {
 ///
 /// A message when the profile, a handshake or the replay file is refused.
 pub fn run(options: &Options) -> Result<(Vec<String>, Report, Unreproduced), String> {
+    let (names, report, unreproduced, _) = run_measured(options)?;
+    Ok((names, report, unreproduced))
+}
+
+/// Like [`run`], and returns the [`Stats`] of the targets too.
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_measured(
+    options: &Options,
+) -> Result<(Vec<String>, Report, Unreproduced, Stats), String> {
     let unreproduced = Unreproduced::default();
+    let stats = Stats::default();
     if let Some(path) = &options.replay {
-        let (names, report) = replay(path, &unreproduced)?;
-        return Ok((names, report, unreproduced));
+        let (names, report) = replay(path, options, &unreproduced, &stats)?;
+        return Ok((names, report, unreproduced, stats));
     }
     let profile = options.profile()?;
-    let mut differential = differential_noting(&unreproduced)?;
+    let mut differential = differential_for(options, &unreproduced, &stats)?;
     let pool = KeyPool::new(options.seed);
     let report = differential.run_profile(profile.as_ref(), &pool, options.seed, options.cases);
-    Ok((differential.names(), report, unreproduced))
+    Ok((differential.names(), report, unreproduced, stats))
 }
 
 /// The case of the replay file `path`, as [`export`] writes it, through the
 /// differential.
-fn replay(path: &Path, unreproduced: &Unreproduced) -> Result<(Vec<String>, Report), String> {
+fn replay(
+    path: &Path,
+    options: &Options,
+    unreproduced: &Unreproduced,
+    stats: &Stats,
+) -> Result<(Vec<String>, Report), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (profile, pool_seed, choices) = read_replay(&text)?;
     let profile = profile_from_config(&profile).map_err(|e| e.to_string())?;
@@ -304,7 +531,7 @@ fn replay(path: &Path, unreproduced: &Unreproduced) -> Result<(Vec<String>, Repo
     let case = profile
         .generate(&mut tc, &pool)
         .map_err(|stop| format!("the replay does not generate a case: {stop:?}"))?;
-    let mut differential = differential_noting(unreproduced)?;
+    let mut differential = differential_for(options, unreproduced, stats)?;
     let mut report = Report::new(&differential.names());
     report.add(&differential.run_case(&pool, &case));
     Ok((differential.names(), report))
@@ -476,9 +703,14 @@ fn describe_group(out: &mut String, key: &GroupKey, group: &Group, full: bool) {
             } else {
                 ""
             };
+            let shim = if t.adapter_reject {
+                " [made by the adapter, not the library]"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "              {}: {}{parse}{value}",
+                "              {}: {}{shim}{parse}{value}",
                 t.target,
                 cut(&t.observed.describe(), 160)
             );
@@ -530,6 +762,30 @@ pub fn render(options: &Options, report: &Report, full: bool) -> String {
             describe_group(&mut out, key, group, full);
         }
     }
+    out
+}
+
+/// The batches and the time per request of every target, one line each.
+#[must_use]
+pub fn render_stats(stats: &Stats, elapsed: Duration, cases: u64) -> String {
+    let mut out = String::new();
+    for (target, s) in stats.borrow().iter() {
+        let per_request = s.time.as_secs_f64() * 1e6 / s.requests.max(1) as f64;
+        let per_batch = s.requests as f64 / s.batches.max(1) as f64;
+        let _ = writeln!(
+            out,
+            "  {target:<28} {} batches, {} requests ({per_batch:.1} per batch), {:.2} s in the target, {per_request:.1} us per request",
+            s.batches,
+            s.requests,
+            s.time.as_secs_f64()
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  total {:.2} s for {cases} cases: {:.0} cases/s",
+        elapsed.as_secs_f64(),
+        cases as f64 / elapsed.as_secs_f64().max(1e-9)
+    );
     out
 }
 
@@ -594,6 +850,72 @@ mod tests {
         for h in &handshakes {
             assert_eq!(h.capabilities.validate(), Ok(()), "{}", h.name);
         }
+    }
+
+    #[test]
+    fn reads_the_target_and_process_flags() {
+        let o = Options::parse(args(&[
+            "--targets",
+            "rust,openssl",
+            "--c-workers",
+            "/w",
+            "--request-timeout",
+            "2",
+            "--memory-mib",
+            "0",
+            "--stats",
+        ]))
+        .expect("parses");
+        assert_eq!(o.targets, ["rust", "openssl"]);
+        assert_eq!(o.c_workers, Some(PathBuf::from("/w")));
+        assert_eq!(
+            (o.request_timeout_secs, o.memory_mib, o.stats),
+            (2, 0, true)
+        );
+        assert_eq!(process_limits(&o).memory_bytes, None);
+        let d = Options::default();
+        assert_eq!((d.request_timeout_secs, d.memory_mib), (5, 1024));
+        assert_eq!(process_limits(&d).memory_bytes, Some(1 << 30));
+        for bad in [
+            &["--targets", "rust,go"][..],
+            &["--targets", ""],
+            &["--request-timeout", "0"],
+            &["--memory-mib", "-1"],
+        ] {
+            assert!(Options::parse(args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_worker_is_skipped_in_a_group_and_an_error_when_named() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-plan-{}", std::process::id()));
+        let worker = dir.join("openssl/plain");
+        std::fs::create_dir_all(&worker).expect("creates");
+        std::fs::write(worker.join("certfuzz-worker"), b"").expect("writes");
+        let with = |targets: &[&str]| Options {
+            targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+            c_workers: Some(dir.clone()),
+            ..Options::default()
+        };
+        let all = plan(&with(&["all"])).expect("a group skips");
+        assert!(all.rust);
+        let built: Vec<&str> = all.c.iter().map(|(lib, _)| lib.as_str()).collect();
+        assert_eq!(built, ["openssl"]);
+        assert_eq!(all.skipped.len(), 2);
+        assert!(
+            all.skipped[0].starts_with("aws-lc: the worker "),
+            "{:?}",
+            all.skipped
+        );
+        let only_c = plan(&with(&["c"])).expect("a group skips");
+        assert!(!only_c.rust);
+        assert_eq!(plan(&with(&["rust"])).expect("rust").c, []);
+        assert!(plan(&with(&["openssl"])).is_ok());
+        let message = plan(&with(&["openssl", "boringssl"])).expect_err("named");
+        assert!(message.starts_with("boringssl: the worker "), "{message}");
+        let none = differential_for(&with(&["c"]), &Unreproduced::default(), &Stats::default());
+        assert!(none.is_err(), "the empty worker does not handshake");
+        std::fs::remove_dir_all(&dir).expect("cleans up");
     }
 
     #[test]
