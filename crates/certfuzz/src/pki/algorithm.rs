@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `AlgorithmIdentifier` builders for the SubjectPublicKeyInfo and signature
+//! algorithms the CA/Browser Forum Baseline Requirements permit (7.1.3),
+//! encoded byte for byte as they prescribe.
+
+use super::oid::{self, Arcs};
+use crate::asn1::{Class, Node, Tag, explicit, integer_u64, null, oid as oid_node, sequence};
+
+/// A hash function of the permitted signature algorithms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Hash {
+    /// SHA-256.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+impl Hash {
+    fn arcs(self) -> Arcs {
+        match self {
+            Hash::Sha256 => oid::SHA256,
+            Hash::Sha384 => oid::SHA384,
+            Hash::Sha512 => oid::SHA512,
+        }
+    }
+
+    /// The digest length in octets, which is also the PSS salt length the
+    /// Baseline Requirements prescribe.
+    fn digest_len(self) -> u64 {
+        match self {
+            Hash::Sha256 => 32,
+            Hash::Sha384 => 48,
+            Hash::Sha512 => 64,
+        }
+    }
+}
+
+/// An elliptic curve of the permitted ECDSA keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Curve {
+    /// P-256 (secp256r1).
+    P256,
+    /// P-384 (secp384r1).
+    P384,
+    /// P-521 (secp521r1).
+    P521,
+}
+
+/// The algorithm of a subject public key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PublicKeyAlgorithm {
+    /// RSA, always `rsaEncryption`, never RSASSA-PSS.
+    Rsa,
+    /// ECDSA on a named curve.
+    Ecdsa(Curve),
+}
+
+/// A signature algorithm with the parameters the Baseline Requirements fix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SignatureAlgorithm {
+    /// RSASSA-PKCS1-v1_5.
+    RsaPkcs1(Hash),
+    /// RSASSA-PSS with MGF-1 on the same hash and a salt as long as the
+    /// digest.
+    RsaPss(Hash),
+    /// ECDSA with the hash that goes with the signing key's curve: SHA-256
+    /// for P-256, SHA-384 for P-384, SHA-512 for P-521.
+    Ecdsa(Curve),
+}
+
+fn context(number: u32) -> Tag {
+    Tag {
+        class: Class::ContextSpecific,
+        constructed: true,
+        number,
+    }
+}
+
+/// `AlgorithmIdentifier` with an explicit NULL as parameters.
+fn with_null(algorithm: Arcs) -> Node {
+    sequence(vec![oid_node(algorithm), null()])
+}
+
+/// `AlgorithmIdentifier` of `hash` with an explicit NULL as parameters.
+fn hash_identifier(hash: Hash) -> Node {
+    with_null(hash.arcs())
+}
+
+//= .duvet/specifications/cabforum/BR.md#7-1-3-1-1-rsa
+//= type=implementation
+//# The CA SHALL indicate an RSA key using the `rsaEncryption` (OID: 1.2.840.113549.1.1.1) algorithm identifier. The parameters MUST be present, and MUST be an explicit NULL.
+//= .duvet/specifications/cabforum/BR.md#7-1-3-1-1-rsa
+//= type=implementation
+//# When encoded, the `AlgorithmIdentifier` for RSA keys MUST be byte-for-byte identical with the following hex-encoded bytes: `300d06092a864886f70d0101010500`
+fn rsa_key() -> Node {
+    with_null(oid::RSA_ENCRYPTION)
+}
+
+//= .duvet/specifications/cabforum/BR.md#7-1-3-1-2-ecdsa
+//= type=implementation
+//# The CA SHALL indicate an ECDSA key using the `id-ecPublicKey` (OID: 1.2.840.10045.2.1) algorithm identifier. The parameters MUST use the `namedCurve` encoding.
+fn ecdsa_key(curve: Curve) -> Node {
+    let named_curve = match curve {
+        Curve::P256 => oid::SECP256R1,
+        Curve::P384 => oid::SECP384R1,
+        Curve::P521 => oid::SECP521R1,
+    };
+    sequence(vec![oid_node(oid::EC_PUBLIC_KEY), oid_node(named_curve)])
+}
+
+/// The `AlgorithmIdentifier` of a SubjectPublicKeyInfo (BR 7.1.3.1).
+pub fn public_key_algorithm(algorithm: PublicKeyAlgorithm) -> Node {
+    match algorithm {
+        PublicKeyAlgorithm::Rsa => rsa_key(),
+        PublicKeyAlgorithm::Ecdsa(curve) => ecdsa_key(curve),
+    }
+}
+
+//= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+//= type=implementation
+//# The CA SHALL use one of the following signature algorithms and encodings. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the specified hex-encoded bytes.
+fn rsa_pkcs1(hash: Hash) -> Node {
+    with_null(match hash {
+        Hash::Sha256 => oid::SHA256_WITH_RSA,
+        Hash::Sha384 => oid::SHA384_WITH_RSA,
+        Hash::Sha512 => oid::SHA512_WITH_RSA,
+    })
+}
+
+// PSS-params of RFC 4055 with the hash, MGF-1 with the same hash and the
+// salt length of the digest; the default trailerField is omitted.
+fn rsa_pss(hash: Hash) -> Node {
+    let hash_algorithm = explicit(context(0), hash_identifier(hash));
+    let mask_generation = explicit(
+        context(1),
+        sequence(vec![oid_node(oid::MGF1), hash_identifier(hash)]),
+    );
+    let salt_length = explicit(context(2), integer_u64(hash.digest_len()));
+    sequence(vec![
+        oid_node(oid::RSASSA_PSS),
+        sequence(vec![hash_algorithm, mask_generation, salt_length]),
+    ])
+}
+
+//= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
+//= type=implementation
+//# The CA SHALL use the appropriate signature algorithm and encoding based upon the signing key used.
+fn ecdsa(curve: Curve) -> Node {
+    sequence(vec![oid_node(match curve {
+        Curve::P256 => oid::ECDSA_WITH_SHA256,
+        Curve::P384 => oid::ECDSA_WITH_SHA384,
+        Curve::P521 => oid::ECDSA_WITH_SHA512,
+    })])
+}
+
+/// The signature `AlgorithmIdentifier` of a certificate (BR 7.1.3.2): both
+/// the `signature` field of the TBSCertificate and `signatureAlgorithm`.
+pub fn signature_algorithm(algorithm: SignatureAlgorithm) -> Node {
+    match algorithm {
+        SignatureAlgorithm::RsaPkcs1(hash) => rsa_pkcs1(hash),
+        SignatureAlgorithm::RsaPss(hash) => rsa_pss(hash),
+        SignatureAlgorithm::Ecdsa(curve) => ecdsa(curve),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asn1::{EncodeLimits, Limits, collect_labels, encode, parse};
+
+    /// Hex text of the Baseline Requirements, possibly broken across lines.
+    fn hex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
+        digits
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                    .expect("hex digits")
+            })
+            .collect()
+    }
+
+    fn der(node: &Node) -> Vec<u8> {
+        assert!(collect_labels(node).is_empty());
+        encode(node, &EncodeLimits::default()).expect("encodes")
+    }
+
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-1-1-rsa
+    //= type=test
+    //# When encoded, the `AlgorithmIdentifier` for RSA keys MUST be byte-for-byte identical with the following hex-encoded bytes: `300d06092a864886f70d0101010500`
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-1-2-ecdsa
+    //= type=test
+    //# For P-256 keys, `301306072a8648ce3d020106082a8648ce3d030107`.
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-1-2-ecdsa
+    //= type=test
+    //# For P-384 keys, `301006072a8648ce3d020106052b81040022`.
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-1-2-ecdsa
+    //= type=test
+    //# For P-521 keys, `301006072a8648ce3d020106052b81040023`.
+    #[test]
+    fn public_key_algorithms_are_the_bytes_of_br_7_1_3_1() {
+        let cases = [
+            (PublicKeyAlgorithm::Rsa, "300d06092a864886f70d0101010500"),
+            (
+                PublicKeyAlgorithm::Ecdsa(Curve::P256),
+                "301306072a8648ce3d020106082a8648ce3d030107",
+            ),
+            (
+                PublicKeyAlgorithm::Ecdsa(Curve::P384),
+                "301006072a8648ce3d020106052b81040022",
+            ),
+            (
+                PublicKeyAlgorithm::Ecdsa(Curve::P521),
+                "301006072a8648ce3d020106052b81040023",
+            ),
+        ];
+        for (algorithm, golden) in cases {
+            assert_eq!(
+                der(&public_key_algorithm(algorithm)),
+                hex(golden),
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+    //= type=test
+    //# `300d06092a864886f70d01010b0500`.
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+    //= type=test
+    //# `300d06092a864886f70d01010c0500`.
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+    //= type=test
+    //# `300d06092a864886f70d01010d0500`.
+    #[test]
+    fn pkcs1_signature_algorithms_are_the_bytes_of_br_7_1_3_2_1() {
+        let cases = [
+            (Hash::Sha256, "300d06092a864886f70d01010b0500"),
+            (Hash::Sha384, "300d06092a864886f70d01010c0500"),
+            (Hash::Sha512, "300d06092a864886f70d01010d0500"),
+        ];
+        for (hash, golden) in cases {
+            let node = signature_algorithm(SignatureAlgorithm::RsaPkcs1(hash));
+            assert_eq!(der(&node), hex(golden), "{hash:?}");
+        }
+    }
+
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+    //= type=test
+    //# 304106092a864886f70d01010a3034a00f300d0609608648016503040201
+    //# 0500a11c301a06092a864886f70d010108300d0609608648016503040201
+    //# 0500a203020120
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+    //= type=test
+    //# 304106092a864886f70d01010a3034a00f300d0609608648016503040202
+    //# 0500a11c301a06092a864886f70d010108300d0609608648016503040202
+    //# 0500a203020130
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+    //= type=test
+    //# 304106092a864886f70d01010a3034a00f300d0609608648016503040203
+    //# 0500a11c301a06092a864886f70d010108300d0609608648016503040203
+    //# 0500a203020140
+    #[test]
+    fn pss_signature_algorithms_are_the_hexdumps_of_br_7_1_3_2_1() {
+        let cases = [
+            (
+                Hash::Sha256,
+                "304106092a864886f70d01010a3034a00f300d0609608648016503040201
+                 0500a11c301a06092a864886f70d010108300d0609608648016503040201
+                 0500a203020120",
+            ),
+            (
+                Hash::Sha384,
+                "304106092a864886f70d01010a3034a00f300d0609608648016503040202
+                 0500a11c301a06092a864886f70d010108300d0609608648016503040202
+                 0500a203020130",
+            ),
+            (
+                Hash::Sha512,
+                "304106092a864886f70d01010a3034a00f300d0609608648016503040203
+                 0500a11c301a06092a864886f70d010108300d0609608648016503040203
+                 0500a203020140",
+            ),
+        ];
+        for (hash, golden) in cases {
+            let node = signature_algorithm(SignatureAlgorithm::RsaPss(hash));
+            assert_eq!(der(&node), hex(golden), "{hash:?}");
+        }
+    }
+
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
+    //= type=test
+    //# If the signing key is P-256, the signature MUST use ECDSA with SHA-256. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040302`.
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
+    //= type=test
+    //# If the signing key is P-384, the signature MUST use ECDSA with SHA-384. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040303`.
+    //= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
+    //= type=test
+    //# If the signing key is P-521, the signature MUST use ECDSA with SHA-512. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040304`.
+    #[test]
+    fn ecdsa_signature_algorithms_are_the_bytes_of_br_7_1_3_2_2() {
+        let cases = [
+            (Curve::P256, "300a06082a8648ce3d040302"),
+            (Curve::P384, "300a06082a8648ce3d040303"),
+            (Curve::P521, "300a06082a8648ce3d040304"),
+        ];
+        for (curve, golden) in cases {
+            let node = signature_algorithm(SignatureAlgorithm::Ecdsa(curve));
+            assert_eq!(der(&node), hex(golden), "{curve:?}");
+        }
+    }
+
+    #[test]
+    fn every_identifier_parses_back_without_facts() {
+        let mut nodes = vec![public_key_algorithm(PublicKeyAlgorithm::Rsa)];
+        for curve in [Curve::P256, Curve::P384, Curve::P521] {
+            nodes.push(public_key_algorithm(PublicKeyAlgorithm::Ecdsa(curve)));
+            nodes.push(signature_algorithm(SignatureAlgorithm::Ecdsa(curve)));
+        }
+        for hash in [Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+            nodes.push(signature_algorithm(SignatureAlgorithm::RsaPkcs1(hash)));
+            nodes.push(signature_algorithm(SignatureAlgorithm::RsaPss(hash)));
+        }
+        for node in nodes {
+            let bytes = der(&node);
+            let parsed = parse(&bytes, Limits::default()).expect("parses");
+            assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+        }
+    }
+}
