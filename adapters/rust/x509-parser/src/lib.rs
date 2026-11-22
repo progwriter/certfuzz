@@ -83,10 +83,12 @@ fn capabilities() -> Capabilities {
     caps
 }
 
+/// The adapter's reject of octets after `what`, which x509-parser hands
+/// back rather than refusing, so the detail starts with `shim:`.
 fn trailing(what: &str, rest: &[u8]) -> Reject {
     Reject {
         class: RejectClass::Encoding,
-        detail: format!("{} bytes of trailing data after {what}", rest.len()),
+        detail: format!("shim: {} bytes of trailing data after {what}", rest.len()),
     }
 }
 

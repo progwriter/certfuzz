@@ -7,6 +7,7 @@ use certfuzz::asn1::{
     Body, Class, EncodeLimits, Limits, Node, Parsed, ParsedNode, Path, Tag, encode, node_at_mut,
     parse,
 };
+use certfuzz::diff::ADAPTER_DETAIL_PREFIX;
 use certfuzz::engine::{Budget, Choice, Generator, Rng, TestCase};
 use certfuzz::pki::generate::tbs_parts;
 use certfuzz::pki::{
@@ -447,16 +448,28 @@ fn trailing_data_is_rejected_for_parse_and_verify() {
         };
         assert_eq!(reject.class, RejectClass::Encoding);
         assert!(reject.detail.contains("trailing"), "{}", reject.detail);
+        // x509-parser hands the rest back; the adapter rejects it, so the
+        // reject is the shim's (`TargetReport::adapter_reject`).
+        assert!(
+            reject.detail.starts_with(ADAPTER_DETAIL_PREFIX),
+            "{}",
+            reject.detail
+        );
     }
     let mut padded = spki.clone();
     padded.push(0);
-    assert!(matches!(
-        run(Request::Verify {
-            cert: &case.der,
-            issuer_spki: &padded
-        }),
-        Verdict::Reject(_)
-    ));
+    let Verdict::Reject(reject) = run(Request::Verify {
+        cert: &case.der,
+        issuer_spki: &padded,
+    }) else {
+        panic!("accepted trailing data after the SPKI");
+    };
+    assert_eq!(reject.class, RejectClass::Encoding);
+    assert!(
+        reject.detail.starts_with(ADAPTER_DETAIL_PREFIX),
+        "{}",
+        reject.detail
+    );
 }
 
 #[test]
