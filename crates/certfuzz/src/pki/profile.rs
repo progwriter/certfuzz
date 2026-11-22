@@ -244,6 +244,14 @@ pub enum ConfigError {
     /// A chain profile with no key kind to draw from.
     #[error("a chain profile needs at least one key kind")]
     NoKinds,
+    /// A chain profile deeper than its entities have keys for.
+    #[error("depth-max={got} is above the limit {max}")]
+    DepthMax {
+        /// The depth asked for.
+        got: u8,
+        /// The most intermediates a chain can have.
+        max: u8,
+    },
     /// The key kinds are not allowed by the profile.
     #[error("{0}")]
     Br(#[from] BrError),

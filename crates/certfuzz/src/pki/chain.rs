@@ -7,19 +7,24 @@
 //! to a leaf. It must not contain the context types ([`ChainContext`] and what
 //! it holds, which `chain_context` owns) or anything that talks to a target.
 
+use super::alt_name::GeneralName;
 use super::alt_name::SubjectAltName;
 use super::certificate::Extension;
-use super::chain_context::{ChainContext, PeerName, draw_context, leaf_names};
-use super::extensions::{BasicConstraints, KeyUsage};
+use super::chain_context::{
+    ChainContext, EXCLUDED_DNS, PeerName, draw_context, leaf_names, mismatching,
+};
+use super::chain_defect::EdgeDefect;
+use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, sign_parts, tbs_parts_with};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KEYS_PER_KIND, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
+use super::name_constraints::{GeneralSubtree, NameConstraints};
 use super::oid;
 use super::profile::{ConfigError, signing_times};
 use super::signer::{SignedWith, Signer};
-use super::time::Validity;
-use crate::asn1::Label;
+use super::time::{Time, Validity};
+use crate::asn1::{Label, Node};
 use crate::engine::{Choice, Generator, Stop, TestCase, booleans, integers, vec};
 
 /// The id of the chain profile, the start of its configuration.
@@ -28,9 +33,17 @@ pub const CHAIN: &str = "chain";
 /// The default most intermediates a generated chain has.
 pub const DEFAULT_DEPTH_MAX: u8 = 4;
 
+/// The default most edge defects a generated chain has.
+pub const DEFAULT_DEFECTS_MAX: u8 = 2;
+
+/// The key index of each kind that no entity owns, which a bad signature is
+/// made with, so that it cannot verify with the key of any entity.
+const BAD_SIGNATURE_KEY: u8 = KEYS_PER_KIND - 1;
+
 /// The most intermediates a chain can have: every entity has a key of its
-/// own, which the pool limits to [`KEYS_PER_KIND`] per kind.
-const DEPTH_LIMIT: u8 = KEYS_PER_KIND - 2;
+/// own, which the pool limits to [`KEYS_PER_KIND`] per kind, less the one
+/// kept for bad signatures and the root and the leaf.
+pub const DEPTH_LIMIT: u8 = KEYS_PER_KIND - 3;
 
 /// The index of an entity in [`ChainGraph::entities`].
 pub type EntityId = usize;
@@ -79,6 +92,10 @@ pub struct Edge {
     pub aki: AkiMode,
     /// `notBefore` and `notAfter` in seconds since the Unix epoch.
     pub validity: (i64, i64),
+    /// The `pathLenConstraint` of the certificate, if it has one.
+    pub path_len: Option<u64>,
+    /// The defects applied to the certificate, in the order applied.
+    pub defects: Vec<EdgeDefect>,
     /// The labels of the signed certificate's tree; empty until signed.
     pub labels: Vec<Label>,
 }
@@ -109,38 +126,6 @@ pub struct ChainGraph {
 }
 
 impl ChainGraph {
-    /// The edges, by index, of a path from the leaf to an anchor, found by
-    /// depth-first search that tries each issuer once: the leaf first, the
-    /// anchor last. `None` if no path reaches an anchor.
-    pub fn reachable(&self) -> Option<Vec<usize>> {
-        let mut visited = vec![false; self.edges.len()];
-        let mut path = Vec::new();
-        self.walk(self.leaf, &mut visited, &mut path)
-            .then_some(path)
-    }
-
-    fn walk(&self, edge: usize, visited: &mut [bool], path: &mut Vec<usize>) -> bool {
-        let Some(seen) = visited.get_mut(edge) else {
-            return false;
-        };
-        if std::mem::replace(seen, true) {
-            return false;
-        }
-        path.push(edge);
-        if self.anchors.contains(&Anchor::SelfSigned(edge)) {
-            return true;
-        }
-        let issuer = self.edges.get(edge).map(|e| e.issuer);
-        let next: Vec<usize> = (0..self.edges.len())
-            .filter(|&i| self.edges.get(i).map(|e| e.subject) == issuer)
-            .collect();
-        if next.into_iter().any(|i| self.walk(i, visited, path)) {
-            return true;
-        }
-        path.pop();
-        false
-    }
-
     /// The position in the pool of the certificate of `edge`.
     fn position(&self, edge: usize) -> Option<u32> {
         self.pool
@@ -156,8 +141,9 @@ pub enum Expectation {
     /// A path exists: the indices into [`PathCase::certs`] of the leaf, the
     /// intermediates on the path and the anchor.
     Reachable(Vec<u32>),
-    /// No path exists.
-    Unreachable,
+    /// No path exists; the labels of what stops every path, sorted by id and
+    /// without repeats. Empty if nothing in the case explains it.
+    Unreachable(Vec<Label>),
 }
 
 /// A chain case: the certificates of a graph, signed, with what to ask a
@@ -190,8 +176,13 @@ pub struct PathCase {
     pub expected: Expectation,
     /// What signed each certificate of `certs`, which gates targets.
     pub requirements: Vec<SignedWith>,
-    /// The labels of each certificate of `certs`.
+    /// The labels of each certificate of `certs`: of its tree, and of the
+    /// defects applied to it whose effect does not depend on the context.
     pub labels: Vec<Vec<Label>>,
+    /// The labels of the defects whose effect depends on the context (a
+    /// purpose the leaf lacks, a peer name it does not hold), for those the
+    /// context of the case makes stop a path; sorted by id, no repeats.
+    pub context_labels: Vec<Label>,
 }
 
 /// The profile that generates straight chains from a root to a leaf.
@@ -203,6 +194,7 @@ pub struct PathCase {
 pub struct ChainProfile {
     kinds: Vec<KeyKind>,
     depth_max: u8,
+    defects_max: u8,
 }
 
 impl ChainProfile {
@@ -219,13 +211,25 @@ impl ChainProfile {
         Ok(Self {
             kinds,
             depth_max: DEFAULT_DEPTH_MAX,
+            defects_max: DEFAULT_DEFECTS_MAX,
         })
     }
 
-    /// The same profile with at most `depth_max` intermediates.
+    /// The same profile with at most `depth_max` intermediates; above
+    /// [`DEPTH_LIMIT`], the limit ([`ChainProfile::from_config`] refuses
+    /// such a configuration).
     #[must_use]
     pub fn with_depth_max(self, depth_max: u8) -> Self {
         Self { depth_max, ..self }
+    }
+
+    /// The same profile with at most `defects_max` edge defects.
+    #[must_use]
+    pub fn with_defects_max(self, defects_max: u8) -> Self {
+        Self {
+            defects_max,
+            ..self
+        }
     }
 
     /// The profile that `config` ([`ChainProfile::config`]) describes.
@@ -246,27 +250,38 @@ impl ChainProfile {
                 .and_then(|field| field.strip_prefix('='))
                 .ok_or_else(malformed)
         };
-        let (depth_max, kinds) = (value("depth-max")?, value("kinds")?);
+        let (depth_max, defects_max, kinds) =
+            (value("depth-max")?, value("defects-max")?, value("kinds")?);
         if fields.next().is_some() {
             return Err(malformed());
         }
         let depth_max: u8 = depth_max.parse().map_err(|_| malformed())?;
+        if depth_max > DEPTH_LIMIT {
+            return Err(ConfigError::DepthMax {
+                got: depth_max,
+                max: DEPTH_LIMIT,
+            });
+        }
+        let defects_max: u8 = defects_max.parse().map_err(|_| malformed())?;
         let kinds = kinds
             .split(',')
             .map(|name| {
                 KeyKind::from_config_name(name).ok_or_else(|| ConfigError::KeyKind(name.to_owned()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::new(kinds)?.with_depth_max(depth_max))
+        Ok(Self::new(kinds)?
+            .with_depth_max(depth_max)
+            .with_defects_max(defects_max))
     }
 
     /// Everything [`ChainProfile::generate`] depends on besides the case and
-    /// the key pool: `chain;depth-max=N;kinds=a,b`.
+    /// the key pool: `chain;depth-max=N;defects-max=M;kinds=a,b`.
     pub fn config(&self) -> String {
         let kinds: Vec<String> = self.kinds.iter().map(|k| k.config_name()).collect();
         format!(
-            "{CHAIN};depth-max={};kinds={}",
+            "{CHAIN};depth-max={};defects-max={};kinds={}",
             self.depth_max,
+            self.defects_max,
             kinds.join(",")
         )
     }
@@ -300,6 +315,11 @@ impl ChainProfile {
             not_before: signing.add_seconds(-86_400).map_err(|_| tc.reject())?,
             not_after: signing.add_days(365).map_err(|_| tc.reject())?,
         };
+        let defects = draw_defects(tc, usize::from(self.defects_max), count)?;
+        let mut context = draw_context(tc, signing.unix_seconds(), &names)?;
+        if defects.contains(&(count - 1, EdgeDefect::LeafPeerNameMismatch)) {
+            context.peer_name = Some(mismatching(context.peer_name.as_ref()));
+        }
 
         let mut entities = Vec::with_capacity(count);
         let mut edges = Vec::with_capacity(count);
@@ -329,17 +349,38 @@ impl ChainProfile {
             };
             parts.tbs.issuer = issuer_name;
             parts.tbs.subject = entity.name.to_node();
-            parts.tbs.validity = validity.to_node();
-            parts.tbs.extensions = extensions(&parts, role, &names, tc)?;
+            let mut build = EdgeBuild {
+                shape: Shape::of(role, &names),
+                validity: (
+                    validity.not_before.unix_seconds(),
+                    validity.not_after.unix_seconds(),
+                ),
+                applied: Vec::new(),
+            };
+            for &(_, defect) in defects.iter().filter(|(edge, _)| *edge == id) {
+                build.apply(
+                    defect,
+                    &mut parts,
+                    context.time,
+                    (count - 1 - id).saturating_sub(1),
+                    tc,
+                )?;
+            }
+            let (not_before, not_after) = build.validity;
+            parts.tbs.validity = Validity {
+                not_before: Time::from_unix_seconds(not_before).map_err(|_| tc.reject())?,
+                not_after: Time::from_unix_seconds(not_after).map_err(|_| tc.reject())?,
+            }
+            .to_node();
+            parts.tbs.extensions = build.shape.extensions(&parts, tc)?;
             edges.push(Edge {
                 issuer: issuer_id,
                 subject: id,
                 parts,
                 aki: AkiMode::Match,
-                validity: (
-                    validity.not_before.unix_seconds(),
-                    validity.not_after.unix_seconds(),
-                ),
+                validity: build.validity,
+                path_len: build.shape.basic.and_then(|b| b.path_len),
+                defects: build.applied,
                 labels: Vec::new(),
             });
             entities.push(entity);
@@ -353,7 +394,6 @@ impl ChainProfile {
             entities,
             edges,
         };
-        let context = draw_context(tc, signing.unix_seconds(), &graph.leaf_names)?;
         self.sign(tc, pool, graph, context)
     }
 
@@ -374,11 +414,26 @@ impl ChainProfile {
                 .0;
             let (der, labels) = sign_parts(tc, pool, issuer_kind, &edge.parts)?;
             edge.labels = labels;
+            edge.labels.extend(
+                edge.defects
+                    .iter()
+                    .filter(|defect| !defect.on_case())
+                    .map(|defect| defect.label()),
+            );
             let signer = pool
                 .signer(issuer_kind, edge.parts.issuer_index)
                 .map_err(|_| tc.reject())?;
             signed.push((der, signer.signed_with()));
         }
+        let mut context_labels: Vec<Label> = graph
+            .edges
+            .iter()
+            .flat_map(|edge| &edge.defects)
+            .filter(|defect| defect.on_case() && defect.in_effect(&context))
+            .map(|defect| defect.label())
+            .collect();
+        context_labels.sort_by_key(|label| label.id);
+        context_labels.dedup();
         let at = |edge: usize| graph.position(edge).ok_or(Stop::Invalid);
         let mut certs = Vec::new();
         let mut requirements = Vec::new();
@@ -396,11 +451,11 @@ impl ChainProfile {
                     .clone(),
             );
         }
-        let expected = match graph.reachable() {
-            Some(path) => {
+        let expected = match graph.reachable(&context) {
+            Ok(path) => {
                 Expectation::Reachable(path.iter().map(|&e| at(e)).collect::<Result<Vec<_>, _>>()?)
             }
-            None => Expectation::Unreachable,
+            Err(reasons) => Expectation::Unreachable(reasons),
         };
         let leaf = at(graph.leaf)?;
         let anchors = graph
@@ -435,6 +490,7 @@ impl ChainProfile {
             expected,
             requirements,
             labels,
+            context_labels,
         })
     }
 }
@@ -469,48 +525,161 @@ fn entity_name(role: Role, id: EntityId) -> Name {
     Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, &text))])
 }
 
-/// The extensions of a certificate of `role`: a CA has basicConstraints cA
-/// and keyCertSign, the leaf has the subjectAltName `names` so that a peer
-/// name can match, every certificate has the subject's key identifier and
-/// the issuer's.
-fn extensions(
-    parts: &CertParts,
-    role: Role,
-    names: &[PeerName],
-    tc: &mut TestCase,
-) -> Result<Vec<crate::asn1::Node>, Stop> {
-    let mut list: Vec<Extension> = Vec::new();
-    match role {
-        Role::Root | Role::Ca => {
-            list.push(BasicConstraints::ca(None).to_extension());
-            list.push(
+/// A name that is not the issuer's, nor any entity's: [`entity_name`] gives
+/// none like it.
+fn wrong_issuer_name() -> Name {
+    Name(vec![Rdn::single(Attribute::new(
+        oid::COMMON_NAME,
+        "certfuzz wrong issuer",
+    ))])
+}
+
+/// The extensions of a certificate that defects can change.
+#[derive(Clone, Debug)]
+struct Shape {
+    basic: Option<BasicConstraints>,
+    usage: KeyUsage,
+    eku: Option<ExtKeyUsage>,
+    san: Option<SubjectAltName>,
+    constraints: Option<NameConstraints>,
+}
+
+impl Shape {
+    /// What a certificate of `role` has: a CA has basicConstraints cA and
+    /// keyCertSign, the leaf has the subjectAltName `names` so that a peer
+    /// name can match.
+    fn of(role: Role, names: &[PeerName]) -> Self {
+        let ca = matches!(role, Role::Root | Role::Ca);
+        Self {
+            basic: ca.then(|| BasicConstraints::ca(None)),
+            usage: if ca {
                 KeyUsage::from_bits(KeyUsage::KEY_CERT_SIGN.bits() | KeyUsage::CRL_SIGN.bits())
-                    .to_extension(),
-            );
-        }
-        Role::Leaf => {
-            list.push(KeyUsage::DIGITAL_SIGNATURE.to_extension());
-            let san = SubjectAltName {
+            } else {
+                KeyUsage::DIGITAL_SIGNATURE
+            },
+            eku: None,
+            san: (role == Role::Leaf).then(|| SubjectAltName {
                 names: names.iter().map(PeerName::general_name).collect(),
-            };
-            list.push(san.to_extension(false));
+            }),
+            constraints: None,
         }
     }
-    list.extend(SubjectKeyIdentifier::from_spki(&parts.tbs.spki).map(|v| v.to_extension()));
-    list.extend(
-        key_identifier(&parts.issuer_spki)
-            .map(AuthorityKeyIdentifier::from_key_id)
-            .map(|v| v.to_extension()),
-    );
-    list.into_iter()
-        .map(|e| e.to_node().map_err(|_| tc.reject()))
-        .collect()
+
+    /// The extensions: the shape, then the subject's key identifier and the
+    /// issuer's.
+    fn extensions(&self, parts: &CertParts, tc: &mut TestCase) -> Result<Vec<Node>, Stop> {
+        let mut list: Vec<Extension> = Vec::new();
+        list.extend(self.basic.map(|b| b.to_extension()));
+        list.push(self.usage.to_extension());
+        list.extend(self.eku.as_ref().map(ExtKeyUsage::to_extension));
+        list.extend(self.san.as_ref().map(|san| san.to_extension(false)));
+        list.extend(self.constraints.as_ref().map(NameConstraints::to_extension));
+        list.extend(SubjectKeyIdentifier::from_spki(&parts.tbs.spki).map(|v| v.to_extension()));
+        list.extend(
+            key_identifier(&parts.issuer_spki)
+                .map(AuthorityKeyIdentifier::from_key_id)
+                .map(|v| v.to_extension()),
+        );
+        list.into_iter()
+            .map(|e| e.to_node().map_err(|_| tc.reject()))
+            .collect()
+    }
+}
+
+/// A certificate being made: its shape and validity, and the defects that
+/// took effect.
+struct EdgeBuild {
+    shape: Shape,
+    validity: (i64, i64),
+    applied: Vec<EdgeDefect>,
+}
+
+impl EdgeBuild {
+    /// Applies `defect` to the certificate, unless one of its family has
+    /// been applied (a certificate has one basicConstraints, one validity).
+    /// `cas_below` is the number of CAs between the subject and the leaf.
+    fn apply(
+        &mut self,
+        defect: EdgeDefect,
+        parts: &mut CertParts,
+        time: i64,
+        cas_below: usize,
+        tc: &mut TestCase,
+    ) -> Result<(), Stop> {
+        if self.applied.iter().any(|d| d.family() == defect.family()) {
+            return Ok(());
+        }
+        match defect {
+            EdgeDefect::Expired => {
+                let not_after = time - 86_400;
+                self.validity = (not_after - 365 * 86_400, not_after);
+            }
+            EdgeDefect::NotYetValid => {
+                let not_before = time + 86_400;
+                self.validity = (not_before, not_before + 365 * 86_400);
+            }
+            EdgeDefect::NotCa => self.shape.basic = Some(BasicConstraints::end_entity()),
+            EdgeDefect::NoBasicConstraints => self.shape.basic = None,
+            EdgeDefect::NoKeyCertSign => {
+                self.shape.usage = KeyUsage::from_bits(
+                    KeyUsage::DIGITAL_SIGNATURE.bits() | KeyUsage::CRL_SIGN.bits(),
+                );
+            }
+            EdgeDefect::PathLenExceeded => {
+                let limit = cas_below.checked_sub(1).ok_or_else(|| tc.reject())?;
+                let limit = u64::try_from(limit).map_err(|_| tc.reject())?;
+                self.shape.basic = Some(BasicConstraints::ca(Some(limit)));
+            }
+            EdgeDefect::BadSignature => parts.issuer_index = BAD_SIGNATURE_KEY,
+            EdgeDefect::WrongIssuerName => parts.tbs.issuer = wrong_issuer_name().to_node(),
+            EdgeDefect::EkuMissingServerAuth => {
+                self.shape.eku = Some(ExtKeyUsage::new(&[oid::KP_CLIENT_AUTH]));
+            }
+            EdgeDefect::NameConstraintsExclude => {
+                self.shape.constraints = Some(NameConstraints {
+                    permitted: None,
+                    excluded: Some(vec![GeneralSubtree::new(GeneralName::dns(EXCLUDED_DNS))]),
+                });
+            }
+            EdgeDefect::LeafPeerNameMismatch => {}
+        }
+        self.applied.push(defect);
+        Ok(())
+    }
+}
+
+/// At most `max` defects, each a kind and an index among the edges it
+/// applies to, as `(edge, defect)`. A draw that applies to no edge of a
+/// chain of `count` entities is dropped, so every defect shrinks to
+/// nothing, and then to [`EdgeDefect::Expired`] on the first edge.
+fn draw_defects(
+    tc: &mut TestCase,
+    max: usize,
+    count: usize,
+) -> Result<Vec<(usize, EdgeDefect)>, Stop> {
+    let last = u64::try_from(EdgeDefect::ALL.len() - 1).map_err(|_| Stop::Invalid)?;
+    let drawn = vec(0..=max, |tc: &mut TestCase| {
+        let kind = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        let at = usize::try_from(integers(0..=7).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        Ok((kind, at))
+    })
+    .draw(tc)?;
+    let mut defects = Vec::new();
+    for (kind, at) in drawn {
+        let defect = *EdgeDefect::ALL.get(kind).ok_or(Stop::Invalid)?;
+        let edges: Vec<usize> = (0..count).filter(|&id| defect.applies(id, count)).collect();
+        if let Some(&edge) = edges.get(at % edges.len().max(1)) {
+            defects.push((edge, defect));
+        }
+    }
+    Ok(defects)
 }
 
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
     use super::*;
     use crate::engine::{Budget, Failure, RunConfig, Tail, run};
+    use crate::pki::Purpose;
     use crate::pki::testing::python_runs;
 
     fn kinds() -> Vec<KeyKind> {
@@ -551,9 +720,10 @@ mod tests {
     #[test]
     fn names_and_key_identifiers_follow_the_parent() {
         let pool = KeyPool::new(3);
-        let profile = profile(kinds());
+        let profile = profile(kinds()).with_defects_max(0);
         for seed in 0..60 {
             let case = random(&profile, &pool, seed);
+            assert!(case.graph.edges.iter().all(|e| e.defects.is_empty()));
             let graph = &case.graph;
             for edge in &graph.edges {
                 let issuer = &graph.entities[edge.issuer];
@@ -594,7 +764,11 @@ mod tests {
                 );
             }
             let Expectation::Reachable(path) = &case.expected else {
-                panic!("seed {seed}: backbone must be reachable");
+                assert!(
+                    context_blocks(&case) > 0,
+                    "seed {seed}: a backbone with no defect is reachable"
+                );
+                continue;
             };
             assert_eq!(path.len(), case.intermediates.len() + 2);
             assert_eq!(path.first(), Some(&case.leaf));
@@ -626,7 +800,7 @@ mod tests {
     #[test]
     fn the_simplest_context_asks_for_nothing_and_peer_names_come_from_the_san() {
         let pool = KeyPool::new(6);
-        let profile = profile(kinds());
+        let profile = profile(kinds()).with_defects_max(0);
         let context = simplest(&profile, &pool).context;
         assert_eq!(
             (
@@ -656,7 +830,7 @@ mod tests {
     #[test]
     fn the_validation_time_is_inside_every_validity_and_the_san_loads_in_python() {
         let pool = KeyPool::new(8);
-        let profile = profile(kinds());
+        let profile = profile(kinds()).with_defects_max(0);
         for seed in 0..40 {
             let case = random(&profile, &pool, seed);
             let leaf = &case.certs[case.leaf as usize];
@@ -670,6 +844,325 @@ mod tests {
                 assert!(not_before <= at && at <= not_after, "seed {seed}");
             }
         }
+    }
+
+    /// What `case`'s context alone stops, as label ids, by the rules of
+    /// the context and not by the search that computes `expected`.
+    fn context_ids(case: &PathCase) -> Vec<&'static str> {
+        let context = &case.context;
+        let mut ids = Vec::new();
+        if context
+            .max_depth
+            .is_some_and(|d| case.intermediates.len() > usize::from(d))
+        {
+            ids.push("pki.chain.max-depth-exceeded");
+        }
+        if context.policy.as_ref().is_some_and(|p| p.explicit) {
+            ids.push("pki.chain.explicit-policy-unmet");
+        }
+        if context
+            .peer_name
+            .as_ref()
+            .is_some_and(|n| !case.graph.leaf_names.contains(n))
+        {
+            ids.push("pki.chain.leaf-peer-name-mismatch");
+        }
+        ids
+    }
+
+    fn context_blocks(case: &PathCase) -> usize {
+        context_ids(case).len()
+    }
+
+    /// The label ids that stop a case with the one `defect`, as each rule
+    /// says, for the context of the case.
+    fn blocking_ids(case: &PathCase, defect: EdgeDefect) -> Vec<&'static str> {
+        let mut ids = context_ids(case);
+        let stops = match defect {
+            EdgeDefect::EkuMissingServerAuth => case.context.purpose == Some(Purpose::ServerAuth),
+            _ => true,
+        };
+        if stops {
+            ids.push(defect.label().id);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn defects_of(case: &PathCase) -> Vec<(usize, EdgeDefect)> {
+        case.graph
+            .edges
+            .iter()
+            .enumerate()
+            .flat_map(|(i, e)| e.defects.iter().map(move |&d| (i, d)))
+            .collect()
+    }
+
+    fn shrunk(
+        profile: &ChainProfile,
+        pool: &KeyPool,
+        wanted: impl Fn(&PathCase) -> bool,
+    ) -> PathCase {
+        let report = run(
+            &RunConfig {
+                seed: 3,
+                max_cases: 3_000,
+                ..RunConfig::default()
+            },
+            &chain_cases(pool, profile),
+            |case: &PathCase| {
+                if wanted(case) {
+                    Err(Failure {
+                        message: "wanted".into(),
+                        origin: "wanted".into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        let failure = report.failure.expect("the case comes up");
+        let mut tc = TestCase::replay(failure.case.choices, Tail::Simplest, Budget::default());
+        profile.generate(&mut tc, pool).expect("replays")
+    }
+
+    #[test]
+    fn each_defect_produces_its_label_and_the_expected_answer() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=test
+        //# The certificate validity period includes the current time.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=test
+        //# The signature on the certificate can be verified using
+        //# working_public_key_algorithm, the working_public_key, and
+        //# the working_public_key_parameters.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=test
+        //# The certificate issuer name is the working_issuer_name.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If certificate i is a version 3 certificate, verify that the
+        //# basicConstraints extension is present and that cA is set to
+        //# TRUE.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If the certificate was not self-issued, verify that
+        //# max_path_length is greater than zero and decrement
+        //# max_path_length by 1.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If pathLenConstraint is present in the certificate and is
+        //# less than max_path_length, set max_path_length to the value
+        //# of pathLenConstraint.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If a key usage extension is present, verify that the
+        //# keyCertSign bit is set.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If a name constraints extension is included in the
+        //# certificate, modify the permitted_subtrees and
+        //# excluded_subtrees state variables as follows:
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+        //= type=test
+        //# The name constraints extension, which MUST be used only in a CA
+        //# certificate, indicates a name space within which all subject names in
+        //# subsequent certificates in a certification path MUST be located.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+        //= type=test
+        //# If the extension is present, then the certificate MUST only be used
+        //# for one of the purposes indicated.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# The subject alternative name extension allows identities to be bound
+        //# to the subject of the certificate.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=test
+        //# Otherwise, verify that the subject name is not within any of
+        //# the excluded_subtrees for X.500 distinguished names, and
+        //# verify that each of the alternative names in the
+        //# subjectAltName extension (critical or non-critical) is not
+        //# within any of the excluded_subtrees for that name type.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=test
+        //# Verify that either explicit_policy is greater than 0 or the
+        //# valid_policy_tree is not equal to NULL;
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=test
+        //# If either (1) the value of explicit_policy variable is greater than
+        //# zero or (2) the valid_policy_tree is not NULL, then path processing
+        //# has succeeded.
+        let pool = KeyPool::new(12);
+        let profile = profile(kinds()).with_defects_max(1);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut reasons = std::collections::BTreeSet::new();
+        for seed in 0..1_500 {
+            let case = random(&profile, &pool, seed);
+            let defects = defects_of(&case);
+            let [(edge, defect)] = defects.as_slice() else {
+                assert!(defects.is_empty());
+                match &case.expected {
+                    Expectation::Reachable(_) => assert!(context_ids(&case).is_empty()),
+                    Expectation::Unreachable(l) => {
+                        let ids: Vec<&str> = l.iter().map(|l| l.id).collect();
+                        assert_eq!(ids, sorted(context_ids(&case)), "seed {seed}");
+                    }
+                }
+                continue;
+            };
+            assert_ne!(*edge, 0, "the anchor takes no defect");
+            let at = case.graph.pool.iter().position(|e| e == edge).unwrap();
+            let ids = blocking_ids(&case, *defect);
+            let labelled = |labels: &[Label]| labels.iter().any(|l| l.id == defect.label().id);
+            let on_certs = case.labels.iter().any(|l| labelled(l));
+            if defect.on_case() {
+                // On the case, and only where the context makes it stop.
+                assert!(!on_certs, "seed {seed}: {defect:?}");
+                assert_eq!(
+                    labelled(&case.context_labels),
+                    ids.contains(&defect.label().id),
+                    "seed {seed}: {defect:?}"
+                );
+            } else {
+                assert!(labelled(&case.labels[at]), "seed {seed}: {defect:?}");
+                assert!(case.context_labels.is_empty(), "seed {seed}");
+            }
+            match &case.expected {
+                Expectation::Reachable(_) => assert!(ids.is_empty(), "seed {seed}: {defect:?}"),
+                Expectation::Unreachable(l) => {
+                    let got: Vec<&str> = l.iter().map(|l| l.id).collect();
+                    assert_eq!(got, ids, "seed {seed}: {defect:?}");
+                }
+            }
+            seen.insert(defect.label().id);
+            if matches!(case.expected, Expectation::Unreachable(_)) && ids == [defect.label().id] {
+                reasons.insert(defect.label().id);
+            }
+        }
+        assert_eq!(seen.len(), EdgeDefect::ALL.len(), "{seen:?}");
+        assert_eq!(reasons.len(), EdgeDefect::ALL.len(), "{reasons:?}");
+        for defect in EdgeDefect::ALL {
+            assert!(!defect.applies(0, 5), "{defect:?}");
+        }
+    }
+
+    fn sorted(mut ids: Vec<&'static str>) -> Vec<&'static str> {
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    #[test]
+    fn python_loads_every_certificate_of_a_chain_with_defects() {
+        let pool = KeyPool::new(13);
+        let profile = profile(kinds()).with_defects_max(3);
+        for seed in 0..60 {
+            let case = random(&profile, &pool, seed);
+            let ders: Vec<&[u8]> = case.certs.iter().map(Vec::as_slice).collect();
+            if let Some(result) = crate::pki::testing::python_loads(&ders) {
+                assert_eq!(result, Ok(ders.len()), "seed {seed}");
+            }
+        }
+    }
+
+    const REJECTS: &str = "
+import sys
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+child, parent = [x509.load_der_x509_certificate(bytes.fromhex(l.strip())) for l in sys.stdin]
+key = parent.public_key()
+try:
+    if isinstance(key, ed25519.Ed25519PublicKey):
+        key.verify(child.signature, child.tbs_certificate_bytes)
+    else:
+        key.verify(child.signature, child.tbs_certificate_bytes, ec.ECDSA(child.signature_hash_algorithm))
+except InvalidSignature:
+    print('OK 2')
+else:
+    print('the signature verifies')
+";
+
+    #[test]
+    fn a_bad_signature_does_not_verify_with_the_issuer_key() {
+        let pool = KeyPool::new(14);
+        let profile = profile(kinds()).with_defects_max(1);
+        let mut checked = 0;
+        for seed in 0..400 {
+            let case = random(&profile, &pool, seed);
+            let defects = defects_of(&case);
+            let [(edge, EdgeDefect::BadSignature)] = defects.as_slice() else {
+                continue;
+            };
+            let issuer = case.graph.edges[*edge].issuer;
+            let pos = |e: usize| case.graph.pool.iter().position(|&p| p == e).unwrap();
+            let ders = [&case.certs[pos(*edge)][..], &case.certs[pos(issuer)][..]];
+            match crate::pki::testing::python_runs(REJECTS, &[], &ders) {
+                None => return,
+                Some(result) => assert_eq!(result, Ok(2), "seed {seed}"),
+            }
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn a_case_with_defects_shrinks_to_one_defect_and_each_kind_to_itself() {
+        let pool = KeyPool::new(15);
+        let profile = profile(kinds()).with_defects_max(3);
+        let case = shrunk(&profile, &pool, |c| !defects_of(c).is_empty());
+        assert_eq!(defects_of(&case), [(1, EdgeDefect::Expired)]);
+        assert_eq!(
+            (
+                case.context.purpose,
+                case.context.peer_name,
+                case.context.max_depth
+            ),
+            (None, None, None)
+        );
+        for kind in EdgeDefect::ALL {
+            let case = shrunk(&profile, &pool, |c| {
+                defects_of(c).iter().any(|&(_, d)| d == kind)
+            });
+            let defects = defects_of(&case);
+            assert_eq!(defects.len(), 1, "{kind:?}");
+            assert_eq!(defects[0].1, kind);
+        }
+    }
+
+    #[test]
+    fn a_context_option_shrinks_to_the_option_alone() {
+        let pool = KeyPool::new(16);
+        let profile = profile(kinds());
+        let case = shrunk(&profile, &pool, |c| c.context.purpose.is_some());
+        assert_eq!(case.context.purpose, Some(Purpose::ServerAuth));
+        assert_eq!(
+            (
+                &case.context.peer_name,
+                case.context.max_depth,
+                &case.context.policy
+            ),
+            (&None, None, &None)
+        );
+        assert!(defects_of(&case).is_empty());
+        let case = shrunk(&profile, &pool, |c| c.context.max_depth.is_some());
+        assert_eq!(case.context.max_depth, Some(0));
+        assert_eq!(case.context.purpose, None);
+    }
+
+    #[test]
+    fn defects_apply_only_where_they_mean_something() {
+        // A pathLen defect needs a CA below the one it sits on.
+        assert!(!EdgeDefect::PathLenExceeded.applies(1, 3));
+        assert!(EdgeDefect::PathLenExceeded.applies(1, 4));
+        assert!(EdgeDefect::LeafPeerNameMismatch.applies(3, 4));
+        assert!(!EdgeDefect::LeafPeerNameMismatch.applies(2, 4));
+        assert!(!EdgeDefect::NotCa.applies(3, 4));
+        // The purpose is the leaf's (RFC 5280 4.2.1.12), not a CA's.
+        assert!(EdgeDefect::EkuMissingServerAuth.applies(3, 4));
+        assert!(!EdgeDefect::EkuMissingServerAuth.applies(1, 4));
+        assert!(!EdgeDefect::EkuMissingServerAuth.applies(2, 4));
     }
 
     const SAN: &str = "
@@ -706,16 +1199,10 @@ print('OK', len(ders))
     #[test]
     fn every_signature_verifies_with_the_parent_key_and_python_loads_the_chain() {
         let pool = KeyPool::new(5);
-        let profile = profile(kinds());
+        let profile = profile(kinds()).with_defects_max(0);
         for seed in 0..40 {
             let case = random(&profile, &pool, seed);
-            let Expectation::Reachable(path) = &case.expected else {
-                panic!("not reachable");
-            };
-            let ders: Vec<&[u8]> = path
-                .iter()
-                .map(|&i| case.certs[i as usize].as_slice())
-                .collect();
+            let ders: Vec<&[u8]> = case.certs.iter().rev().map(Vec::as_slice).collect();
             match python_runs(VERIFY, &[], &ders) {
                 None => return,
                 Some(result) => assert_eq!(result, Ok(ders.len()), "seed {seed}"),
@@ -726,8 +1213,8 @@ print('OK', len(ders))
     #[test]
     fn replay_from_config_pool_seed_and_choices_is_byte_identical() {
         let pool = KeyPool::new(9);
-        let profile = profile(kinds()).with_depth_max(3);
-        for seed in 0..30 {
+        let profile = profile(kinds()).with_depth_max(3).with_defects_max(3);
+        for seed in 0..60 {
             let case = random(&profile, &pool, seed);
             let again = ChainProfile::from_config(&case.profile).expect("config");
             assert_eq!(again, profile);
@@ -741,23 +1228,75 @@ print('OK', len(ders))
 
     #[test]
     fn the_configuration_is_read_back_and_bad_ones_are_refused() {
-        let profile = profile(kinds()).with_depth_max(2);
+        let profile = profile(kinds()).with_depth_max(2).with_defects_max(5);
         assert_eq!(ChainProfile::from_config(&profile.config()), Ok(profile));
         for bad in [
             "",
             "chain",
-            "chain;depth-max=4",
-            "chain;depth-max=x;kinds=ed25519",
-            "chain;depth-max=4;kinds=ed25519;extra=1",
-            "rfc5280;depth-max=4;kinds=ed25519",
+            "chain;depth-max=4;defects-max=2",
+            "chain;depth-max=4;kinds=ed25519",
+            "chain;depth-max=x;defects-max=2;kinds=ed25519",
+            "chain;depth-max=4;defects-max=y;kinds=ed25519",
+            "chain;depth-max=4;defects-max=2;kinds=ed25519;extra=1",
+            "rfc5280;depth-max=4;defects-max=2;kinds=ed25519",
         ] {
             assert!(ChainProfile::from_config(bad).is_err(), "{bad:?}");
         }
         assert_eq!(
-            ChainProfile::from_config("chain;depth-max=4;kinds=ed448"),
+            ChainProfile::from_config("chain;depth-max=4;defects-max=2;kinds=ed448"),
             Err(ConfigError::KeyKind("ed448".to_owned()))
         );
         assert_eq!(ChainProfile::new(Vec::new()), Err(ConfigError::NoKinds));
+        let at_limit = format!("chain;depth-max={DEPTH_LIMIT};defects-max=2;kinds=ed25519");
+        assert!(ChainProfile::from_config(&at_limit).is_ok());
+        let above = format!(
+            "chain;depth-max={};defects-max=2;kinds=ed25519",
+            DEPTH_LIMIT + 1
+        );
+        assert_eq!(
+            ChainProfile::from_config(&above),
+            Err(ConfigError::DepthMax {
+                got: DEPTH_LIMIT + 1,
+                max: DEPTH_LIMIT
+            })
+        );
+    }
+
+    #[test]
+    fn a_bad_signature_key_and_a_wrong_issuer_name_belong_to_no_entity() {
+        let pool = KeyPool::new(14);
+        let profile = profile(kinds())
+            .with_depth_max(DEPTH_LIMIT)
+            .with_defects_max(3);
+        let (mut keys, mut names) = (0, 0);
+        for seed in 0..600 {
+            let case = random(&profile, &pool, seed);
+            for edge in &case.graph.edges {
+                let issuer_kind = case.graph.entities[edge.issuer].key.0;
+                if edge.defects.contains(&EdgeDefect::BadSignature) {
+                    let bad = (issuer_kind, edge.parts.issuer_index);
+                    assert!(
+                        case.graph.entities.iter().all(|e| e.key != bad),
+                        "seed {seed}"
+                    );
+                    keys += 1;
+                }
+                if edge.defects.contains(&EdgeDefect::WrongIssuerName) {
+                    assert!(
+                        case.graph
+                            .entities
+                            .iter()
+                            .all(|e| e.name.to_node() != edge.parts.tbs.issuer),
+                        "seed {seed}"
+                    );
+                    names += 1;
+                }
+            }
+        }
+        assert!(keys > 0 && names > 0, "{keys} {names}");
+        // The deepest chain has a key of each kind left over.
+        let entities = usize::from(DEPTH_LIMIT) + 2;
+        assert!(entities <= usize::from(BAD_SIGNATURE_KEY));
     }
 
     #[test]

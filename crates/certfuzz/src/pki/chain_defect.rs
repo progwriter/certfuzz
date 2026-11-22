@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The defects of one edge of a chain and the labels that name the rule each
+//! breaks (design 0007 section 3).
+//!
+//! Owns [`EdgeDefect`], where each applies in a straight chain, and the
+//! labels of what stops a path. It must not contain how a defect changes a
+//! certificate (the generator in `chain` does) or reachability.
+//!
+//! Most labels cite a step of RFC 5280 section 6 (path validation) and the
+//! extension clause it refers to. Two do not name a rule of section 6: the
+//! purpose of [`EdgeDefect::EkuMissingServerAuth`] is the application's to
+//! require (RFC 5280 4.2.1.12), and the peer name of
+//! [`EdgeDefect::LeafPeerNameMismatch`] is checked by the application
+//! against the subjectAltName (4.2.1.6 is cited as context; the matching
+//! rules are RFC 6125 and RFC 9525, which the specifications do not hold).
+//! Those two depend on the context, so their labels go on the case, and
+//! only when the context makes them stop a path ([`EdgeDefect::in_effect`]),
+//! never on a certificate. The labels are facts about a certificate or its
+//! context, not about its bytes, so they are `Schema` labels.
+
+use super::chain_context::{ChainContext, Purpose};
+use crate::asn1::{Label, LabelKind, Visibility};
+
+/// 6.1.3 (a)(2): the validity period does not include the time.
+pub(super) const EXPIRED: Label = Label {
+    id: "pki.chain.expired",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const NOT_YET_VALID: Label = Label {
+    id: "pki.chain.not-yet-valid",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const NOT_CA: Label = Label {
+    id: "pki.chain.issuer-not-ca",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const NO_BASIC_CONSTRAINTS: Label = Label {
+    id: "pki.chain.issuer-no-basic-constraints",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const NO_KEY_CERT_SIGN: Label = Label {
+    id: "pki.chain.issuer-no-key-cert-sign",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const PATH_LEN_EXCEEDED: Label = Label {
+    id: "pki.chain.path-len-exceeded",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const BAD_SIGNATURE: Label = Label {
+    id: "pki.chain.bad-signature",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const WRONG_ISSUER_NAME: Label = Label {
+    id: "pki.chain.wrong-issuer-name",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// Context-dependent: only a context that asks for server authentication
+/// makes a leaf without that purpose stop a path. Not a rule of section 6.
+pub(super) const EKU_MISSING_SERVER_AUTH: Label = Label {
+    id: "pki.chain.eku-missing-server-auth",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// The constraint is recorded at 6.1.4 (g) and the leaf's names are checked
+/// against it at 6.1.3 (b) and (c).
+pub(super) const NAME_CONSTRAINTS_EXCLUDE: Label = Label {
+    id: "pki.chain.name-constraints-exclude",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// Context-dependent: the peer name is the context's. Not a rule of
+/// section 6; 4.2.1.6 is where the leaf's names are bound.
+pub(super) const LEAF_PEER_NAME_MISMATCH: Label = Label {
+    id: "pki.chain.leaf-peer-name-mismatch",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// The context's depth limit is below the number of intermediates; the
+/// limit stands for a lower initial max_path_length (6.1.4 (l)).
+pub(super) const MAX_DEPTH_EXCEEDED: Label = Label {
+    id: "pki.chain.max-depth-exceeded",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// The context asks for an explicit policy and no certificate has one
+/// (6.1.3 (f), 6.1.5 (g)).
+pub(super) const EXPLICIT_POLICY_UNMET: Label = Label {
+    id: "pki.chain.explicit-policy-unmet",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+/// How a certificate of a chain is made wrong. Each applies to one edge, the
+/// certificate of that edge's subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeDefect {
+    /// notAfter is a day before the context time (6.1.3 (a)(2)).
+    Expired,
+    /// notBefore is a day after the context time (6.1.3 (a)(2)).
+    NotYetValid,
+    /// A CA certificate with cA FALSE (6.1.4 (k)).
+    NotCa,
+    /// A CA certificate without basicConstraints (6.1.4 (k)).
+    NoBasicConstraints,
+    /// A CA certificate whose keyUsage lacks keyCertSign (6.1.4 (n)).
+    NoKeyCertSign,
+    /// A CA certificate whose pathLenConstraint is one below the number of
+    /// CAs under it (6.1.4 (l), (m)).
+    PathLenExceeded,
+    /// Signed by another key of the issuer's kind (6.1.3 (a)(1)).
+    BadSignature,
+    /// An issuer name that is not the issuer's subject (6.1.3 (a)(4)).
+    WrongIssuerName,
+    /// A leaf whose extKeyUsage has clientAuth only, which stops a path
+    /// only when the context asks for server authentication (4.2.1.12).
+    /// The leaf only: RFC 5280 does not carry the purpose up the path (EKU
+    /// chaining is a convention of some validators, not of the RFC).
+    EkuMissingServerAuth,
+    /// A CA certificate whose nameConstraints exclude the dNSName of the
+    /// leaf (6.1.4 (g), 4.2.1.10).
+    NameConstraintsExclude,
+    /// The context's peer name is not in the leaf's subjectAltName; the leaf
+    /// edge only. It changes the context, not the certificate.
+    LeafPeerNameMismatch,
+}
+
+/// The extension or field a defect changes: two defects of one family on
+/// an edge cannot both hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Family {
+    Validity,
+    BasicConstraints,
+    Other(EdgeDefect),
+}
+
+impl EdgeDefect {
+    /// Every defect, in the order a draw shrinks through: the first is the
+    /// simplest.
+    pub const ALL: [EdgeDefect; 11] = [
+        Self::Expired,
+        Self::NotYetValid,
+        Self::NotCa,
+        Self::NoBasicConstraints,
+        Self::NoKeyCertSign,
+        Self::PathLenExceeded,
+        Self::BadSignature,
+        Self::WrongIssuerName,
+        Self::EkuMissingServerAuth,
+        Self::NameConstraintsExclude,
+        Self::LeafPeerNameMismatch,
+    ];
+
+    /// The label of the rule this defect breaks.
+    pub fn label(self) -> Label {
+        match self {
+            Self::Expired => EXPIRED,
+            Self::NotYetValid => NOT_YET_VALID,
+            Self::NotCa => NOT_CA,
+            Self::NoBasicConstraints => NO_BASIC_CONSTRAINTS,
+            Self::NoKeyCertSign => NO_KEY_CERT_SIGN,
+            Self::PathLenExceeded => PATH_LEN_EXCEEDED,
+            Self::BadSignature => BAD_SIGNATURE,
+            Self::WrongIssuerName => WRONG_ISSUER_NAME,
+            Self::EkuMissingServerAuth => EKU_MISSING_SERVER_AUTH,
+            Self::NameConstraintsExclude => NAME_CONSTRAINTS_EXCLUDE,
+            Self::LeafPeerNameMismatch => LEAF_PEER_NAME_MISMATCH,
+        }
+    }
+
+    /// Whether the label belongs on the case and not on the certificate:
+    /// what the defect does depends on the context.
+    pub(super) fn on_case(self) -> bool {
+        matches!(
+            self,
+            Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch
+        )
+    }
+
+    /// Whether the defect stops a path in `context`. Only
+    /// [`EdgeDefect::EkuMissingServerAuth`] depends on it: a context without
+    /// the server authentication purpose does not ask what it breaks.
+    pub(super) fn in_effect(self, context: &ChainContext) -> bool {
+        match self {
+            Self::EkuMissingServerAuth => context.purpose == Some(Purpose::ServerAuth),
+            _ => true,
+        }
+    }
+
+    pub(super) fn family(self) -> Family {
+        match self {
+            Self::Expired | Self::NotYetValid => Family::Validity,
+            Self::NotCa | Self::NoBasicConstraints | Self::PathLenExceeded => {
+                Family::BasicConstraints
+            }
+            other => Family::Other(other),
+        }
+    }
+
+    /// Whether the defect has a meaning on the certificate of entity `id` in
+    /// a straight chain of `count` entities (root, CAs, leaf). The root's
+    /// certificate is a trust anchor, which path validation does not check
+    /// (RFC 5280 6.1.1), so no defect applies to it.
+    pub(super) fn applies(self, id: usize, count: usize) -> bool {
+        let is_ca = id > 0 && id + 1 < count;
+        match self {
+            Self::Expired | Self::NotYetValid | Self::BadSignature | Self::WrongIssuerName => {
+                id > 0
+            }
+            Self::NotCa
+            | Self::NoBasicConstraints
+            | Self::NoKeyCertSign
+            | Self::NameConstraintsExclude => is_ca,
+            Self::PathLenExceeded => is_ca && id + 2 < count,
+            Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch => id > 0 && id + 1 == count,
+        }
+    }
+}

@@ -81,8 +81,21 @@ pub(super) fn leaf_names(with_ip: bool) -> Vec<PeerName> {
 
 /// The DNS name of the leaf.
 const LEAF_DNS: &[u8] = b"leaf.example.com";
+/// The domain that a name-constraints defect excludes.
+pub(super) const EXCLUDED_DNS: &str = "example.com";
+/// A name that is not in the SAN of the leaf.
+const OTHER_DNS: &[u8] = b"other.example.net";
+const OTHER_IP: [u8; 4] = [192, 0, 2, 99];
 /// The IP address of the leaf.
 const LEAF_IP: [u8; 4] = [192, 0, 2, 1];
+
+/// A peer name that the leaf's SAN does not hold, of the kind of `like`.
+pub(super) fn mismatching(like: Option<&PeerName>) -> PeerName {
+    match like {
+        Some(PeerName::Ip(_)) => PeerName::Ip(OTHER_IP.to_vec()),
+        _ => PeerName::Dns(OTHER_DNS.to_vec()),
+    }
+}
 
 /// Policy OIDs a context can ask for: anyPolicy and a private one.
 const POLICY_OIDS: [&[u8]; 2] = [

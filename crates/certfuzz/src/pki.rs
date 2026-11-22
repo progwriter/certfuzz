@@ -92,6 +92,10 @@
 //!   chain from a root through up to four CAs to a leaf as a [`PathCase`],
 //!   with the reachability a validator should find ([`Expectation`]) and the
 //!   [`ChainContext`] to ask it in (time, purpose, peer name, depth, policy).
+//!   [`EdgeDefect`]s change one edge each, most of them to break a step of
+//!   RFC 5280 section 6 (a purpose or a peer name the leaf lacks is the
+//!   application's rule, labelled on the case), and the expectation then
+//!   names the labels that stop every path.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -106,6 +110,8 @@ mod catalog;
 mod certificate;
 mod chain;
 mod chain_context;
+mod chain_defect;
+mod chain_reach;
 mod crl_dp;
 #[cfg(feature = "dsa")]
 mod dsa;
@@ -157,10 +163,11 @@ pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
 };
 pub use chain::{
-    AkiMode, Anchor, CHAIN, ChainGraph, ChainProfile, DEFAULT_DEPTH_MAX, Edge, Entity, EntityId,
-    Expectation, PathCase, Role, chain_cases,
+    AkiMode, Anchor, CHAIN, ChainGraph, ChainProfile, DEFAULT_DEFECTS_MAX, DEFAULT_DEPTH_MAX,
+    DEPTH_LIMIT, Edge, Entity, EntityId, Expectation, PathCase, Role, chain_cases,
 };
 pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
+pub use chain_defect::EdgeDefect;
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};

@@ -130,6 +130,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:         utf8String       UTF8String     (SIZE (1..200)) }
 
   SECTION: [Subject Alternative Name](#section-4.2.1.6)
+    TEXT[test]:    The subject alternative name extension allows identities to be bound
+    TEXT[test]:    to the subject of the certificate.
     TEXT[implementation,test]: If the subject field
     TEXT[implementation,test]:    contains an empty sequence, then the issuing CA MUST include a
     TEXT[implementation,test]:    subjectAltName extension that is marked as critical.
@@ -178,6 +180,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
 
   SECTION: [Extended Key Usage](#section-4.2.1.12)
     TEXT[implementation,test]:    ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+    TEXT[test]:    If the extension is present, then the certificate MUST only be used
+    TEXT[test]:    for one of the purposes indicated.
 
   SECTION: [CRL Distribution Points](#section-4.2.1.13)
     TEXT[implementation,test]: The extension SHOULD be non-critical, but this profile
@@ -195,6 +199,41 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    extension as non-critical.
     TEXT[implementation,test]:    AuthorityInfoAccessSyntax  ::=
     TEXT[implementation,test]:            SEQUENCE SIZE (1..MAX) OF AccessDescription
+
+  SECTION: [Basic Certificate Processing](#section-6.1.3)
+    TEXT[test]: The signature on the certificate can be verified using
+    TEXT[test]:               working_public_key_algorithm, the working_public_key, and
+    TEXT[test]:               the working_public_key_parameters.
+    TEXT[test]: The certificate validity period includes the current time.
+    TEXT[test]: The certificate issuer name is the working_issuer_name.
+    TEXT[test]:            Otherwise, verify that the subject name is not within any of
+    TEXT[test]:            the excluded_subtrees for X.500 distinguished names, and
+    TEXT[test]:            verify that each of the alternative names in the
+    TEXT[test]:            subjectAltName extension (critical or non-critical) is not
+    TEXT[test]:            within any of the excluded_subtrees for that name type.
+    TEXT[test]: Verify that either explicit_policy is greater than 0 or the
+    TEXT[test]:            valid_policy_tree is not equal to NULL;
+
+  SECTION: [Preparation for Certificate i+1](#section-6.1.4)
+    TEXT[test]: If a name constraints extension is included in the
+    TEXT[test]:            certificate, modify the permitted_subtrees and
+    TEXT[test]:            excluded_subtrees state variables as follows:
+    TEXT[test]: If certificate i is a version 3 certificate, verify that the
+    TEXT[test]:            basicConstraints extension is present and that cA is set to
+    TEXT[test]:            TRUE.
+    TEXT[test]: If the certificate was not self-issued, verify that
+    TEXT[test]:            max_path_length is greater than zero and decrement
+    TEXT[test]:            max_path_length by 1.
+    TEXT[test]: If pathLenConstraint is present in the certificate and is
+    TEXT[test]:            less than max_path_length, set max_path_length to the value
+    TEXT[test]:            of pathLenConstraint.
+    TEXT[test]: If a key usage extension is present, verify that the
+    TEXT[test]:            keyCertSign bit is set.
+
+  SECTION: [Wrap-Up Procedure](#section-6.1.5)
+    TEXT[test]:    If either (1) the value of explicit_policy variable is greater than
+    TEXT[test]:    zero or (2) the valid_policy_tree is not NULL, then path processing
+    TEXT[test]:    has succeeded.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
   SECTION: [Unrestricted Algorithm Identifier and Parameters](#section-2.1.1)

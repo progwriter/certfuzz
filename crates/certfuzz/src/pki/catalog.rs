@@ -264,7 +264,27 @@ pub(super) fn issuer_spki_override(signer: &KeySigner, parts: &CertParts) -> Opt
 
 /// Labels that no entry can apply generically, each with the reason. Every
 /// `pki.*` label is in [`catalog`] or here.
-pub const EXCLUDED: &[(&str, &str)] = &[];
+pub const EXCLUDED: &[(&str, &str)] = &[
+    ("pki.chain.expired", CHAIN_LABEL),
+    ("pki.chain.not-yet-valid", CHAIN_LABEL),
+    ("pki.chain.issuer-not-ca", CHAIN_LABEL),
+    ("pki.chain.issuer-no-basic-constraints", CHAIN_LABEL),
+    ("pki.chain.issuer-no-key-cert-sign", CHAIN_LABEL),
+    ("pki.chain.path-len-exceeded", CHAIN_LABEL),
+    ("pki.chain.bad-signature", CHAIN_LABEL),
+    ("pki.chain.wrong-issuer-name", CHAIN_LABEL),
+    ("pki.chain.eku-missing-server-auth", CHAIN_LABEL),
+    ("pki.chain.name-constraints-exclude", CHAIN_LABEL),
+    ("pki.chain.leaf-peer-name-mismatch", CHAIN_LABEL),
+    ("pki.chain.max-depth-exceeded", CHAIN_LABEL),
+    ("pki.chain.explicit-policy-unmet", CHAIN_LABEL),
+];
+
+/// Why the `pki.chain.*` labels are excluded: they say what is wrong with a
+/// certificate in a chain or a validation context (`chain_defect`), which no
+/// single certificate shows.
+const CHAIN_LABEL: &str =
+    "about a certificate in a chain, set by an edge defect of the chain generator";
 
 const fn parts(label: Label, applies_to: Scope, apply: PartsFn) -> CatalogEntry {
     CatalogEntry {
