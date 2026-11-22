@@ -279,6 +279,16 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("pki.chain.max-depth-exceeded", CHAIN_LABEL),
     ("pki.chain.explicit-policy-unmet", CHAIN_LABEL),
     ("pki.chain.ca-no-key-usage", CHAIN_LABEL),
+    ("pki.chain.cross-signed", CHAIN_GRAPH_LABEL),
+    ("pki.chain.decoy-ca", CHAIN_GRAPH_LABEL),
+    ("pki.chain.extra-root", CHAIN_GRAPH_LABEL),
+    ("pki.chain.ca-as-anchor", CHAIN_GRAPH_LABEL),
+    ("pki.chain.loop", CHAIN_GRAPH_LABEL),
+    ("pki.chain.alternate-root", CHAIN_GRAPH_LABEL),
+    ("pki.chain.bridge", CHAIN_GRAPH_LABEL),
+    ("pki.chain.ambiguous-issuer", CHAIN_GRAPH_LABEL),
+    ("pki.chain.aki-mismatch", CHAIN_GRAPH_LABEL),
+    ("pki.chain.search-limit", CHAIN_GRAPH_LABEL),
 ];
 
 /// Why the `pki.chain.*` labels are excluded: they say what is wrong with a
@@ -286,6 +296,12 @@ pub const EXCLUDED: &[(&str, &str)] = &[
 /// single certificate shows.
 const CHAIN_LABEL: &str =
     "about a certificate in a chain, set by an edge defect of the chain generator";
+
+/// Why the labels of graph extras are excluded: they say how a certificate
+/// sits in a chain's graph (`chain_extra`), which no single certificate
+/// shows.
+const CHAIN_GRAPH_LABEL: &str =
+    "about the graph of a chain, set by a graph extra of the chain generator";
 
 const fn parts(label: Label, applies_to: Scope, apply: PartsFn) -> CatalogEntry {
     CatalogEntry {

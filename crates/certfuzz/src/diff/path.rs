@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use super::signing::{extra_hash, signing};
-use crate::pki::{ChainContext, EdgeDefect, PathCase, PeerName, PolicyInput, Purpose};
+use crate::pki::{Anchor, ChainContext, EdgeDefect, PathCase, PeerName, PolicyInput, Purpose};
 use certfuzz_target::{Feature, PathRequirements};
 
 /// The [`certfuzz_target::PathContext`] that asks what `context` describes.
@@ -68,19 +68,40 @@ pub fn path_requirements(case: &PathCase) -> PathRequirements {
 /// a target should answer `case`, for the differential to classify a
 /// divergence: a target that does not declare one of them may answer either
 /// way. A nameConstraints exclusion of a dNSName needs
-/// [`Feature::NameConstraintsDns`].
+/// [`Feature::NameConstraintsDns`], a CA certificate offered as a trust
+/// anchor [`Feature::CaCertAsAnchor`], and a certificate with more than one
+/// candidate issuer (label `pki.chain.ambiguous-issuer`)
+/// [`Feature::BacktrackingPathBuilder`], since a builder that takes the
+/// first candidate may miss the valid path.
 #[must_use]
 pub fn exercised_features(case: &PathCase) -> BTreeSet<Feature> {
-    case.graph
+    let defects = case
+        .graph
         .edges
         .iter()
         .flat_map(|edge| &edge.defects)
         .filter_map(|defect| match defect {
             EdgeDefect::NameConstraintsExclude => Some(Feature::NameConstraintsDns),
             _ => None,
-        })
-        .collect()
+        });
+    let anchors = case
+        .graph
+        .anchors
+        .iter()
+        .filter(|anchor| matches!(anchor, Anchor::Certificate(_)))
+        .map(|_| Feature::CaCertAsAnchor);
+    let ambiguous = case
+        .labels
+        .iter()
+        .flatten()
+        .any(|label| label.id == AMBIGUOUS_ISSUER)
+        .then_some(Feature::BacktrackingPathBuilder);
+    defects.chain(anchors).chain(ambiguous).collect()
 }
+
+/// The id of the label of a certificate with more than one candidate
+/// issuer.
+const AMBIGUOUS_ISSUER: &str = "pki.chain.ambiguous-issuer";
 
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
@@ -193,7 +214,8 @@ mod tests {
         let pool = KeyPool::new(4);
         let profile = ChainProfile::new(vec![KeyKind::Ed25519])
             .expect("kinds")
-            .with_defects_max(2);
+            .with_defects_max(2)
+            .with_extras_max(0);
         let mut both = [false; 2];
         for seed in 0..400 {
             let case = profile
@@ -219,5 +241,42 @@ mod tests {
             );
         }
         assert_eq!(both, [true; 2]);
+    }
+
+    #[test]
+    fn a_ca_anchor_and_an_ambiguous_issuer_exercise_their_features() {
+        let pool = KeyPool::new(4);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_defects_max(0)
+            .with_extras_max(2);
+        let mut seen = [false; 3];
+        for seed in 0..300 {
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            let ca_anchor = case
+                .graph
+                .extras
+                .iter()
+                .any(|e| matches!(e, crate::pki::Extra::CaAsAnchor { .. }));
+            let ambiguous = case
+                .labels
+                .iter()
+                .flatten()
+                .any(|l| l.id == "pki.chain.ambiguous-issuer");
+            let mut expected = BTreeSet::new();
+            if ca_anchor {
+                expected.insert(Feature::CaCertAsAnchor);
+            }
+            if ambiguous {
+                expected.insert(Feature::BacktrackingPathBuilder);
+            }
+            assert_eq!(exercised_features(&case), expected, "seed {seed}");
+            seen[0] |= ca_anchor;
+            seen[1] |= ambiguous;
+            seen[2] |= expected.is_empty();
+        }
+        assert_eq!(seen, [true; 3]);
     }
 }

@@ -27,29 +27,59 @@ use super::chain_defect::{
     LEAF_PEER_NAME_MISMATCH, MAX_DEPTH_EXCEEDED, NAME_CONSTRAINTS_EXCLUDE, NO_BASIC_CONSTRAINTS,
     NO_KEY_CERT_SIGN, NOT_CA, NOT_YET_VALID, PATH_LEN_EXCEEDED, WRONG_ISSUER_NAME,
 };
-use crate::asn1::Label;
+use crate::asn1::{Label, LabelKind, Visibility};
 
 impl ChainGraph {
     /// The edges, by index, of a valid path from the leaf to an anchor, found
     /// by depth-first search over the paths without a repeated edge: the leaf
-    /// first, the anchor last. Otherwise the labels of every rule the paths found break,
-    /// sorted by id and without repeats.
+    /// first, the anchor last. Otherwise the labels of every rule the paths
+    /// found break, sorted by id and without repeats.
+    ///
+    /// No edge is used twice on a path, so a loop ends the path that comes
+    /// back to it and the search terminates. It is bounded too: after
+    /// 2^18 visits it gives up, and the answer is unreachable
+    /// with the label `pki.chain.search-limit`. Generated graphs stay far
+    /// below it (a test finds 2^12 enough at the largest configuration): a
+    /// path has at most one edge per certificate, and only extras add a
+    /// second candidate issuer, at most [`EXTRAS_LIMIT`](super::EXTRAS_LIMIT)
+    /// of them.
     ///
     /// # Errors
     ///
     /// The labels of the blocking defects when no path is valid.
     pub fn reachable(&self, context: &ChainContext) -> Result<Vec<usize>, Vec<Label>> {
+        self.reachable_within(context, SEARCH_STEPS)
+    }
+
+    pub(super) fn reachable_within(
+        &self,
+        context: &ChainContext,
+        limit: usize,
+    ) -> Result<Vec<usize>, Vec<Label>> {
+        let steps = (0..self.edges.len())
+            .map(|edge| {
+                self.issuer_candidates(edge)
+                    .into_iter()
+                    .map(|next| (next, self.step_blocks(edge, next)))
+                    .collect()
+            })
+            .collect();
         let mut search = Search {
             graph: self,
             context,
+            steps,
             visited: vec![false; self.edges.len()],
             path: Vec::new(),
             blocked: Vec::new(),
+            left: limit,
         };
         if search.walk(self.leaf, false) {
             return Ok(search.path);
         }
         let mut blocked = search.blocked;
+        if search.left == 0 {
+            blocked.push(SEARCH_LIMIT);
+        }
         blocked.sort_by_key(|label| label.id);
         blocked.dedup();
         Err(blocked)
@@ -181,12 +211,28 @@ fn excluded(name: &PeerName) -> bool {
     dns == domain || dns.ends_with(&[b".", domain].concat())
 }
 
+/// The most edges [`ChainGraph::reachable`] visits.
+const SEARCH_STEPS: usize = 1 << 18;
+
+/// The search gave up after [`SEARCH_STEPS`] visits, so the answer is not
+/// known. No rule is broken: how a path is found is outside RFC 5280 (6.1).
+pub(super) const SEARCH_LIMIT: Label = Label {
+    id: "pki.chain.search-limit",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 struct Search<'a> {
     graph: &'a ChainGraph,
     context: &'a ChainContext,
+    /// For each edge, its issuer candidates with what stops each step.
+    steps: Vec<Vec<(usize, Vec<Label>)>>,
     visited: Vec<bool>,
     path: Vec<usize>,
     blocked: Vec<Label>,
+    /// The visits left before the search gives up.
+    left: usize,
 }
 
 impl Search<'_> {
@@ -200,9 +246,17 @@ impl Search<'_> {
     /// remembered per edge across paths, since what stops a path depends on
     /// the whole of it ([`ChainGraph::path_blocks`]).
     fn walk(&mut self, edge: usize, dead: bool) -> bool {
+        let Some(left) = self.left.checked_sub(1) else {
+            return false;
+        };
+        self.left = left;
         let Some(seen) = self.visited.get_mut(edge) else {
             return false;
         };
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1
+        //= type=implementation
+        //# A certificate MUST NOT appear more than once in a prospective
+        //#    certification path.
         if std::mem::replace(seen, true) {
             return false;
         }
@@ -217,11 +271,11 @@ impl Search<'_> {
             let blocks = self.graph.edge_blocks(edge, self.context);
             let dead = dead || !blocks.is_empty();
             self.blocked.extend(blocks);
-            for next in self.graph.issuer_candidates(edge) {
+            let steps = self.steps.get(edge).cloned().unwrap_or_default();
+            for (next, step) in steps {
                 if self.visited.get(next).is_none_or(|&seen| seen) {
                     continue;
                 }
-                let step = self.graph.step_blocks(edge, next);
                 let dead = dead || !step.is_empty();
                 self.blocked.extend(step);
                 if self.walk(next, dead) {
@@ -247,7 +301,8 @@ mod tests {
         let pool = KeyPool::new(1);
         let profile = ChainProfile::new(vec![KeyKind::Ed25519])
             .expect("kinds")
-            .with_defects_max(0);
+            .with_defects_max(0)
+            .with_extras_max(0);
         let case = profile
             .generate(&mut TestCase::random(72, Budget::default()), &pool)
             .expect("generates");

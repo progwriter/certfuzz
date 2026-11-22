@@ -3,9 +3,11 @@
 //! [`PathCase`] built from it (design 0007 section 3).
 //!
 //! Owns the entities and edges of a chain, the [`PathCase`] with what a
-//! validator should answer, and the generator of a straight chain from a root
-//! to a leaf. It must not contain the context types ([`ChainContext`] and what
-//! it holds, which `chain_context` owns), the reachability search
+//! validator should answer, and the generator: a straight chain from a root
+//! to a leaf as a topology, edited by graph extras (`chain_extra`), then
+//! defects placed on it, then the certificates built and signed. It must
+//! not contain the context types ([`ChainContext`] and what it holds, which
+//! `chain_context` owns), the graph extras, the reachability search
 //! (`chain_reach`) or anything that talks to a target.
 
 use super::alt_name::GeneralName;
@@ -16,6 +18,9 @@ use super::chain_context::{
     ChainContext, EXCLUDED_DNS, PeerName, draw_context, leaf_names, mismatching,
 };
 use super::chain_defect::{EdgeDefect, Placement};
+use super::chain_extra::{
+    AKI_MISMATCH, AMBIGUOUS_ISSUER, DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra, draw_extras,
+};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, serials, sign_parts};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
@@ -37,8 +42,8 @@ pub const DEFAULT_DEPTH_MAX: u8 = 4;
 
 /// The largest index drawn to pick among candidates, which is taken modulo
 /// their number: above the number of links of any chain, so every
-/// candidate can be picked.
-const INDEX_MAX: u64 = 63;
+/// candidate can be picked (of a defect or of an extra).
+pub(super) const INDEX_MAX: u64 = 63;
 
 /// The default most edge defects a generated chain has.
 pub const DEFAULT_DEFECTS_MAX: u8 = 2;
@@ -85,6 +90,10 @@ pub struct Entity {
 pub enum AkiMode {
     /// The key identifier of the issuer's key.
     Match,
+    /// Nothing: the certificate has no authorityKeyIdentifier.
+    Absent,
+    /// The key identifier of this entity's key, which did not sign it.
+    Wrong(EntityId),
 }
 
 /// A certificate: signed by the `issuer` entity for the `subject` entity.
@@ -104,6 +113,8 @@ pub struct Edge {
     pub path_len: Option<u64>,
     /// The defects applied to the certificate, in the order applied.
     pub defects: Vec<EdgeDefect>,
+    /// The extras that added or changed the certificate.
+    pub extras: Vec<Extra>,
     /// The labels of the signed certificate's tree; empty until signed.
     pub labels: Vec<Label>,
 }
@@ -113,6 +124,9 @@ pub struct Edge {
 pub enum Anchor {
     /// The self-signed certificate that is this edge.
     SelfSigned(usize),
+    /// The certificate of this edge, a CA's issued by another entity
+    /// ([`Extra::CaAsAnchor`]).
+    Certificate(usize),
 }
 
 /// The entities and certificates of a case.
@@ -126,6 +140,8 @@ pub struct ChainGraph {
     pub leaf: usize,
     /// The trust anchors.
     pub anchors: Vec<Anchor>,
+    /// The extras applied to the straight chain, in the order applied.
+    pub extras: Vec<Extra>,
     /// The names in the subjectAltName of the leaf certificate.
     pub leaf_names: Vec<PeerName>,
     /// The order of the certificates in the pool a target sees: the edge at
@@ -137,7 +153,7 @@ impl Anchor {
     /// The edge whose certificate is the anchor.
     pub fn edge(self) -> usize {
         match self {
-            Self::SelfSigned(edge) => edge,
+            Self::SelfSigned(edge) | Self::Certificate(edge) => edge,
         }
     }
 }
@@ -146,6 +162,21 @@ impl ChainGraph {
     /// Whether the certificate of `edge` is a trust anchor.
     pub fn is_anchor(&self, edge: usize) -> bool {
         self.anchors.iter().any(|anchor| anchor.edge() == edge)
+    }
+
+    /// How many other certificates have `edge`'s issuer name as their
+    /// subject: more than one makes the issuer step ambiguous.
+    fn issuer_names(&self, edge: usize) -> usize {
+        let Some(child) = self.edges.get(edge) else {
+            return 0;
+        };
+        self.edges
+            .iter()
+            .enumerate()
+            .filter(|(at, parent)| {
+                *at != edge && parent.parts.tbs.subject == child.parts.tbs.issuer
+            })
+            .count()
     }
 
     /// The position in the pool of the certificate of `edge`.
@@ -207,11 +238,13 @@ pub struct PathCase {
     pub context_labels: Vec<Label>,
 }
 
-/// The profile that generates straight chains from a root to a leaf.
+/// The profile that generates chains from a root to a leaf.
 ///
-/// Without defects every certificate is valid at the validation time, names
-/// its issuer as the subject of its parent and carries the parent's key
-/// identifier, so a validator should find the path. Up to `defects_max`
+/// The backbone is a straight chain; up to `extras_max` [`Extra`]s then add
+/// entities and certificates (cross-signs, decoys, more anchors, loops,
+/// bridges). Without defects every certificate is valid at the validation
+/// time and names its issuer as the subject of a certificate of the
+/// issuer's key, so a validator should find a path. Up to `defects_max`
 /// [`EdgeDefect`]s then change single certificates (or the context), and
 /// [`PathCase::expected`] says whether a path is still valid.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,6 +252,7 @@ pub struct ChainProfile {
     kinds: Vec<KeyKind>,
     depth_max: u8,
     defects_max: u8,
+    extras_max: u8,
 }
 
 impl ChainProfile {
@@ -236,6 +270,7 @@ impl ChainProfile {
             kinds,
             depth_max: DEFAULT_DEPTH_MAX,
             defects_max: DEFAULT_DEFECTS_MAX,
+            extras_max: DEFAULT_EXTRAS_MAX,
         })
     }
 
@@ -256,6 +291,14 @@ impl ChainProfile {
         }
     }
 
+    /// The same profile with at most `extras_max` graph extras; above
+    /// [`EXTRAS_LIMIT`], the limit ([`ChainProfile::from_config`] refuses
+    /// such a configuration).
+    #[must_use]
+    pub fn with_extras_max(self, extras_max: u8) -> Self {
+        Self { extras_max, ..self }
+    }
+
     /// The profile that `config` ([`ChainProfile::config`]) describes.
     ///
     /// # Errors
@@ -274,8 +317,12 @@ impl ChainProfile {
                 .and_then(|field| field.strip_prefix('='))
                 .ok_or_else(malformed)
         };
-        let (depth_max, defects_max, kinds) =
-            (value("depth-max")?, value("defects-max")?, value("kinds")?);
+        let (depth_max, defects_max, extras_max, kinds) = (
+            value("depth-max")?,
+            value("defects-max")?,
+            value("extras-max")?,
+            value("kinds")?,
+        );
         if fields.next().is_some() {
             return Err(malformed());
         }
@@ -287,6 +334,13 @@ impl ChainProfile {
             });
         }
         let defects_max: u8 = defects_max.parse().map_err(|_| malformed())?;
+        let extras_max: u8 = extras_max.parse().map_err(|_| malformed())?;
+        if extras_max > EXTRAS_LIMIT {
+            return Err(ConfigError::ExtrasMax {
+                got: extras_max,
+                max: EXTRAS_LIMIT,
+            });
+        }
         let kinds = kinds
             .split(',')
             .map(|name| {
@@ -295,24 +349,27 @@ impl ChainProfile {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self::new(kinds)?
             .with_depth_max(depth_max)
-            .with_defects_max(defects_max))
+            .with_defects_max(defects_max)
+            .with_extras_max(extras_max))
     }
 
     /// Everything [`ChainProfile::generate`] depends on besides the case and
-    /// the key pool: `chain;depth-max=N;defects-max=M;kinds=a,b`.
+    /// the key pool: `chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b`.
     pub fn config(&self) -> String {
         let kinds: Vec<String> = self.kinds.iter().map(|k| k.config_name()).collect();
         format!(
-            "{CHAIN};depth-max={};defects-max={};kinds={}",
+            "{CHAIN};depth-max={};defects-max={};extras-max={};kinds={}",
             self.depth_max,
             self.defects_max,
+            self.extras_max,
             kinds.join(",")
         )
     }
 
-    /// A chain drawn from `tc`: a depth, the key kind of each entity, the
-    /// leaf's names, the edge defects, a validation context, then every
-    /// certificate with its defects applied, signed last.
+    /// A chain drawn from `tc`: a depth and the key kind of each entity, the
+    /// graph extras, the leaf's names, the edge defects, a validation
+    /// context, then every certificate with its defects applied, signed
+    /// last.
     ///
     /// # Errors
     ///
@@ -333,7 +390,12 @@ impl ChainProfile {
             .chain(ca_kinds)
             .chain([leaf_kind])
             .collect();
-        let topology = Topology::backbone(&kinds).ok_or_else(|| tc.reject())?;
+        let mut topology = Topology::backbone(&kinds).ok_or_else(|| tc.reject())?;
+        draw_extras(
+            tc,
+            usize::from(self.extras_max.min(EXTRAS_LIMIT)),
+            &mut topology,
+        )?;
         let signing = signing_times(2000..=2060).draw(tc)?;
         let names = leaf_names(booleans().draw(tc)?);
         let validity = Validity {
@@ -384,6 +446,7 @@ pub(super) struct Link {
     pub(super) issuer: EntityId,
     pub(super) subject: EntityId,
     pub(super) aki: AkiMode,
+    pub(super) extras: Vec<Extra>,
 }
 
 /// The entities and who signs for whom, before any certificate is made:
@@ -394,6 +457,7 @@ pub(super) struct Topology {
     pub(super) links: Vec<Link>,
     pub(super) leaf: usize,
     pub(super) anchors: Vec<Anchor>,
+    pub(super) extras: Vec<Extra>,
 }
 
 impl Topology {
@@ -407,6 +471,7 @@ impl Topology {
             links: Vec::with_capacity(count),
             leaf: count.checked_sub(1)?,
             anchors: vec![Anchor::SelfSigned(0)],
+            extras: Vec::new(),
         };
         for (id, &kind) in kinds.iter().enumerate() {
             let role = match id {
@@ -419,6 +484,7 @@ impl Topology {
                 issuer: id.saturating_sub(1),
                 subject: id,
                 aki: AkiMode::Match,
+                extras: Vec::new(),
             });
         }
         Some(topology)
@@ -550,6 +616,12 @@ pub(super) fn build_graph(
         .to_node();
         let aki = match link.aki {
             AkiMode::Match => key_identifier(&parts.issuer_spki),
+            AkiMode::Absent => None,
+            AkiMode::Wrong(other) => {
+                let (kind, index) = entity_ref(&topology.entities, other, tc)?.key;
+                let key = pool.signer(kind, index).map_err(|_| tc.reject())?;
+                key_identifier(&key.subject_public_key_info())
+            }
         };
         parts.tbs.extensions = edge_build.shape.extensions(&parts, aki, tc)?;
         edges.push(Edge {
@@ -560,6 +632,7 @@ pub(super) fn build_graph(
             validity: edge_build.validity,
             path_len: edge_build.shape.basic.and_then(|b| b.path_len),
             defects: edge_build.applied,
+            extras: link.extras.clone(),
             labels: Vec::new(),
         });
     }
@@ -568,6 +641,7 @@ pub(super) fn build_graph(
         edges,
         leaf: topology.leaf,
         anchors: topology.anchors,
+        extras: topology.extras,
         leaf_names: build.names.clone(),
         pool: build.order.clone(),
     })
@@ -582,8 +656,11 @@ pub(super) fn sign_graph(
     mut graph: ChainGraph,
     context: ChainContext,
 ) -> Result<PathCase, Stop> {
+    let ambiguous: Vec<bool> = (0..graph.edges.len())
+        .map(|at| !graph.is_anchor(at) && graph.issuer_names(at) > 1)
+        .collect();
     let mut signed = Vec::new();
-    for edge in &mut graph.edges {
+    for (edge, ambiguous) in graph.edges.iter_mut().zip(ambiguous) {
         let issuer_kind = graph
             .entities
             .get(edge.issuer)
@@ -598,6 +675,14 @@ pub(super) fn sign_graph(
                 .filter(|defect| !defect.on_case())
                 .map(|defect| defect.label()),
         );
+        edge.labels
+            .extend(edge.extras.iter().map(|extra| extra.label()));
+        edge.labels.extend(match edge.aki {
+            // The tree already has `pki.aki.missing`.
+            AkiMode::Match | AkiMode::Absent => None,
+            AkiMode::Wrong(_) => Some(AKI_MISMATCH),
+        });
+        edge.labels.extend(ambiguous.then_some(AMBIGUOUS_ISSUER));
         let signer = pool
             .signer(issuer_kind, edge.parts.issuer_index)
             .map_err(|_| tc.reject())?;
@@ -899,6 +984,11 @@ mod tests {
         ChainProfile::new(kinds).expect("kinds")
     }
 
+    /// A profile of straight chains: no graph extras.
+    fn straight(kinds: Vec<KeyKind>) -> ChainProfile {
+        profile(kinds).with_extras_max(0)
+    }
+
     fn random(profile: &ChainProfile, pool: &KeyPool, seed: u64) -> PathCase {
         profile
             .generate(&mut TestCase::random(seed, Budget::default()), pool)
@@ -925,7 +1015,7 @@ mod tests {
     #[test]
     fn names_and_key_identifiers_follow_the_parent() {
         let pool = KeyPool::new(3);
-        let profile = profile(kinds()).with_defects_max(0);
+        let profile = straight(kinds()).with_defects_max(0);
         for seed in 0..60 {
             let case = random(&profile, &pool, seed);
             assert!(case.graph.edges.iter().all(|e| e.defects.is_empty()));
@@ -984,7 +1074,9 @@ mod tests {
     #[test]
     fn no_two_entities_share_a_key_even_when_shrunk() {
         let pool = KeyPool::new(2);
-        let profile = profile(kinds()).with_depth_max(DEPTH_LIMIT);
+        let profile = profile(kinds())
+            .with_depth_max(DEPTH_LIMIT)
+            .with_extras_max(EXTRAS_LIMIT);
         let mut deepest = 0;
         for seed in 0..80 {
             let case = random(&profile, &pool, seed);
@@ -994,7 +1086,10 @@ mod tests {
             keys.dedup();
             assert_eq!(keys.len(), case.graph.entities.len(), "seed {seed}");
         }
-        assert_eq!(deepest, usize::from(DEPTH_LIMIT) + 2, "a full-depth chain");
+        assert!(
+            deepest > usize::from(DEPTH_LIMIT) + 2,
+            "a full-depth chain with extras"
+        );
         let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
         let one_kind = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
         let case = one_kind.generate(&mut tc, &pool).expect("generates");
@@ -1214,7 +1309,7 @@ mod tests {
         //# zero or (2) the valid_policy_tree is not NULL, then path processing
         //# has succeeded.
         let pool = KeyPool::new(12);
-        let profile = profile(kinds()).with_defects_max(1);
+        let profile = straight(kinds()).with_defects_max(1);
         let mut seen = std::collections::BTreeSet::new();
         let mut reasons = std::collections::BTreeSet::new();
         for seed in 0..1_500 {
@@ -1451,6 +1546,7 @@ else:
             issuer: 0,
             subject: 2,
             aki: AkiMode::Match,
+            extras: Vec::new(),
         });
         let depths: Vec<Option<usize>> = topology.placements().iter().map(|p| p.depth).collect();
         assert_eq!(depths, [Some(2), Some(2), Some(1), Some(0), Some(1)]);
@@ -1494,7 +1590,7 @@ print('OK', len(ders))
     #[test]
     fn every_signature_verifies_with_the_parent_key_and_python_loads_the_chain() {
         let pool = KeyPool::new(5);
-        let profile = profile(kinds()).with_defects_max(0);
+        let profile = straight(kinds()).with_defects_max(0);
         for seed in 0..40 {
             let case = random(&profile, &pool, seed);
             let ders: Vec<&[u8]> = case.certs.iter().rev().map(Vec::as_slice).collect();
@@ -1508,7 +1604,10 @@ print('OK', len(ders))
     #[test]
     fn replay_from_config_pool_seed_and_choices_is_byte_identical() {
         let pool = KeyPool::new(9);
-        let profile = profile(kinds()).with_depth_max(3).with_defects_max(3);
+        let profile = profile(kinds())
+            .with_depth_max(3)
+            .with_defects_max(3)
+            .with_extras_max(4);
         for seed in 0..60 {
             let case = random(&profile, &pool, seed);
             let again = ChainProfile::from_config(&case.profile).expect("config");
@@ -1523,36 +1622,46 @@ print('OK', len(ders))
 
     #[test]
     fn the_configuration_is_read_back_and_bad_ones_are_refused() {
-        let profile = profile(kinds()).with_depth_max(2).with_defects_max(5);
+        let profile = profile(kinds())
+            .with_depth_max(2)
+            .with_defects_max(5)
+            .with_extras_max(3);
         assert_eq!(ChainProfile::from_config(&profile.config()), Ok(profile));
+        let config = |depth: u8, extras: u8| {
+            format!("chain;depth-max={depth};defects-max=2;extras-max={extras};kinds=ed25519")
+        };
         for bad in [
             "",
             "chain",
-            "chain;depth-max=4;defects-max=2",
-            "chain;depth-max=4;kinds=ed25519",
-            "chain;depth-max=x;defects-max=2;kinds=ed25519",
-            "chain;depth-max=4;defects-max=y;kinds=ed25519",
-            "chain;depth-max=4;defects-max=2;kinds=ed25519;extra=1",
-            "rfc5280;depth-max=4;defects-max=2;kinds=ed25519",
+            "chain;depth-max=4;defects-max=2;extras-max=1",
+            "chain;depth-max=4;defects-max=2;kinds=ed25519",
+            "chain;depth-max=4;extras-max=1;kinds=ed25519",
+            "chain;depth-max=x;defects-max=2;extras-max=1;kinds=ed25519",
+            "chain;depth-max=4;defects-max=y;extras-max=1;kinds=ed25519",
+            "chain;depth-max=4;defects-max=2;extras-max=z;kinds=ed25519",
+            "chain;depth-max=4;defects-max=2;extras-max=1;kinds=ed25519;extra=1",
+            "rfc5280;depth-max=4;defects-max=2;extras-max=1;kinds=ed25519",
         ] {
             assert!(ChainProfile::from_config(bad).is_err(), "{bad:?}");
         }
         assert_eq!(
-            ChainProfile::from_config("chain;depth-max=4;defects-max=2;kinds=ed448"),
+            ChainProfile::from_config("chain;depth-max=4;defects-max=2;extras-max=1;kinds=ed448"),
             Err(ConfigError::KeyKind("ed448".to_owned()))
         );
         assert_eq!(ChainProfile::new(Vec::new()), Err(ConfigError::NoKinds));
-        let at_limit = format!("chain;depth-max={DEPTH_LIMIT};defects-max=2;kinds=ed25519");
-        assert!(ChainProfile::from_config(&at_limit).is_ok());
-        let above = format!(
-            "chain;depth-max={};defects-max=2;kinds=ed25519",
-            DEPTH_LIMIT + 1
-        );
+        assert!(ChainProfile::from_config(&config(DEPTH_LIMIT, EXTRAS_LIMIT)).is_ok());
         assert_eq!(
-            ChainProfile::from_config(&above),
+            ChainProfile::from_config(&config(DEPTH_LIMIT + 1, 0)),
             Err(ConfigError::DepthMax {
                 got: DEPTH_LIMIT + 1,
                 max: DEPTH_LIMIT
+            })
+        );
+        assert_eq!(
+            ChainProfile::from_config(&config(0, EXTRAS_LIMIT + 1)),
+            Err(ConfigError::ExtrasMax {
+                got: EXTRAS_LIMIT + 1,
+                max: EXTRAS_LIMIT
             })
         );
     }
@@ -1589,8 +1698,9 @@ print('OK', len(ders))
             }
         }
         assert!(keys > 0 && names > 0, "{keys} {names}");
-        // The deepest chain has a key of each kind left over.
-        let entities = usize::from(DEPTH_LIMIT) + 2;
+        // The largest graph has a key of each kind left over: each extra
+        // adds at most two entities.
+        let entities = usize::from(DEPTH_LIMIT) + 2 + 2 * usize::from(EXTRAS_LIMIT);
         assert!(entities <= usize::from(BAD_SIGNATURE_KEY));
         assert!(pool.signer(KeyKind::Ed25519, BAD_SIGNATURE_KEY).is_ok());
     }

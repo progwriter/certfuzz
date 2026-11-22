@@ -90,7 +90,9 @@
 //! - the chain backbone ([`ChainGraph`] of [`Entity`]s and [`Edge`]s, a
 //!   certificate each) and [`ChainProfile`], which generates a straight
 //!   chain from a root through CAs (up to four by default, [`DEPTH_LIMIT`]
-//!   at most) to a leaf as a [`PathCase`],
+//!   at most) to a leaf, edited by graph [`Extra`]s (cross-signs, same-name
+//!   decoys, more trust anchors, a CA certificate as anchor, loops,
+//!   bridges; two by default, [`EXTRAS_LIMIT`] at most), as a [`PathCase`],
 //!   with the reachability a validator should find ([`Expectation`]) and the
 //!   [`ChainContext`] to ask it in (time, purpose, peer name, depth, policy).
 //!   [`EdgeDefect`]s change one edge each, most of them to break a step of
@@ -112,6 +114,7 @@ mod certificate;
 mod chain;
 mod chain_context;
 mod chain_defect;
+mod chain_extra;
 mod chain_reach;
 mod crl_dp;
 #[cfg(feature = "dsa")]
@@ -169,6 +172,7 @@ pub use chain::{
 };
 pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
 pub use chain_defect::EdgeDefect;
+pub use chain_extra::{DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra};
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
