@@ -114,18 +114,39 @@ impl GeneralName {
             }
             Self::Directory(name) => explicit(context(4, true), name.to_node()),
             Self::Uri(octets) => implicit(context(6, false), ia5(octets)),
-            Self::Ip(octets) => {
-                //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
-                //= type=implementation
-                //# exactly four octets.  For IP version 6, as specified in
-                //# [RFC2460], the octet string MUST contain exactly sixteen octets.
-                let mut node = implicit(context(7, false), octet_string(octets));
-                if !matches!(octets.len(), 4 | 16) {
-                    node.content_labels.push(IP_BAD_LENGTH);
-                }
-                node
-            }
+            Self::Ip(octets) => Self::ip_node(octets, &[4, 16], IP_BAD_LENGTH),
         }
+    }
+
+    /// The `GeneralName` of a subtree base in a name constraint, whose
+    /// iPAddress is an address and a mask of eight or 32 octets; any other
+    /// length gets `bad_length`.
+    pub(super) fn to_constraint_node(&self, bad_length: Label) -> Node {
+        match self {
+            Self::Ip(octets) => {
+                //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+                //= type=implementation
+                //# For IPv4
+                //# addresses, the iPAddress field of GeneralName MUST contain eight (8)
+                //# octets, encoded in the style of RFC 4632 (CIDR) to represent an
+                //# address range [RFC4632].  For IPv6 addresses, the iPAddress field
+                //# MUST contain 32 octets similarly encoded.
+                Self::ip_node(octets, &[8, 32], bad_length)
+            }
+            _ => self.to_node(),
+        }
+    }
+
+    fn ip_node(octets: &[u8], lengths: &[usize], bad_length: Label) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=implementation
+        //# exactly four octets.  For IP version 6, as specified in
+        //# [RFC2460], the octet string MUST contain exactly sixteen octets.
+        let mut node = implicit(context(7, false), octet_string(octets));
+        if !lengths.contains(&octets.len()) {
+            node.content_labels.push(bad_length);
+        }
+        node
     }
 }
 

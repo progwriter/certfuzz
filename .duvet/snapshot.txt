@@ -105,6 +105,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    keyUsage extension appears in a certificate, at least one of the bits
     TEXT[test]:    MUST be set to 1.
 
+  SECTION: [Certificate Policies](#section-4.2.1.4)
+    TEXT[implementation,test]: A certificate policy OID MUST NOT appear more than once in a
+    TEXT[implementation,test]:    certificate policies extension.
+    TEXT[implementation,test]: The explicitText field is a string with a
+    TEXT[implementation,test]:       maximum size of 200 characters.
+    TEXT[implementation,test]:       Conforming CAs MUST NOT encode explicitText as VisibleString or
+    TEXT[implementation,test]:       BMPString.
+    TEXT[implementation,test]:    certificatePolicies ::= SEQUENCE SIZE (1..MAX) OF PolicyInformation
+
   SECTION: [Subject Alternative Name](#section-4.2.1.6)
     TEXT[implementation,test]: If the subject field
     TEXT[implementation,test]:    contains an empty sequence, then the issuing CA MUST include a
@@ -127,6 +136,26 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    CAs MUST NOT include the pathLenConstraint field unless the cA
     TEXT[test]:    boolean is asserted and the key usage extension asserts the
     TEXT[test]:    keyCertSign bit.
+
+  SECTION: [Name Constraints](#section-4.2.1.10)
+    TEXT[implementation,test]:    The name constraints extension, which MUST be used only in a CA
+    TEXT[implementation,test]:    certificate, indicates a name space within which all subject names in
+    TEXT[implementation,test]:    subsequent certificates in a certification path MUST be located.
+    TEXT[implementation,test]: Conforming CAs MUST mark this extension as
+    TEXT[implementation,test]:    critical and SHOULD NOT impose name constraints on the x400Address,
+    TEXT[implementation,test]:    ediPartyName, or registeredID name forms.
+    TEXT[implementation,test]: Conforming CAs MUST NOT
+    TEXT[implementation,test]:    issue certificates where name constraints is an empty sequence.  That
+    TEXT[implementation,test]:    is, either the permittedSubtrees field or the excludedSubtrees MUST
+    TEXT[implementation,test]:    be present.
+    TEXT[implementation,test]:    Within this profile, the minimum and maximum fields are not used with
+    TEXT[implementation,test]:    any name forms, thus, the minimum MUST be zero, and maximum MUST be
+    TEXT[implementation,test]:    absent.
+    TEXT[implementation,test]: For IPv4
+    TEXT[implementation,test]:    addresses, the iPAddress field of GeneralName MUST contain eight (8)
+    TEXT[implementation,test]:    octets, encoded in the style of RFC 4632 (CIDR) to represent an
+    TEXT[implementation,test]:    address range [RFC4632].  For IPv6 addresses, the iPAddress field
+    TEXT[implementation,test]:    MUST contain 32 octets similarly encoded.
 
   SECTION: [Extended Key Usage](#section-4.2.1.12)
     TEXT[implementation,test]:    ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId

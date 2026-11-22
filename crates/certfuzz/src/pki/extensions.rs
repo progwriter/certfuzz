@@ -169,6 +169,39 @@ impl BasicConstraintsViolation {
     }
 }
 
+/// The highest set bit of a named bit list, if any.
+fn highest_bit(bits: u16) -> Option<u8> {
+    (0u8..16).rev().find(|n| bits >> n & 1 == 1)
+}
+
+/// The first `len` octets of a named bit list; bit `n` is bit `n % 8` from
+/// the top of octet `n / 8`.
+fn bit_octets(bits: u16, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    for n in 0u8..16 {
+        if bits >> n & 1 == 1
+            && let Some(octet) = out.get_mut(usize::from(n / 8))
+        {
+            *octet |= 0x80 >> (n % 8);
+        }
+    }
+    out
+}
+
+/// The DER BIT STRING of a named bit list with trailing zero bits removed;
+/// `None` if no bit is set.
+pub(super) fn der_bit_list(bits: u16) -> Option<Node> {
+    let highest = highest_bit(bits)?;
+    //~ .duvet/specifications/itu/x690.md#11-2-2
+    //~ type=implementation
+    //% Where Rec. ITU-T X.680 | ISO/IEC 8824-1, 22.7, applies, the bitstring shall have all trailing 0 bits removed before
+    //% it is encoded.
+    Some(bit_string(
+        &bit_octets(bits, usize::from(highest / 8) + 1),
+        7 - highest % 8,
+    ))
+}
+
 /// The bits of a keyUsage extension: digitalSignature is bit 0 of the
 /// named bit list, decipherOnly bit 8.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -213,42 +246,20 @@ impl KeyUsage {
         self.0 & other.0 == other.0
     }
 
-    /// The highest set bit of the named bit list, if any.
-    fn highest(self) -> Option<u8> {
-        (0u8..9).rev().find(|n| self.0 >> n & 1 == 1)
-    }
-
-    /// The octets holding the first `len` octets of the bit list.
-    fn octets(self, len: usize) -> Vec<u8> {
-        let mut out = vec![0u8; len];
-        for n in 0u8..9 {
-            if self.0 >> n & 1 == 1
-                && let Some(octet) = out.get_mut(usize::from(n / 8))
-            {
-                *octet |= 0x80 >> (n % 8);
-            }
-        }
-        out
-    }
-
     /// The BIT STRING; with `pad` the 16 bits of two octets, trailing zero
     /// bits included.
     fn node(self, pad: bool) -> Node {
-        let Some(highest) = self.highest() else {
+        if self == Self::NONE {
             let mut empty = bit_string(&[], 0);
             empty.content_labels.push(KEY_USAGE_EMPTY);
             return empty;
-        };
+        }
         if pad {
-            let mut node = bit_string(&self.octets(2), 0);
+            let mut node = bit_string(&bit_octets(self.0, 2), 0);
             node.content_labels.push(KEY_USAGE_TRAILING_ZERO_BITS);
             return node;
         }
-        //~ .duvet/specifications/itu/x690.md#11-2-2
-        //~ type=implementation
-        //% Where Rec. ITU-T X.680 | ISO/IEC 8824-1, 22.7, applies, the bitstring shall have all trailing 0 bits removed before
-        //% it is encoded.
-        bit_string(&self.octets(usize::from(highest / 8) + 1), 7 - highest % 8)
+        der_bit_list(self.0).unwrap_or_else(|| bit_string(&[], 0))
     }
 
     /// The `KeyUsage` BIT STRING in DER, trailing zero bits removed; an

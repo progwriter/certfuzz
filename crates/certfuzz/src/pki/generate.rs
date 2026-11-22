@@ -9,7 +9,11 @@ use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::name::{Attribute, Name, Rdn, StringType, preferred_string_type};
+use super::name_constraints::{GeneralSubtree, NameConstraints, ip_range};
 use super::oid::{self, Arcs};
+use super::policies::{
+    CertificatePolicies, DisplayText, PolicyInformation, PolicyQualifier, UserNotice,
+};
 use super::serial::Serial;
 use super::signer::Signer;
 use super::time::{Time, Validity};
@@ -31,6 +35,8 @@ const GENERAL_NAME: SpanLabel = SpanLabel::from_name("pki.general-name");
 const SUBJECT_ALT_NAME: SpanLabel = SpanLabel::from_name("pki.subject-alt-name");
 const AUTHORITY_KEY_IDENTIFIER: SpanLabel = SpanLabel::from_name("pki.authority-key-identifier");
 const SUBJECT_KEY_IDENTIFIER: SpanLabel = SpanLabel::from_name("pki.subject-key-identifier");
+const CERTIFICATE_POLICIES: SpanLabel = SpanLabel::from_name("pki.certificate-policies");
+const NAME_CONSTRAINTS: SpanLabel = SpanLabel::from_name("pki.name-constraints");
 const TBS: SpanLabel = SpanLabel::from_name("pki.tbs");
 const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 
@@ -303,6 +309,108 @@ pub fn subject_key_identifiers() -> impl Generator<SubjectKeyIdentifier> {
     })
 }
 
+/// The policies certificatePolicies values are drawn from: anyPolicy, the
+/// CA/Browser Forum domain and organization validated policies, and a
+/// private one.
+const POLICIES: &[Arcs] = &[
+    oid::ANY_POLICY,
+    &[2, 23, 140, 1, 2, 1],
+    &[2, 23, 140, 1, 2, 2],
+    &[1, 3, 6, 1, 4, 1, 99999, 3],
+];
+
+fn policy_qualifiers() -> impl Generator<PolicyQualifier> {
+    |tc: &mut TestCase| {
+        let kind = integers(0..=2).draw(tc)?;
+        let host = host_name().draw(tc)?;
+        let local = text(1..=8, ALPHABET).draw(tc)?;
+        let notice = text(1..=60, ALPHABET).draw(tc)?;
+        Ok(match kind {
+            0 => PolicyQualifier::cps(&format!("https://{host}/{local}")),
+            1 => PolicyQualifier::UserNotice(UserNotice::text(&notice)),
+            _ => PolicyQualifier::UserNotice(UserNotice {
+                notice_ref: None,
+                explicit_text: Some(DisplayText::Ia5(notice.into_bytes())),
+            }),
+        })
+    }
+}
+
+/// certificatePolicies values of one to three distinct policies, each with
+/// up to two CPS or user notice qualifiers. A user notice has an
+/// `explicitText` of 1 to 60 characters as a UTF8String or IA5String and
+/// no `noticeRef`, which RFC 5280 asks CAs not to use. Shrinks to
+/// anyPolicy.
+pub fn certificate_policies() -> impl Generator<CertificatePolicies> {
+    labeled(CERTIFICATE_POLICIES, |tc: &mut TestCase| {
+        let last = u64::try_from(POLICIES.len() - 1).expect("a short list");
+        let mut policies: Vec<PolicyInformation> = Vec::new();
+        for index in vec(1..=3, integers(0..=last)).draw(tc)? {
+            let policy = usize::try_from(index)
+                .ok()
+                .and_then(|i| POLICIES.get(i))
+                .copied()
+                .ok_or_else(|| tc.reject())?;
+            let qualifiers = vec(0..=2, policy_qualifiers()).draw(tc)?;
+            if !policies.iter().any(|p| p.policy == policy) {
+                policies.push(PolicyInformation {
+                    policy: policy.to_vec(),
+                    qualifiers,
+                });
+            }
+        }
+        Ok(CertificatePolicies { policies })
+    })
+}
+
+fn subtrees() -> impl Generator<GeneralSubtree> {
+    |tc: &mut TestCase| {
+        let kind = integers(0..=4).draw(tc)?;
+        let host = host_name().draw(tc)?;
+        let name = names().draw(tc)?;
+        let octets = bytes(16..=16).draw(tc)?;
+        let ipv6 = booleans().draw(tc)?;
+        let prefix = integers(0..=128).draw(tc)?;
+        let dotted = booleans().draw(tc)?;
+        let domain = if dotted { format!(".{host}") } else { host };
+        let length = if ipv6 { 16 } else { 4 };
+        let base = match kind {
+            0 => GeneralName::dns(&domain),
+            1 => GeneralName::rfc822(&domain),
+            2 => GeneralName::uri(&domain),
+            3 => {
+                let prefix = u32::try_from(prefix)
+                    .map_err(|_| Stop::Invalid)?
+                    .min(8 * length);
+                octets
+                    .get(..usize::try_from(length).map_err(|_| Stop::Invalid)?)
+                    .and_then(|address| ip_range(address, prefix))
+                    .ok_or_else(|| tc.reject())?
+            }
+            _ => GeneralName::Directory(name),
+        };
+        Ok(GeneralSubtree::new(base))
+    }
+}
+
+/// nameConstraints values with at least one of the permitted and excluded
+/// lists, of one or two subtrees each; a base is a dNSName, rfc822Name or
+/// URI host or domain, an iPAddress with its mask, or a directoryName.
+/// `minimum` and `maximum` are absent. Shrinks to a permitted dNSName `a`.
+pub fn name_constraints() -> impl Generator<NameConstraints> {
+    labeled(NAME_CONSTRAINTS, |tc: &mut TestCase| {
+        let with_permitted = booleans().draw(tc)?;
+        let permitted = vec(1..=2, subtrees()).draw(tc)?;
+        let with_excluded = booleans().draw(tc)?;
+        let excluded = vec(1..=2, subtrees()).draw(tc)?;
+        let with_permitted = with_permitted || !with_excluded;
+        Ok(NameConstraints {
+            permitted: with_permitted.then_some(permitted),
+            excluded: with_excluded.then_some(excluded),
+        })
+    })
+}
+
 fn optional<T>(tc: &mut TestCase, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
     let present = booleans().draw(tc)?;
     let value = generator.draw(tc)?;
@@ -329,7 +437,9 @@ pub struct CertParts {
 /// once: basicConstraints ([`basic_constraints`]), keyUsage
 /// ([`key_usages`]), extKeyUsage ([`ext_key_usages`]), subjectAltName
 /// ([`subject_alt_names`]), subjectKeyIdentifier and
-/// authorityKeyIdentifier, drawn so that they fit together (keyCertSign
+/// authorityKeyIdentifier, certificatePolicies ([`certificate_policies`])
+/// and nameConstraints ([`name_constraints`], for a CA only), drawn so that
+/// they fit together (keyCertSign
 /// comes with cA, a pathLenConstraint with keyCertSign, a CA has a subject
 /// key identifier, a certificate that is not self-signed has an authority
 /// key identifier of its issuer's key), and a non-critical extension under
@@ -361,6 +471,8 @@ pub fn tbs_parts(
         let usage = optional(tc, key_usages())?;
         let purposes = optional(tc, ext_key_usages())?;
         let san = optional(tc, subject_alt_names())?;
+        let policies = optional(tc, certificate_policies())?;
+        let constraints = optional(tc, name_constraints())?;
         let with_ski = booleans().draw(tc)?;
         let with_aki = booleans().draw(tc)?;
         let opaque = booleans().draw(tc)?;
@@ -393,6 +505,13 @@ pub fn tbs_parts(
         extensions.extend(san.map(|v| v.to_extension(subject.0.is_empty())));
         extensions.extend(ski.map(|v| v.to_extension()));
         extensions.extend(aki.map(|v| v.to_extension()));
+        extensions.extend(policies.map(|v| v.to_extension()));
+        // nameConstraints is for CA certificates only (4.2.1.10).
+        extensions.extend(
+            constraints
+                .filter(|_| basic.is_some_and(|b| b.ca))
+                .map(|v| v.to_extension()),
+        );
         if opaque {
             extensions.push(Extension::new(OPAQUE_EXTENSION, false, opaque_value));
         }
@@ -764,6 +883,69 @@ mod tests {
     }
 
     #[test]
+    fn generated_certificate_policies_are_distinct_and_round_trip() {
+        let (mut any, mut cps, mut notice, mut ia5) = (false, false, false, false);
+        for seed in 0..SEEDS {
+            let value = certificate_policies().draw(&mut case(seed)).expect("draws");
+            assert!((1..=3).contains(&value.policies.len()), "seed {seed}");
+            let unique: std::collections::BTreeSet<_> =
+                value.policies.iter().map(|p| &p.policy).collect();
+            assert_eq!(unique.len(), value.policies.len(), "seed {seed}");
+            for policy in &value.policies {
+                any |= policy.policy == oid::ANY_POLICY;
+                for qualifier in &policy.qualifiers {
+                    match qualifier {
+                        PolicyQualifier::Cps(_) => cps = true,
+                        PolicyQualifier::UserNotice(n) => {
+                            notice = true;
+                            assert!(n.notice_ref.is_none());
+                            ia5 |= matches!(n.explicit_text, Some(DisplayText::Ia5(_)));
+                        }
+                    }
+                }
+            }
+            assert_round_trips_as_der(&value.value());
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+        assert!(any && cps && notice && ia5);
+        assert_eq!(
+            certificate_policies().draw(&mut simplest()).expect("draws"),
+            CertificatePolicies {
+                policies: vec![PolicyInformation::new(oid::ANY_POLICY)]
+            }
+        );
+    }
+
+    #[test]
+    fn generated_name_constraints_have_a_subtree_and_round_trip() {
+        let (mut permitted, mut excluded, mut ip, mut directory) = (false, false, false, false);
+        for seed in 0..SEEDS {
+            let value = name_constraints().draw(&mut case(seed)).expect("draws");
+            assert!(
+                value.permitted.is_some() || value.excluded.is_some(),
+                "seed {seed}"
+            );
+            permitted |= value.permitted.is_some();
+            excluded |= value.excluded.is_some();
+            for subtree in value.permitted.iter().chain(&value.excluded).flatten() {
+                assert!(subtree.minimum.is_none() && subtree.maximum.is_none());
+                match &subtree.base {
+                    GeneralName::Ip(octets) => {
+                        ip = true;
+                        assert!(matches!(octets.len(), 8 | 32), "seed {seed}");
+                    }
+                    GeneralName::Directory(_) => directory = true,
+                    _ => {}
+                }
+            }
+            assert_round_trips_as_der(&value.value());
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+            assert!(value.to_extension().critical);
+        }
+        assert!(permitted && excluded && ip && directory);
+    }
+
+    #[test]
     fn generated_key_identifiers_round_trip() {
         let mut issuer = false;
         for seed in 0..SEEDS {
@@ -789,12 +971,14 @@ mod tests {
             return;
         };
         let mut seen = std::collections::BTreeSet::new();
-        let (mut ca_with_usage, mut ca, mut without_aki) = (false, false, false);
-        let [basic, usage, ski, aki] = [
+        let (mut ca_with_usage, mut ca, mut without_aki, mut with_constraints) =
+            (false, false, false, false);
+        let [basic, usage, ski, aki, constraints] = [
             oid::BASIC_CONSTRAINTS,
             oid::KEY_USAGE,
             oid::SUBJECT_KEY_IDENTIFIER,
             oid::AUTHORITY_KEY_IDENTIFIER,
+            oid::NAME_CONSTRAINTS,
         ]
         .map(id_of);
         for seed in 0..SEEDS {
@@ -816,6 +1000,10 @@ mod tests {
                 assert!(ids.contains(&&ski), "seed {seed}: a CA without a key id");
             }
             without_aki |= !ids.contains(&&aki);
+            if ids.contains(&&constraints) {
+                assert!(is_ca, "seed {seed}: name constraints without a CA");
+                with_constraints = true;
+            }
             if let Some((_, value)) = found.iter().find(|(id, _)| *id == ski) {
                 let want = key_identifier(&spki_of(&der)).expect("an identifier");
                 assert_eq!(&value[2..], want, "seed {seed}");
@@ -824,11 +1012,12 @@ mod tests {
                 assert_eq!(value.len(), 24, "seed {seed}: {value:x?}");
             }
         }
-        // The six typed extensions and the opaque one.
-        assert_eq!(seen.len(), 7, "{seen:x?}");
+        // The eight typed extensions and the opaque one.
+        assert_eq!(seen.len(), 9, "{seen:x?}");
         assert!(ca_with_usage, "no CA with a key usage");
         assert!(ca, "no CA");
         assert!(without_aki, "every certificate had an AKI");
+        assert!(with_constraints, "no CA had name constraints");
     }
 
     fn kinds() -> Vec<KeyKind> {

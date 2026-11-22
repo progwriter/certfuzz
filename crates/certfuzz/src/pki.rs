@@ -43,6 +43,11 @@
 //!   (`pki.aki.*`, `pki.ski.critical`; identifiers are SHA-256 truncated to
 //!   160 bits, [`key_identifier`]), and the certificate-level labels
 //!   [`label_noncritical_san`] and [`label_missing_aki`];
+//! - certificatePolicies ([`CertificatePolicies`],
+//!   `pki.certificate-policies.*`) and nameConstraints
+//!   ([`NameConstraints`], `pki.name-constraints.*`, with the
+//!   certificate-level [`label_name_constraints_in_end_entity`]), and
+//!   generators for them;
 //! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
 //!   replace, and [`Extension`], with the labels that follow from the fields
 //!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`);
@@ -71,7 +76,9 @@ mod keys;
 #[cfg(feature = "ml-dsa")]
 mod ml_dsa;
 mod name;
+mod name_constraints;
 pub mod oid;
+mod policies;
 mod rng;
 #[cfg(feature = "rsa")]
 mod rsa;
@@ -104,6 +111,14 @@ pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 #[cfg(feature = "ml-dsa")]
 pub use ml_dsa::MlDsaSigner;
 pub use name::{Attribute, EmptyRdn, Name, Rdn, StringType, empty_issuer, preferred_string_type};
+pub use name_constraints::{
+    GeneralSubtree, NameConstraints, NameConstraintsViolation, ip_range,
+    label_name_constraints_in_end_entity,
+};
+pub use policies::{
+    CertificatePolicies, DisplayText, NoticeReference, PolicyInformation, PolicyQualifier,
+    UserNotice,
+};
 pub use rng::SeedRng;
 #[cfg(feature = "rsa")]
 pub use rsa::{RsaPublicKey, RsaSigner};

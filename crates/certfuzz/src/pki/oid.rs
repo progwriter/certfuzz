@@ -121,6 +121,11 @@ pub const EXT_KEY_USAGE: Arcs = &[2, 5, 29, 37];
 pub const AUTHORITY_INFO_ACCESS: Arcs = &[1, 3, 6, 1, 5, 5, 7, 1, 1];
 /// anyPolicy.
 pub const ANY_POLICY: Arcs = &[2, 5, 29, 32, 0];
+/// id-qt-cps, the CPS pointer qualifier (RFC 5280 4.2.1.4 and appendix
+/// A.2).
+pub const QT_CPS: Arcs = &[1, 3, 6, 1, 5, 5, 7, 2, 1];
+/// id-qt-unotice, the user notice qualifier.
+pub const QT_UNOTICE: Arcs = &[1, 3, 6, 1, 5, 5, 7, 2, 2];
 
 /// id-kp-serverAuth. The key purposes are from RFC 5280 4.2.1.12.
 pub const KP_SERVER_AUTH: Arcs = &[1, 3, 6, 1, 5, 5, 7, 3, 1];
@@ -195,6 +200,8 @@ mod tests {
         ("EXT_KEY_USAGE", EXT_KEY_USAGE),
         ("AUTHORITY_INFO_ACCESS", AUTHORITY_INFO_ACCESS),
         ("ANY_POLICY", ANY_POLICY),
+        ("QT_CPS", QT_CPS),
+        ("QT_UNOTICE", QT_UNOTICE),
         ("KP_SERVER_AUTH", KP_SERVER_AUTH),
         ("KP_CLIENT_AUTH", KP_CLIENT_AUTH),
         ("KP_CODE_SIGNING", KP_CODE_SIGNING),

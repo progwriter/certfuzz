@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The certificatePolicies extension (RFC 5280 4.2.1.4): policies with the
+//! CPS pointer and user notice qualifiers, and the labels of the rules
+//! about them.
+//!
+//! Every label follows from the fields of the value, so the builders add
+//! them; there is no violation enum.
+
+use super::certificate::Extension;
+use super::oid;
+use crate::asn1::{
+    Label, LabelKind, Node, Visibility, bmp, ia5, integer_u64, oid as oid_node, sequence, utf8,
+    visible,
+};
+
+const EMPTY: Label = Label {
+    id: "pki.certificate-policies.empty",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const DUPLICATE_POLICY: Label = Label {
+    id: "pki.certificate-policies.duplicate-policy",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const EXPLICIT_TEXT_TOO_LONG: Label = Label {
+    id: "pki.certificate-policies.explicit-text-too-long",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const EXPLICIT_TEXT_TYPE: Label = Label {
+    id: "pki.certificate-policies.explicit-text-type",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+/// The longest `DisplayText`, in characters (`SIZE (1..200)`).
+const DISPLAY_TEXT_MAX: usize = 200;
+
+/// A `DisplayText`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DisplayText {
+    /// UTF8String, which RFC 5280 recommends.
+    Utf8(String),
+    /// IA5String, which it allows.
+    Ia5(Vec<u8>),
+    /// VisibleString, which `explicitText` must not use.
+    Visible(Vec<u8>),
+    /// BMPString of UCS-2 code units, which `explicitText` must not use.
+    Bmp(Vec<u16>),
+}
+
+impl DisplayText {
+    /// The length in characters: scalar values of a UTF8String, octets of
+    /// the single-octet types, code units of a BMPString.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Utf8(text) => text.chars().count(),
+            Self::Ia5(octets) | Self::Visible(octets) => octets.len(),
+            Self::Bmp(units) => units.len(),
+        }
+    }
+
+    /// Whether the text has no characters.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn node(&self) -> Node {
+        match self {
+            Self::Utf8(text) => utf8(text),
+            Self::Ia5(octets) => ia5(octets),
+            Self::Visible(octets) => visible(octets),
+            Self::Bmp(units) => bmp(units),
+        }
+    }
+}
+
+/// A `NoticeReference`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NoticeReference {
+    /// The `organization`.
+    pub organization: DisplayText,
+    /// The `noticeNumbers`.
+    pub numbers: Vec<u64>,
+}
+
+/// A `UserNotice`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct UserNotice {
+    /// The `noticeRef`, which RFC 5280 says conforming CAs SHOULD NOT use.
+    pub notice_ref: Option<NoticeReference>,
+    /// The `explicitText`: longer than 200 characters is labeled
+    /// `pki.certificate-policies.explicit-text-too-long`, a VisibleString
+    /// or BMPString `pki.certificate-policies.explicit-text-type`.
+    pub explicit_text: Option<DisplayText>,
+}
+
+impl UserNotice {
+    /// A notice with a UTF8String `explicitText` only.
+    pub fn text(text: &str) -> Self {
+        Self {
+            notice_ref: None,
+            explicit_text: Some(DisplayText::Utf8(text.to_owned())),
+        }
+    }
+
+    fn node(&self) -> Node {
+        let mut children = Vec::new();
+        if let Some(reference) = &self.notice_ref {
+            children.push(sequence(vec![
+                reference.organization.node(),
+                sequence(reference.numbers.iter().map(|n| integer_u64(*n)).collect()),
+            ]));
+        }
+        if let Some(text) = &self.explicit_text {
+            let mut node = text.node();
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+            //= type=implementation
+            //# The explicitText field is a string with a
+            //# maximum size of 200 characters.
+            if text.len() > DISPLAY_TEXT_MAX {
+                node.content_labels.push(EXPLICIT_TEXT_TOO_LONG);
+            }
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+            //= type=implementation
+            //# Conforming CAs MUST NOT encode explicitText as VisibleString or
+            //# BMPString.
+            if matches!(text, DisplayText::Visible(_) | DisplayText::Bmp(_)) {
+                node.content_labels.push(EXPLICIT_TEXT_TYPE);
+            }
+            children.push(node);
+        }
+        sequence(children)
+    }
+}
+
+/// A `PolicyQualifierInfo`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PolicyQualifier {
+    /// `id-qt-cps` with a `CPSuri` (IA5String).
+    Cps(Vec<u8>),
+    /// `id-qt-unotice` with a `UserNotice`.
+    UserNotice(UserNotice),
+}
+
+impl PolicyQualifier {
+    /// A CPS pointer to `uri`.
+    pub fn cps(uri: &str) -> Self {
+        Self::Cps(uri.as_bytes().to_vec())
+    }
+
+    fn node(&self) -> Node {
+        match self {
+            Self::Cps(uri) => sequence(vec![oid_node(oid::QT_CPS), ia5(uri)]),
+            Self::UserNotice(notice) => sequence(vec![oid_node(oid::QT_UNOTICE), notice.node()]),
+        }
+    }
+}
+
+/// A `PolicyInformation`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PolicyInformation {
+    /// The `policyIdentifier` arcs, [`oid::ANY_POLICY`] for anyPolicy.
+    pub policy: Vec<u64>,
+    /// The `policyQualifiers`; none omits the field, which is `SIZE
+    /// (1..MAX)` when present.
+    pub qualifiers: Vec<PolicyQualifier>,
+}
+
+impl PolicyInformation {
+    /// A policy with no qualifiers.
+    pub fn new(policy: &[u64]) -> Self {
+        Self {
+            policy: policy.to_vec(),
+            qualifiers: Vec::new(),
+        }
+    }
+
+    fn node(&self) -> Node {
+        let mut children = vec![oid_node(&self.policy)];
+        if !self.qualifiers.is_empty() {
+            children.push(sequence(
+                self.qualifiers.iter().map(PolicyQualifier::node).collect(),
+            ));
+        }
+        sequence(children)
+    }
+}
+
+/// The value of a certificatePolicies extension.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CertificatePolicies {
+    /// The policies in order; none is labeled
+    /// `pki.certificate-policies.empty`, and a policy that repeats an
+    /// earlier one `pki.certificate-policies.duplicate-policy`.
+    pub policies: Vec<PolicyInformation>,
+}
+
+impl CertificatePolicies {
+    /// The `certificatePolicies` SEQUENCE.
+    pub fn value(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=implementation
+        //# certificatePolicies ::= SEQUENCE SIZE (1..MAX) OF PolicyInformation
+        let mut children: Vec<Node> = Vec::new();
+        for (index, policy) in self.policies.iter().enumerate() {
+            let mut node = policy.node();
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+            //= type=implementation
+            //# A certificate policy OID MUST NOT appear more than once in a
+            //# certificate policies extension.
+            if self
+                .policies
+                .iter()
+                .take(index)
+                .any(|p| p.policy == policy.policy)
+            {
+                node.content_labels.push(DUPLICATE_POLICY);
+            }
+            children.push(node);
+        }
+        let mut node = sequence(children);
+        if self.policies.is_empty() {
+            node.content_labels.push(EMPTY);
+        }
+        node
+    }
+
+    /// The extension, not critical.
+    pub fn to_extension(&self) -> Extension {
+        Extension::new(oid::CERTIFICATE_POLICIES, false, self.value())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asn1::{EncodeLimits, Limits, collect_labels, encode, parse};
+
+    fn der(node: &Node) -> Vec<u8> {
+        encode(node, &EncodeLimits::default()).expect("encodes")
+    }
+
+    fn ids(node: &Node) -> Vec<&'static str> {
+        collect_labels(node).iter().map(|(_, l)| l.id).collect()
+    }
+
+    fn facts(node: &Node) -> usize {
+        let bytes = der(node);
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        parsed.nodes().iter().map(|n| n.facts.len()).sum()
+    }
+
+    fn assert_der_round_trip(node: &Node) {
+        assert!(collect_labels(node).is_empty());
+        let bytes = der(node);
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+        assert_eq!(der(&parsed.to_node().expect("one root")), bytes);
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    fn extension_der(policies: &CertificatePolicies) -> Vec<u8> {
+        der(&policies.to_extension().to_node().expect("encodes"))
+    }
+
+    fn notice_policy(text: DisplayText) -> CertificatePolicies {
+        CertificatePolicies {
+            policies: vec![PolicyInformation {
+                policy: vec![1, 3, 6, 1, 4, 1, 99999, 3],
+                qualifiers: vec![PolicyQualifier::UserNotice(UserNotice {
+                    notice_ref: None,
+                    explicit_text: Some(text),
+                })],
+            }],
+        }
+    }
+
+    // The goldens were produced by python `cryptography` 36 (extension
+    // DER from a signed certificate) and checked by hand against the
+    // ASN.1 of RFC 5280 4.2.1.4.
+    #[test]
+    fn golden_encodings() {
+        let any = CertificatePolicies {
+            policies: vec![PolicyInformation::new(oid::ANY_POLICY)],
+        };
+        assert_eq!(
+            extension_der(&any),
+            unhex("30110603551d20040a300830060604551d2000")
+        );
+        let cps_and_notice = CertificatePolicies {
+            policies: vec![PolicyInformation {
+                policy: vec![2, 23, 140, 1, 2, 1],
+                qualifiers: vec![
+                    PolicyQualifier::cps("https://example.com/cps"),
+                    PolicyQualifier::UserNotice(UserNotice::text("Notice")),
+                ],
+            }],
+        };
+        assert_eq!(
+            extension_der(&cps_and_notice),
+            unhex(concat!(
+                "30500603551d20044930473045060667810c010201303b302306082b0601050507",
+                "0201161768747470733a2f2f6578616d706c652e636f6d2f637073301406082b06",
+                "01050507020230080c064e6f74696365"
+            ))
+        );
+        let with_reference = CertificatePolicies {
+            policies: vec![PolicyInformation {
+                policy: vec![1, 3, 6, 1, 4, 1, 99999, 3],
+                qualifiers: vec![PolicyQualifier::UserNotice(UserNotice {
+                    notice_ref: Some(NoticeReference {
+                        organization: DisplayText::Utf8("Org".to_owned()),
+                        numbers: vec![1, 2],
+                    }),
+                    explicit_text: None,
+                })],
+            }],
+        };
+        assert_eq!(
+            extension_der(&with_reference),
+            unhex(concat!(
+                "30350603551d20042e302c302a06092b06010401868d1f03301d301b06082b0601",
+                "0505070202300f300d0c034f72673006020101020102"
+            ))
+        );
+        for value in [&any, &cps_and_notice, &with_reference] {
+            assert_der_round_trip(&value.value());
+            assert_der_round_trip(&value.to_extension().to_node().expect("encodes"));
+            assert!(!value.to_extension().critical);
+        }
+    }
+
+    #[test]
+    fn explicit_text_types_encode_to_their_tags() {
+        // UserNotice SEQUENCE { DisplayText } for each choice.
+        let cases: [(DisplayText, &[u8]); 4] = [
+            (
+                DisplayText::Utf8("hi".to_owned()),
+                &[0x30, 4, 0x0c, 2, b'h', b'i'],
+            ),
+            (
+                DisplayText::Ia5(b"hi".to_vec()),
+                &[0x30, 4, 0x16, 2, b'h', b'i'],
+            ),
+            (
+                DisplayText::Visible(b"hi".to_vec()),
+                &[0x30, 4, 0x1a, 2, b'h', b'i'],
+            ),
+            (
+                DisplayText::Bmp(vec![0x68, 0x69]),
+                &[0x30, 6, 0x1e, 4, 0, b'h', 0, b'i'],
+            ),
+        ];
+        for (text, want) in cases {
+            let notice = UserNotice {
+                notice_ref: None,
+                explicit_text: Some(text),
+            };
+            assert_eq!(der(&notice.node()), want);
+        }
+    }
+
+    #[test]
+    fn a_repeated_policy_is_labeled_on_the_later_one() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=test
+        //# A certificate policy OID MUST NOT appear more than once in a
+        //# certificate policies extension.
+        let value = CertificatePolicies {
+            policies: vec![
+                PolicyInformation::new(&[2, 23, 140, 1, 2, 1]),
+                PolicyInformation::new(oid::ANY_POLICY),
+                PolicyInformation::new(&[2, 23, 140, 1, 2, 1]),
+            ],
+        };
+        let node = value.value();
+        let labels = collect_labels(&node);
+        assert_eq!(ids(&node), ["pki.certificate-policies.duplicate-policy"]);
+        assert_eq!(labels[0].0.0, [2]);
+        assert_eq!(facts(&node), 0);
+        let again = CertificatePolicies {
+            policies: vec![value.policies[1].clone(), value.policies[1].clone()],
+        };
+        assert_eq!(ids(&again.value()), ids(&node));
+    }
+
+    #[test]
+    fn an_empty_list_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=test
+        //# certificatePolicies ::= SEQUENCE SIZE (1..MAX) OF PolicyInformation
+        let node = CertificatePolicies {
+            policies: Vec::new(),
+        }
+        .value();
+        assert_eq!(ids(&node), ["pki.certificate-policies.empty"]);
+        assert_eq!(der(&node), [0x30, 0x00]);
+        assert_eq!(facts(&node), 0);
+    }
+
+    #[test]
+    fn explicit_text_over_200_characters_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=test
+        //# The explicitText field is a string with a
+        //# maximum size of 200 characters.
+        let cases = [
+            (DisplayText::Utf8("a".repeat(200)), false),
+            (DisplayText::Utf8("a".repeat(201)), true),
+            // 200 characters of two octets each: characters, not octets.
+            (DisplayText::Utf8("\u{e9}".repeat(200)), false),
+            (DisplayText::Utf8("\u{e9}".repeat(201)), true),
+            (DisplayText::Ia5(vec![b'a'; 200]), false),
+            (DisplayText::Ia5(vec![b'a'; 201]), true),
+        ];
+        for (text, too_long) in cases {
+            let node = notice_policy(text.clone()).value();
+            let want: &[&str] = if too_long {
+                &["pki.certificate-policies.explicit-text-too-long"]
+            } else {
+                &[]
+            };
+            assert_eq!(ids(&node), want, "{} characters", text.len());
+            assert_eq!(facts(&node), 0);
+        }
+        // The label sits on the string, 201 octets of content.
+        let node = notice_policy(DisplayText::Ia5(vec![b'a'; 201])).value();
+        let labels = collect_labels(&node);
+        assert_eq!(labels[0].0.0, [0, 1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn visible_and_bmp_explicit_text_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=test
+        //# Conforming CAs MUST NOT encode explicitText as VisibleString or
+        //# BMPString.
+        for text in [
+            DisplayText::Visible(b"a".to_vec()),
+            DisplayText::Bmp(vec![97]),
+        ] {
+            let node = notice_policy(text).value();
+            assert_eq!(ids(&node), ["pki.certificate-policies.explicit-text-type"]);
+            assert_eq!(facts(&node), 0);
+        }
+        for text in [
+            DisplayText::Utf8("a".to_owned()),
+            DisplayText::Ia5(b"a".to_vec()),
+        ] {
+            assert!(ids(&notice_policy(text).value()).is_empty());
+        }
+        // The organization of a noticeRef is not explicitText.
+        let notice = UserNotice {
+            notice_ref: Some(NoticeReference {
+                organization: DisplayText::Visible(b"o".to_vec()),
+                numbers: vec![1],
+            }),
+            explicit_text: None,
+        };
+        assert!(collect_labels(&notice.node()).is_empty());
+    }
+
+    #[test]
+    fn violation_labels_have_their_kind_and_clauses() {
+        for label in [
+            EMPTY,
+            DUPLICATE_POLICY,
+            EXPLICIT_TEXT_TOO_LONG,
+            EXPLICIT_TEXT_TYPE,
+        ] {
+            assert_eq!(label.kind, LabelKind::ValidDer, "{}", label.id);
+            assert_eq!(label.visibility, Visibility::Schema);
+            assert!(!label.clause.is_empty());
+        }
+    }
+}
