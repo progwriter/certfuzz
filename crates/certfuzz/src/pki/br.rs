@@ -38,7 +38,7 @@ use super::keys::{KeyKind, KeyPool, key_indices};
 use super::name::{Attribute, Name, Rdn};
 use super::oid;
 use super::policies::{CertificatePolicies, PolicyInformation};
-use super::profile::{Case, Profile, Violations, make_case, signing_times};
+use super::profile::{Case, Profile, Violations, config_string, make_case, signing_times};
 use super::signer::Signer;
 use super::time::{Time, Validity};
 use super::{Tbs, ViolationError};
@@ -573,6 +573,10 @@ impl BrProfile {
         }
     }
 
+    fn config(&self) -> String {
+        config_string(self.id(), self.subject, self.issuer, self.violations)
+    }
+
     fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
         let b = br_parts(tc, pool, self.role, (self.subject, self.issuer), None)?;
         let entries = br_catalog();
@@ -608,7 +612,7 @@ impl BrProfile {
             }
         };
         label_br(self.role, &mut certificate, &claims);
-        make_case(self.id(), pool, tc, &certificate)
+        make_case(&self.config(), pool, tc, &certificate)
     }
 }
 
@@ -645,6 +649,10 @@ macro_rules! br_profile {
         impl Profile for $name {
             fn id(&self) -> &'static str {
                 self.0.id()
+            }
+
+            fn config(&self) -> String {
+                self.0.config()
             }
 
             fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
@@ -886,7 +894,7 @@ print('OK', n)
                 assert!(case.labels.is_empty(), "{at}: {:?}", claimed(&case));
                 assert_eq!(facts(&case.der), 0, "{at}");
                 assert_eq!(ids(&profile.check(&tree(&case))), BTreeSet::new(), "{at}");
-                assert_eq!(case.profile, profile.id());
+                assert_eq!(case.profile, profile.config());
                 ders.push(case.der);
             }
             let refs: Vec<&[u8]> = ders.iter().map(Vec::as_slice).collect();
@@ -1058,6 +1066,68 @@ print('OK', n)
     #[test]
     fn every_leaf_violation_yields_its_label_and_check_agrees() {
         forced(BrRole::Leaf);
+    }
+
+    #[test]
+    fn a_br_case_is_replayed_from_its_profile_configuration_alone() {
+        let pool = KeyPool::new(5);
+        let (ec, rsa) = (KeyKind::Ecdsa(Curve::P256), KeyKind::Rsa(2048));
+        for role in ROLES {
+            for violations in [Violations::Never, Violations::Random, Violations::Entry(5)] {
+                for (subject, issuer) in [(ec, ec), (ec, rsa), (rsa, rsa)] {
+                    // A root signs with its own key.
+                    let issuer = if role == BrRole::Root {
+                        subject
+                    } else {
+                        issuer
+                    };
+                    let config = format!(
+                        "{};subject={};issuer={};violations={}",
+                        match role {
+                            BrRole::Root => BR_ROOT,
+                            BrRole::Intermediate => BR_INTERMEDIATE,
+                            BrRole::Leaf => BR_LEAF,
+                        },
+                        subject.config_name(),
+                        issuer.config_name(),
+                        match violations {
+                            Violations::Never => "never".to_owned(),
+                            Violations::Random => "random".to_owned(),
+                            Violations::Entry(i) => format!("entry={i}"),
+                        }
+                    );
+                    let profile = crate::pki::profile_from_config(&config).expect("a profile");
+                    assert_eq!(profile.config(), config);
+                    for seed in 0..3 {
+                        let Ok(case) = case_of(profile.as_ref(), &pool, seed) else {
+                            continue;
+                        };
+                        assert_eq!(case.profile, config);
+                        let again = crate::pki::profile_from_config(&case.profile)
+                            .expect("a profile")
+                            .generate(
+                                &mut TestCase::replay(
+                                    case.choices.clone(),
+                                    Tail::Simplest,
+                                    Budget::default(),
+                                ),
+                                &KeyPool::new(case.pool_seed),
+                            )
+                            .expect("replays");
+                        assert_eq!(again, case, "{config} seed {seed}");
+                    }
+                }
+            }
+        }
+        // A root has one key, and a key the Baseline Requirements do not
+        // permit is not a profile.
+        for config in [
+            "br-root;subject=ecdsa-p256;issuer=rsa-2048;violations=never",
+            "br-leaf;subject=ed25519;issuer=ed25519;violations=never",
+            "br-leaf;subject=rsa-1024;issuer=rsa-2048;violations=never",
+        ] {
+            assert!(crate::pki::profile_from_config(config).is_err(), "{config}");
+        }
     }
 
     #[test]

@@ -96,6 +96,35 @@ impl KeyKind {
         Self::Dsa,
     ];
 
+    /// The name of the kind in a [`Case`](super::Case)'s profile
+    /// configuration: [`KeyKind::from_config_name`] reads it back, for
+    /// every kind including sizes that have no key in the pool.
+    pub fn config_name(self) -> String {
+        #[cfg(feature = "rsa")]
+        if let Self::Rsa(bits) = self {
+            return format!("rsa-{bits}");
+        }
+        #[cfg(feature = "weak-crypto")]
+        if let Self::RsaExponent3(bits) = self {
+            return format!("rsa-e3-{bits}");
+        }
+        self.name().to_owned()
+    }
+
+    /// The kind that [`KeyKind::config_name`] gave `name`, if the build has
+    /// it.
+    pub fn from_config_name(name: &str) -> Option<Self> {
+        #[cfg(feature = "weak-crypto")]
+        if let Some(bits) = name.strip_prefix("rsa-e3-") {
+            return bits.parse().ok().map(Self::RsaExponent3);
+        }
+        #[cfg(feature = "rsa")]
+        if let Some(bits) = name.strip_prefix("rsa-") {
+            return bits.parse().ok().map(Self::Rsa);
+        }
+        Self::ALL.iter().copied().find(|kind| kind.name() == name)
+    }
+
     /// A stable name, which keys are derived from: it changes only with the
     /// format version.
     pub(super) fn name(self) -> &'static str {
@@ -315,6 +344,20 @@ mod tests {
     fn spki(pool: &KeyPool, index: u8) -> Vec<u8> {
         let key = pool.signer(KeyKind::Ed25519, index).expect("in range");
         encode(&key.subject_public_key_info(), &EncodeLimits::default()).expect("encodes")
+    }
+
+    #[test]
+    fn a_kind_is_read_back_from_its_config_name() {
+        for kind in KeyKind::ALL {
+            assert_eq!(KeyKind::from_config_name(&kind.config_name()), Some(*kind));
+        }
+        #[cfg(feature = "rsa")]
+        assert_eq!(
+            KeyKind::from_config_name("rsa-1536"),
+            Some(KeyKind::Rsa(1536))
+        );
+        assert_eq!(KeyKind::from_config_name("rsa-"), None);
+        assert_eq!(KeyKind::from_config_name("ed448"), None);
     }
 
     #[test]

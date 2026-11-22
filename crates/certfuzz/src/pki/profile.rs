@@ -10,6 +10,7 @@
 //! Owns [`Case`], [`Profile`] and the profiles of this crate. Must not
 //! contain I/O, nor the stacks under test.
 
+use super::br::{BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrError, BrIntermediate, BrLeaf, BrRoot};
 use super::catalog::catalog;
 use super::generate::{sign_parts_node, tbs_parts};
 use super::keys::{KeyKind, KeyPool, key_indices};
@@ -31,7 +32,8 @@ pub const RFC5280: &str = "rfc5280";
 pub struct Case {
     /// The version of certfuzz that generated it (`CARGO_PKG_VERSION`).
     pub certfuzz_version: String,
-    /// The id of the profile ([`Profile::id`]).
+    /// The configuration of the profile ([`Profile::config`]), which
+    /// [`profile_from_config`] turns into the profile again.
     pub profile: String,
     /// The seed of the [`KeyPool`] the keys came from.
     pub pool_seed: u64,
@@ -46,8 +48,14 @@ pub struct Case {
 
 /// A rule set that generates certificates and checks them.
 pub trait Profile {
-    /// A stable id, recorded in every [`Case`].
+    /// A stable id of the kind of profile.
     fn id(&self) -> &'static str;
+
+    /// Everything that [`Profile::generate`] depends on besides the case
+    /// and the key pool, which [`profile_from_config`] reads back:
+    /// recorded in every [`Case`], so that the case can be replayed from
+    /// itself. It starts with the id.
+    fn config(&self) -> String;
 
     /// A certificate drawn from `tc`, signed with keys of `pool`.
     ///
@@ -87,7 +95,7 @@ pub(super) fn make_case(
     })
 }
 
-/// Which violation [`Rfc5280`] applies.
+/// Which violation a profile applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Violations {
     /// None: every certificate conforms.
@@ -98,6 +106,122 @@ pub enum Violations {
     Random,
     /// The entry at this index of the catalog, always.
     Entry(usize),
+}
+
+impl Violations {
+    fn config(self) -> String {
+        match self {
+            Self::Never => "never".to_owned(),
+            Self::Random => "random".to_owned(),
+            Self::Entry(index) => format!("entry={index}"),
+        }
+    }
+
+    fn from_config(text: &str) -> Option<Self> {
+        match text {
+            "never" => Some(Self::Never),
+            "random" => Some(Self::Random),
+            _ => text
+                .strip_prefix("entry=")
+                .and_then(|index| index.parse().ok())
+                .map(Self::Entry),
+        }
+    }
+}
+
+/// The configuration string of the profile `id` with these keys and
+/// violations, as [`Profile::config`] gives it.
+pub(super) fn config_string(
+    id: &str,
+    subject: KeyKind,
+    issuer: KeyKind,
+    violations: Violations,
+) -> String {
+    format!(
+        "{id};subject={};issuer={};violations={}",
+        subject.config_name(),
+        issuer.config_name(),
+        violations.config()
+    )
+}
+
+/// Why a profile configuration could not be read.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// The configuration is not `id;subject=…;issuer=…;violations=…`, or
+    /// names no profile of this crate.
+    #[error("{0:?} is not a profile configuration")]
+    Malformed(String),
+    /// A key kind that this build does not have.
+    #[error("{0:?} is not a key kind of this build")]
+    KeyKind(String),
+    /// A root is signed by its own key.
+    #[error("the issuer of a root is its subject")]
+    RootIssuer,
+    /// The key kinds are not allowed by the profile.
+    #[error("{0}")]
+    Br(#[from] BrError),
+}
+
+/// The profile that `config` ([`Profile::config`], as recorded in a
+/// [`Case`]) describes, which makes the same case from the same choices
+/// and key pool seed.
+///
+/// # Errors
+///
+/// [`ConfigError`] if `config` is not one.
+// Keep the `any` list in step with the family features (also in
+// `KeySigner::key`).
+#[cfg_attr(
+    not(any(
+        feature = "ed25519",
+        feature = "ec",
+        feature = "rsa",
+        feature = "ml-dsa",
+        feature = "dsa"
+    )),
+    expect(unreachable_code, reason = "without a family there is no key kind")
+)]
+pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError> {
+    let malformed = || ConfigError::Malformed(config.to_owned());
+    let mut fields = config.split(';');
+    let id = fields.next().ok_or_else(malformed)?;
+    let mut value = |name: &str| {
+        fields
+            .next()
+            .and_then(|field| field.strip_prefix(name))
+            .and_then(|field| field.strip_prefix('='))
+            .ok_or_else(malformed)
+    };
+    let (subject, issuer, violations) = (value("subject")?, value("issuer")?, value("violations")?);
+    if fields.next().is_some() {
+        return Err(malformed());
+    }
+    let kind = |name: &str| {
+        KeyKind::from_config_name(name).ok_or_else(|| ConfigError::KeyKind(name.to_owned()))
+    };
+    let (subject, issuer) = (kind(subject)?, kind(issuer)?);
+    let violations = Violations::from_config(violations).ok_or_else(malformed)?;
+    Ok(match id {
+        RFC5280 => Box::new(
+            Rfc5280::new(subject)
+                .with_issuer(issuer)
+                .with_violations(violations),
+        ),
+        BR_ROOT if subject != issuer => return Err(ConfigError::RootIssuer),
+        BR_ROOT => Box::new(BrRoot::new(subject)?.with_violations(violations)),
+        BR_INTERMEDIATE => Box::new(
+            BrIntermediate::new(subject)?
+                .with_issuer(issuer)?
+                .with_violations(violations),
+        ),
+        BR_LEAF => Box::new(
+            BrLeaf::new(subject)?
+                .with_issuer(issuer)?
+                .with_violations(violations),
+        ),
+        _ => return Err(malformed()),
+    })
 }
 
 /// The generic profile of RFC 5280: a v3 certificate whose validity starts
@@ -170,6 +294,10 @@ impl Profile for Rfc5280 {
         RFC5280
     }
 
+    fn config(&self) -> String {
+        config_string(RFC5280, self.subject, self.issuer, self.violations)
+    }
+
     fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
         let issuer_index = key_indices().draw(tc)?;
         let mut parts = tbs_parts(pool, self.subject, (self.issuer, issuer_index)).draw(tc)?;
@@ -201,7 +329,7 @@ impl Profile for Rfc5280 {
                 entry.build(tc, pool, self.issuer, parts)?
             }
         };
-        make_case(self.id(), pool, tc, &certificate)
+        make_case(&self.config(), pool, tc, &certificate)
     }
 
     fn check(&self, cert: &Node) -> Vec<Label> {
@@ -286,7 +414,7 @@ mod tests {
                 assert!(case.labels.is_empty(), "{at}");
                 assert_eq!(facts(&case.der), 0, "{at}");
                 assert!(profile.check(&tree(&case)).is_empty(), "{at}");
-                assert_eq!(case.profile, RFC5280);
+                assert_eq!(case.profile, profile.config());
                 assert_eq!(case.pool_seed, 1);
                 ders.push(case.der);
             }
@@ -296,6 +424,66 @@ mod tests {
             Some(result) => assert_eq!(result, Ok(ders.len())),
             None => eprintln!("python3 cryptography is not available: skipped"),
         }
+    }
+
+    /// Regenerates `case` from itself: the profile of its configuration,
+    /// its choices and the seed of its key pool.
+    fn replayed(case: &Case) -> Case {
+        let profile = profile_from_config(&case.profile).expect("a configuration");
+        assert_eq!(profile.config(), case.profile);
+        let pool = KeyPool::new(case.pool_seed);
+        let mut tc = TestCase::replay(case.choices.clone(), Tail::Simplest, Budget::default());
+        profile.generate(&mut tc, &pool).expect("replays")
+    }
+
+    #[test]
+    fn a_case_is_replayed_from_its_profile_configuration_alone() {
+        let pool = KeyPool::new(5);
+        let all = kinds();
+        for (subject, issuer) in all.iter().zip(all.iter().rev()).take(4) {
+            for violations in [
+                Violations::Never,
+                Violations::Random,
+                Violations::Entry(3),
+                Violations::Entry(catalog().len() - 1),
+            ] {
+                let profile = Rfc5280::new(*subject)
+                    .with_issuer(*issuer)
+                    .with_violations(violations);
+                for seed in 0..4 {
+                    let Ok(case) = case_of(&profile, &pool, seed) else {
+                        continue;
+                    };
+                    assert!(
+                        case.profile.starts_with("rfc5280;subject="),
+                        "{}",
+                        case.profile
+                    );
+                    assert_eq!(replayed(&case), case, "{} seed {seed}", case.profile);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_configuration_that_is_not_one_is_refused() {
+        for config in [
+            "",
+            "rfc5280",
+            "rfc5280;subject=ed25519;issuer=ed25519",
+            "rfc5280;subject=ed25519;issuer=ed25519;violations=sometimes",
+            "rfc5280;subject=ed25519;issuer=ed25519;violations=never;extra=1",
+            "rfc5280;issuer=ed25519;subject=ed25519;violations=never",
+            "x509;subject=ed25519;issuer=ed25519;violations=never",
+            "rfc5280;subject=ed448;issuer=ed25519;violations=never",
+            "rfc5280;subject=ed25519;issuer=ed25519;violations=entry=x",
+        ] {
+            assert!(profile_from_config(config).is_err(), "{config}");
+        }
+        let config = "rfc5280;subject=ed25519;issuer=ed25519;violations=entry=7";
+        let profile = profile_from_config(config).expect("valid");
+        assert_eq!(profile.config(), config);
+        assert_eq!(profile.id(), RFC5280);
     }
 
     #[test]
