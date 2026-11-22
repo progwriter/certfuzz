@@ -78,7 +78,9 @@
 //!
 //! With `memory_bytes`, the address-space limit (`RLIMIT_AS`) of the worker is
 //! set with `prlimit` right after it starts, before the HELLO is sent. Unless
-//! [`ProcessLimits::core_dumps`] is set, so is `RLIMIT_CORE`, to 0. A
+//! [`ProcessLimits::core_dumps`] is set, so is `RLIMIT_CORE`, to 0, and the
+//! worker is told with [`NO_CORE_DUMPS`] to make itself not dumpable, which
+//! a pipe `core_pattern` needs (it ignores `RLIMIT_CORE`). A
 //! crash is reported as [`Outcome::Resource`] instead of `Crash` when
 //!
 //! - the worker was killed by SIGKILL without the host sending it (the
@@ -171,10 +173,15 @@ pub struct ProcessLimits {
     pub request_timeout: Duration,
     /// The address-space limit of the worker in bytes, or `None`. Linux only.
     pub memory_bytes: Option<u64>,
-    /// Whether a crash of the worker may write a core file. Off by default:
-    /// `RLIMIT_CORE` of the worker is set to 0 right after it starts, because
-    /// the dump of a worker that exhausted its memory takes seconds and fills
-    /// the disk. Linux only; elsewhere the setting has no effect.
+    /// Whether a crash of the worker may write a core file. Off by default,
+    /// because the dump of a worker that exhausted its memory takes seconds
+    /// and fills the disk: the worker is started with the last argument
+    /// [`NO_CORE_DUMPS`] and `RLIMIT_CORE` is set to 0 right after it
+    /// starts. The limit alone is not enough: where `core_pattern` is a pipe
+    /// (systemd-coredump), the kernel hands the helper the core whatever
+    /// `RLIMIT_CORE` says, and the crash is seen only once the helper has
+    /// read it, so the worker opts out itself (spec section 9). The limit is
+    /// Linux only; elsewhere only the argument is passed.
     pub core_dumps: bool,
     /// The most workers one `run` starts after the first. A worker that dies
     /// on every request (a binary that does not start, an environment that
@@ -471,7 +478,8 @@ impl Process {
     /// Starts the worker and takes its handshake.
     ///
     /// `cmd` is started again, as it is, for every replacement; its stdio is
-    /// set here.
+    /// set here, and without [`ProcessLimits::core_dumps`] it gets the last
+    /// argument [`NO_CORE_DUMPS`].
     ///
     /// # Errors
     ///
@@ -481,6 +489,9 @@ impl Process {
     /// breaks the protocol.
     pub fn spawn(mut cmd: Command, limits: ProcessLimits) -> Result<Self, SpawnError> {
         limits.wire().validate()?;
+        if !limits.core_dumps {
+            cmd.arg(NO_CORE_DUMPS);
+        }
         let (session, handshake) = start(&mut cmd, &limits)?;
         Ok(Process {
             cmd,
@@ -671,6 +682,12 @@ impl Drop for Process {
 fn max_batch(limits: &ProcessLimits) -> usize {
     usize::try_from(limits.max_batch).unwrap_or(usize::MAX)
 }
+
+/// The argument a worker is started with, last, when it must not dump core
+/// ([`ProcessLimits::core_dumps`] off): it makes itself not dumpable
+/// (`prctl(PR_SET_DUMPABLE, 0)` on Linux) before anything else (spec
+/// section 9).
+pub const NO_CORE_DUMPS: &str = "--no-core-dumps";
 
 /// Starts a worker, sets its limits and reads its handshake.
 fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshake), SpawnError> {
@@ -1118,6 +1135,9 @@ fn exchange(
             }
         }
     };
+    // Marked before the batch goes out: a worker that fails at once could
+    // otherwise print before the mark and its message would not count.
+    let mut mark = session.stderr_mark();
     session.send_request(frame);
 
     let caps = &handshake.capabilities;
@@ -1125,7 +1145,6 @@ fn exchange(
     let memory_limit = limits.memory_bytes.is_some();
     let mut outcomes = Vec::with_capacity(count);
     let mut started = Instant::now();
-    let mut mark = session.stderr_mark();
     let fail = |outcomes: Vec<Outcome>, last: Outcome, replayable: bool| {
         let detail = match &last {
             Outcome::Crash { detail } | Outcome::Resource { detail } if replayable => {

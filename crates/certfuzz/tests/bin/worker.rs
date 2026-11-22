@@ -4,7 +4,7 @@
 //! It speaks the protocol with `certfuzz_target::codec` and does what the
 //! bytes of each request say: `accept`, `reject`, `abort`, `abort-once`,
 //! `hang`, `alloc`, `garbage`, `wrong-index`, `short`, `extra`, `exit`,
-//! `error`, `big-stderr`, `sigkill` and `alloc-message` (accepts after printing an allocation failure), `core-limit` (prints its core size limit and aborts), `abort-then-hang` (aborts the first time, hangs the replay), `end-crash` (answers, then aborts instead of ending the batch), `flood` (answers, ends the batch and
+//! `error`, `big-stderr`, `sigkill` and `alloc-message` (accepts after printing an allocation failure), `core-limit` (prints its core size limit and aborts), `core-limit-report` (rejects with its core size limit as the detail, without aborting), `abort-then-hang` (aborts the first time, hangs the replay), `end-crash` (answers, then aborts instead of ending the batch), `flood` (answers, ends the batch and
 //! then sends unsolicited verdicts of 100 KB for ever, counting them in the
 //! file `--state` with the extension `flood`), `reject-path`,
 //! `unsupported-path`, `unsupported-feature` and `path-ok` (verdicts with
@@ -21,7 +21,9 @@
 //! `--fail-from-launch N` (from that launch on it exits before the preamble),
 //! `--ignore-bye`, `--contract-version N` and `--preamble-version N` (the
 //! version it announces), `--path` (it declares the path operation with
-//! Ed25519 and `ReportsChain`).
+//! Ed25519 and `ReportsChain`), `--no-core-dumps` (it makes itself not
+//! dumpable, as the host asks). The request `dumpable` is rejected with the
+//! detail `dumpable N`, N its `PR_GET_DUMPABLE` state.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +45,7 @@ struct Args {
     contract_version: u32,
     preamble_version: u16,
     path: bool,
+    no_core_dumps: bool,
 }
 
 fn parse_args() -> Args {
@@ -54,6 +57,7 @@ fn parse_args() -> Args {
         contract_version: CONTRACT_VERSION,
         preamble_version: codec::PROTOCOL_VERSION,
         path: false,
+        no_core_dumps: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -62,6 +66,7 @@ fn parse_args() -> Args {
             "--vary" => args.vary = true,
             "--ignore-bye" => args.ignore_bye = true,
             "--path" => args.path = true,
+            "--no-core-dumps" => args.no_core_dumps = true,
             "--fail-from-launch" => {
                 args.fail_from_launch = it.next().and_then(|v| v.parse().ok());
             }
@@ -154,15 +159,15 @@ fn flood(state: &Path, out: &mut impl Write) -> ! {
 }
 
 fn main() {
-    // The tests abort this worker on purpose, many at once. Where
-    // core_pattern is a pipe (systemd-coredump), the kernel hands every
-    // abort's core to the helper whatever RLIMIT_CORE says, and the worker's
-    // output closes only when the helper has read it: 100 ms or more each,
-    // and seconds under load. A worker that is not dumpable is not dumped.
-    #[cfg(target_os = "linux")]
-    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
-        .expect("sets the worker not dumpable");
     let args = parse_args();
+    // As the spec asks of a worker started with --no-core-dumps. The tests
+    // abort this worker on purpose, many at once; where core_pattern is a
+    // pipe, each dump would hold the crash back by 100 ms or more.
+    #[cfg(target_os = "linux")]
+    if args.no_core_dumps {
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+            .expect("sets the worker not dumpable");
+    }
     let launch = args.state.as_deref().map_or(1, launches);
     if args.fail_from_launch.is_some_and(|n| launch >= n) {
         eprintln!("worker: cannot start");
@@ -341,6 +346,35 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
                 // Let the host read the line before it marks the next request.
                 sleep(Duration::from_millis(200));
                 verdict(out, i, accept_for(request));
+            }
+            b"dumpable" => {
+                #[cfg(target_os = "linux")]
+                let state = match rustix::process::dumpable_behavior().expect("reads it") {
+                    rustix::process::DumpableBehavior::NotDumpable => 0,
+                    _ => 1,
+                };
+                #[cfg(not(target_os = "linux"))]
+                let state = 1;
+                verdict(
+                    out,
+                    i,
+                    Verdict::Reject(Reject {
+                        class: RejectClass::Other,
+                        detail: format!("dumpable {state}"),
+                    }),
+                );
+            }
+            b"core-limit-report" => {
+                let limits = std::fs::read_to_string("/proc/self/limits").expect("reads limits");
+                let line = limits.lines().find(|l| l.starts_with("Max core file size"));
+                verdict(
+                    out,
+                    i,
+                    Verdict::Reject(Reject {
+                        class: RejectClass::Other,
+                        detail: line.expect("a core line").to_owned(),
+                    }),
+                );
             }
             b"core-limit" => {
                 let limits = std::fs::read_to_string("/proc/self/limits").expect("reads limits");

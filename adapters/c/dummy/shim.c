@@ -12,6 +12,8 @@
  *   overflow               extension lengths whose sum wraps around
  *   stdout-noise           print to standard output, then accept
  *   missing-serial         accept without the Serial the handshake declares
+ *   dumpable               a Reject whose detail is "dumpable=N", N what
+ *                          prctl(PR_GET_DUMPABLE) says (1 off Linux)
  *   anything else          accept; a parse reports a view computed from the
  *                          bytes (see report_view) that the tests recompute
  *
@@ -38,6 +40,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include "certfuzz_target.h"
 
@@ -161,6 +167,16 @@ static int misbehave(cf_sink *sink, const uint8_t *d, size_t n, cf_reject_class 
 	} else if (is(d, n, "overflow")) {
 		cf_extension(sink, d, SIZE_MAX, 0, d, 1);
 		cf_accept(sink);
+	} else if (is(d, n, "dumpable")) {
+		char detail[16];
+		int state = 1;
+		int len;
+
+#ifdef __linux__
+		state = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+#endif
+		len = snprintf(detail, sizeof(detail), "dumpable=%d", state);
+		cf_reject(sink, CF_REJECT_OTHER, detail, len > 0 ? (size_t)len : 0);
 	} else if (is(d, n, "bad-tag")) {
 		cf_san_begin(sink, 1);
 		cf_san_item(sink, 31, d, n);

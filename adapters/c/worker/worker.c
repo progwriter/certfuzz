@@ -19,6 +19,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+
 #include "certfuzz_target.h"
 #include "sink.h"
 #include "wire.h"
@@ -626,11 +630,34 @@ static void load_target(void)
 		fatal("shim bug: the handshake declares Path but the table has no path function");
 }
 
-int main(void)
+/*
+ * The host passes --no-core-dumps when a crash must not dump core (spec
+ * section 9). RLIMIT_CORE, which the host sets as well, does not stop a
+ * core_pattern that pipes to a helper (systemd-coredump), and the crash is
+ * seen only once the helper has read the dump; a process that is not
+ * dumpable is not dumped. Other arguments are the shim's business.
+ */
+static void apply_arguments(int argc, char **argv)
+{
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--no-core-dumps") != 0)
+			continue;
+#ifdef __linux__
+		if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+			perror("certfuzz worker: prctl(PR_SET_DUMPABLE)");
+			exit(1);
+		}
+#endif
+	}
+}
+
+int main(int argc, char **argv)
 {
 	uint8_t type;
 	bool first = true;
 	int null_fd;
+
+	apply_arguments(argc, argv);
 
 	/*
 	 * Whatever the shim or its library prints must not become a frame, and

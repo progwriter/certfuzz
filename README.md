@@ -138,10 +138,12 @@ which carries the configured deadline; the worker is killed and replaced), repor
 end of stderr (`Outcome::Crash`, replayed alone on a new worker and kept in `unreproduced()` if the replay does not
 crash), limits the worker's address space on Linux with `prlimit` (`memory_bytes`; an abort whose own stderr mentions an
 allocation failure, or a SIGKILL the host did not send, is `Outcome::Resource`) and its core dumps (off unless
-`core_dumps`), and treats a broken frame, a frame nobody asked for, a wrong verdict index or a changed handshake as a
-`Violation`. A worker that cannot be restarted, more than `max_restarts` restarts in one run, or a request that does not
-fit `max_frame` give `Outcome::NotRun`, a problem of the host that reports count and never group. The feature also
-builds `cf-test-worker` (`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/process.rs`.
+`core_dumps`: `RLIMIT_CORE` 0 and the last argument `--no-core-dumps`, on which the worker makes itself not dumpable,
+since a `core_pattern` that pipes to systemd-coredump ignores `RLIMIT_CORE`), and treats a broken frame, a frame
+nobody asked for, a wrong verdict index or a changed handshake as a `Violation`. A worker that cannot be restarted,
+more than `max_restarts` restarts in one run, or a request that does not fit `max_frame` give `Outcome::NotRun`, a
+problem of the host that reports count and never group. The feature also builds `cf-test-worker`
+(`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/process.rs`.
 
 ### Spec traceability
 

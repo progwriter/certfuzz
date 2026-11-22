@@ -36,7 +36,7 @@ fn limits() -> ProcessLimits {
 
 /// The limits of a test that waits for a hang: the deadline is short, so
 /// that the test is quick, and long enough that a crash before the hang is
-/// seen in time (the test worker does not dump core, see `tests/bin`).
+/// seen in time (the worker is started with `--no-core-dumps`).
 fn hang_limits() -> ProcessLimits {
     ProcessLimits {
         request_timeout: TIMEOUT,
@@ -623,20 +623,40 @@ fn a_worker_cannot_dump_core_unless_asked() {
         core_dumps: true,
         ..limits()
     };
+    // Asked without aborting: this worker is dumpable, and an abort would
+    // hand a real core to the system's core handler (systemd-coredump).
     let mut host = Process::spawn(worker(&[]), limits).expect("starts");
-    let outcomes = host.run(&[parse(b"core-limit")]);
-    let detail = crash_detail(&outcomes[0]);
-    let line = detail.split("stderr: ").nth(1).expect("the limit line");
+    let line = match host.run(&[parse(b"core-limit-report")]).remove(0) {
+        Outcome::Returned(Verdict::Reject(Reject { detail, .. })) => detail,
+        other => panic!("{other:?}"),
+    };
     let own = std::fs::read_to_string("/proc/self/limits").expect("reads limits");
     let own = own
         .lines()
         .find(|l| l.starts_with("Max core file size"))
         .expect("a core line");
     assert_eq!(
-        core_limits(line),
+        core_limits(&line),
         core_limits(own),
         "inherited from the test"
     );
+}
+
+#[test]
+fn a_worker_is_told_to_make_itself_not_dumpable_unless_core_dumps_are_on() {
+    let dumpable = |core_dumps: bool| {
+        let limits = ProcessLimits {
+            core_dumps,
+            ..limits()
+        };
+        let mut host = Process::spawn(worker(&[]), limits).expect("starts");
+        match host.run(&[parse(b"dumpable")]).remove(0) {
+            Outcome::Returned(Verdict::Reject(Reject { detail, .. })) => detail,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(dumpable(false), "dumpable 0");
+    assert_eq!(dumpable(true), "dumpable 1");
 }
 
 #[test]

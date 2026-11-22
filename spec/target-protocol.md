@@ -634,6 +634,15 @@ VERDICT, request 1, Parsed, with every field:
 
 ## 9. Implementing a worker
 
+The host starts a worker as a command of its configuration, with that command's own arguments. When a crash of the
+worker must not dump core, the host appends the argument `--no-core-dumps`, after the others. A worker MUST accept that
+argument wherever it appears, and when it is given, MUST make itself unable to dump core before it reads the host's
+preamble: on Linux with `prctl(PR_SET_DUMPABLE, 0)`. The host also sets the worker's `RLIMIT_CORE` to 0, but that is not
+enough: where the kernel's `core_pattern` pipes to a helper (systemd-coredump, for one), the kernel hands the helper
+the core whatever `RLIMIT_CORE` says, and the worker's output closes only once the helper has read it, which delays the
+host's view of the crash by a tenth of a second or more per dump. A worker that does not recognise an argument of its
+own command line may ignore it.
+
 A worker is a loop: write the preamble (the newest version you implement that is not above the host's, which you know
 only after reading its preamble; with one version, write yours at once; a worker that implements 2 only stops at a host
 of 1); read and check the host's preamble; read the

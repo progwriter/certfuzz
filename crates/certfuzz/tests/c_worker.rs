@@ -370,6 +370,25 @@ fn a_segfault_and_a_silent_exit_are_crashes() {
 }
 
 #[test]
+fn the_worker_makes_itself_not_dumpable_unless_core_dumps_are_on() {
+    each_variant(|path| {
+        let dumpable = |core_dumps: bool| {
+            let limits = ProcessLimits {
+                core_dumps,
+                ..limits()
+            };
+            let mut host = Process::spawn(command(path), limits).expect("the worker starts");
+            match host.run(&[parse(b"dumpable")]).remove(0) {
+                Outcome::Returned(Verdict::Reject(Reject { detail, .. })) => detail,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(dumpable(false), "dumpable=0");
+        assert_eq!(dumpable(true), "dumpable=1");
+    });
+}
+
+#[test]
 fn a_hang_is_a_timeout_and_the_rest_runs_on_a_new_worker() {
     each_variant(|path| {
         let limits = ProcessLimits {
