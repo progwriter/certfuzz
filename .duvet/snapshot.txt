@@ -382,6 +382,7 @@ SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
     TEXT[test]: | `directoryName`             | N             | -              |
     TEXT[test]: | `ediPartyName`              | N             | -              |
     TEXT[test]: | `uniformResourceIdentifier` | N             | -              |
+    TEXT[test]: | `iPAddress`                 | Y             | The entry MUST contain the IPv4 or IPv6 address that the CA has confirmed the Applicant controls or has been granted the right to use through a method specified in [Section 3.2.2.5](#3225-authentication-for-an-ip-address). The entry MUST NOT contain a Reserved IP Address. |
     TEXT[test]: | `registeredID`              | N             | -              |
 
   SECTION: [7.1.2.10.1 CA Certificate Validity](#7-1-2-10-1-ca-certificate-validity)

@@ -9,6 +9,21 @@
 //! (NOT) is [`BrLevel::Must`], a SHOULD, [`BrLevel::Should`], and a SHOULD NOT
 //! or NOT RECOMMENDED, [`BrLevel::NotRecommended`].
 //!
+//! # Known gaps
+//!
+//! Rules of the profiles that [`check_br`] does not decide yet:
+//!
+//! - a dNSName that ends in `in-addr.arpa` or `ip6.arpa` (effective 2026-03-15);
+//! - the contents of the certificatePolicies of a root (it is only flagged as
+//!   present), and the policy qualifiers beyond their type;
+//! - the string types and lengths of the subject attributes (7.1.4.2);
+//! - the `minimum` and `maximum` of a nameConstraints subtree;
+//! - an authorityInfoAccess or cRLDistributionPoints location that is not a
+//!   URI (the point of the CRL is, an AIA location is not looked at);
+//! - the hash a subordinate or subscriber certificate is signed with for its
+//!   issuer's ECDSA curve: the issuer's key is not in the certificate, so only
+//!   a root's is decided.
+//!
 //! Owns the labels, their levels and the decision of each from a tree.
 //! Must not contain generators or the violation entries.
 
@@ -83,7 +98,7 @@ pub(super) const SERIAL_OUT_OF_RANGE: Label = Label {
     visibility: Visibility::Schema,
 };
 
-/// The serial number has fewer than 64 bits, so it cannot hold 64 bits from a CSPRNG.
+/// The serial number has fewer than 8 octets (at most 56 bits), so it cannot hold 64 bits from a CSPRNG even with a small leading octet.
 pub(super) const SERIAL_LOW_ENTROPY: Label = Label {
     id: "br.serial.low-entropy",
     clause: &[
@@ -999,6 +1014,73 @@ pub(super) const LEAF_COMMON_NAME_NOT_IN_SAN: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+//= .duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name
+//= type=test
+//# | `dNSName`                   | Y             | The entry MUST contain either a Fully-Qualified Domain Name or Wildcard Domain Name that the CA has validated in accordance with [Section 3.2.2.4](#3224-validation-of-domain-authorization-or-control). Wildcard Domain Names MUST be validated for consistency with [Section 3.2.2.6](#3226-wildcard-domain-validation). The entry MUST NOT contain an Internal Name. Effective 2026-03-15, the entry MUST NOT contain a Domain Name that ends in an IP Address Reverse Zone Suffix. The Fully-Qualified Domain Name or the FQDN portion of the Wildcard Domain Name contained in the entry MUST be composed entirely of P-Labels or Non-Reserved LDH Labels joined together by a U+002E FULL STOP (".") character. The zero-length Domain Label representing the root zone of the Internet Domain Name System MUST NOT be included (e.g. "example.com" MUST be encoded as "example.com" and MUST NOT be encoded as "example.com."). |
+/// A dNSName with a Reserved LDH Label (hyphens in the third and fourth positions) that is not an XN-Label.
+pub(super) const LEAF_SAN_DNS_NAME_RESERVED_LDH: Label = Label {
+    id: "br.leaf.san-dns-name-reserved-ldh",
+    clause: &[
+        ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+//= .duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name
+//= type=test
+//# | `iPAddress`                 | Y             | The entry MUST contain the IPv4 or IPv6 address that the CA has confirmed the Applicant controls or has been granted the right to use through a method specified in [Section 3.2.2.5](#3225-authentication-for-an-ip-address). The entry MUST NOT contain a Reserved IP Address. |
+/// An iPAddress in the address block of an entry of the IANA special-purpose address registries.
+pub(super) const LEAF_SAN_RESERVED_IP: Label = Label {
+    id: "br.leaf.san-reserved-ip",
+    clause: &[
+        ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+//= .duvet/specifications/cabforum/BR.md#7-1-4-3-subscriber-certificate-common-name-attribute
+//= type=test
+//# If present, this attribute MUST contain exactly one entry that is one of the values contained in the Certificate's `subjectAltName` extension (see [Section 7.1.2.7.12](#712712-subscriber-certificate-subject-alternative-name)). The value of the field MUST be encoded as follows:
+/// A subject with more than one commonName.
+pub(super) const LEAF_COMMON_NAME_MULTIPLE: Label = Label {
+    id: "br.leaf.common-name-multiple",
+    clause: &[
+        ".duvet/specifications/cabforum/BR.md#7-1-4-3-subscriber-certificate-common-name-attribute",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+//= .duvet/specifications/cabforum/BR.md#7-1-2-10-1-ca-certificate-validity
+//= type=test
+//# | `notAfter`  | The time of signing | Unspecified |
+/// A CA certificate whose notAfter is before its notBefore, and so before the time of signing.
+pub(super) const CA_VALIDITY_REVERSED: Label = Label {
+    id: "br.ca.validity-reversed",
+    clause: &[".duvet/specifications/cabforum/BR.md#7-1-2-10-1-ca-certificate-validity"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+//= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
+//= type=test
+//# If the signing key is P-256, the signature MUST use ECDSA with SHA-256. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040302`.
+//= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
+//= type=test
+//# If the signing key is P-384, the signature MUST use ECDSA with SHA-384. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040303`.
+//= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
+//= type=test
+//# If the signing key is P-521, the signature MUST use ECDSA with SHA-512. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040304`.
+/// A certificate signed with an ECDSA key (decided for a root, whose key is its subject's) whose signature algorithm is not the one 7.1.3.2.2 requires for the curve.
+pub(super) const SIGNATURE_ECDSA_ALGORITHM_MISMATCH: Label = Label {
+    id: "br.signature.ecdsa-algorithm-mismatch",
+    clause: &[".duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 /// Every label of the Baseline Requirements profiles with its level.
 pub const BR_LABELS: &[(Label, BrLevel)] = &[
     (VERSION_NOT_V3, BrLevel::Must),
@@ -1061,6 +1143,11 @@ pub const BR_LABELS: &[(Label, BrLevel)] = &[
     (LEAF_SKI_PRESENT, BrLevel::NotRecommended),
     (LEAF_SUBJECT_ATTRIBUTE_NOT_ALLOWED, BrLevel::Must),
     (LEAF_COMMON_NAME_NOT_IN_SAN, BrLevel::Must),
+    (LEAF_SAN_DNS_NAME_RESERVED_LDH, BrLevel::Must),
+    (LEAF_SAN_RESERVED_IP, BrLevel::Must),
+    (LEAF_COMMON_NAME_MULTIPLE, BrLevel::Must),
+    (CA_VALIDITY_REVERSED, BrLevel::Must),
+    (SIGNATURE_ECDSA_ALGORITHM_MISMATCH, BrLevel::Must),
 ];
 /// The ids of the labels that [`check_br`] cannot decide, because they
 /// depend on the time of signing, which a certificate does not hold.
@@ -1487,6 +1574,93 @@ fn dns_name_ok(name: &[u8]) -> bool {
     })
 }
 
+/// Whether a label of `name` has hyphens in its third and fourth positions
+/// and is not an XN-Label: a Reserved LDH Label, which a dNSName may not
+/// have (7.1.2.7.12).
+fn has_reserved_ldh_label(name: &[u8]) -> bool {
+    name.split(|&b| b == b'.').any(|label| {
+        label.get(2..4) == Some(b"--")
+            && label
+                .get(..2)
+                .is_some_and(|prefix| !prefix.eq_ignore_ascii_case(b"xn"))
+    })
+}
+
+/// The blocks of the IANA IPv4 special-purpose address registry (as
+/// published in 2025), each as its first address and prefix length. A block
+/// that another contains (192.0.0.9/32 in 192.0.0.0/24, 255.255.255.255/32
+/// in 240.0.0.0/4) is not listed again.
+const RESERVED_V4: &[(Ipv4Addr, u32)] = &[
+    (Ipv4Addr::new(0, 0, 0, 0), 8),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(192, 0, 2, 0), 24),
+    (Ipv4Addr::new(192, 31, 196, 0), 24),
+    (Ipv4Addr::new(192, 52, 193, 0), 24),
+    (Ipv4Addr::new(192, 88, 99, 0), 24),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    (Ipv4Addr::new(192, 175, 48, 0), 24),
+    (Ipv4Addr::new(198, 18, 0, 0), 15),
+    (Ipv4Addr::new(198, 51, 100, 0), 24),
+    (Ipv4Addr::new(203, 0, 113, 0), 24),
+    (Ipv4Addr::new(240, 0, 0, 0), 4),
+];
+
+/// The blocks of the IANA IPv6 special-purpose address registry (as
+/// published in 2025), as for [`RESERVED_V4`]. 2001::/23 holds the
+/// registry's 2001:1::/32, 2001:2::/48, 2001:3::/32, 2001:4:112::/48 and
+/// the deprecated 2001:10::/28 blocks.
+const RESERVED_V6: &[(Ipv6Addr, u32)] = &[
+    (Ipv6Addr::UNSPECIFIED, 128),
+    (Ipv6Addr::LOCALHOST, 128),
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
+    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
+    (Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
+    (Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 64),
+    (Ipv6Addr::new(0x100, 0, 0, 1, 0, 0, 0, 0), 64),
+    (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 23),
+    (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32),
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16),
+    (Ipv6Addr::new(0x2620, 0x4f, 0x8000, 0, 0, 0, 0, 0), 48),
+    (Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20),
+    (Ipv6Addr::new(0x5f00, 0, 0, 0, 0, 0, 0, 0), 16),
+    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
+    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
+];
+
+/// Whether the iPAddress `octets` is a Reserved IP Address (1.6.1).
+/// `None` if it is not a 4 or 16 octet address.
+fn is_reserved_ip(octets: &[u8]) -> Option<bool> {
+    match octets.len() {
+        4 => {
+            let address = u32::from(Ipv4Addr::from(<[u8; 4]>::try_from(octets).ok()?));
+            Some(RESERVED_V4.iter().any(|&(block, prefix)| {
+                address >> (32 - prefix) == u32::from(block) >> (32 - prefix)
+            }))
+        }
+        16 => {
+            let address = u128::from(Ipv6Addr::from(<[u8; 16]>::try_from(octets).ok()?));
+            Some(RESERVED_V6.iter().any(|&(block, prefix)| {
+                address >> (128 - prefix) == u128::from(block) >> (128 - prefix)
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// The curve of an ECDSA SubjectPublicKeyInfo in the exact encoding of
+/// 7.1.3.1.
+fn ec_curve(spki: &Node) -> Option<Curve> {
+    let given = der(children(spki).first()?);
+    [Curve::P256, Curve::P384, Curve::P521]
+        .into_iter()
+        .find(|&curve| der(&public_key_algorithm(PublicKeyAlgorithm::Ecdsa(curve))) == given)
+}
+
 /// The text of an iPAddress entry as a commonName writes it: dotted
 /// decimal, or the RFC 5952 form of an IPv6 address, which is what the
 /// `Display` of [`Ipv6Addr`] gives.
@@ -1515,11 +1689,20 @@ fn san_labels(subject: &Node, exts: &[Node], out: &mut Vec<Label>) {
         match (name.tag.class, name.tag.number) {
             (Class::ContextSpecific, 2) => {
                 dns = true;
-                if string_octets(name).is_some_and(|text| !dns_name_ok(&text)) {
+                let text = string_octets(name);
+                if text.as_deref().is_some_and(|text| !dns_name_ok(text)) {
                     out.push(LEAF_SAN_DNS_NAME_MALFORMED);
                 }
+                if text.as_deref().is_some_and(has_reserved_ldh_label) {
+                    out.push(LEAF_SAN_DNS_NAME_RESERVED_LDH);
+                }
             }
-            (Class::ContextSpecific, 7) => ip = true,
+            (Class::ContextSpecific, 7) => {
+                ip = true;
+                if string_octets(name).is_some_and(|octets| is_reserved_ip(&octets) == Some(true)) {
+                    out.push(LEAF_SAN_RESERVED_IP);
+                }
+            }
             _ => other = true,
         }
     }
@@ -1529,7 +1712,11 @@ fn san_labels(subject: &Node, exts: &[Node], out: &mut Vec<Label>) {
     if other {
         out.push(LEAF_SAN_OTHER_NAME_TYPE);
     }
-    for common_name in attribute_values(subject, oid::COMMON_NAME) {
+    let common_names = attribute_values(subject, oid::COMMON_NAME);
+    if common_names.len() > 1 {
+        out.push(LEAF_COMMON_NAME_MULTIPLE);
+    }
+    for common_name in common_names {
         let Some(common_name) = common_name else {
             continue;
         };
@@ -1674,8 +1861,9 @@ fn allowed_extensions(role: BrRole) -> Vec<Arcs> {
 /// certificate is too long only if it is too long for each, and needs
 /// cRLDistributionPoints only if it is short-lived for none. Not decided
 /// either: the rules about what the CA has verified (the names, the
-/// domains, a Reserved IP Address), the entropy of a serial number beyond
-/// its length, the keyIdentifier of the issuer, the criticality of the
+/// domains), the entropy of a serial number beyond its length (a serial of
+/// fewer than 8 octets is flagged, as 64 random bits with a small leading
+/// octet still fill 8), the keyIdentifier of the issuer, the criticality of the
 /// extensions whose table only says N, the uniqueness of subject key
 /// identifiers and names across certificates, and the content of an
 /// issuer name (it is the subject of the issuing CA, which is not here).
@@ -1700,7 +1888,9 @@ pub fn check_br(role: BrRole, cert: &Node) -> Vec<Label> {
     let value = contents(serial);
     match positive_bits(value) {
         Some(bits) if bits <= 159 => {
-            if bits < 64 {
+            // 64 random bits are 8 octets, or 7 and a few bits when the top
+            // octet is small, so only fewer octets than that cannot hold them.
+            if bits <= 56 {
                 out.push(SERIAL_LOW_ENTROPY);
             }
         }
@@ -1757,6 +1947,13 @@ pub fn check_br(role: BrRole, cert: &Node) -> Vec<Label> {
             }
             if period.is_some_and(|(_, secs)| !(2922 * DAY..=9132 * DAY).contains(&secs)) {
                 out.push(ROOT_VALIDITY_OUT_OF_RANGE);
+            }
+            // Only a root's signing key is in the certificate.
+            if let Some(curve) = ec_curve(spki) {
+                let required = der(&signature_algorithm(SignatureAlgorithm::Ecdsa(curve)));
+                if inner != required || outer != required {
+                    out.push(SIGNATURE_ECDSA_ALGORITHM_MISMATCH);
+                }
             }
             if ext(oid::EXT_KEY_USAGE).is_some() {
                 out.push(ROOT_EKU_PRESENT);
@@ -1823,6 +2020,9 @@ pub fn check_br(role: BrRole, cert: &Node) -> Vec<Label> {
         }
     }
     if role != BrRole::Leaf {
+        if period.is_some_and(|(_, secs)| secs <= 0) {
+            out.push(CA_VALIDITY_REVERSED);
+        }
         ca_labels(role, subject, exts, &mut out);
     }
     let mut seen = Vec::new();

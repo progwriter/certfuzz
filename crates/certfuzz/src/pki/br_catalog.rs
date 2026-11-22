@@ -40,6 +40,7 @@ use super::tbs_view::{Decoded, find_extension, key_usage};
 use super::{ViolationError, algorithm};
 use crate::asn1::{Body, Label, Node, integer_bytes};
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers};
+use std::net::Ipv6Addr;
 
 const DAY: i64 = 86_400;
 
@@ -85,15 +86,23 @@ impl BrEntry {
 
 /// Labels that no entry can make, each with the reason. Every `br.*` label
 /// is in [`br_catalog`] or here.
-pub const BR_EXCLUDED: &[(&str, &str)] = &[(
-    "br.key.rsa-modulus-not-multiple-of-8",
-    "the key pool has no RSA key whose modulus size is not a multiple of 8",
-)];
+pub const BR_EXCLUDED: &[(&str, &str)] = &[
+    (
+        "br.key.rsa-modulus-not-multiple-of-8",
+        "the key pool has no RSA key whose modulus size is not a multiple of 8",
+    ),
+    (
+        "br.signature.ecdsa-algorithm-mismatch",
+        "an ECDSA signer hashes with the hash of its curve, so a certificate signed with another hash \
+         would need a signer that does not exist",
+    ),
+];
 
 const ALL: &[BrRole] = &[BrRole::Root, BrRole::Intermediate, BrRole::Leaf];
 const CA: &[BrRole] = &[BrRole::Root, BrRole::Intermediate];
 const NOT_ROOT: &[BrRole] = &[BrRole::Intermediate, BrRole::Leaf];
 const ROOT: &[BrRole] = &[BrRole::Root];
+const INTERMEDIATE: &[BrRole] = &[BrRole::Intermediate];
 const LEAF: &[BrRole] = &[BrRole::Leaf];
 
 const fn entry(label: Label, roles: &'static [BrRole], apply: BrFn) -> BrEntry {
@@ -665,14 +674,6 @@ static CATALOG: &[BrEntry] = &[
         let extra = seconds(integers(1..=100).draw(tc)?)?;
         b.set_validity(signing, signing + (longest + extra) * DAY)
     }),
-    entry(LEAF_VALIDITY_NOT_RECOMMENDED, LEAF, |b, tc, _| {
-        let signing = b.signing.unix_seconds();
-        let longest = max_leaf_validity_days(signing - 2 * DAY);
-        // The inclusive period is more than `longest - 1` days and at most
-        // `longest`, so only the SHOULD NOT limit is exceeded.
-        let extra = seconds(integers(0..=DAY.unsigned_abs() - 1).draw(tc)?)?;
-        b.set_validity(signing, signing + (longest - 1) * DAY + extra)
-    }),
     entry(LEAF_SAN_MISSING, LEAF, |b, _, _| {
         let mut names = leaf_of(b)?;
         names.common_name = None;
@@ -786,6 +787,60 @@ static CATALOG: &[BrEntry] = &[
         let mut names = leaf_of(b)?;
         names.common_name = Some("not-in-san.example".to_owned());
         b.install_leaf(names, None)
+    }),
+    entry(LEAF_VALIDITY_NOT_RECOMMENDED, LEAF, |b, tc, _| {
+        let signing = b.signing.unix_seconds();
+        let longest = max_leaf_validity_days(signing - 2 * DAY);
+        // The inclusive period is more than `longest - 1` days and at most
+        // `longest`, so only the SHOULD NOT limit is exceeded.
+        let extra = seconds(integers(0..=DAY.unsigned_abs() - 1).draw(tc)?)?;
+        b.set_validity(signing, signing + (longest - 1) * DAY + extra)
+    }),
+    entry(LEAF_SAN_DNS_NAME_RESERVED_LDH, LEAF, |b, tc, _| {
+        let mut names = leaf_of(b)?;
+        let bad = match integers(0..=2).draw(tc)? {
+            0 => "ab--cd.example.com",
+            1 => "*.xx--yy.example.org",
+            _ => "a1--b2.example.net",
+        };
+        names.names.push(GeneralName::dns(bad));
+        b.install_leaf(names, None)
+    }),
+    entry(LEAF_SAN_RESERVED_IP, LEAF, |b, tc, _| {
+        let mut names = leaf_of(b)?;
+        let address = match integers(0..=7).draw(tc)? {
+            0 => vec![10, 0, 0, 1],
+            1 => vec![127, 0, 0, 1],
+            2 => vec![169, 254, 1, 1],
+            3 => vec![172, 16, 0, 9],
+            4 => vec![192, 168, 1, 1],
+            5 => vec![192, 0, 2, 7],
+            6 => Ipv6Addr::LOCALHOST.octets().to_vec(),
+            _ => Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1).octets().to_vec(),
+        };
+        names.names.push(GeneralName::Ip(address));
+        b.install_leaf(names, None)
+    }),
+    entry(LEAF_COMMON_NAME_MULTIPLE, LEAF, |b, _, _| {
+        let names = leaf_of(b)?;
+        let value = names
+            .common_name
+            .clone()
+            .or_else(|| names.first_dns())
+            .ok_or(ViolationError::NotApplicable)?;
+        let mut rdns = Vec::new();
+        if let Some(code) = &names.country {
+            rdns.push(country(code));
+        }
+        rdns.push(common_name(&value));
+        rdns.push(common_name(&value));
+        b.install_leaf(names, Some(Name(rdns)))
+    }),
+    // A root that ends before it starts is out of range too, so the entry is
+    // for the subordinate CA only.
+    entry(CA_VALIDITY_REVERSED, INTERMEDIATE, |b, tc, _| {
+        let back = seconds(integers(1..=100 * DAY.unsigned_abs()).draw(tc)?)?;
+        b.set_validity(b.not_before, b.not_before - back)
     }),
 ];
 

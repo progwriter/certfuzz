@@ -769,7 +769,7 @@ mod tests {
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
     use crate::pki::br_rules::{BR_LABELS, BR_NOT_CHECKED, br_level};
     use crate::pki::testing::{facts, python_loads, python_runs};
-    use crate::pki::{Curve, Rfc5280};
+    use crate::pki::{Curve, Rfc5280, Serial};
 
     const ROLES: [BrRole; 3] = [BrRole::Root, BrRole::Intermediate, BrRole::Leaf];
 
@@ -831,7 +831,10 @@ mod tests {
             // is both.
             "br.signature.algorithm-not-allowed" => &["br.key.algorithm-not-allowed"],
             "br.key.algorithm-not-allowed" => &["br.signature.algorithm-not-allowed"],
-            "br.signature.algorithm-mismatch" => &["pki.algorithm.mismatch"],
+            "br.signature.algorithm-mismatch" => &[
+                "pki.algorithm.mismatch",
+                "br.signature.ecdsa-algorithm-mismatch",
+            ],
             "br.ca.basic-constraints-invalid" => &[
                 "pki.basic-constraints.ca-not-critical",
                 "pki.key-usage.cert-sign-without-ca",
@@ -1554,6 +1557,212 @@ print('OK', n)
             let cert = b.sign(&mut tc, &pool).expect("signs");
             let found = ids(&check_br(BrRole::Root, &cert));
             assert_eq!(found.contains("br.aki.contents"), differs);
+        }
+    }
+
+    fn root_parts(pool: &KeyPool, kind: KeyKind) -> (BrParts, TestCase) {
+        let mut tc = TestCase::random(0, Budget::default());
+        let b = br_parts(&mut tc, pool, BrRole::Root, (kind, kind), None).expect("builds");
+        (b, tc)
+    }
+
+    fn found_in(
+        role: BrRole,
+        mut b: BrParts,
+        tc: &mut TestCase,
+        pool: &KeyPool,
+    ) -> BTreeSet<&'static str> {
+        let cert = b.sign(tc, pool).expect("signs");
+        b.claims.clear();
+        ids(&check_br(role, &cert))
+    }
+
+    #[test]
+    fn a_dns_name_may_not_have_a_reserved_ldh_label_unless_it_is_an_xn_label() {
+        let pool = KeyPool::new(1);
+        for (name, flagged) in [
+            ("ab--cd.example.com", true),
+            ("*.ab--cd.example.com", true),
+            ("www.ab--cd.example.com", true),
+            ("xn--bcher-kva.example.com", false),
+            ("XN--bcher-kva.example.com", false),
+            ("a-b--c.example.com", false),
+            ("a--b.example.com", false),
+        ] {
+            let (mut b, mut tc) = leaf_parts(&pool);
+            b.install_leaf(names_of(name), None).expect("installs");
+            let found = labels_of(b, &mut tc, &pool);
+            assert_eq!(
+                found.contains("br.leaf.san-dns-name-reserved-ldh"),
+                flagged,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reserved_ip_address_in_the_san_is_flagged() {
+        let pool = KeyPool::new(1);
+        let v6 = |text: &str| {
+            text.parse::<std::net::Ipv6Addr>()
+                .expect("an address")
+                .octets()
+                .to_vec()
+        };
+        let cases = [
+            (vec![10, 1, 2, 3], true),
+            (vec![11, 1, 2, 3], false),
+            (vec![100, 64, 0, 1], true),
+            (vec![100, 128, 0, 1], false),
+            (vec![127, 0, 0, 1], true),
+            (vec![169, 254, 0, 1], true),
+            (vec![172, 16, 0, 1], true),
+            (vec![172, 31, 255, 255], true),
+            (vec![172, 32, 0, 1], false),
+            (vec![192, 168, 0, 1], true),
+            (vec![192, 169, 0, 1], false),
+            (vec![198, 19, 0, 1], true),
+            (vec![198, 20, 0, 1], false),
+            (vec![203, 0, 113, 9], true),
+            (vec![224, 0, 0, 1], false),
+            (vec![240, 0, 0, 1], true),
+            (vec![255, 255, 255, 255], true),
+            (v6("::1"), true),
+            (v6("::"), true),
+            (v6("::ffff:10.0.0.1"), true),
+            (v6("fe80::1"), true),
+            (v6("fd00::1"), true),
+            (v6("2001:db8::1"), true),
+            (v6("2002::1"), true),
+            (v6("2606:4700::1111"), false),
+            (v6("2001:4860:4860::8888"), false),
+        ];
+        for (address, flagged) in cases {
+            let (mut b, mut tc) = leaf_parts(&pool);
+            let leaf = LeafNames {
+                names: vec![GeneralName::Ip(address.clone())],
+                country: None,
+                common_name: None,
+            };
+            b.install_leaf(leaf, None).expect("installs");
+            let found = labels_of(b, &mut tc, &pool);
+            assert_eq!(
+                found.contains("br.leaf.san-reserved-ip"),
+                flagged,
+                "{address:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_common_names_are_flagged_even_when_both_are_in_the_san() {
+        let pool = KeyPool::new(1);
+        for (count, flagged) in [(1, false), (2, true)] {
+            let (mut b, mut tc) = leaf_parts(&pool);
+            b.install_leaf(names_of("www.example.com"), None)
+                .expect("installs");
+            let name = Name(
+                (0..count)
+                    .map(|_| Rdn::single(Attribute::new(oid::COMMON_NAME, "www.example.com")))
+                    .collect(),
+            );
+            b.parts.tbs.subject = name.to_node();
+            let found = labels_of(b, &mut tc, &pool);
+            assert_eq!(found.contains("br.leaf.common-name-multiple"), flagged);
+            assert!(!found.contains("br.leaf.common-name-not-in-san"));
+        }
+    }
+
+    #[test]
+    fn a_ca_certificate_that_ends_before_it_starts_is_flagged() {
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        for role in [BrRole::Root, BrRole::Intermediate] {
+            for (extra, flagged) in [(2, false), (1, false), (0, false), (-1, true)] {
+                let mut tc = TestCase::random(0, Budget::default());
+                let mut b = br_parts(&mut tc, &pool, role, (kind, kind), None).expect("builds");
+                let start = b.not_before;
+                // notAfter == notBefore is a period of one second.
+                b.set_validity(start, start + extra).expect("times");
+                let found = found_in(role, b, &mut tc, &pool);
+                assert_eq!(
+                    found.contains("br.ca.validity-reversed"),
+                    flagged,
+                    "{role:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_validity_of_a_root_is_counted_through_the_last_second() {
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        // 2922 days less a second is 2922 days; one second less is 2921.
+        for (period, flagged) in [
+            (2922 * DAY - 2, true),
+            (2922 * DAY - 1, false),
+            (9132 * DAY - 1, false),
+            (9132 * DAY, true),
+        ] {
+            let (mut b, mut tc) = root_parts(&pool, kind);
+            let start = b.not_before;
+            b.set_validity(start, start + period).expect("times");
+            let found = found_in(BrRole::Root, b, &mut tc, &pool);
+            assert_eq!(
+                found.contains("br.root.validity-out-of-range"),
+                flagged,
+                "{period}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_signed_with_the_wrong_hash_for_its_curve_is_flagged() {
+        let pool = KeyPool::new(1);
+        for (kind, curve) in [
+            (KeyKind::Ecdsa(Curve::P256), Curve::P256),
+            (KeyKind::Ecdsa(Curve::P384), Curve::P384),
+        ] {
+            for other in [Curve::P256, Curve::P384, Curve::P521] {
+                let (mut b, mut tc) = root_parts(&pool, kind);
+                b.parts.tbs.signature =
+                    crate::pki::signature_algorithm(crate::pki::SignatureAlgorithm::Ecdsa(other));
+                let found = found_in(BrRole::Root, b, &mut tc, &pool);
+                assert_eq!(
+                    found.contains("br.signature.ecdsa-algorithm-mismatch"),
+                    other != curve,
+                    "{kind:?} {other:?}"
+                );
+            }
+        }
+        let (b, mut tc) = root_parts(&pool, KeyKind::Rsa(2048));
+        let found = found_in(BrRole::Root, b, &mut tc, &pool);
+        assert!(!found.contains("br.signature.ecdsa-algorithm-mismatch"));
+    }
+
+    #[test]
+    fn a_serial_number_has_low_entropy_only_below_eight_octets() {
+        let pool = KeyPool::new(1);
+        let cases = [
+            (vec![0x7f; 7], true),
+            (vec![1, 2, 3, 4, 5, 6, 7], true),
+            // A 64-bit draw may start with a small octet: 57 bits.
+            (vec![1, 2, 3, 4, 5, 6, 7, 8], false),
+            (vec![0x80, 2, 3, 4, 5, 6, 7, 8], false),
+            (vec![0x7f; 20], false),
+        ];
+        for (magnitude, flagged) in cases {
+            let (mut b, mut tc) = leaf_parts(&pool);
+            b.parts.tbs.serial = Serial::from_magnitude(&magnitude)
+                .expect("a serial")
+                .to_node();
+            let found = labels_of(b, &mut tc, &pool);
+            assert_eq!(
+                found.contains("br.serial.low-entropy"),
+                flagged,
+                "{magnitude:?}"
+            );
         }
     }
 
