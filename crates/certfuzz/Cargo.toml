@@ -52,6 +52,7 @@ required-features = ["cli"]
 
 [dependencies]
 thiserror = "2"
+certfuzz-target = { path = "../certfuzz-target", version = "0.0.0" }
 rand_core = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"], optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }

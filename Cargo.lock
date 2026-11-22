@@ -80,6 +80,7 @@ dependencies = [
 name = "certfuzz"
 version = "0.0.0"
 dependencies = [
+ "certfuzz-target",
  "criterion",
  "dsa",
  "ed25519-dalek",
