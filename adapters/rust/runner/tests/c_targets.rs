@@ -534,7 +534,7 @@ fn the_declarations_are_valid_and_name_the_library() {
         assert_eq!(c.validate(), Ok(()), "{lib}");
         assert_eq!(
             c.ops.iter().copied().collect::<Vec<_>>(),
-            [Op::Parse, Op::Verify]
+            [Op::Parse, Op::Verify, Op::Path]
         );
         let fields = [
             Field::Serial,

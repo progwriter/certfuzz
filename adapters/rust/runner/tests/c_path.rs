@@ -1,0 +1,960 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The path operation of the C shims for AWS-LC, OpenSSL and BoringSSL
+//! (`adapters/c/common/ossl.c`) through `host::process`, against chain cases
+//! made by certfuzz's `pki`, so that the host's gate and its checks of a
+//! chain apply to every answer.
+//!
+//! The workers are built by `cargo xtask build-c-adapters`; a library that is
+//! not built is skipped with a note. The libraries are built in the plain
+//! variant only, so there is no sanitizer run.
+#![cfg(target_os = "linux")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use certfuzz::asn1::{
+    Body, Class, EncodeLimits, Limits, Node, Path, Tag, encode, node_at_mut, parse,
+};
+use certfuzz::diff::{path_context, path_requirements};
+use certfuzz::engine::{Budget, TestCase};
+use certfuzz::host::process::{Process, ProcessLimits};
+use certfuzz::pki::generate::sign_parts;
+use certfuzz::pki::{
+    CertificatePolicies, ChainProfile, Curve, EdgeDefect, Expectation, KeyKind, KeyPool, PathCase,
+    PolicyInformation, TrustGraph, bettertls_cases,
+};
+use certfuzz_target::{
+    Feature, Op, Outcome, PathContext, PathRequirements, PeerName, PolicyInput, Purpose, Reject,
+    RejectClass, Request, Requirement, Response, SigAlg, Verdict,
+};
+
+const LIBS: [&str; 3] = ["aws-lc", "openssl", "boringssl"];
+const POOL_SEED: u64 = 41;
+
+fn worker(lib: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/c")
+        .join(lib)
+        .join("plain/certfuzz-worker");
+    if path.exists() {
+        Some(path)
+    } else {
+        eprintln!(
+            "skipped: {lib}: {} is not built (cargo xtask fetch-c-libs, then build-c-adapters)",
+            path.display()
+        );
+        None
+    }
+}
+
+fn host(lib: &str) -> Option<Process> {
+    let limits = ProcessLimits {
+        request_timeout: Duration::from_secs(30),
+        ..ProcessLimits::default()
+    };
+    let path = worker(lib)?;
+    Some(Process::spawn(Command::new(path), limits).expect("the worker starts"))
+}
+
+fn each_lib(mut test: impl FnMut(&'static str, &mut Process)) {
+    for lib in LIBS {
+        if let Some(mut host) = host(lib) {
+            test(lib, &mut host);
+        }
+    }
+}
+
+/// What a library answered to a path request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted(Vec<u32>),
+    Rejected(Reject),
+    /// The host did not send it: the request needs what the target does not
+    /// declare.
+    Gated,
+}
+
+impl Answer {
+    fn accepted(&self) -> bool {
+        matches!(self, Answer::Accepted(_))
+    }
+
+    fn class(&self) -> Option<RejectClass> {
+        match self {
+            Answer::Rejected(r) => Some(r.class),
+            _ => None,
+        }
+    }
+}
+
+/// A path request: the pool, the leaf, the intermediates and the anchors.
+#[derive(Clone, Debug)]
+struct Pool {
+    certs: Vec<Vec<u8>>,
+    leaf: u32,
+    intermediates: Vec<u32>,
+    anchors: Vec<u32>,
+}
+
+impl Pool {
+    fn of(case: &PathCase) -> Self {
+        Self {
+            certs: case.certs.clone(),
+            leaf: case.leaf,
+            intermediates: case.intermediates.clone(),
+            anchors: case.anchors.clone(),
+        }
+    }
+}
+
+/// The answer of `host` to `pool` in `context`, signed as `case` says,
+/// through the host's gate and checks.
+fn ask_pool(host: &mut Process, case: &PathCase, pool: &Pool, context: &PathContext) -> Answer {
+    let certs: Vec<&[u8]> = pool.certs.iter().map(Vec::as_slice).collect();
+    let request = Request::Path {
+        certs: &certs,
+        leaf: pool.leaf,
+        intermediates: &pool.intermediates,
+        anchors: &pool.anchors,
+        context,
+    };
+    let needs = PathRequirements::new(context, path_requirements(case).edges);
+    if !host.handshake().capabilities.supports_path(&needs) {
+        return Answer::Gated;
+    }
+    let outcome = host
+        .run_gated(&[request], &[Some(Requirement::Path(needs))])
+        .remove(0);
+    match outcome {
+        Outcome::Returned(Verdict::Accept(Response::Path { chain: Some(chain) })) => {
+            Answer::Accepted(chain)
+        }
+        Outcome::Returned(Verdict::Reject(reject)) => Answer::Rejected(reject),
+        other => panic!(
+            "not a path answer: {other:?} for leaf {} intermediates {:?} anchors {:?}",
+            pool.leaf, pool.intermediates, pool.anchors
+        ),
+    }
+}
+
+fn ask_in(host: &mut Process, case: &PathCase, context: &PathContext) -> Answer {
+    ask_pool(host, case, &Pool::of(case), context)
+}
+
+fn ask(host: &mut Process, case: &PathCase) -> Answer {
+    ask_in(host, case, &path_context(&case.context))
+}
+
+fn profile() -> ChainProfile {
+    ChainProfile::new(vec![KeyKind::Ed25519, KeyKind::Ecdsa(Curve::P256)])
+        .expect("kinds")
+        .with_defects_max(2)
+        .with_extras_max(2)
+}
+
+fn generate(profile: &ChainProfile, pool: &KeyPool, seed: u64) -> PathCase {
+    profile
+        .generate(&mut TestCase::random(seed, Budget::default()), pool)
+        .expect("generates")
+}
+
+/// The ids of the chain labels of a case, sorted, without repeats.
+fn ids(case: &PathCase) -> Vec<&'static str> {
+    let mut ids: Vec<&'static str> = case
+        .labels
+        .iter()
+        .flatten()
+        .chain(&case.context_labels)
+        .map(|l| l.id)
+        .filter(|id| id.starts_with("pki.chain."))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Whether the issuer a library picks may not be the one on the
+/// generator's path: an issuer ambiguous by name, or a decoy that a
+/// certificate's authorityKeyIdentifier names (the libraries match it).
+fn ambiguous(case: &PathCase) -> bool {
+    let ids = ids(case);
+    ids.contains(&"pki.chain.ambiguous-issuer") || ids.contains(&"pki.chain.aki-names-decoy")
+}
+
+fn reachable(case: &PathCase) -> Option<&[u32]> {
+    match &case.expected {
+        Expectation::Reachable(path) => Some(path),
+        Expectation::Unreachable(_) => None,
+    }
+}
+
+/// A case with a valid path of at least `intermediates` intermediates, no
+/// defect, no extra and a leaf with an IP address.
+fn plain_case(intermediates: usize) -> PathCase {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile().with_defects_max(0).with_extras_max(0);
+    (0..1000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .find(|case| {
+            case.graph.leaf_names.len() == 2
+                && reachable(case).is_some_and(|p| p.len() >= intermediates + 2)
+        })
+        .expect("a case")
+}
+
+// ---- The declaration ----
+
+/// The features of `lib`'s path, as its shim's comment derives them from the
+/// library's source.
+fn path_features(lib: &str) -> BTreeSet<Feature> {
+    let mut features = BTreeSet::from([
+        Feature::RejectsTrailingData,
+        Feature::PeerNameDns,
+        Feature::PeerNameIp,
+        Feature::PeerNameEmail,
+        Feature::PurposeCheck,
+        Feature::KeyUsageCheck,
+        Feature::MaxDepth,
+        Feature::PolicyCheck,
+        Feature::NameConstraintsDns,
+        Feature::NameConstraintsEmail,
+        Feature::NameConstraintsDn,
+        Feature::NameConstraintsUri,
+        Feature::ChecksAnchorValidity,
+        Feature::ChecksAnchorBasicConstraints,
+        Feature::AnchorOfferedAsIntermediate,
+        Feature::CaCertAsAnchor,
+        Feature::ReportsChain,
+    ]);
+    if lib != "boringssl" {
+        features.insert(Feature::NameConstraintsIp);
+    }
+    features
+}
+
+#[test]
+fn the_path_declaration_follows_each_librarys_source() {
+    each_lib(|lib, host| {
+        let h = host.handshake();
+        assert!(h.build.contains("PARTIAL_CHAIN"), "{}", h.build);
+        assert_eq!(
+            h.build.contains("X509_STRICT"),
+            lib == "openssl",
+            "{}",
+            h.build
+        );
+        let c = &h.capabilities;
+        assert!(c.ops.contains(&Op::Path), "{lib}");
+        assert_eq!(c.features, path_features(lib), "{lib}");
+        for alg in SigAlg::ALL {
+            let verify = c.sig_algs.get(&(Op::Verify, alg));
+            let path = c.sig_algs.get(&(Op::Path, alg));
+            if lib == "boringssl" && alg == SigAlg::RsaPkcs1Sha1 {
+                assert!(verify.is_some() && path.is_none(), "{lib} {alg:?}");
+            } else {
+                assert_eq!(path, verify, "{lib} {alg:?}");
+            }
+        }
+    });
+}
+
+// ---- Generated chains ----
+
+/// One library's answers to the generated chains.
+#[derive(Default)]
+struct Tally {
+    cases: usize,
+    agreed: usize,
+    plain: usize,
+    plain_agreed: usize,
+    /// Disagreements by kind.
+    differ: BTreeMap<String, usize>,
+}
+
+/// Every library's answers to `cases` generated chains, against the
+/// generator's expectation.
+fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile();
+    let generated: Vec<PathCase> = (0..cases)
+        .map(|seed| generate(&profile, &pool, seed))
+        .collect();
+    let mut out = BTreeMap::new();
+    each_lib(|lib, host| {
+        let mut t = Tally::default();
+        for case in &generated {
+            let answer = ask(host, case);
+            assert_ne!(answer, Answer::Gated, "{lib}: {case:?}");
+            t.cases += 1;
+            let greedy = ambiguous(case);
+            t.plain += usize::from(!greedy);
+            let expected = reachable(case);
+            if expected.is_some() == answer.accepted() {
+                t.agreed += 1;
+                t.plain_agreed += usize::from(!greedy);
+                if let (Some(path), Answer::Accepted(chain), false) = (expected, &answer, greedy) {
+                    assert_eq!(chain, path, "{lib}: the chain of {case:?}");
+                }
+                continue;
+            }
+            let key = match (&answer, greedy) {
+                (Answer::Rejected(r), true) => {
+                    format!("ambiguous issuer, reachable, rejected: {}", r.detail)
+                }
+                (Answer::Rejected(r), false) => {
+                    format!("reachable, rejected: {} {:?}", r.detail, ids(case))
+                }
+                (_, true) => "ambiguous issuer, unreachable, accepted".to_owned(),
+                (_, false) => format!("unreachable, accepted {:?}", ids(case)),
+            };
+            *t.differ.entry(key).or_insert(0) += 1;
+        }
+        out.insert(lib, t);
+    });
+    out
+}
+
+/// Over 1000 generated chains each library agrees with the generator on
+/// every case without an ambiguous issuer, except OpenSSL's X509_STRICT
+/// refusal of a CA without keyUsage (RFC 5280 4.2.1.3 says a CA's
+/// certificate MUST have it; 6.1.4 (n) does not ask for it); it accepts no
+/// chain the generator expects unreachable, and where the path is unique it
+/// reports the generator's path. Greedy issuer choices are counted, not
+/// asserted (`BacktrackingPathBuilder` is not declared). Run with
+/// `--nocapture` for the numbers.
+#[test]
+fn generated_chains_agree_with_the_expectation_but_for_greedy_choices() {
+    for (lib, t) in tallies(1000) {
+        eprintln!(
+            "{lib}: {} of {} agree; without an ambiguous issuer {} of {}",
+            t.agreed, t.cases, t.plain_agreed, t.plain
+        );
+        for (kind, n) in &t.differ {
+            eprintln!("  {n:4} {kind}");
+            assert!(
+                !kind.contains("accepted"),
+                "{lib} accepts an unreachable chain: {kind}"
+            );
+            assert!(
+                kind.starts_with("ambiguous")
+                    || (lib == "openssl"
+                        && kind.contains("CA cert does not include key usage extension")
+                        && kind.contains("pki.chain.ca-no-key-usage")),
+                "{lib}: {kind}"
+            );
+        }
+        assert!(t.plain > 300, "{lib}: {}", t.plain);
+    }
+}
+
+/// The class each defect is rejected with, as the libraries' error codes
+/// map (`VERIFY_ERRORS` in ossl.c). A CA without keyCertSign is not a CA to
+/// any of them, whether its issuer lookup or its extensions find it first.
+fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
+    match defect {
+        EdgeDefect::Expired | EdgeDefect::NotYetValid => &[RejectClass::Time],
+        EdgeDefect::BadSignature => &[RejectClass::Signature],
+        EdgeDefect::EkuMissingServerAuth => &[RejectClass::Usage],
+        EdgeDefect::LeafPeerNameMismatch => &[RejectClass::Name],
+        EdgeDefect::NoKeyCertSign => &[RejectClass::Path, RejectClass::Usage],
+        EdgeDefect::NotCa
+        | EdgeDefect::NoBasicConstraints
+        | EdgeDefect::PathLenExceeded
+        | EdgeDefect::WrongIssuerName
+        | EdgeDefect::NameConstraintsExclude => &[RejectClass::Path],
+        EdgeDefect::CaNoKeyUsage => &[],
+    }
+}
+
+/// Each defect alone on a chain without extras: rejected with its class,
+/// but the CA without keyUsage, which only OpenSSL's X509_STRICT refuses.
+#[test]
+fn each_enforced_defect_is_rejected_with_its_class() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile().with_extras_max(0);
+    let mut found: BTreeMap<&'static str, PathCase> = BTreeMap::new();
+    for seed in 0..4000 {
+        let case = generate(&profile, &pool, seed);
+        let c = &case.context;
+        let expected: Vec<&str> = match &case.expected {
+            Expectation::Unreachable(labels) => labels.iter().map(|l| l.id).collect(),
+            Expectation::Reachable(_) => Vec::new(),
+        };
+        if c.max_depth.is_none()
+            && c.policy.is_none()
+            && let [id] = ids(&case)[..]
+            && (expected.is_empty() || expected == [id])
+        {
+            found.entry(id).or_insert(case);
+        }
+        if found.len() == EdgeDefect::ALL.len() {
+            break;
+        }
+    }
+    each_lib(|lib, host| {
+        for defect in EdgeDefect::ALL {
+            let id = defect.label().id;
+            let case = found.get(id).unwrap_or_else(|| panic!("no case of {id}"));
+            let answer = ask(host, case);
+            eprintln!("{lib} {id}: {answer:?}");
+            if defect == EdgeDefect::CaNoKeyUsage {
+                assert!(reachable(case).is_some(), "{id}");
+                match lib {
+                    "openssl" => assert_eq!(answer.class(), Some(RejectClass::Policy), "{lib}"),
+                    _ => assert!(answer.accepted(), "{lib} {id}: {answer:?}"),
+                }
+                continue;
+            }
+            assert!(reachable(case).is_none(), "{id}");
+            let class = answer
+                .class()
+                .unwrap_or_else(|| panic!("{lib} accepts {id}: {case:?}"));
+            assert!(
+                defect_classes(defect).contains(&class),
+                "{lib} {id}: {answer:?}"
+            );
+        }
+    });
+}
+
+// ---- The context ----
+
+fn with(case: &PathCase, edit: impl FnOnce(&mut PathContext)) -> PathContext {
+    let mut context = PathContext {
+        time: case.context.time,
+        ..PathContext::default()
+    };
+    edit(&mut context);
+    context
+}
+
+#[test]
+fn peer_names_are_matched_against_the_subject_alt_name_only() {
+    let case = plain_case(1);
+    each_lib(|lib, host| {
+        for (name, accepted) in [
+            (PeerName::Dns(b"leaf.example.com".to_vec()), true),
+            (PeerName::Dns(b"LEAF.example.COM".to_vec()), true),
+            (PeerName::Dns(b"other.example.com".to_vec()), false),
+            (PeerName::Dns(Vec::new()), false),
+            (PeerName::Ip(vec![192, 0, 2, 1]), true),
+            (PeerName::Ip(vec![192, 0, 2, 2]), false),
+            (PeerName::Ip([0; 16].to_vec()), false),
+            (PeerName::Email(b"leaf@example.com".to_vec()), false),
+            (PeerName::Email(Vec::new()), false),
+            // OpenSSL would drop the final NUL and match (x509_vpm.c);
+            // the shim refuses a NUL in a name for all three.
+            (PeerName::Dns(b"leaf.example.com\0".to_vec()), false),
+            (PeerName::Dns(b"\0".to_vec()), false),
+            (PeerName::Dns(b"leaf\0.example.com".to_vec()), false),
+            (PeerName::Email(b"leaf@example.com\0".to_vec()), false),
+        ] {
+            let context = with(&case, |c| c.peer_name = Some(name.clone()));
+            let answer = ask_in(host, &case, &context);
+            let shim = match &name {
+                PeerName::Dns(n) | PeerName::Email(n) => n.is_empty() || n.contains(&0),
+                PeerName::Ip(_) => false,
+            };
+            if let Answer::Rejected(r) = &answer {
+                assert_eq!(r.detail.starts_with("shim:"), shim, "{lib} {name:?}: {r:?}");
+            }
+            if accepted {
+                assert!(answer.accepted(), "{lib} {name:?}: {answer:?}");
+            } else {
+                assert_eq!(answer.class(), Some(RejectClass::Name), "{lib} {name:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn purposes_check_the_extended_key_usage() {
+    let plain = plain_case(1);
+    let pool = KeyPool::new(POOL_SEED);
+    let client_only = (0..4000)
+        .map(|seed| generate(&profile().with_extras_max(0), &pool, seed))
+        .find(|case| {
+            case.graph
+                .edges
+                .iter()
+                .any(|e| e.defects == [EdgeDefect::EkuMissingServerAuth])
+                && case
+                    .graph
+                    .edges
+                    .iter()
+                    .filter(|e| !e.defects.is_empty())
+                    .count()
+                    == 1
+        })
+        .expect("a leaf for client authentication only");
+    each_lib(|lib, host| {
+        for (case, purpose, accepted) in [
+            (&plain, Purpose::ServerAuth, true),
+            (&plain, Purpose::ClientAuth, true),
+            (&plain, Purpose::Any, true),
+            (&client_only, Purpose::ServerAuth, false),
+            (&client_only, Purpose::ClientAuth, true),
+            (&client_only, Purpose::Any, true),
+        ] {
+            let context = with(case, |c| c.purpose = Some(purpose.clone()));
+            let answer = ask_in(host, case, &context);
+            if accepted {
+                assert!(answer.accepted(), "{lib} {purpose:?}: {answer:?}");
+            } else {
+                assert_eq!(
+                    answer.class(),
+                    Some(RejectClass::Usage),
+                    "{lib} {purpose:?}"
+                );
+            }
+        }
+        let oid = with(&plain, |c| {
+            c.purpose = Some(Purpose::Oid(vec![0x2b, 0x06, 0x01]));
+        });
+        assert_eq!(ask_in(host, &plain, &oid), Answer::Gated, "{lib}");
+    });
+}
+
+/// The libraries' depth counts the intermediates, as the contract's
+/// `MaxDepth` does.
+#[test]
+fn max_depth_counts_the_intermediates() {
+    let case = plain_case(2);
+    let intermediates = reachable(&case).expect("a path").len() - 2;
+    let depth = u8::try_from(intermediates).expect("small");
+    each_lib(|lib, host| {
+        for (max_depth, accepted) in [
+            (depth, true),
+            (depth + 1, true),
+            (depth - 1, false),
+            (0, false),
+        ] {
+            let context = with(&case, |c| c.max_depth = Some(max_depth));
+            let answer = ask_in(host, &case, &context);
+            if accepted {
+                assert!(answer.accepted(), "{lib} {max_depth}: {answer:?}");
+            } else {
+                assert_eq!(answer.class(), Some(RejectClass::Path), "{lib} {max_depth}");
+            }
+        }
+    });
+}
+
+/// The generated certificates carry no policies, so only an explicit policy
+/// stops the path (RFC 5280 6.1.5 (g)).
+#[test]
+fn an_explicit_policy_rejects_a_chain_without_policies() {
+    let case = plain_case(1);
+    let private = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02];
+    each_lib(|lib, host| {
+        for (policy, accepted) in [
+            (PolicyInput::default(), true),
+            (
+                PolicyInput {
+                    initial: vec![private.clone()],
+                    inhibit_any: true,
+                    inhibit_map: true,
+                    ..PolicyInput::default()
+                },
+                true,
+            ),
+            (
+                PolicyInput {
+                    explicit: true,
+                    ..PolicyInput::default()
+                },
+                false,
+            ),
+            (
+                PolicyInput {
+                    initial: vec![private.clone()],
+                    explicit: true,
+                    ..PolicyInput::default()
+                },
+                false,
+            ),
+        ] {
+            let context = with(&case, |c| c.policy = Some(policy.clone()));
+            let answer = ask_in(host, &case, &context);
+            if accepted {
+                assert!(answer.accepted(), "{lib} {policy:?}: {answer:?}");
+            } else {
+                assert_eq!(answer.class(), Some(RejectClass::Path), "{lib} {policy:?}");
+            }
+        }
+        // An OID the library does not decode is the shim's reject.
+        let bad = with(&case, |c| {
+            c.policy = Some(PolicyInput {
+                initial: vec![vec![0x80]],
+                ..PolicyInput::default()
+            });
+        });
+        match ask_in(host, &case, &bad) {
+            Answer::Rejected(r) => assert!(r.detail.starts_with("shim:"), "{lib}: {r:?}"),
+            other => panic!("{lib}: {other:?}"),
+        }
+    });
+}
+
+/// The private policy of the tests, 1.3.6.1.4.1.99999.2, as arcs and as
+/// content octets.
+const PRIVATE_POLICY: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 2];
+const PRIVATE_POLICY_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02];
+
+/// `case` with every certificate asserting `policy` and signed again.
+fn with_policy(case: &PathCase, policy: &[u64]) -> PathCase {
+    let pool = KeyPool::new(POOL_SEED);
+    let mut tc = TestCase::random(0, Budget::default());
+    let mut out = case.clone();
+    let extension = CertificatePolicies {
+        policies: vec![PolicyInformation::new(policy)],
+    }
+    .to_extension()
+    .to_node()
+    .expect("encodes");
+    for (at, &edge) in case.graph.pool.iter().enumerate() {
+        let mut parts = case.graph.edges[edge].parts.clone();
+        parts.tbs.extensions.push(extension.clone());
+        let issuer = case.graph.entities[case.graph.edges[edge].issuer].key.0;
+        out.certs[at] = sign_parts(&mut tc, &pool, issuer, &parts).expect("signs").0;
+    }
+    out
+}
+
+/// A chain whose certificates assert a policy: with an explicit policy, an
+/// empty initial set is anyPolicy (spec 5.7) and accepts it, a set that
+/// holds the policy accepts it, and a set that does not rejects it.
+#[test]
+fn an_empty_initial_policy_set_is_any_policy() {
+    let case = with_policy(&plain_case(1), PRIVATE_POLICY);
+    let other = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x03];
+    each_lib(|lib, host| {
+        assert!(ask(host, &case).accepted(), "{lib}");
+        for (initial, accepted) in [
+            (Vec::new(), true),
+            (vec![PRIVATE_POLICY_OID.to_vec()], true),
+            (vec![other.clone()], false),
+        ] {
+            let context = with(&case, |c| {
+                c.policy = Some(PolicyInput {
+                    initial: initial.clone(),
+                    explicit: true,
+                    ..PolicyInput::default()
+                });
+            });
+            let answer = ask_in(host, &case, &context);
+            if accepted {
+                assert!(answer.accepted(), "{lib} {initial:?}: {answer:?}");
+            } else {
+                assert_eq!(answer.class(), Some(RejectClass::Path), "{lib} {initial:?}");
+            }
+        }
+    });
+}
+
+/// A validation time before every certificate, also before the epoch and
+/// before 1901, is a time error of the library, not of the shim.
+#[test]
+fn times_before_the_validity_and_the_epoch_are_time_errors() {
+    let case = plain_case(1);
+    let first = case
+        .graph
+        .edges
+        .iter()
+        .map(|e| e.validity.0)
+        .min()
+        .expect("edges");
+    each_lib(|lib, host| {
+        for time in [first - 1, -86_400, i64::from(i32::MIN) - 1] {
+            let answer = ask_in(host, &case, &with(&case, |c| c.time = time));
+            match answer {
+                Answer::Rejected(r) => {
+                    assert_eq!(r.class, RejectClass::Time, "{lib} {time}: {r:?}");
+                    assert!(!r.detail.starts_with("shim:"), "{lib}: {r:?}");
+                }
+                other => panic!("{lib} {time}: {other:?}"),
+            }
+        }
+    });
+}
+
+// ---- Anchors ----
+
+/// The DER of `der` with the tree edited and encoded again. The signature is
+/// not made again: no library checks an anchor's own.
+fn edited(der: &[u8], edit: impl FnOnce(&mut Node)) -> Vec<u8> {
+    let mut tree = parse(der, Limits::default())
+        .expect("parses")
+        .to_node()
+        .expect("one root");
+    edit(&mut tree);
+    encode(&tree, &EncodeLimits::default()).expect("encodes")
+}
+
+fn children<'a>(root: &'a mut Node, path: &[usize]) -> &'a mut Vec<Node> {
+    let node = node_at_mut(root, &Path(path.to_vec())).expect("node");
+    let Body::Constructed(children) = &mut node.body else {
+        panic!("{path:?} is not constructed");
+    };
+    children
+}
+
+fn utc(text: &[u8]) -> Node {
+    Node::new(
+        Tag {
+            class: Class::Universal,
+            constructed: false,
+            number: 23,
+        },
+        Body::Primitive(text.to_vec()),
+    )
+}
+
+/// The pool of `case` with its only anchor edited.
+fn with_anchor(case: &PathCase, edit: impl FnOnce(&mut Node)) -> Pool {
+    let mut pool = Pool::of(case);
+    let [anchor] = pool.anchors[..] else {
+        panic!("one anchor");
+    };
+    let at = usize::try_from(anchor).expect("an index");
+    pool.certs[at] = edited(&pool.certs[at], edit);
+    pool
+}
+
+#[test]
+fn an_anchor_is_checked_for_its_validity_and_basic_constraints() {
+    let case = plain_case(1);
+    // tbsCertificate [0, ..]: version, serial, signature, issuer, validity
+    // (4), subject, spki, extensions [3] (7) holding the SEQUENCE OF
+    // Extension.
+    let expired = with_anchor(&case, |c| {
+        children(c, &[0, 4])[1] = utc(b"000102000000Z");
+    });
+    let not_ca = with_anchor(&case, |c| {
+        let extensions = children(c, &[0, 7, 0]);
+        let bc = extensions
+            .iter()
+            .position(|e| {
+                let der = encode(e, &EncodeLimits::default()).expect("encodes");
+                der.windows(5).any(|w| w == [0x06, 0x03, 0x55, 0x1d, 0x13])
+            })
+            .expect("basicConstraints");
+        // basicConstraints, critical, cA absent (FALSE).
+        extensions[bc] = Node::new(
+            Tag {
+                class: Class::Universal,
+                constructed: true,
+                number: 16,
+            },
+            Body::Raw(vec![
+                0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00,
+            ]),
+        );
+    });
+    let context = path_context(&case.context);
+    each_lib(|lib, host| {
+        assert!(ask(host, &case).accepted(), "{lib}");
+        let answer = ask_pool(host, &case, &expired, &context);
+        assert_eq!(answer.class(), Some(RejectClass::Time), "{lib}: {answer:?}");
+        let answer = ask_pool(host, &case, &not_ca, &context);
+        assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
+    });
+}
+
+/// A CA certificate as the only anchor ends the chain there; an anchor that
+/// is also offered first among the intermediates ends it too, once; an
+/// anchor listed twice is one anchor; a leaf that is an anchor is a chain of
+/// one.
+#[test]
+fn anchors_end_the_chain_wherever_they_are_offered() {
+    let case = plain_case(2);
+    let path = reachable(&case).expect("a path").to_vec();
+    let context = path_context(&case.context);
+    let leaf = path[0];
+    let ca = path[1];
+    let root = *path.last().expect("an anchor");
+    let ca_as_anchor = Pool {
+        anchors: vec![ca],
+        intermediates: Vec::new(),
+        ..Pool::of(&case)
+    };
+    let mut offered = Pool::of(&case);
+    offered.intermediates.insert(0, root);
+    offered.anchors = vec![root, root];
+    let leaf_anchor = Pool {
+        anchors: vec![leaf],
+        ..Pool::of(&case)
+    };
+    each_lib(|lib, host| {
+        assert_eq!(
+            ask_pool(host, &case, &ca_as_anchor, &context),
+            Answer::Accepted(vec![leaf, ca]),
+            "{lib}"
+        );
+        assert_eq!(
+            ask_pool(host, &case, &offered, &context),
+            Answer::Accepted(path.clone()),
+            "{lib}"
+        );
+        assert_eq!(
+            ask_pool(host, &case, &leaf_anchor, &context),
+            Answer::Accepted(vec![leaf]),
+            "{lib}"
+        );
+    });
+}
+
+// ---- Fixtures and issuer choice ----
+
+/// BetterTLS's explicit path-building cases: no library accepts a case
+/// BetterTLS expects to fail, an accepted chain ends at the source node, the
+/// only anchor, and the LINEAR cases (one issuer per certificate) are
+/// answered as BetterTLS expects. The libraries do not backtrack, so on
+/// TWO_ROOTS and FIGURE_SEVEN they reject paths that need another issuer
+/// than the first they pick; those are printed, not asserted.
+#[test]
+fn the_bettertls_explicit_cases_are_never_accepted_when_bettertls_expects_failure() {
+    let pool = KeyPool::new(POOL_SEED);
+    let cases = bettertls_cases(&pool, KeyKind::Ed25519).expect("builds");
+    each_lib(|lib, host| {
+        for (case, reason, built) in &cases {
+            let at = format!("{lib} {case:?} {reason:?}");
+            let answer = ask(host, built);
+            eprintln!("{at}: {answer:?}");
+            if let Answer::Accepted(chain) = &answer {
+                assert!(!case.expect_failure, "{at}");
+                assert_eq!(chain.first(), Some(&built.leaf), "{at}");
+                assert_eq!(chain.last(), built.anchors.first(), "{at}");
+            } else if case.graph == TrustGraph::Linear {
+                assert!(case.expect_failure, "{at}: {answer:?}");
+            }
+        }
+    });
+}
+
+/// The libraries take the first issuer that matches by name and key
+/// identifier, so the order of the intermediates decides a chain whose
+/// decoy has no authorityKeyIdentifier to tell it apart: the generated
+/// cases where reversing the intermediates turns a reject into an accept.
+/// None of them backtracks.
+#[test]
+fn the_order_of_the_intermediates_decides_a_greedy_choice() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile().with_defects_max(0);
+    let decoys: Vec<PathCase> = (0..2000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .filter(|case| {
+            let aki_missing = case
+                .labels
+                .iter()
+                .flatten()
+                .any(|l| l.id == "pki.aki.missing");
+            ids(case).contains(&"pki.chain.decoy-ca") && aki_missing
+        })
+        .collect();
+    assert!(decoys.len() > 10, "{}", decoys.len());
+    each_lib(|lib, host| {
+        let mut flips = 0;
+        for case in &decoys {
+            let given = ask(host, case);
+            let mut reversed = Pool::of(case);
+            reversed.intermediates.reverse();
+            let other = ask_pool(host, case, &reversed, &path_context(&case.context));
+            flips += usize::from(given.accepted() != other.accepted());
+        }
+        eprintln!("{lib}: {flips} of {} decoy cases flip", decoys.len());
+        assert!(flips > 0, "{lib}");
+    });
+}
+
+// ---- Malformed pools ----
+
+/// A certificate of the pool that does not decode, or that has trailing
+/// bytes, is the library's reject; one that is in neither list is not
+/// looked at.
+#[test]
+fn a_pool_certificate_that_does_not_decode_is_rejected() {
+    let case = plain_case(1);
+    let context = path_context(&case.context);
+    let path = reachable(&case).expect("a path").to_vec();
+    let ca = usize::try_from(path[1]).expect("an index");
+    let mut garbage = Pool::of(&case);
+    garbage.certs[ca] = vec![0x30, 0x03, 0x02, 0x01];
+    let mut trailing = Pool::of(&case);
+    trailing.certs[ca].push(0);
+    let mut unused = Pool::of(&case);
+    unused.certs.push(vec![0xff]);
+    each_lib(|lib, host| {
+        for pool in [&garbage, &trailing] {
+            let answer = ask_pool(host, &case, pool, &context);
+            assert_eq!(
+                answer.class(),
+                Some(RejectClass::Encoding),
+                "{lib}: {answer:?}"
+            );
+        }
+        assert_eq!(
+            ask_pool(host, &case, &unused, &context),
+            Answer::Accepted(path.clone()),
+            "{lib}"
+        );
+    });
+}
+
+/// Mutated certificates in generated pools: every answer is a verdict the
+/// host accepts (no crash, hang or violation). `CERTFUZZ_C_PATH_MUTATIONS`
+/// raises the number of pools per library.
+#[test]
+fn mutated_pools_do_not_crash_the_libraries() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile();
+    let rounds: u64 = std::env::var("CERTFUZZ_C_PATH_MUTATIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut mutated = Vec::new();
+    for seed in 0..rounds {
+        let case = generate(&profile, &pool, seed % 200);
+        let mut p = Pool::of(&case);
+        for _ in 0..=next() % 3 {
+            let at = usize::try_from(next() % u64::try_from(p.certs.len()).expect("small"))
+                .expect("small");
+            let cert = &mut p.certs[at];
+            if cert.is_empty() {
+                continue;
+            }
+            let i =
+                usize::try_from(next() % u64::try_from(cert.len()).expect("small")).expect("small");
+            match next() % 3 {
+                0 => cert[i] ^= 1 << (next() % 8),
+                1 => cert.truncate(i),
+                _ => cert[i] = u8::try_from(next() % 256).expect("a byte"),
+            }
+        }
+        // The host refuses a pool with two equal certificates.
+        let distinct: BTreeSet<&Vec<u8>> = p.certs.iter().collect();
+        if distinct.len() == p.certs.len() {
+            mutated.push((case, p));
+        }
+    }
+    each_lib(|lib, host| {
+        let mut accepted = 0;
+        for (case, p) in &mutated {
+            accepted +=
+                usize::from(ask_pool(host, case, p, &path_context(&case.context)).accepted());
+        }
+        eprintln!(
+            "{lib}: {accepted} of {} mutated pools accepted",
+            mutated.len()
+        );
+    });
+}

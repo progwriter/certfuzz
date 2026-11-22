@@ -6,7 +6,9 @@
  * the end of the first certificate and leave the rest), and the field view
  * is read from the X509 with its accessors. Verify is d2i_PUBKEY of the
  * issuer SubjectPublicKeyInfo, with its trailing bytes rejected, and
- * X509_verify.
+ * X509_verify. Path is X509_verify_cert over a store of the anchors and a
+ * stack of the intermediates, each certificate decoded once, so that the
+ * chain the library builds maps back to the pool by its objects.
  *
  * Every pointer handed to the sink is into the X509 or the input. The sink
  * copies what it is given, so they need to live only until the verdict.
@@ -23,6 +25,7 @@
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "ossl.h"
 
@@ -625,11 +628,477 @@ static void ossl_verify(cf_sink *sink, const uint8_t *cert, size_t cert_len, con
 	X509_free(x);
 }
 
+/* ---- Path ---- */
+
+/*
+ * The class of an X509_V_ERR_* of X509_verify_cert. Codes that only some of
+ * the libraries define are conditional. The checks OpenSSL makes under
+ * X509_V_FLAG_X509_STRICT are rules of its profile (Policy). A code that is
+ * not listed is Other.
+ */
+static const struct {
+	int err;
+	cf_reject_class cls;
+} VERIFY_ERRORS[] = {
+	{ X509_V_ERR_CERT_NOT_YET_VALID, CF_REJECT_TIME },
+	{ X509_V_ERR_CERT_HAS_EXPIRED, CF_REJECT_TIME },
+	{ X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD, CF_REJECT_TIME },
+	{ X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD, CF_REJECT_TIME },
+	{ X509_V_ERR_CERT_SIGNATURE_FAILURE, CF_REJECT_SIGNATURE },
+	{ X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE, CF_REJECT_SIGNATURE },
+	{ X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY, CF_REJECT_ALGORITHM },
+#ifdef X509_V_ERR_EC_KEY_EXPLICIT_PARAMS
+	{ X509_V_ERR_EC_KEY_EXPLICIT_PARAMS, CF_REJECT_ALGORITHM },
+#endif
+#ifdef X509_V_ERR_EE_KEY_TOO_SMALL
+	{ X509_V_ERR_EE_KEY_TOO_SMALL, CF_REJECT_ALGORITHM },
+#endif
+#ifdef X509_V_ERR_CA_KEY_TOO_SMALL
+	{ X509_V_ERR_CA_KEY_TOO_SMALL, CF_REJECT_ALGORITHM },
+#endif
+#ifdef X509_V_ERR_CA_MD_TOO_WEAK
+	{ X509_V_ERR_CA_MD_TOO_WEAK, CF_REJECT_ALGORITHM },
+#endif
+#ifdef X509_V_ERR_UNSUPPORTED_SIGNATURE_ALGORITHM
+	{ X509_V_ERR_UNSUPPORTED_SIGNATURE_ALGORITHM, CF_REJECT_ALGORITHM },
+#endif
+#ifdef X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH
+	{ X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH, CF_REJECT_ALGORITHM },
+#endif
+#ifdef X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY
+	{ X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY, CF_REJECT_ALGORITHM },
+#endif
+	{ X509_V_ERR_INVALID_PURPOSE, CF_REJECT_USAGE },
+	{ X509_V_ERR_KEYUSAGE_NO_CERTSIGN, CF_REJECT_USAGE },
+	{ X509_V_ERR_KEYUSAGE_NO_DIGITAL_SIGNATURE, CF_REJECT_USAGE },
+	{ X509_V_ERR_HOSTNAME_MISMATCH, CF_REJECT_NAME },
+	{ X509_V_ERR_IP_ADDRESS_MISMATCH, CF_REJECT_NAME },
+	{ X509_V_ERR_EMAIL_MISMATCH, CF_REJECT_NAME },
+	{ X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT, CF_REJECT_PATH },
+	{ X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY, CF_REJECT_PATH },
+	{ X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE, CF_REJECT_PATH },
+	{ X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT, CF_REJECT_PATH },
+	{ X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN, CF_REJECT_PATH },
+	{ X509_V_ERR_CERT_CHAIN_TOO_LONG, CF_REJECT_PATH },
+	{ X509_V_ERR_CERT_UNTRUSTED, CF_REJECT_PATH },
+	{ X509_V_ERR_CERT_REJECTED, CF_REJECT_PATH },
+	{ X509_V_ERR_SUBJECT_ISSUER_MISMATCH, CF_REJECT_PATH },
+	{ X509_V_ERR_AKID_SKID_MISMATCH, CF_REJECT_PATH },
+	{ X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH, CF_REJECT_PATH },
+	{ X509_V_ERR_INVALID_CA, CF_REJECT_PATH },
+	{ X509_V_ERR_INVALID_NON_CA, CF_REJECT_PATH },
+	{ X509_V_ERR_PATH_LENGTH_EXCEEDED, CF_REJECT_PATH },
+	{ X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION, CF_REJECT_PATH },
+	{ X509_V_ERR_PERMITTED_VIOLATION, CF_REJECT_PATH },
+	{ X509_V_ERR_EXCLUDED_VIOLATION, CF_REJECT_PATH },
+	{ X509_V_ERR_SUBTREE_MINMAX, CF_REJECT_PATH },
+	{ X509_V_ERR_UNSUPPORTED_CONSTRAINT_TYPE, CF_REJECT_PATH },
+	{ X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX, CF_REJECT_PATH },
+	{ X509_V_ERR_UNSUPPORTED_NAME_SYNTAX, CF_REJECT_PATH },
+#ifdef X509_V_ERR_NAME_CONSTRAINTS_WITHOUT_SANS
+	{ X509_V_ERR_NAME_CONSTRAINTS_WITHOUT_SANS, CF_REJECT_PATH },
+#endif
+	{ X509_V_ERR_NO_EXPLICIT_POLICY, CF_REJECT_PATH },
+	{ X509_V_ERR_INVALID_POLICY_EXTENSION, CF_REJECT_PATH },
+#ifdef X509_V_ERR_PATH_LOOP
+	{ X509_V_ERR_PATH_LOOP, CF_REJECT_PATH },
+#endif
+	{ X509_V_ERR_INVALID_EXTENSION, CF_REJECT_STRUCTURE },
+#ifdef X509_V_ERR_PATHLEN_INVALID_FOR_NON_CA
+	{ X509_V_ERR_PATHLEN_INVALID_FOR_NON_CA, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_PATHLEN_WITHOUT_KU_KEY_CERT_SIGN
+	{ X509_V_ERR_PATHLEN_WITHOUT_KU_KEY_CERT_SIGN, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_KU_KEY_CERT_SIGN_INVALID_FOR_NON_CA
+	{ X509_V_ERR_KU_KEY_CERT_SIGN_INVALID_FOR_NON_CA, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_CA_BCONS_NOT_CRITICAL
+	{ X509_V_ERR_CA_BCONS_NOT_CRITICAL, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_CA_CERT_MISSING_KEY_USAGE
+	{ X509_V_ERR_CA_CERT_MISSING_KEY_USAGE, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_ISSUER_NAME_EMPTY
+	{ X509_V_ERR_ISSUER_NAME_EMPTY, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_SUBJECT_NAME_EMPTY
+	{ X509_V_ERR_SUBJECT_NAME_EMPTY, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_EMPTY_SUBJECT_SAN_NOT_CRITICAL
+	{ X509_V_ERR_EMPTY_SUBJECT_SAN_NOT_CRITICAL, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_EMPTY_SUBJECT_ALT_NAME
+	{ X509_V_ERR_EMPTY_SUBJECT_ALT_NAME, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_AUTHORITY_KEY_IDENTIFIER_CRITICAL
+	{ X509_V_ERR_AUTHORITY_KEY_IDENTIFIER_CRITICAL, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_SUBJECT_KEY_IDENTIFIER_CRITICAL
+	{ X509_V_ERR_SUBJECT_KEY_IDENTIFIER_CRITICAL, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER
+	{ X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_MISSING_SUBJECT_KEY_IDENTIFIER
+	{ X509_V_ERR_MISSING_SUBJECT_KEY_IDENTIFIER, CF_REJECT_POLICY },
+#endif
+#ifdef X509_V_ERR_EXTENSIONS_REQUIRE_VERSION_3
+	{ X509_V_ERR_EXTENSIONS_REQUIRE_VERSION_3, CF_REJECT_POLICY },
+#endif
+};
+
+static cf_reject_class verify_error_class(int err)
+{
+	for (size_t i = 0; i < sizeof VERIFY_ERRORS / sizeof VERIFY_ERRORS[0]; i++) {
+		if (VERIFY_ERRORS[i].err == err)
+			return VERIFY_ERRORS[i].cls;
+	}
+	return CF_REJECT_OTHER;
+}
+
+/* The library's objects of a path request, freed by path_free(). */
+typedef struct path_state {
+	X509 **pool; /* by index; NULL for a certificate in neither list */
+	size_t count;
+	X509_STORE *store;
+	STACK_OF(X509) *untrusted;
+	X509_STORE_CTX *ctx;
+	const uint32_t *anchors;
+	size_t anchor_count;
+	uint32_t *chain;
+} path_state;
+
+static void path_free(path_state *s)
+{
+	X509_STORE_CTX_free(s->ctx);
+	sk_X509_free(s->untrusted);
+	X509_STORE_free(s->store);
+	if (s->pool != NULL) {
+		for (size_t i = 0; i < s->count; i++)
+			X509_free(s->pool[i]);
+	}
+	free(s->pool);
+	free(s->chain);
+}
+
+/* The certificate at `at`, decoded once. On failure the verdict has been
+ * given. */
+static X509 *pool_cert(cf_sink *sink, path_state *s, const cf_bytes *certs, uint32_t at)
+{
+	if (s->pool[at] == NULL)
+		s->pool[at] = decode(sink, certs[at].p, certs[at].len);
+	return s->pool[at];
+}
+
+/* Whether `at` occurs in list[0..n). */
+static int in_list(const uint32_t *list, size_t n, uint32_t at)
+{
+	for (size_t i = 0; i < n; i++) {
+		if (list[i] == at)
+			return 1;
+	}
+	return 0;
+}
+
+/* The index in the pool of a certificate of the chain the library built: the
+ * object that was decoded for it, or else the first certificate that is
+ * equal to it (spec 5.7). UINT32_MAX if there is none. */
+static uint32_t pool_index(const path_state *s, const X509 *x)
+{
+	for (size_t i = 0; i < s->count; i++) {
+		if (s->pool[i] == x)
+			return (uint32_t)i;
+	}
+	for (size_t i = 0; i < s->count; i++) {
+		if (s->pool[i] != NULL && X509_cmp(s->pool[i], x) == 0)
+			return (uint32_t)i;
+	}
+	return UINT32_MAX;
+}
+
+/* An ASN1_OBJECT of OID content octets, through the DER the decoders take. */
+static ASN1_OBJECT *object_of(const cf_bytes *oid)
+{
+	uint8_t *der;
+	const uint8_t *p;
+	size_t hdr = 2;
+	ASN1_OBJECT *obj = NULL;
+
+	if (oid->len > 0xffff)
+		return NULL;
+	der = malloc(oid->len + 4);
+	if (der == NULL)
+		return NULL;
+	der[0] = 0x06;
+	if (oid->len < 0x80) {
+		der[1] = (uint8_t)oid->len;
+	} else if (oid->len <= 0xff) {
+		der[1] = 0x81;
+		der[2] = (uint8_t)oid->len;
+		hdr = 3;
+	} else {
+		der[1] = 0x82;
+		der[2] = (uint8_t)(oid->len >> 8);
+		der[3] = (uint8_t)oid->len;
+		hdr = 4;
+	}
+	if (oid->len > 0)
+		memcpy(der + hdr, oid->p, oid->len);
+	p = der;
+	obj = d2i_ASN1_OBJECT(NULL, &p, (long)(hdr + oid->len));
+	if (obj != NULL && (size_t)(p - der) != hdr + oid->len) {
+		ASN1_OBJECT_free(obj);
+		obj = NULL;
+	}
+	free(der);
+	return obj;
+}
+
+/* The content octets of anyPolicy, 2.5.29.32.0. */
+static const uint8_t ANY_POLICY_OID[] = { 0x55, 0x1d, 0x20, 0x00 };
+static const cf_bytes ANY_POLICY = { ANY_POLICY_OID, sizeof ANY_POLICY_OID };
+
+/* Applies the policy inputs of the context. On failure the verdict has been
+ * given. */
+static int set_policy(cf_sink *sink, X509_VERIFY_PARAM *param, const cf_path_context *c)
+{
+	unsigned long flags = X509_V_FLAG_POLICY_CHECK;
+	const cf_bytes *oids = c->policy_initial_count > 0 ? c->policy_initial : &ANY_POLICY;
+	size_t n = c->policy_initial_count > 0 ? c->policy_initial_count : 1;
+	STACK_OF(ASN1_OBJECT) *policies;
+	int ok = 1;
+
+	if (c->policy_explicit)
+		flags |= X509_V_FLAG_EXPLICIT_POLICY;
+	if (c->policy_inhibit_any)
+		flags |= X509_V_FLAG_INHIBIT_ANY;
+	if (c->policy_inhibit_map)
+		flags |= X509_V_FLAG_INHIBIT_MAP;
+	X509_VERIFY_PARAM_set_flags(param, flags);
+	policies = sk_ASN1_OBJECT_new_null();
+	if (policies == NULL) {
+		reject_with(sink, CF_REJECT_OTHER, "shim: out of memory");
+		return 0;
+	}
+	/*
+	 * An empty initial set is anyPolicy (spec 5.7), passed as such: without a
+	 * set, OpenSSL computes an empty user-constrained set, so an explicit
+	 * policy fails every chain (tree_calculate_user_set() in pcy_tree.c), and
+	 * AWS-LC answers X509_V_ERR_OUT_OF_MEM (sk_ASN1_OBJECT_dup(NULL) in
+	 * X509_policy_check() of policy.c). BoringSSL reads no set as anyPolicy.
+	 */
+	for (size_t i = 0; ok && i < n; i++) {
+		ASN1_OBJECT *obj = object_of(&oids[i]);
+
+		if (obj == NULL || !sk_ASN1_OBJECT_push(policies, obj)) {
+			ASN1_OBJECT_free(obj);
+			reject_with(sink, CF_REJECT_OTHER,
+				    "shim: the library does not take a policy OID of the request");
+			ok = 0;
+		}
+	}
+	if (ok && !X509_VERIFY_PARAM_set1_policies(param, policies)) {
+		reject_with(sink, CF_REJECT_OTHER, "shim: X509_VERIFY_PARAM_set1_policies failed");
+		ok = 0;
+	}
+	sk_ASN1_OBJECT_pop_free(policies, ASN1_OBJECT_free);
+	return ok;
+}
+
+/* Applies the context to the parameters of ctx. On failure the verdict has
+ * been given. */
+static int set_context(cf_sink *sink, X509_VERIFY_PARAM *param, const cf_path_context *c)
+{
+	const char *name = (const char *)c->peer_name;
+
+	if (!CF_OSSL_LIB.set_time(param, c->time)) {
+		reject_with(sink, CF_REJECT_TIME, "shim: the library cannot take the validation time");
+		return 0;
+	}
+	X509_VERIFY_PARAM_set_flags(param, CF_OSSL_PATH_FLAGS | CF_OSSL_LIB.path_flags);
+	/* No common name in place of a subjectAltName, as RFC 6125 says. */
+	X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+
+	switch (c->purpose_kind) {
+	case CF_PURPOSE_NONE:
+		break;
+	case CF_PURPOSE_SERVER_AUTH:
+	case CF_PURPOSE_CLIENT_AUTH:
+	case CF_PURPOSE_ANY: {
+		int id = c->purpose_kind == CF_PURPOSE_SERVER_AUTH   ? X509_PURPOSE_SSL_SERVER
+			 : c->purpose_kind == CF_PURPOSE_CLIENT_AUTH ? X509_PURPOSE_SSL_CLIENT
+								     : X509_PURPOSE_ANY;
+
+		if (!X509_VERIFY_PARAM_set_purpose(param, id)) {
+			reject_with(sink, CF_REJECT_OTHER, "shim: X509_VERIFY_PARAM_set_purpose failed");
+			return 0;
+		}
+		break;
+	}
+	default:
+		cf_unsupported(sink, 0, NULL, CF_FEATURE_PURPOSE_OID);
+		return 0;
+	}
+
+	/* An empty name would clear the list of names, so that none is checked;
+	 * no certificate holds an empty name. A NUL octet is refused too:
+	 * OpenSSL's int_x509_param_set_hosts() (x509_vpm.c) drops a final NUL
+	 * from the length it is given, so "a\0" would be checked as "a" and "\0"
+	 * not at all, and the other two refuse the name. */
+	if (c->peer_kind == CF_PEER_DNS || c->peer_kind == CF_PEER_EMAIL) {
+		if (c->peer_name_len == 0) {
+			reject_with(sink, CF_REJECT_NAME, "shim: the peer name is empty");
+			return 0;
+		}
+		if (memchr(c->peer_name, 0, c->peer_name_len) != NULL) {
+			reject_with(sink, CF_REJECT_NAME, "shim: the peer name has a NUL octet");
+			return 0;
+		}
+	}
+	switch (c->peer_kind) {
+	case CF_PEER_NONE:
+		break;
+	case CF_PEER_DNS:
+		if (!X509_VERIFY_PARAM_set1_host(param, name, c->peer_name_len)) {
+			reject_with(sink, CF_REJECT_NAME,
+				    "shim: X509_VERIFY_PARAM_set1_host refused the name");
+			return 0;
+		}
+		break;
+	case CF_PEER_IP:
+		if (!X509_VERIFY_PARAM_set1_ip(param, c->peer_name, c->peer_name_len)) {
+			reject_with(sink, CF_REJECT_NAME,
+				    "shim: X509_VERIFY_PARAM_set1_ip refused the address");
+			return 0;
+		}
+		break;
+	case CF_PEER_EMAIL:
+		if (!X509_VERIFY_PARAM_set1_email(param, name, c->peer_name_len)) {
+			reject_with(sink, CF_REJECT_NAME,
+				    "shim: X509_VERIFY_PARAM_set1_email refused the address");
+			return 0;
+		}
+		break;
+	}
+
+	/* The libraries' depth counts the intermediates, as the contract's does
+	 * (neither the leaf nor the anchor). */
+	if (c->has_max_depth)
+		X509_VERIFY_PARAM_set_depth(param, c->max_depth);
+	if (c->has_policy && !set_policy(sink, param, c))
+		return 0;
+	return 1;
+}
+
+/*
+ * Reports the chain of a verified ctx, up to its first anchor (spec 5.7). A
+ * leaf that is itself an anchor is trusted by OpenSSL and AWS-LC only once
+ * they have built the chain above it from the intermediates and found no
+ * anchor there (check_trust() with PARTIAL_CHAIN, lookup_cert_match()); their
+ * chain then goes on past the leaf, and every certificate of it was checked.
+ */
+static void report_chain(cf_sink *sink, path_state *s)
+{
+	STACK_OF(X509) *chain = X509_STORE_CTX_get0_chain(s->ctx);
+	size_t n = chain != NULL ? sk_X509_num(chain) : 0;
+
+	if (n == 0) {
+		reject_with(sink, CF_REJECT_OTHER, "shim: the library verified no chain");
+		return;
+	}
+	s->chain = calloc(n, sizeof *s->chain);
+	if (s->chain == NULL) {
+		reject_with(sink, CF_REJECT_OTHER, "shim: out of memory");
+		return;
+	}
+	for (size_t i = 0; i < n; i++) {
+		s->chain[i] = pool_index(s, sk_X509_value(chain, i));
+		if (s->chain[i] == UINT32_MAX) {
+			reject_with(sink, CF_REJECT_OTHER,
+				    "shim: a certificate of the chain is not in the pool");
+			return;
+		}
+		if (in_list(s->anchors, s->anchor_count, s->chain[i])) {
+			n = i + 1;
+			break;
+		}
+	}
+	cf_path_ok(sink, s->chain, n);
+}
+
+static void ossl_path(cf_sink *sink, const cf_bytes *certs, size_t cert_count, uint32_t leaf,
+		      const uint32_t *intermediates, size_t intermediate_count,
+		      const uint32_t *anchors, size_t anchor_count, const cf_path_context *context)
+{
+	path_state s = { 0 };
+	X509 *target;
+	int ok, err;
+
+	ERR_clear_error();
+	s.count = cert_count;
+	s.anchors = anchors;
+	s.anchor_count = anchor_count;
+	s.pool = calloc(cert_count, sizeof *s.pool);
+	s.store = X509_STORE_new();
+	s.untrusted = sk_X509_new_null();
+	s.ctx = X509_STORE_CTX_new();
+	if (s.pool == NULL || s.store == NULL || s.untrusted == NULL || s.ctx == NULL) {
+		reject_with(sink, CF_REJECT_OTHER, "shim: out of memory");
+		goto out;
+	}
+	target = pool_cert(sink, &s, certs, leaf);
+	if (target == NULL)
+		goto out;
+	for (size_t i = 0; i < intermediate_count; i++) {
+		X509 *x = pool_cert(sink, &s, certs, intermediates[i]);
+
+		if (x == NULL)
+			goto out;
+		if (!sk_X509_push(s.untrusted, x)) {
+			reject_with(sink, CF_REJECT_OTHER, "shim: out of memory");
+			goto out;
+		}
+	}
+	for (size_t i = 0; i < anchor_count; i++) {
+		X509 *x = pool_cert(sink, &s, certs, anchors[i]);
+
+		if (x == NULL)
+			goto out;
+		if (!in_list(anchors, i, anchors[i]) && !X509_STORE_add_cert(s.store, x)) {
+			reject_with(sink, CF_REJECT_OTHER, "shim: X509_STORE_add_cert failed");
+			goto out;
+		}
+	}
+	if (!X509_STORE_CTX_init(s.ctx, s.store, target, s.untrusted)) {
+		reject_with(sink, CF_REJECT_OTHER, "shim: X509_STORE_CTX_init failed");
+		goto out;
+	}
+	if (!set_context(sink, X509_STORE_CTX_get0_param(s.ctx), context))
+		goto out;
+
+	ok = X509_verify_cert(s.ctx);
+	err = X509_STORE_CTX_get_error(s.ctx);
+	if (ok == 1) {
+		report_chain(sink, &s);
+	} else if (err != X509_V_OK) {
+		const char *text = X509_verify_cert_error_string(err);
+
+		reject_with(sink, verify_error_class(err), text != NULL ? text : "unknown error");
+	} else {
+		reject_queued(sink, CF_REJECT_OTHER, "X509_verify_cert failed");
+	}
+out:
+	ERR_clear_error();
+	path_free(&s);
+}
+
 static certfuzz_target_v1 TARGET = {
 	.abi_version = CERTFUZZ_TARGET_ABI_VERSION,
 	.struct_size = sizeof(certfuzz_target_v1),
 	.parse = ossl_parse,
 	.verify = ossl_verify,
+	.path = ossl_path,
 };
 
 const certfuzz_target_v1 *certfuzz_target_v1_get(void)

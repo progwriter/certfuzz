@@ -2,10 +2,11 @@
 /*
  * What the shims of the OpenSSL-API libraries (AWS-LC, OpenSSL, BoringSSL)
  * share. ossl.c implements the target (parse and verify on top of d2i_X509,
- * X509_verify and the X509 accessors); a shim, <lib>/shim.c, supplies what
- * differs between the libraries: the declaration, the conversion of a time
- * and the start-up of the library. ossl.c must not hold anything that is
- * specific to one library except under a library macro.
+ * X509_verify and the X509 accessors, path on top of X509_verify_cert); a
+ * shim, <lib>/shim.c, supplies what differs between the libraries: the
+ * declaration, the conversion of a time, the validation time and flags of a
+ * path, and the start-up of the library. ossl.c must not hold anything that
+ * is specific to one library except under a library macro.
  */
 #ifndef CERTFUZZ_OSSL_H
 #define CERTFUZZ_OSSL_H
@@ -13,6 +14,7 @@
 #include <stdint.h>
 
 #include <openssl/asn1.h>
+#include <openssl/x509.h>
 
 #include "certfuzz_target.h"
 
@@ -22,7 +24,40 @@ typedef struct cf_ossl_lib {
 	void (*init)(void);
 	/* The instant of an ASN1_TIME as the library reads it; 0 on failure. */
 	int (*time_to_unix)(const ASN1_TIME *t, int64_t *out);
+	/* Sets the validation time of a path; 0 if the library cannot take t. */
+	int (*set_time)(X509_VERIFY_PARAM *param, int64_t t);
+	/* The X509_V_FLAG_* a path sets besides CF_OSSL_PATH_FLAGS. */
+	unsigned long path_flags;
 } cf_ossl_lib;
+
+/*
+ * The flags of every path. A certificate of the store is a trust anchor
+ * whether or not it is self-signed (the anchors of a request are anchors), and
+ * the store is searched before the intermediates: the default of OpenSSL and
+ * AWS-LC, set so that it is stated (BoringSSL always does it and defines the
+ * flag as 0). With it, neither OpenSSL nor AWS-LC builds alternative chains.
+ */
+#define CF_OSSL_PATH_FLAGS (X509_V_FLAG_PARTIAL_CHAIN | X509_V_FLAG_TRUSTED_FIRST)
+
+/* The knobs of a path, for the build string of a handshake. */
+#define CF_OSSL_PATH_KNOBS                                                                   \
+	"path: X509_STORE of the anchors (no default paths, no config), PARTIAL_CHAIN, "     \
+	"TRUSTED_FIRST, time always set, hostflags NEVER_CHECK_SUBJECT; purpose, host, ip, " \
+	"email, depth and POLICY_CHECK (with EXPLICIT_POLICY, INHIBIT_ANY, INHIBIT_MAP, "    \
+	"set1_policies) only when asked"
+
+/* The path features the three libraries share; see the shims for the
+ * sources. */
+#define CF_OSSL_PATH_FEATURES                                                                   \
+	(CF_BIT(CF_FEATURE_PEER_NAME_DNS) | CF_BIT(CF_FEATURE_PEER_NAME_IP) |                      \
+	 CF_BIT(CF_FEATURE_PEER_NAME_EMAIL) | CF_BIT(CF_FEATURE_PURPOSE_CHECK) |                   \
+	 CF_BIT(CF_FEATURE_KEY_USAGE_CHECK) | CF_BIT(CF_FEATURE_MAX_DEPTH) |                       \
+	 CF_BIT(CF_FEATURE_POLICY_CHECK) | CF_BIT(CF_FEATURE_NAME_CONSTRAINTS_DNS) |               \
+	 CF_BIT(CF_FEATURE_NAME_CONSTRAINTS_EMAIL) | CF_BIT(CF_FEATURE_NAME_CONSTRAINTS_DN) |      \
+	 CF_BIT(CF_FEATURE_NAME_CONSTRAINTS_URI) | CF_BIT(CF_FEATURE_CHECKS_ANCHOR_VALIDITY) |     \
+	 CF_BIT(CF_FEATURE_CHECKS_ANCHOR_BASIC_CONSTRAINTS) |                                      \
+	 CF_BIT(CF_FEATURE_ANCHOR_OFFERED_AS_INTERMEDIATE) | CF_BIT(CF_FEATURE_CA_CERT_AS_ANCHOR) | \
+	 CF_BIT(CF_FEATURE_REPORTS_CHAIN))
 
 /* Defined by the shim. */
 extern const cf_ossl_lib CF_OSSL_LIB;

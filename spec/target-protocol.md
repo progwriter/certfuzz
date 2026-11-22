@@ -329,13 +329,14 @@ and the host reads them to know what a divergence means.
 
 A PathOk answer says that the target built and validated a chain. A target that declares `ReportsChain` sends the chain
 it built: `has chain` is 1, and the chain is the indices, in the pool of the request, of its certificates from the leaf
-to the anchor. A target reports the chain up to and including the first anchor it reaches. The host accepts a chain
-whose every index is below `n`, whose first index is `leaf` and last is in `anchors`, whose indices between those are
-in `intermediates` (so an anchor appears between the ends only if it is also offered as an intermediate), and in which
-no index occurs twice; a chain of one index is a leaf that is itself an anchor. The host also checks that the chain is
-sent exactly when `ReportsChain` is declared. A target that does not
-declare it sends `has chain` 0. A rejection is a Reject (class Path, or the class of the cause); the target's own
-message is the detail.
+to the anchor. A target reports the chain up to and including the first anchor it reaches; a target whose library
+builds past an anchor (one that trusts a leaf in its store only after building the chain above it from the
+intermediates, say) reports its chain up to the first anchor in it. The host accepts a chain whose every index is below
+`n`, whose first index is `leaf` and last is in `anchors`, whose indices between those are in `intermediates` (so an
+anchor appears between the ends only if it is also offered as an intermediate), and in which no index occurs twice; a
+chain of one index is a leaf that is itself an anchor. The host also checks that the chain is sent exactly when
+`ReportsChain` is declared. A target that does not declare it sends `has chain` 0. A rejection is a Reject (class Path,
+or the class of the cause); the target's own message is the detail.
 
 ## 6. Id tables
 

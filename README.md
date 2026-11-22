@@ -88,12 +88,17 @@ bytes of the request say (accept with a field view, reject, crash, hang, break t
 answered with the chain `[leaf, anchors[0]]`, or, for the leaf `describe`, with a reject that spells out everything the
 worker decoded of it). The table of the ABI ends in the `path` slot, which a shim built against the first header lacks
 (its `struct_size` is `CERTFUZZ_TARGET_V1_BASE_SIZE`): the worker accepts such a shim and stops with an error if it
-declares the path operation anyway. The three library shims do not declare it yet.
+declares the path operation anyway.
 `aws-lc/`, `openssl/` and `boringssl/` each hold a `shim.c`, the declaration of one library (name, version, the
 algorithms and RSA sizes it verifies, the fields it reports) and the few calls that differ between them, over
 `common/ossl.c`, the target the three share: `d2i_X509` with the trailing bytes rejected, the field view read from the
 `X509` and from the input (the octets of the SPKI and of the times are found in the input, since the libraries re-encode
-them), and `X509_verify` against `d2i_PUBKEY` of the issuer SPKI. The typed extensions are not declared: the libraries
+them), `X509_verify` against `d2i_PUBKEY` of the issuer SPKI, and the path operation on `X509_verify_cert`: the anchors
+in an `X509_STORE` (no default paths, no configuration), the intermediates as the untrusted stack, `PARTIAL_CHAIN` and
+`TRUSTED_FIRST`, the time always set, `NEVER_CHECK_SUBJECT`, the purpose, peer name, depth and policy inputs only when
+the request has them, `X509_STRICT` for OpenSSL, and the chain of `X509_STORE_CTX_get0_chain` mapped back to the pool
+by the objects the shim decoded (all in the handshake's build string). Each shim declares the path features its
+library's source shows (cited in the shim). The typed extensions are not declared: the libraries
 decode them on use, so a certificate whose extension does not decode is still parsed, and there is nothing exact to
 report. The worker of a library is built when its library is, into `target/c/<lib>/plain/certfuzz-worker`.
 `cargo xtask build-c-adapters` builds each worker with cmake and ninja (`-Wall -Wextra -Werror -std=c11`) into
@@ -104,7 +109,10 @@ session and compares what it does with the Rust codec's reading of the same byte
 `adapters/rust/runner/tests/c_targets.rs` runs the worker of each built library through `host::process` on certificates
 of every key kind (field view against `certfuzz::asn1`, every declared algorithm and RSA size bound, trailing data, the
 behaviours X1 to X13 of the findings, and a mutation loop whose length `CERTIFUZZ_C_MUTATIONS` raises); it skips a
-library that is not built.
+library that is not built. `adapters/rust/runner/tests/c_path.rs` runs their path operation the same way on chain cases:
+the declaration, 1000 generated chains against the generator's expectation (greedy issuer choices counted, the rest
+asserted; `--nocapture` prints the numbers), each edge defect, each context item, the anchor checks, the BetterTLS trust
+graphs and the effect of the order of the intermediates.
 `cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (AWS-LC, OpenSSL, BoringSSL:
 name, version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose sha256 differs,
 and extracts it next to it; a verified, extracted library is not fetched again. It needs network access and curl and

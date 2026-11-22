@@ -4,7 +4,7 @@
 
 #include "../common/ossl.h"
 
-#define BUILD CF_VARIANT ", " __VERSION__
+#define BUILD CF_VARIANT ", " __VERSION__ "; " CF_OSSL_PATH_KNOBS
 
 /*
  * Verified by tests/c_targets.rs against certificates of every size from 300
@@ -14,36 +14,53 @@
  * checks no minimum of its own. The maximum is the 16 * 1024 bits of
  * is_public_component_of_rsa_key_good() in crypto/fipsmodule/rsa/rsa.c; the
  * boundary is tested, the verification at that size is not (no such key is
- * made). DSA is the 2048-bit p of the only DSA key certfuzz has.
+ * made). DSA is the 2048-bit p of the only DSA key certfuzz has. A path
+ * verifies with X509_verify too (internal_verify() in crypto/x509/x509_vfy.c),
+ * with no algorithm or key size rule of its own, so it has the same table.
  */
-static const cf_sig_alg_entry SIG_ALGS[] = {
-	{ CF_OP_VERIFY, CF_SIG_RSA_PKCS1_SHA1, 1, 361, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_RSA_PKCS1_SHA256, 1, 489, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_RSA_PKCS1_SHA384, 1, 617, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_RSA_PKCS1_SHA512, 1, 745, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_RSA_PSS_SHA1, 1, 330, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_RSA_PSS_SHA256, 1, 522, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_RSA_PSS_SHA384, 1, 778, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_RSA_PSS_SHA512, 1, 1034, 16384 },
-	{ CF_OP_VERIFY, CF_SIG_ECDSA_P256_SHA256, 0, 0, 0 },
-	{ CF_OP_VERIFY, CF_SIG_ECDSA_P384_SHA384, 0, 0, 0 },
-	{ CF_OP_VERIFY, CF_SIG_ECDSA_P521_SHA512, 0, 0, 0 },
-	{ CF_OP_VERIFY, CF_SIG_ED25519, 0, 0, 0 },
-	{ CF_OP_VERIFY, CF_SIG_ML_DSA_44, 0, 0, 0 },
-	{ CF_OP_VERIFY, CF_SIG_ML_DSA_65, 0, 0, 0 },
-	{ CF_OP_VERIFY, CF_SIG_ML_DSA_87, 0, 0, 0 },
-	{ CF_OP_VERIFY, CF_SIG_DSA_SHA256, 1, 2048, 2048 },
-};
+#define ALGS(op) \
+	{ op, CF_SIG_RSA_PKCS1_SHA1, 1, 361, 16384 },   \
+	{ op, CF_SIG_RSA_PKCS1_SHA256, 1, 489, 16384 }, \
+	{ op, CF_SIG_RSA_PKCS1_SHA384, 1, 617, 16384 }, \
+	{ op, CF_SIG_RSA_PKCS1_SHA512, 1, 745, 16384 }, \
+	{ op, CF_SIG_RSA_PSS_SHA1, 1, 330, 16384 },     \
+	{ op, CF_SIG_RSA_PSS_SHA256, 1, 522, 16384 },   \
+	{ op, CF_SIG_RSA_PSS_SHA384, 1, 778, 16384 },   \
+	{ op, CF_SIG_RSA_PSS_SHA512, 1, 1034, 16384 },  \
+	{ op, CF_SIG_ECDSA_P256_SHA256, 0, 0, 0 },      \
+	{ op, CF_SIG_ECDSA_P384_SHA384, 0, 0, 0 },      \
+	{ op, CF_SIG_ECDSA_P521_SHA512, 0, 0, 0 },      \
+	{ op, CF_SIG_ED25519, 0, 0, 0 },                \
+	{ op, CF_SIG_ML_DSA_44, 0, 0, 0 },              \
+	{ op, CF_SIG_ML_DSA_65, 0, 0, 0 },              \
+	{ op, CF_SIG_ML_DSA_87, 0, 0, 0 },              \
+	{ op, CF_SIG_DSA_SHA256, 1, 2048, 2048 },
 
+static const cf_sig_alg_entry SIG_ALGS[] = { ALGS(CF_OP_VERIFY) ALGS(CF_OP_PATH) };
+
+/*
+ * The path features, from crypto/x509/x509_vfy.c and v3_*.c of v5.15.0
+ * (tests/c_path.rs checks each): peer names in check_id(); the purpose in
+ * check_chain_extensions() through X509_check_purpose() (the EKU of every
+ * certificate, the keyUsage of the leaf); keyCertSign in X509_check_issued()
+ * and check_ca(); the depth as max_chain in X509_verify_cert(); policies in
+ * check_policy(); the anchor's validity in internal_verify() and its
+ * basicConstraints in check_chain_extensions() (must_be_ca for every
+ * certificate above the leaf); name constraints of the five kinds in
+ * nc_match_single() of v3_ncons.c. Not a backtracking builder: find_issuer()
+ * takes the first issuer of the right name and key identifier (a time-valid
+ * one if there is one), and with TRUSTED_FIRST no alternative chain is tried.
+ */
 static const cf_handshake HANDSHAKE = {
 	.contract_version = CERTFUZZ_CONTRACT_VERSION,
 	.name = "aws-lc",
 	.version = AWSLC_VERSION_NUMBER_STRING,
 	.build = BUILD,
-	.ops = CF_BIT(CF_OP_PARSE) | CF_BIT(CF_OP_VERIFY),
+	.ops = CF_BIT(CF_OP_PARSE) | CF_BIT(CF_OP_VERIFY) | CF_BIT(CF_OP_PATH),
 	.fields = CF_BIT(CF_FIELD_SERIAL) | CF_BIT(CF_FIELD_ISSUER) | CF_BIT(CF_FIELD_SUBJECT) |
 		  CF_BIT(CF_FIELD_VALIDITY) | CF_BIT(CF_FIELD_SPKI) | CF_BIT(CF_FIELD_EXTENSIONS),
-	.features = CF_BIT(CF_FEATURE_REJECTS_TRAILING_DATA),
+	.features = CF_BIT(CF_FEATURE_REJECTS_TRAILING_DATA) | CF_OSSL_PATH_FEATURES |
+		    CF_BIT(CF_FEATURE_NAME_CONSTRAINTS_IP),
 	.sig_algs = SIG_ALGS,
 	.sig_alg_count = sizeof(SIG_ALGS) / sizeof(SIG_ALGS[0]),
 };
@@ -53,8 +70,17 @@ static int time_to_unix(const ASN1_TIME *t, int64_t *out)
 	return ASN1_TIME_to_posix(t, out);
 }
 
+static int set_time(X509_VERIFY_PARAM *param, int64_t t)
+{
+	X509_VERIFY_PARAM_set_time_posix(param, t);
+	return 1;
+}
+
 const cf_ossl_lib CF_OSSL_LIB = {
 	.handshake = &HANDSHAKE,
 	.init = NULL,
 	.time_to_unix = time_to_unix,
+	.set_time = set_time,
+	/* X509_V_FLAG_X509_STRICT is defined as 0 (its checks are said to be on). */
+	.path_flags = 0,
 };
