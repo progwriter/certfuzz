@@ -6,13 +6,22 @@
 //! `hang`, `alloc`, `garbage`, `wrong-index`, `short`, `extra`, `exit`,
 //! `error`, `big-stderr`, `sigkill` and `alloc-message` (accepts after printing an allocation failure), `core-limit` (prints its core size limit and aborts), `abort-then-hang` (aborts the first time, hangs the replay), `end-crash` (answers, then aborts instead of ending the batch), `flood` (answers, ends the batch and
 //! then sends unsolicited verdicts of 100 KB for ever, counting them in the
-//! file `--state` with the extension `flood`); any other bytes are accepted.
+//! file `--state` with the extension `flood`), `reject-path`,
+//! `unsupported-path`, `unsupported-feature` and `path-ok` (verdicts with
+//! what protocol version 2 added: the reject class Path, an Unsupported of
+//! the path operation or of the feature MaxDepth, a PathOk), and for a path
+//! request `bad-chain` (a chain with an index outside the pool) and
+//! `no-chain` (accepts without the chain it declares); any other bytes are
+//! accepted, a path with the chain of its leaf and its first anchor (the
+//! leaf alone if it is an anchor). The bytes of a path request are those of
+//! its leaf.
 //!
 //! Arguments: `--state FILE` (a file that counts the launches),
 //! `--vary` (the name in the handshake carries the launch number),
 //! `--fail-from-launch N` (from that launch on it exits before the preamble),
 //! `--ignore-bye`, `--contract-version N` and `--preamble-version N` (the
-//! version it announces).
+//! version it announces), `--path` (it declares the path operation with
+//! Ed25519 and `ReportsChain`).
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +31,8 @@ use std::time::Duration;
 
 use certfuzz_target::codec::{self, Limits, Message};
 use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Handshake, Op, Reject, RejectClass, Request, Response, Verdict,
+    CONTRACT_VERSION, Capabilities, Capability, Feature, Handshake, Op, Reject, RejectClass,
+    Request, Response, SigAlg, Verdict,
 };
 
 struct Args {
@@ -32,6 +42,7 @@ struct Args {
     fail_from_launch: Option<usize>,
     contract_version: u32,
     preamble_version: u16,
+    path: bool,
 }
 
 fn parse_args() -> Args {
@@ -42,6 +53,7 @@ fn parse_args() -> Args {
         fail_from_launch: None,
         contract_version: CONTRACT_VERSION,
         preamble_version: codec::PROTOCOL_VERSION,
+        path: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -49,6 +61,7 @@ fn parse_args() -> Args {
             "--state" => args.state = it.next().map(PathBuf::from),
             "--vary" => args.vary = true,
             "--ignore-bye" => args.ignore_bye = true,
+            "--path" => args.path = true,
             "--fail-from-launch" => {
                 args.fail_from_launch = it.next().and_then(|v| v.parse().ok());
             }
@@ -89,6 +102,21 @@ fn verdict(out: &mut impl Write, index: usize, verdict: Verdict) {
 
 fn accept() -> Verdict {
     Verdict::Accept(Response::Parsed(Box::default()))
+}
+
+/// The accepting answer to `request`: a path is answered with the chain of
+/// its leaf.
+fn accept_for(request: &Request<'_>) -> Verdict {
+    match request {
+        Request::Path { leaf, anchors, .. } => {
+            let mut chain = vec![*leaf];
+            if !anchors.contains(leaf) {
+                chain.extend(anchors.first());
+            }
+            Verdict::Accept(Response::Path { chain: Some(chain) })
+        }
+        _ => accept(),
+    }
 }
 
 fn hang() -> ! {
@@ -139,6 +167,11 @@ fn main() {
     };
     let mut caps = Capabilities::default();
     caps.ops.insert(Op::Parse);
+    if args.path {
+        caps.ops.insert(Op::Path);
+        caps.sig_algs.insert((Op::Path, SigAlg::Ed25519), None);
+        caps.features.insert(Feature::ReportsChain);
+    }
     let handshake = Handshake {
         contract_version: args.contract_version,
         name,
@@ -176,7 +209,7 @@ fn main() {
         };
         match message {
             Message::Batch(requests) => {
-                if !batch(&requests, args.state.as_deref(), &mut out) {
+                if !batch(&requests.requests(), args.state.as_deref(), &mut out) {
                     continue;
                 }
                 send(&mut out, &Message::BatchEnd);
@@ -195,8 +228,48 @@ fn main() {
 /// Answers a batch; false when it already sent BATCH_END.
 fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -> bool {
     for (i, request) in requests.iter().enumerate() {
-        let (Request::Parse { der: bytes } | Request::Verify { cert: bytes, .. }) = request;
-        match *bytes {
+        let bytes = match request {
+            Request::Parse { der: bytes } | Request::Verify { cert: bytes, .. } => *bytes,
+            Request::Path { certs, leaf, .. } => certs[usize::try_from(*leaf).expect("small")],
+        };
+        match bytes {
+            b"bad-chain" => {
+                let leaf = if let Request::Path { leaf, .. } = request {
+                    *leaf
+                } else {
+                    0
+                };
+                verdict(
+                    out,
+                    i,
+                    Verdict::Accept(Response::Path {
+                        chain: Some(vec![leaf, 99]),
+                    }),
+                );
+            }
+            b"no-chain" => verdict(out, i, Verdict::Accept(Response::Path { chain: None })),
+            b"reject-path" => verdict(
+                out,
+                i,
+                Verdict::Reject(Reject {
+                    class: RejectClass::Path,
+                    detail: "no path".into(),
+                }),
+            ),
+            b"unsupported-path" | b"unsupported-feature" => {
+                let path = bytes == b"unsupported-path";
+                verdict(
+                    out,
+                    i,
+                    Verdict::Unsupported(Capability {
+                        op: if path { Op::Path } else { request.op() },
+                        sig_alg: None,
+                        key_bits: None,
+                        feature: (!path).then_some(Feature::MaxDepth),
+                    }),
+                );
+            }
+            b"path-ok" => verdict(out, i, Verdict::Accept(Response::Path { chain: None })),
             b"reject" => verdict(
                 out,
                 i,
@@ -220,7 +293,7 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
                     eprintln!("boom once");
                     std::process::abort();
                 }
-                verdict(out, i, accept());
+                verdict(out, i, accept_for(request));
             }
             b"hang" => hang(),
             b"alloc" => {
@@ -234,14 +307,14 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
                 out.flush().expect("flushes");
                 hang();
             }
-            b"wrong-index" => verdict(out, i + 1, accept()),
+            b"wrong-index" => verdict(out, i + 1, accept_for(request)),
             b"short" => {
                 send(out, &Message::BatchEnd);
                 return false;
             }
             b"extra" => {
-                verdict(out, i, accept());
-                verdict(out, i + 1, accept());
+                verdict(out, i, accept_for(request));
+                verdict(out, i + 1, accept_for(request));
             }
             b"exit" => exit(0),
             b"error" => {
@@ -259,7 +332,7 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
                 eprintln!("memory allocation of 8 bytes failed");
                 // Let the host read the line before it marks the next request.
                 sleep(Duration::from_millis(200));
-                verdict(out, i, accept());
+                verdict(out, i, accept_for(request));
             }
             b"core-limit" => {
                 let limits = std::fs::read_to_string("/proc/self/limits").expect("reads limits");
@@ -281,12 +354,12 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
                 hang();
             }
             b"end-crash" => {
-                verdict(out, i, accept());
+                verdict(out, i, accept_for(request));
                 eprintln!("boom after the last verdict");
                 std::process::abort();
             }
             b"flood" => {
-                verdict(out, i, accept());
+                verdict(out, i, accept_for(request));
                 send(out, &Message::BatchEnd);
                 flood(state.expect("--state"), out);
             }
@@ -295,7 +368,7 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
                 kill_process(getpid(), Signal::KILL).expect("kills itself");
                 hang();
             }
-            _ => verdict(out, i, accept()),
+            _ => verdict(out, i, accept_for(request)),
         }
     }
     true

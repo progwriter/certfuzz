@@ -7,19 +7,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::{PathContext, PeerName, Purpose};
+
 /// The version of this contract, sent in every [`Handshake`]. It changes when
-/// a type or a rule here changes incompatibly.
+/// a type or a rule here changes incompatibly. Adding [`Op::Path`] does not
+/// change it: a target that does not declare the operation is never sent it.
 pub const CONTRACT_VERSION: u32 = 1;
 
 /// An operation a target can perform.
-///
-/// Path validation is added when a target needs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     /// Decode a certificate and report whether the stack accepts it.
     Parse,
     /// Check a certificate's signature against an issuer public key.
     Verify,
+    /// Build and validate a chain from a leaf to a trust anchor (protocol
+    /// version 2 and later).
+    Path,
 }
 
 /// A signature algorithm certfuzz can produce, with its parameters fixed.
@@ -207,6 +211,135 @@ pub enum Feature {
     /// The target, or its adapter, rejects bytes after the certificate. A
     /// target that does not declare this accepts them.
     RejectsTrailingData,
+    /// The target checks a DNS peer name of a path request
+    /// ([`PathContext::peer_name`] of kind [`PeerName::Dns`]).
+    PeerNameDns,
+    /// The target checks an IP address peer name ([`PeerName::Ip`]).
+    PeerNameIp,
+    /// The target checks an email peer name ([`PeerName::Email`]).
+    PeerNameEmail,
+    /// The target checks a standard purpose of a path request
+    /// ([`PathContext::purpose`] of [`Purpose::ServerAuth`],
+    /// [`Purpose::ClientAuth`] or [`Purpose::Any`]).
+    PurposeCheck,
+    /// The target checks a purpose given as an OID ([`Purpose::Oid`]).
+    PurposeOid,
+    /// The target checks keyUsage along the path (keyCertSign on every CA,
+    /// and on the leaf what the purpose needs).
+    KeyUsageCheck,
+    /// The target limits the depth of the path as asked
+    /// ([`PathContext::max_depth`]).
+    MaxDepth,
+    /// The target evaluates certificate policies as asked
+    /// ([`PathContext::policy`]).
+    PolicyCheck,
+    /// The target enforces nameConstraints on dNSName names.
+    ///
+    /// The name-constraint features describe and do not gate: a target that
+    /// does not declare the feature of a kind may reject a path whose
+    /// constraints have a subtree of that kind (fail closed) or ignore those
+    /// subtrees, and the differential treats either as expected.
+    NameConstraintsDns,
+    /// The target enforces nameConstraints on iPAddress names.
+    NameConstraintsIp,
+    /// The target enforces nameConstraints on rfc822Name names.
+    NameConstraintsEmail,
+    /// The target enforces nameConstraints on directoryName names.
+    NameConstraintsDn,
+    /// The target enforces nameConstraints on uniformResourceIdentifier
+    /// names.
+    NameConstraintsUri,
+    /// The target rejects a path whose trust anchor certificate is not valid
+    /// at the validation time. Descriptive: the differential reads it to
+    /// classify a divergence, and it gates nothing.
+    ChecksAnchorValidity,
+    /// The target rejects a path whose trust anchor certificate is not a CA
+    /// (no basicConstraints with cA true). Descriptive, like
+    /// [`Feature::ChecksAnchorValidity`].
+    ChecksAnchorBasicConstraints,
+    /// The target accepts a path that ends in a trust anchor whose
+    /// certificate is also offered among the intermediates (the same index
+    /// in both lists): it stops at the anchor instead of treating it as an
+    /// intermediate that needs an issuer of its own.
+    AnchorOfferedAsIntermediate,
+    /// The target accepts as a trust anchor a CA certificate that is not
+    /// self-signed (issued by another entity), and validates the path up to
+    /// it without asking for the issuer of the anchor.
+    CaCertAsAnchor,
+    /// The target tries other issuers when the first candidate leads nowhere,
+    /// so the order of the pool does not decide the verdict.
+    BacktrackingPathBuilder,
+    /// An accepted path request reports the chain the target built; one that
+    /// does not declare this reports none.
+    ReportsChain,
+}
+
+/// What a [`Request::Path`](crate::Request::Path) needs from a target: the
+/// features its context asks for, and the algorithm and key size of every
+/// signature the target checks.
+///
+/// The context decides the features; the algorithms are the harness's
+/// knowledge of how it signed the certificates, so the caller passes them.
+/// Only the context items gate: the features that describe how a target
+/// builds and checks a path (name constraints, the anchor checks, how it
+/// treats anchors, backtracking) are read by the differential and never
+/// keep a request from a target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathRequirements {
+    /// The features the non-`None` fields of the context need: the
+    /// `PeerName*` feature of the peer name's kind, [`Feature::PurposeCheck`]
+    /// for a standard purpose or [`Feature::PurposeOid`] for an OID,
+    /// [`Feature::MaxDepth`] and [`Feature::PolicyCheck`].
+    pub features: BTreeSet<Feature>,
+    /// The signature algorithm and the issuer key size in bits of every
+    /// certificate of the pool except the self-signatures of the trust
+    /// anchors, as [`Capabilities::supports`] takes them. A target does not
+    /// check the signature of an anchor, so a self-signed anchor of an
+    /// algorithm it does not declare does not keep the request from it.
+    pub edges: Vec<(SigAlg, u32)>,
+}
+
+impl PathRequirements {
+    /// The requirements of a request with this `context` over certificates
+    /// signed as `edges` says (see [`PathRequirements::edges`] for which
+    /// signatures those are).
+    #[must_use]
+    pub fn new(context: &PathContext, edges: impl IntoIterator<Item = (SigAlg, u32)>) -> Self {
+        let purpose = context.purpose.as_ref().map(|purpose| match purpose {
+            Purpose::ServerAuth | Purpose::ClientAuth | Purpose::Any => Feature::PurposeCheck,
+            Purpose::Oid(_) => Feature::PurposeOid,
+        });
+        let peer_name = context.peer_name.as_ref().map(|name| match name {
+            PeerName::Dns(_) => Feature::PeerNameDns,
+            PeerName::Ip(_) => Feature::PeerNameIp,
+            PeerName::Email(_) => Feature::PeerNameEmail,
+        });
+        let features = [
+            purpose,
+            peer_name,
+            context.max_depth.map(|_| Feature::MaxDepth),
+            context.policy.as_ref().map(|_| Feature::PolicyCheck),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        PathRequirements {
+            features,
+            edges: edges.into_iter().collect(),
+        }
+    }
+}
+
+/// What a request needs from a target, as far as the request alone does not
+/// tell: the host uses it to find out whether an `Unsupported` answer to the
+/// request breaks the declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Requirement {
+    /// A verification: the signature algorithm and the issuer key size in
+    /// bits, as [`Capabilities::supports`] takes them.
+    Verify(SigAlg, u32),
+    /// A path validation.
+    Path(PathRequirements),
 }
 
 /// What a target could not do, as reported in
@@ -227,7 +360,8 @@ pub struct Capability {
 /// An inconsistent [`Capabilities`], from [`Capabilities::validate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidCapabilities {
-    /// `sig_algs` has an entry for an operation missing from `ops`.
+    /// `sig_algs` has an entry for an operation missing from `ops` (for
+    /// [`Op::Path`] too).
     #[error("sig_algs declares {1:?} for {0:?}, which is not in ops")]
     UndeclaredOp(Op, SigAlg),
     /// `sig_algs` has an entry for parsing, which algorithms do not gate.
@@ -251,7 +385,8 @@ pub struct Capabilities {
     /// The operations the target performs.
     pub ops: BTreeSet<Op>,
     /// The algorithms the target verifies, with the key sizes it accepts;
-    /// `None` means any size. Only [`Op::Verify`] has entries: parsing is not
+    /// `None` means any size. [`Op::Verify`] and [`Op::Path`] have entries
+    /// (for a path, the algorithms of the signatures along it): parsing is not
     /// gated by algorithm. [`validate`](Capabilities::validate) rejects entries
     /// of an operation that is not in `ops`, and entries for `Op::Parse`.
     pub sig_algs: BTreeMap<(Op, SigAlg), Option<KeySizes>>,
@@ -267,7 +402,8 @@ impl Capabilities {
     /// [`KeySizes`] for what those mean).
     ///
     /// Parsing depends on the declared operation only; the algorithm and the
-    /// key size gate [`Op::Verify`].
+    /// key size gate [`Op::Verify`] and [`Op::Path`] (for a path, every
+    /// signature of it: see [`supports_path`](Capabilities::supports_path)).
     #[must_use]
     pub fn supports(&self, op: Op, sig_alg: SigAlg, key_bits: u32) -> bool {
         if !self.ops.contains(&op) {
@@ -275,12 +411,24 @@ impl Capabilities {
         }
         match op {
             Op::Parse => true,
-            Op::Verify => match self.sig_algs.get(&(op, sig_alg)) {
+            Op::Verify | Op::Path => match self.sig_algs.get(&(op, sig_alg)) {
                 None => false,
                 Some(None) => true,
                 Some(Some(sizes)) => !sig_alg.has_key_sizes() || sizes.contains(key_bits),
             },
         }
+    }
+
+    /// Whether the target declares [`Op::Path`], every signature algorithm and
+    /// key size of `needs` under it, and every feature of `needs`.
+    #[must_use]
+    pub fn supports_path(&self, needs: &PathRequirements) -> bool {
+        needs
+            .edges
+            .iter()
+            .all(|&(alg, bits)| self.supports(Op::Path, alg, bits))
+            && self.ops.contains(&Op::Path)
+            && needs.features.iter().all(|&f| self.has(f))
     }
 
     /// Checks that the declaration is consistent. The harness calls it on the
@@ -543,6 +691,150 @@ mod tests {
     fn sig_alg_names_are_unique() {
         let names: BTreeSet<&str> = SigAlg::ALL.iter().map(|a| a.as_str()).collect();
         assert_eq!(names.len(), SigAlg::ALL.len());
+    }
+
+    fn path_caps() -> Capabilities {
+        let mut c = caps();
+        c.ops.insert(Op::Path);
+        c.sig_algs.insert((Op::Path, SigAlg::Ed25519), None);
+        c.sig_algs.insert(
+            (Op::Path, SigAlg::RsaPkcs1Sha256),
+            Some(KeySizes {
+                min_bits: 2048,
+                max_bits: 4096,
+            }),
+        );
+        c.features.insert(Feature::PurposeCheck);
+        c
+    }
+
+    #[test]
+    fn path_is_gated_per_algorithm_and_key_size() {
+        let c = path_caps();
+        assert!(c.supports(Op::Path, SigAlg::Ed25519, 256));
+        assert!(c.supports(Op::Path, SigAlg::RsaPkcs1Sha256, 2048));
+        assert!(!c.supports(Op::Path, SigAlg::RsaPkcs1Sha256, 1024));
+        assert!(!c.supports(Op::Path, SigAlg::MlDsa44, 0));
+        // The Verify entries do not gate Path, nor the reverse.
+        let mut c = path_caps();
+        c.sig_algs.remove(&(Op::Path, SigAlg::Ed25519));
+        assert!(!c.supports(Op::Path, SigAlg::Ed25519, 256));
+        assert!(c.supports(Op::Verify, SigAlg::Ed25519, 256));
+        c.ops.remove(&Op::Path);
+        assert!(!c.supports(Op::Path, SigAlg::RsaPkcs1Sha256, 2048));
+    }
+
+    #[test]
+    fn validate_rejects_path_entries_without_the_op() {
+        let mut c = path_caps();
+        assert_eq!(c.validate(), Ok(()));
+        c.ops.remove(&Op::Path);
+        assert_eq!(
+            c.validate(),
+            Err(InvalidCapabilities::UndeclaredOp(
+                Op::Path,
+                SigAlg::RsaPkcs1Sha256
+            ))
+        );
+        let mut c = path_caps();
+        c.sig_algs.insert(
+            (Op::Path, SigAlg::EcdsaP256Sha256),
+            Some(KeySizes {
+                min_bits: 1,
+                max_bits: 2,
+            }),
+        );
+        assert_eq!(
+            c.validate(),
+            Err(InvalidCapabilities::FixedKeySize(SigAlg::EcdsaP256Sha256))
+        );
+    }
+
+    #[test]
+    fn the_context_decides_the_features_a_path_needs() {
+        use crate::{PeerName, PolicyInput, Purpose};
+
+        let edges = [(SigAlg::Ed25519, 256)];
+        let none = PathRequirements::new(&PathContext::default(), edges);
+        assert!(none.features.is_empty());
+        assert_eq!(none.edges, edges);
+        let all = PathRequirements::new(
+            &PathContext {
+                time: 1,
+                purpose: Some(Purpose::Any),
+                peer_name: Some(PeerName::Dns(b"a".to_vec())),
+                max_depth: Some(0),
+                policy: Some(PolicyInput::default()),
+            },
+            [],
+        );
+        assert_eq!(
+            all.features,
+            BTreeSet::from([
+                Feature::PeerNameDns,
+                Feature::PurposeCheck,
+                Feature::MaxDepth,
+                Feature::PolicyCheck,
+            ])
+        );
+        let features = |purpose: Option<Purpose>, peer_name: Option<PeerName>| {
+            let context = PathContext {
+                purpose,
+                peer_name,
+                ..PathContext::default()
+            };
+            PathRequirements::new(&context, []).features
+        };
+        for (name, feature) in [
+            (PeerName::Dns(b"a".to_vec()), Feature::PeerNameDns),
+            (PeerName::Ip(vec![1, 2, 3, 4]), Feature::PeerNameIp),
+            (PeerName::Email(b"a@b".to_vec()), Feature::PeerNameEmail),
+        ] {
+            assert_eq!(features(None, Some(name)), BTreeSet::from([feature]));
+        }
+        for purpose in [Purpose::ServerAuth, Purpose::ClientAuth, Purpose::Any] {
+            assert_eq!(
+                features(Some(purpose), None),
+                BTreeSet::from([Feature::PurposeCheck])
+            );
+        }
+        assert_eq!(
+            features(Some(Purpose::Oid(vec![0x2b, 0x06])), None),
+            BTreeSet::from([Feature::PurposeOid])
+        );
+    }
+
+    #[test]
+    fn supports_path_needs_the_op_every_edge_and_every_feature() {
+        let c = path_caps();
+        let purpose = PathContext {
+            purpose: Some(crate::Purpose::ServerAuth),
+            ..PathContext::default()
+        };
+        let edges = [(SigAlg::Ed25519, 256), (SigAlg::RsaPkcs1Sha256, 2048)];
+        assert!(c.supports_path(&PathRequirements::new(&purpose, edges)));
+        assert!(c.supports_path(&PathRequirements::new(&PathContext::default(), [])));
+        let small = [(SigAlg::Ed25519, 256), (SigAlg::RsaPkcs1Sha256, 1024)];
+        assert!(!c.supports_path(&PathRequirements::new(&purpose, small)));
+        let name = PathContext {
+            peer_name: Some(crate::PeerName::Dns(vec![])),
+            ..PathContext::default()
+        };
+        assert!(!c.supports_path(&PathRequirements::new(&name, edges)));
+        // A standard purpose does not stand for an OID one, nor the reverse.
+        let oid = PathContext {
+            purpose: Some(crate::Purpose::Oid(vec![0x2b, 0x06])),
+            ..PathContext::default()
+        };
+        assert!(!c.supports_path(&PathRequirements::new(&oid, edges)));
+        let mut by_oid = path_caps();
+        by_oid.features.remove(&Feature::PurposeCheck);
+        by_oid.features.insert(Feature::PurposeOid);
+        assert!(by_oid.supports_path(&PathRequirements::new(&oid, edges)));
+        assert!(!by_oid.supports_path(&PathRequirements::new(&purpose, edges)));
+        let mut no_path = path_caps();
+        no_path.ops.remove(&Op::Path);
+        assert!(!no_path.supports_path(&PathRequirements::new(&PathContext::default(), [])));
     }
 
     #[test]

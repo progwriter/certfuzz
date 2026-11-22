@@ -10,8 +10,8 @@ mod reject;
 mod view;
 
 use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Feature, Field, Handshake, KeySizes, Op, Reject, RejectClass,
-    Request, Response, SigAlg, Target, Verdict,
+    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, KeySizes, Op, Reject,
+    RejectClass, Request, Response, SigAlg, Target, Verdict,
 };
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
@@ -136,13 +136,20 @@ impl Target for X509ParserTarget {
         }
     }
 
-    // Never answers `Unsupported`: the adapter does not see the signer's
+    // Never answers `Unsupported` to a declared request: the adapter does not see the signer's
     // algorithm or key size, and a declared request that ring cannot verify
     // is an ordinary reject.
     fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>) {
         out.extend(batch.iter().map(|request| match *request {
             Request::Parse { der } => parse(der),
             Request::Verify { cert, issuer_spki } => verify(cert, issuer_spki),
+            // Not declared, so the harness does not send it.
+            Request::Path { .. } => Verdict::Unsupported(Capability {
+                op: Op::Path,
+                sig_alg: None,
+                key_bits: None,
+                feature: None,
+            }),
         }));
     }
 }

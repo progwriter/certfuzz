@@ -20,27 +20,33 @@
 //! the conversation order of a session (which message may follow which) or
 //! any use of the messages beyond encoding them.
 
+mod batch;
 mod error;
 mod ids;
 mod payload;
 
 use std::io::Read;
 
+pub use batch::Batch;
 pub use error::{DecodeError, EncodeError, InvalidLimits, ReadError};
 pub use ids::{MsgType, WireId};
 
-use crate::{Handshake, Request, Verdict};
+use crate::{Handshake, Verdict};
 
 /// The first four octets of each direction of a stream.
 pub const MAGIC: [u8; 4] = *b"CFZ1";
 
 /// The newest protocol version this codec implements, and the one the host
-/// announces in its preamble. Any change to the format increases it.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// announces in its preamble. Any change to the format increases it. Version
+/// 2 adds the path operation: [`Op::Path`](crate::Op::Path), its request, the
+/// verdict kind of its answer, and the ids that go with them.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// The oldest protocol version the host still speaks. A host speaks the
 /// version in the preamble of the worker if it is from here to
-/// [`PROTOCOL_VERSION`]; both are 1 today.
+/// [`PROTOCOL_VERSION`]. The codec does not know which version a session
+/// speaks: a host that speaks version 1 must not send a path request or
+/// accept a handshake that declares what version 2 added (spec section 7).
 pub const MIN_PROTOCOL_VERSION: u16 = 1;
 
 /// Whether a host implements the protocol version `version`.
@@ -121,7 +127,7 @@ pub enum Message<'a> {
     /// Worker to host.
     Handshake(Handshake),
     /// Host to worker: requests, borrowed from the decoded payload.
-    Batch(Vec<Request<'a>>),
+    Batch(Batch<'a>),
     /// Worker to host: the answer to the request at `index` of the batch.
     Verdict {
         /// The position of the request in the batch.
@@ -309,8 +315,8 @@ mod tests {
     use super::*;
     use crate::{
         BasicConstraints, Bytes, Capabilities, Capability, Extension, Feature, Field, FieldView,
-        GeneralName, KeySizes, Op, Provenance, Reject, RejectClass, Response, SigAlg, Time,
-        Validity,
+        GeneralName, InvalidPeerName, KeySizes, Op, PathContext, PeerName, PolicyInput, Provenance,
+        Purpose, Reject, RejectClass, Request, Response, SigAlg, Time, Validity,
     };
     use std::io::Cursor;
 
@@ -393,7 +399,45 @@ mod tests {
         }
     }
 
+    fn sample_path_handshake() -> Handshake {
+        let mut caps = Capabilities::default();
+        caps.ops.insert(Op::Path);
+        caps.sig_algs.insert((Op::Path, SigAlg::Ed25519), None);
+        caps.features.insert(Feature::PeerNameDns);
+        caps.features.insert(Feature::ReportsChain);
+        Handshake {
+            contract_version: crate::CONTRACT_VERSION,
+            name: "p".to_owned(),
+            version: "2".to_owned(),
+            build: String::new(),
+            capabilities: caps,
+        }
+    }
+
+    fn sample_context() -> PathContext {
+        PathContext {
+            time: 1_000,
+            purpose: Some(Purpose::Oid(vec![0x2b, 0x06])),
+            peer_name: Some(PeerName::Dns(b"a.b".to_vec())),
+            max_depth: Some(3),
+            policy: Some(PolicyInput {
+                initial: vec![vec![0x55, 0x1d]],
+                explicit: true,
+                inhibit_any: false,
+                inhibit_map: true,
+            }),
+        }
+    }
+
+    const SAMPLE_CERTS: [&[u8]; 3] = [&[0x30, 0x00], &[0x30], &[]];
+
     fn goldens() -> Vec<(&'static str, Message<'static>, &'static str)> {
+        static CONTEXT: std::sync::LazyLock<PathContext> = std::sync::LazyLock::new(sample_context);
+        static MINIMAL: std::sync::LazyLock<PathContext> =
+            std::sync::LazyLock::new(|| PathContext {
+                time: -1,
+                ..PathContext::default()
+            });
         vec![
             (
                 "hello",
@@ -409,15 +453,42 @@ mod tests {
                 HANDSHAKE,
             ),
             (
+                "handshake-path",
+                Message::Handshake(sample_path_handshake()),
+                HANDSHAKE_PATH,
+            ),
+            (
                 "batch",
-                Message::Batch(vec![
+                Message::Batch(Batch::new(&[
                     Request::Parse { der: &[0x30, 0x00] },
                     Request::Verify {
                         cert: &[0x30],
                         issuer_spki: &[0x30, 0x00],
                     },
-                ]),
+                ])),
                 BATCH,
+            ),
+            (
+                "batch-path",
+                Message::Batch(Batch::new(&[Request::Path {
+                    certs: &SAMPLE_CERTS,
+                    leaf: 1,
+                    intermediates: &[2, 0],
+                    anchors: &[0],
+                    context: &CONTEXT,
+                }])),
+                BATCH_PATH,
+            ),
+            (
+                "batch-path-minimal",
+                Message::Batch(Batch::new(&[Request::Path {
+                    certs: &[&[0x30]],
+                    leaf: 0,
+                    intermediates: &[],
+                    anchors: &[],
+                    context: &MINIMAL,
+                }])),
+                BATCH_PATH_MINIMAL,
             ),
             (
                 "verdict-parsed",
@@ -434,6 +505,24 @@ mod tests {
                     verdict: Verdict::Accept(Response::Verified),
                 },
                 VERDICT_VERIFIED,
+            ),
+            (
+                "verdict-path-ok",
+                Message::Verdict {
+                    index: 1,
+                    verdict: Verdict::Accept(Response::Path {
+                        chain: Some(vec![1, 2, 0]),
+                    }),
+                },
+                VERDICT_PATH_OK,
+            ),
+            (
+                "verdict-path-ok-no-chain",
+                Message::Verdict {
+                    index: 0,
+                    verdict: Verdict::Accept(Response::Path { chain: None }),
+                },
+                VERDICT_PATH_OK_NO_CHAIN,
             ),
             (
                 "verdict-reject",
@@ -465,8 +554,15 @@ mod tests {
         ]
     }
 
-    const HELLO: &str = "0a0000000101000000010040000000";
+    const HELLO: &str = "0a0000000102000000010040000000";
     const HANDSHAKE: &str = "3300000002010000000400000064656d6f03000000312e3001000000780200010202000202010008000000100000020c000200010a010001";
+    const HANDSHAKE_PATH: &str =
+        "20000000020100000001000000700100000032000000000100030100030c00000002000214";
+    const BATCH_PATH: &str = "6500000003010000000303000000020000003000010000003000000000010000000200000002000000000000000100000000000000e803000000000000290000000103000000042b06020400000001612e62030100000003040d0000000100010100000002000000551d";
+    const BATCH_PATH_MINIMAL: &str =
+        "26000000030100000003010000000100000030000000000000000000000000ffffffffffffffff00000000";
+    const VERDICT_PATH_OK: &str = "160000000401000000050103000000010000000200000000000000";
+    const VERDICT_PATH_OK_NO_CHAIN: &str = "0600000004000000000500";
     const BATCH: &str = "17000000030200000001020000003000020100000030020000003000";
     const VERDICT_PARSED: &str = "93000000040100000001010200000001020203000000013000030400000002300105041900000001e8030000000000000300000017013000fbffffffffffffff0505000000300301020306120000000100000003000000551d13010200000030000708000000010101010000000008030000000105a0090b0000000101000000020000002b060a0d00000001010000000203000000612e62";
     const VERDICT_VERIFIED: &str = "05000000040000000002";
@@ -574,15 +670,82 @@ mod tests {
         }
     }
 
+    struct RandomPath {
+        certs: Vec<Vec<u8>>,
+        leaf: u32,
+        intermediates: Vec<u32>,
+        anchors: Vec<u32>,
+        context: PathContext,
+    }
+
+    fn random_index(r: &mut Rng, pool: usize) -> u32 {
+        u32::try_from(r.below(pool)).unwrap()
+    }
+
+    fn random_context(r: &mut Rng) -> PathContext {
+        PathContext {
+            time: i64::from_le_bytes(r.next().to_le_bytes()),
+            purpose: r.opt(|r| match r.below(4) {
+                0 => Purpose::ServerAuth,
+                1 => Purpose::ClientAuth,
+                2 => Purpose::Any,
+                _ => Purpose::Oid(r.bytes(9)),
+            }),
+            peer_name: r.opt(|r| {
+                let ascii = |r: &mut Rng| r.bytes(20).into_iter().map(|b| b & 0x7f).collect();
+                match r.below(3) {
+                    0 => PeerName::Dns(ascii(r)),
+                    1 => {
+                        let len = r.pick(&[4, 16]);
+                        PeerName::Ip((0..len).map(|_| r.next().to_le_bytes()[0]).collect())
+                    }
+                    _ => PeerName::Email(ascii(r)),
+                }
+            }),
+            max_depth: r.opt(|r| u8::try_from(r.below(256)).unwrap()),
+            policy: r.opt(|r| PolicyInput {
+                initial: r.list(|r| r.bytes(9)),
+                explicit: r.flag(),
+                inhibit_any: r.flag(),
+                inhibit_map: r.flag(),
+            }),
+        }
+    }
+
+    fn random_path(r: &mut Rng) -> RandomPath {
+        let pool = 1 + r.below(4);
+        RandomPath {
+            certs: (0..pool).map(|_| r.bytes(30)).collect(),
+            leaf: random_index(r, pool),
+            intermediates: r.list(|r| random_index(r, pool)),
+            anchors: r.list(|r| random_index(r, pool)),
+            context: random_context(r),
+        }
+    }
+
+    fn path_requests<'a>(paths: &'a [RandomPath], slices: &'a [Vec<&'a [u8]>]) -> Vec<Request<'a>> {
+        paths
+            .iter()
+            .zip(slices)
+            .map(|(p, certs)| Request::Path {
+                certs,
+                leaf: p.leaf,
+                intermediates: &p.intermediates,
+                anchors: &p.anchors,
+                context: &p.context,
+            })
+            .collect()
+    }
+
     fn random_handshake(r: &mut Rng) -> Handshake {
         let mut caps = Capabilities {
-            ops: r.subset(&[Op::Parse, Op::Verify]),
+            ops: r.subset(&Op::TABLE.iter().map(|t| t.0).collect::<Vec<_>>()),
             fields: r.subset(&Field::ALL),
-            features: r.subset(&[Feature::RejectsTrailingData]),
+            features: r.subset(&Feature::TABLE.iter().map(|t| t.0).collect::<Vec<_>>()),
             ..Capabilities::default()
         };
         for alg in SigAlg::ALL {
-            for op in [Op::Parse, Op::Verify] {
+            for op in [Op::Parse, Op::Verify, Op::Path] {
                 if r.flag() {
                     let sizes = r.opt(|r| KeySizes {
                         min_bits: u32::try_from(r.next() & 0xffff).unwrap(),
@@ -602,18 +765,21 @@ mod tests {
     }
 
     fn random_verdict(r: &mut Rng) -> Verdict {
-        match r.below(4) {
+        match r.below(5) {
             0 => Verdict::Accept(Response::Parsed(Box::new(random_view(r)))),
             1 => Verdict::Accept(Response::Verified),
-            2 => Verdict::Reject(Reject {
+            2 => Verdict::Accept(Response::Path {
+                chain: r.opt(|r| r.list(|r| u32::try_from(r.next() & 0xffff_ffff).unwrap())),
+            }),
+            3 => Verdict::Reject(Reject {
                 class: r.pick(&RejectClass::TABLE.iter().map(|t| t.0).collect::<Vec<_>>()),
                 detail: r.string(),
             }),
             _ => Verdict::Unsupported(Capability {
-                op: r.pick(&[Op::Parse, Op::Verify]),
+                op: r.pick(&[Op::Parse, Op::Verify, Op::Path]),
                 sig_alg: r.opt(|r| r.pick(&SigAlg::ALL)),
                 key_bits: r.opt(|r| u32::try_from(r.next() & 0xffff_ffff).unwrap()),
-                feature: r.opt(|_| Feature::RejectsTrailingData),
+                feature: r.opt(|r| r.pick(&Feature::TABLE.iter().map(|t| t.0).collect::<Vec<_>>())),
             }),
         }
     }
@@ -643,7 +809,8 @@ mod tests {
             }));
             check_round_trip(&Message::Handshake(random_handshake(&mut r)));
             let storage: Vec<Vec<u8>> = (0..r.below(9) * 3).map(|_| r.bytes(40)).collect();
-            let requests: Vec<Request<'_>> = storage
+            let paths: Vec<RandomPath> = (0..r.below(4)).map(|_| random_path(&mut r)).collect();
+            let mut requests: Vec<Request<'_>> = storage
                 .as_chunks::<3>()
                 .0
                 .iter()
@@ -658,7 +825,12 @@ mod tests {
                     }
                 })
                 .collect();
-            check_round_trip(&Message::Batch(requests));
+            let slices: Vec<Vec<&[u8]>> = paths
+                .iter()
+                .map(|p| p.certs.iter().map(Vec::as_slice).collect())
+                .collect();
+            requests.extend(path_requests(&paths, &slices));
+            check_round_trip(&Message::Batch(Batch::new(&requests)));
             check_round_trip(&Message::Verdict {
                 index: u32::try_from(r.next() & 0xffff_ffff).unwrap(),
                 verdict: random_verdict(&mut r),
@@ -697,7 +869,7 @@ mod tests {
 
     #[test]
     fn preamble_is_pinned() {
-        assert_eq!(encode_preamble(), *b"CFZ1\x01\x00");
+        assert_eq!(encode_preamble(), *b"CFZ1\x02\x00");
         assert_eq!(decode_preamble(*b"CFZ1\x07\x00"), Ok(7));
         assert_eq!(
             decode_preamble(*b"CFZ2\x01\x00"),
@@ -777,13 +949,13 @@ mod tests {
             unknown("op", 0)
         );
         assert_eq!(
-            decode_err(3, &[1, 0, 0, 0, 3, 0, 0, 0, 0]),
-            unknown("op", 3)
+            decode_err(3, &[1, 0, 0, 0, 4, 0, 0, 0, 0]),
+            unknown("op", 4)
         );
         assert_eq!(decode_err(4, &[0, 0, 0, 0, 9]), unknown("verdict kind", 9));
         assert_eq!(
-            decode_err(4, &[0, 0, 0, 0, 3, 10, 0, 0, 0, 0]),
-            unknown("reject class", 10)
+            decode_err(4, &[0, 0, 0, 0, 3, 11, 0, 0, 0, 0]),
+            unknown("reject class", 11)
         );
         assert_eq!(
             decode_err(4, &[0, 0, 0, 0, 1, 11, 0, 0, 0, 0]),
@@ -794,8 +966,8 @@ mod tests {
             unknown("signature algorithm", 17)
         );
         assert_eq!(
-            decode_err(4, &[0, 0, 0, 0, 4, 1, 0x04, 2]),
-            unknown("feature", 2)
+            decode_err(4, &[0, 0, 0, 0, 4, 1, 0x04, 21]),
+            unknown("feature", 21)
         );
         assert_eq!(
             decode_err(4, &[0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 3]),
@@ -916,8 +1088,8 @@ mod tests {
             DecodeError::NotAscending("sig_algs")
         );
         assert_eq!(
-            handshake(&[3], &[]),
-            DecodeError::UnknownId { kind: "op", id: 3 }
+            handshake(&[4], &[]),
+            DecodeError::UnknownId { kind: "op", id: 4 }
         );
     }
 
@@ -944,6 +1116,202 @@ mod tests {
         let mut lists = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
         lists.push(1);
         assert_eq!(decode_err(2, &lists), count("op", 0xffff));
+    }
+
+    /// The payload of a BATCH with one path request.
+    fn path_payload(certs: &[&[u8]], indices: [&[u32]; 3], time: i64, items: &[u8]) -> Vec<u8> {
+        let mut p = vec![1, 0, 0, 0, 3];
+        p.extend_from_slice(&u32::try_from(certs.len()).unwrap().to_le_bytes());
+        for c in certs {
+            p.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
+            p.extend_from_slice(c);
+        }
+        // leaf, intermediates, anchors
+        p.extend_from_slice(&indices[0][0].to_le_bytes());
+        for list in &indices[1..] {
+            p.extend_from_slice(&u32::try_from(list.len()).unwrap().to_le_bytes());
+            for i in *list {
+                p.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+        p.extend_from_slice(&time.to_le_bytes());
+        p.extend_from_slice(&u32::try_from(items.len()).unwrap().to_le_bytes());
+        p.extend_from_slice(items);
+        p
+    }
+
+    fn path_err(items: &[u8]) -> DecodeError {
+        decode_err(3, &path_payload(&[&[1]], [&[0], &[], &[]], 0, items))
+    }
+
+    #[test]
+    fn rejects_path_indices_outside_the_pool() {
+        let bad = |leaf, inter: &[u32], anchors: &[u32]| {
+            decode_err(
+                3,
+                &path_payload(&[&[1], &[2]], [&[leaf], inter, anchors], 0, &[]),
+            )
+        };
+        assert_eq!(bad(2, &[], &[]), DecodeError::BadIndex(2));
+        assert_eq!(bad(0, &[1, 5], &[]), DecodeError::BadIndex(5));
+        assert_eq!(bad(0, &[], &[u32::MAX]), DecodeError::BadIndex(u32::MAX));
+        assert!(
+            decode_frame(
+                &frame(
+                    3,
+                    &path_payload(&[&[1], &[2]], [&[1], &[0, 1], &[1]], 0, &[])
+                ),
+                LIMITS
+            )
+            .is_ok()
+        );
+        let mut out = Vec::new();
+        let context = PathContext::default();
+        let request = |leaf, intermediates: &'static [u32]| Request::Path {
+            certs: &[&[1]],
+            leaf,
+            intermediates,
+            anchors: &[],
+            context: &context,
+        };
+        for bad in [request(1, &[]), request(0, &[1])] {
+            assert!(matches!(
+                encode_message(&Message::Batch(Batch::new(&[bad])), LIMITS, &mut out),
+                Err(EncodeError::BadIndex(1))
+            ));
+        }
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rejects_peer_names_of_the_wrong_form_both_ways() {
+        let item = |kind: u8, name: &[u8]| {
+            let mut item = vec![2];
+            item.extend_from_slice(&u32::try_from(name.len() + 1).unwrap().to_le_bytes());
+            item.push(kind);
+            item.extend_from_slice(name);
+            item
+        };
+        let bad = |kind, name: &[u8]| path_err(&item(kind, name));
+        assert_eq!(bad(1, b"a\x80"), InvalidPeerName::NotAscii.into());
+        assert_eq!(bad(3, &[0xff, b'@']), InvalidPeerName::NotAscii.into());
+        for len in [0, 1, 3, 5, 15, 17] {
+            assert_eq!(bad(2, &vec![1; len]), InvalidPeerName::IpLength(len).into());
+        }
+        for (kind, name) in [
+            (1, &b"a.b"[..]),
+            (1, b""),
+            (3, b"a@b\x7f"),
+            (2, &[1; 4]),
+            (2, &[1; 16]),
+        ] {
+            let payload = path_payload(&[&[1]], [&[0], &[], &[]], 0, &item(kind, name));
+            assert!(
+                decode_frame(&frame(3, &payload), LIMITS).is_ok(),
+                "{name:?}"
+            );
+        }
+        for (name, why) in [
+            (
+                PeerName::Dns(b"\xc3\xa9".to_vec()),
+                InvalidPeerName::NotAscii,
+            ),
+            (PeerName::Email(vec![0x80]), InvalidPeerName::NotAscii),
+            (PeerName::Ip(vec![1; 5]), InvalidPeerName::IpLength(5)),
+        ] {
+            let context = PathContext {
+                peer_name: Some(name),
+                ..PathContext::default()
+            };
+            let request = Request::Path {
+                certs: &[&[1]],
+                leaf: 0,
+                intermediates: &[],
+                anchors: &[],
+                context: &context,
+            };
+            let mut out = Vec::new();
+            assert_eq!(
+                encode_message(&Message::Batch(Batch::new(&[request])), LIMITS, &mut out),
+                Err(EncodeError::PeerName(why))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_path_context_items() {
+        let unknown = |kind, id| DecodeError::UnknownId { kind, id };
+        assert_eq!(path_err(&[0, 0, 0, 0, 0]), unknown("context item", 0));
+        assert_eq!(path_err(&[5, 0, 0, 0, 0]), unknown("context item", 5));
+        // MaxDepth twice, then out of order.
+        assert_eq!(
+            path_err(&[3, 1, 0, 0, 0, 7, 3, 1, 0, 0, 0, 7]),
+            DecodeError::NotAscending("context item")
+        );
+        assert_eq!(
+            path_err(&[3, 1, 0, 0, 0, 7, 2, 2, 0, 0, 0, 1, b'a']),
+            DecodeError::NotAscending("context item")
+        );
+        assert_eq!(path_err(&[1, 1, 0, 0, 0, 5]), unknown("purpose", 5));
+        assert_eq!(path_err(&[1, 1, 0, 0, 0, 0]), unknown("purpose", 0));
+        assert_eq!(path_err(&[2, 1, 0, 0, 0, 4]), unknown("peer name kind", 4));
+        // An item is consumed exactly: a purpose with a payload that is not
+        // an OID, a max depth with a second octet, a policy with a stray one.
+        assert_eq!(path_err(&[1, 2, 0, 0, 0, 1, 9]), DecodeError::Trailing(1));
+        assert_eq!(path_err(&[3, 2, 0, 0, 0, 1, 9]), DecodeError::Trailing(1));
+        assert_eq!(path_err(&[3, 0, 0, 0, 0]), DecodeError::Truncated);
+        let policy = |flags: [u8; 3], count: u32, rest: &[u8]| {
+            let mut item = flags.to_vec();
+            item.extend_from_slice(&count.to_le_bytes());
+            item.extend_from_slice(rest);
+            let mut items = vec![4];
+            items.extend_from_slice(&u32::try_from(item.len()).unwrap().to_le_bytes());
+            items.extend_from_slice(&item);
+            path_err(&items)
+        };
+        assert_eq!(policy([0, 2, 0], 0, &[]), DecodeError::BadBool(2));
+        assert_eq!(policy([0, 0, 0], 0, &[9]), DecodeError::Trailing(1));
+        assert_eq!(
+            policy([0, 0, 0], u32::MAX, &[]),
+            DecodeError::CountTooLarge {
+                what: "policy set",
+                count: u32::MAX
+            }
+        );
+        // A length that runs past the region of the items.
+        assert_eq!(path_err(&[3, 9, 0, 0, 0, 1]), DecodeError::Truncated);
+    }
+
+    #[test]
+    fn bounds_the_counts_of_a_path_before_allocating() {
+        let big = u32::MAX.to_le_bytes();
+        let count = |what| DecodeError::CountTooLarge {
+            what,
+            count: u32::MAX,
+        };
+        let mut p = vec![1, 0, 0, 0, 3];
+        p.extend_from_slice(&big);
+        assert_eq!(decode_err(3, &p), count("certs"));
+        // One certificate, then intermediates and anchors that cannot fit.
+        let mut p = vec![1, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        p.extend_from_slice(&big);
+        assert_eq!(decode_err(3, &p), count("intermediates"));
+        let mut p = vec![
+            1, 0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        p.extend_from_slice(&big);
+        assert_eq!(decode_err(3, &p), count("anchors"));
+        let mut chain = vec![0, 0, 0, 0, 5, 1];
+        chain.extend_from_slice(&big);
+        assert_eq!(decode_err(4, &chain), count("chain"));
+        // A chain without its flag octet is truncated, and a flag that is not
+        // a bool is not one.
+        assert_eq!(decode_err(4, &[0, 0, 0, 0, 5]), DecodeError::Truncated);
+        assert_eq!(decode_err(4, &[0, 0, 0, 0, 5, 2]), DecodeError::BadBool(2));
+        assert_eq!(
+            decode_err(4, &[0, 0, 0, 0, 5, 0, 0]),
+            DecodeError::Trailing(1)
+        );
     }
 
     #[test]
@@ -1039,7 +1407,7 @@ mod tests {
             max_frame: Limits::MIN_FRAME,
             max_batch: 1,
         };
-        assert!(encode_message(&Message::Batch(vec![request]), limits, &mut out).is_ok());
+        assert!(encode_message(&Message::Batch(Batch::new(&[request])), limits, &mut out).is_ok());
         assert!(out.len() < usize::try_from(Limits::MIN_FRAME).unwrap() / 4);
     }
 
@@ -1053,7 +1421,7 @@ mod tests {
         let min = usize::try_from(Limits::MIN_FRAME).unwrap();
         let big = vec![0; min + 904];
         let err = encode_message(
-            &Message::Batch(vec![Request::Parse { der: &big }]),
+            &Message::Batch(Batch::new(&[Request::Parse { der: &big }])),
             small,
             &mut out,
         );
@@ -1065,7 +1433,7 @@ mod tests {
             })
         ));
         let req = Request::Parse { der: &[] };
-        let err = encode_message(&Message::Batch(vec![req; 3]), small, &mut out);
+        let err = encode_message(&Message::Batch(Batch::new(&[req; 3])), small, &mut out);
         assert_eq!(err, Err(EncodeError::BatchTooLarge { count: 3, max: 2 }));
         let hello = Message::Hello(Hello {
             protocol_version: 1,

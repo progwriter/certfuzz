@@ -31,6 +31,16 @@
 //! is sent after the worker's preamble is read and names that version. Another
 //! version is a [`Violation::Protocol`] at spawn.
 //!
+//! Version 1 has no path operation (version 2 added it, with its request, its
+//! verdict and the features that go with it). On a session of version 1 the
+//! host sends no [`Request::Path`]: the request is [`Outcome::NotRun`], the
+//! requests before it still run, and a handshake that declares the path
+//! operation or a feature version 1 does not have is a
+//! [`Violation::Protocol`] at spawn. So is, for the request it answers, a
+//! verdict of such a worker that uses what version 2 added: the kind PathOk,
+//! the reject class Path, or an Unsupported that names the path operation or
+//! a feature of version 2.
+//!
 //! # Deadlines
 //!
 //! [`ProcessLimits::request_timeout`] bounds the wait for the HANDSHAKE and,
@@ -92,11 +102,13 @@
 //!
 //! When a replacement worker cannot be started (the command fails, the worker
 //! dies or stays silent before its handshake) the requests that were waiting
-//! are [`Outcome::NotRun`], and so is a request that does not fit
-//! `max_frame` even alone. Those are problems of the host and its
-//! configuration, which reports count and never group. A replacement that
-//! breaks the protocol or declares another handshake is still a
-//! [`Violation`]: the target is at fault.
+//! are [`Outcome::NotRun`]. So is a request that does not fit `max_frame` even
+//! alone, a path request on a session of protocol version 1, and a path
+//! request the contract does not allow (an index outside its pool, two equal
+//! certificates in it; the in-process host refuses the same). Those are
+//! problems of the host, its configuration or its caller, which reports count
+//! and never group. A replacement that breaks the protocol or declares another
+//! handshake is still a [`Violation`]: the target is at fault.
 //!
 //! # Protocol errors
 //!
@@ -119,12 +131,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use certfuzz_target::codec::{
-    self, DecodeError, Hello, InvalidLimits, Limits, MIN_PROTOCOL_VERSION, Message, MsgType,
-    PROTOCOL_VERSION, ReadError,
+    self, Batch, DecodeError, EncodeError, Hello, InvalidLimits, Limits, MIN_PROTOCOL_VERSION,
+    Message, MsgType, PROTOCOL_VERSION, ReadError,
 };
-use certfuzz_target::{Handshake, Outcome, Request, Verdict, Violation};
+use certfuzz_target::{
+    Capability, Feature, Handshake, Op, Outcome, Reject, RejectClass, Request, Response, Verdict,
+    Violation,
+};
 
-use super::{Requirement, check, validate_handshake};
+use super::{Requirement, check, refusal, validate_handshake};
 
 /// How much of the end of the worker's stderr is kept for crash details.
 pub const STDERR_TAIL: usize = 1024;
@@ -255,6 +270,9 @@ struct Session {
     reaped: bool,
     /// The worker has been seen to exit and its group was killed.
     leader_gone: bool,
+    /// The protocol version of the session: the one of the worker's preamble,
+    /// known once it is read.
+    version: u16,
 }
 
 /// How a worker ended.
@@ -538,7 +556,7 @@ impl Process {
     ) -> Vec<Outcome> {
         self.unreproduced = None;
         self.run_base = self.restarts;
-        let requirement = |i: usize| requirements.get(i).copied().flatten();
+        let requirement = |i: usize| requirements.get(i).cloned().flatten();
         let mut outcomes: Vec<Outcome> = Vec::with_capacity(batch.len());
         while outcomes.len() < batch.len() {
             let done = outcomes.len();
@@ -689,6 +707,7 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
         stderr_total: Arc::clone(&stderr_total),
         reaped: false,
         leader_gone: false,
+        version: 0,
     };
     if let Some(bytes) = limits.memory_bytes {
         limit_memory(&session.child, bytes)?;
@@ -728,6 +747,7 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
         }
         Err(Lost::Protocol(why)) => return Err(Violation::Protocol(why).into()),
     };
+    session.version = version;
     let mut hello = Vec::new();
     codec::encode_message(
         &Message::Hello(Hello {
@@ -768,7 +788,57 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
         Err(Lost::Protocol(why)) => return Err(Violation::Protocol(why).into()),
     };
     validate_handshake(&handshake)?;
+    if session.version < PATH_VERSION
+        && let Some(what) = added_by_path(&handshake)
+    {
+        return Err(Violation::Protocol(format!(
+            "a worker of protocol version {} declares {what}, which version {PATH_VERSION} added",
+            session.version
+        ))
+        .into());
+    }
     Ok((session, handshake))
+}
+
+/// The first protocol version with the path operation and what goes with it
+/// (spec section 7).
+const PATH_VERSION: u16 = 2;
+
+/// What a declaration uses that protocol version 2 added, if anything: the
+/// path operation or a feature other than the one version 1 has.
+fn added_by_path(handshake: &Handshake) -> Option<String> {
+    let caps = &handshake.capabilities;
+    if caps.ops.contains(&Op::Path) {
+        return Some("the path operation".to_owned());
+    }
+    caps.features
+        .iter()
+        .find(|&&f| f != Feature::RejectsTrailingData)
+        .map(|f| format!("the feature {f:?}"))
+}
+
+/// What a verdict uses that protocol version 2 added, if anything: the
+/// verdict kind PathOk, the reject class Path, or an Unsupported that names
+/// the path operation or a feature other than the one version 1 has. A
+/// worker of version 1 cannot mean them (spec section 7).
+fn added_by_path_in_verdict(verdict: &Verdict) -> Option<String> {
+    match verdict {
+        Verdict::Accept(Response::Path { .. }) => Some("a PathOk verdict".to_owned()),
+        Verdict::Reject(Reject {
+            class: RejectClass::Path,
+            ..
+        }) => Some("the reject class Path".to_owned()),
+        Verdict::Unsupported(capability) if capability.op == Op::Path => {
+            Some("an Unsupported of the path operation".to_owned())
+        }
+        Verdict::Unsupported(Capability {
+            feature: Some(feature),
+            ..
+        }) if *feature != Feature::RejectsTrailingData => {
+            Some(format!("an Unsupported of the feature {feature:?}"))
+        }
+        Verdict::Accept(_) | Verdict::Reject(_) | Verdict::Unsupported(_) => None,
+    }
 }
 
 /// Kills the process group that the worker leads; with the worker's own
@@ -996,15 +1066,49 @@ fn exchange(
 ) -> Exchange {
     let wire = limits.wire();
     let mut count = batch.len();
+    // A request that is not sent: a path to a worker of version 1, which has
+    // no path operation, or one the contract does not allow. The requests
+    // before it run, and it is not run.
+    let not_sent = |request: &Request<'_>| {
+        if session.version < PATH_VERSION && request.op() == Op::Path {
+            Some(format!(
+                "the worker speaks protocol version {}, which has no path operation",
+                session.version
+            ))
+        } else {
+            refusal(request)
+        }
+    };
+    if let Some((at, reason)) = batch
+        .iter()
+        .enumerate()
+        .find_map(|(i, r)| not_sent(r).map(|reason| (i, reason)))
+    {
+        if at == 0 {
+            return Exchange {
+                outcomes: vec![Outcome::NotRun { reason }],
+                lost: false,
+                replayable: None,
+                note: None,
+            };
+        }
+        count = at;
+    }
     let frame = loop {
         let mut frame = Vec::new();
-        let message = Message::Batch(batch[..count].to_vec());
+        let message = Message::Batch(Batch::new(&batch[..count]));
         match codec::encode_message(&message, wire, &mut frame) {
             Ok(()) => break frame,
             Err(_) if count > 1 => count = count.div_ceil(2),
             Err(e) => {
-                // The configuration, not the worker, is at fault.
-                let reason = format!("a request does not fit in max_frame: {e}");
+                // The configuration or the caller, not the worker, is at
+                // fault.
+                let reason = match e {
+                    EncodeError::FrameTooLarge { .. } => {
+                        format!("a request does not fit in max_frame: {e}")
+                    }
+                    _ => format!("a request cannot be encoded: {e}"),
+                };
                 return Exchange {
                     outcomes: vec![Outcome::NotRun { reason }],
                     lost: false,
@@ -1042,13 +1146,21 @@ fn exchange(
         let at = outcomes.len();
         let lost = match session.next(started + timeout) {
             Ok(Incoming::Verdict { index, verdict }) => {
-                if usize::try_from(index).is_ok_and(|i| i == at) {
-                    outcomes.push(check(caps, &batch[at], verdict, requirements[at]));
+                if session.version < PATH_VERSION
+                    && let Some(what) = added_by_path_in_verdict(&verdict)
+                {
+                    Lost::Protocol(format!(
+                        "a worker of protocol version {} sent {what}, which version {PATH_VERSION} added",
+                        session.version
+                    ))
+                } else if usize::try_from(index).is_ok_and(|i| i == at) {
+                    outcomes.push(check(caps, &batch[at], verdict, requirements[at].as_ref()));
                     started = Instant::now();
                     mark = session.stderr_mark();
                     continue;
+                } else {
+                    Lost::Protocol(format!("verdict with index {index}, expected {at}"))
                 }
-                Lost::Protocol(format!("verdict with index {index}, expected {at}"))
             }
             Ok(Incoming::BatchEnd) => {
                 let violation = Violation::WrongVerdictCount {
@@ -1158,5 +1270,36 @@ mod tests {
         assert_eq!(plain, flagged);
         assert!(!flagged.contains("core dumped"), "{flagged}");
         assert!(flagged.contains("SIGABRT"), "{flagged}");
+    }
+
+    #[test]
+    fn what_version_2_added_is_found_in_a_declaration() {
+        let handshake = |ops: &[Op], features: &[Feature]| {
+            let mut caps = certfuzz_target::Capabilities::default();
+            caps.ops.extend(ops.iter().copied());
+            caps.features.extend(features.iter().copied());
+            Handshake {
+                contract_version: certfuzz_target::CONTRACT_VERSION,
+                name: String::new(),
+                version: String::new(),
+                build: String::new(),
+                capabilities: caps,
+            }
+        };
+        assert_eq!(
+            added_by_path(&handshake(
+                &[Op::Parse, Op::Verify],
+                &[Feature::RejectsTrailingData]
+            )),
+            None
+        );
+        assert_eq!(
+            added_by_path(&handshake(&[Op::Path], &[])).as_deref(),
+            Some("the path operation")
+        );
+        assert_eq!(
+            added_by_path(&handshake(&[Op::Parse], &[Feature::MaxDepth])).as_deref(),
+            Some("the feature MaxDepth")
+        );
     }
 }

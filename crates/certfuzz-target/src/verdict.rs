@@ -20,6 +20,16 @@ pub enum Response {
     Parsed(Box<FieldView>),
     /// The signature verified.
     Verified,
+    /// A path was built and validated.
+    Path {
+        /// The chain the target built as indices into the pool of the
+        /// request, from the leaf to the anchor: the leaf first, an anchor
+        /// last, offered intermediates between, no index twice. `Some` for a
+        /// target that declares
+        /// [`Feature::ReportsChain`](crate::Feature::ReportsChain), `None`
+        /// for one that does not.
+        chain: Option<Vec<u32>>,
+    },
 }
 
 /// A coarse reason for a rejection, for grouping and triage only. Targets
@@ -43,6 +53,10 @@ pub enum RejectClass {
     Usage,
     /// A name error.
     Name,
+    /// No path to a trust anchor, or a rule of path validation (basic
+    /// constraints, length, name constraints, policies) that is not a time,
+    /// usage, name or signature error.
+    Path,
     /// Anything else.
     Other,
 }
@@ -83,9 +97,16 @@ pub enum Violation {
         got: usize,
     },
     /// The accepted response does not match the request: a parse view for a
-    /// verify request or the reverse.
+    /// verify request, a path response for a parse, and so on.
     #[error("response kind does not match the request")]
     WrongResponseKind,
+    /// A path response whose chain is not what the contract allows: an index
+    /// outside the pool of the request, a chain that is empty, does not start
+    /// at the leaf, does not end at an anchor, passes a certificate that was
+    /// not offered as an intermediate or repeats an index, a chain reported
+    /// without `ReportsChain` or missing with it. The text says which.
+    #[error("invalid chain: {0}")]
+    BadChain(&'static str),
     /// A field was reported although undeclared, or declared and missing.
     #[error("field {0:?} does not match the declaration")]
     FieldViewMismatch(Field),
@@ -145,9 +166,11 @@ pub enum Outcome {
     /// The target broke the contract.
     Violation(Violation),
     /// The host did not run the request: a replacement worker could not be
-    /// started, or the request does not fit the frame limit of the
-    /// configuration. This is a problem of the host or its configuration, not
-    /// a finding about the target: reports count it and never group it.
+    /// started, the request does not fit the frame limit of the
+    /// configuration, or it is a path request the contract does not allow
+    /// (an index outside its pool, two equal certificates in it). This is a
+    /// problem of the host, its configuration or its caller, not a finding
+    /// about the target: reports count it and never group it.
     NotRun {
         /// What stopped the host.
         reason: String,

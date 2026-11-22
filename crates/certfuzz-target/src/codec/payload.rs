@@ -6,15 +6,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::batch::{Batch, Entry, PathParts};
 use super::error::{DecodeError, EncodeError};
-use super::ids::{MsgType, VerdictKind, WireId};
+use super::ids::{ContextItem, MsgType, PeerKind, PurposeKind, VerdictKind, WireId};
 use super::{Hello, Limits, Message};
 use crate::{
     BasicConstraints, Bytes, Capabilities, Capability, Extension, Feature, FieldView, GeneralName,
-    Handshake, KeySizes, Op, Reject, Request, Response, SigAlg, Time, Validity, Verdict,
+    Handshake, KeySizes, Op, PathContext, PeerName, PolicyInput, Purpose, Reject, Request,
+    Response, SigAlg, Time, Validity, Verdict,
 };
 
-/// The smallest encoding of a request: the op and one empty byte string.
+/// The smallest encoding of a parse request: the op and one empty byte
+/// string. Every other request takes more.
 const MIN_REQUEST: usize = 1 + 4;
 /// The smallest encoding of an extension: two empty byte strings and the flag.
 const MIN_EXTENSION: usize = 4 + 1 + 4;
@@ -97,26 +100,16 @@ pub(super) fn encode_payload(
             put_u32(out, hello.limits.max_batch);
         }
         Message::Handshake(handshake) => put_handshake(out, handshake)?,
-        Message::Batch(requests) => {
-            if requests.len() > usize::try_from(limits.max_batch).unwrap_or(usize::MAX) {
+        Message::Batch(batch) => {
+            if batch.len() > usize::try_from(limits.max_batch).unwrap_or(usize::MAX) {
                 return Err(EncodeError::BatchTooLarge {
-                    count: requests.len(),
+                    count: batch.len(),
                     max: limits.max_batch,
                 });
             }
-            put_u32(out, len32(requests.len(), "batch")?);
-            for request in requests {
-                match request {
-                    Request::Parse { der } => {
-                        out.push(Op::Parse.id());
-                        put_bytes(out, der)?;
-                    }
-                    Request::Verify { cert, issuer_spki } => {
-                        out.push(Op::Verify.id());
-                        put_bytes(out, cert)?;
-                        put_bytes(out, issuer_spki)?;
-                    }
-                }
+            put_u32(out, len32(batch.len(), "batch")?);
+            for request in batch.requests() {
+                put_request(out, &request)?;
             }
         }
         Message::Verdict { index, verdict } => {
@@ -126,6 +119,109 @@ pub(super) fn encode_payload(
         Message::BatchEnd | Message::Bye => {}
         Message::Error(text) => out.extend_from_slice(text.as_bytes()),
     }
+    Ok(())
+}
+
+fn put_request(out: &mut Vec<u8>, request: &Request<'_>) -> Result<(), EncodeError> {
+    match request {
+        Request::Parse { der } => {
+            out.push(Op::Parse.id());
+            put_bytes(out, der)?;
+        }
+        Request::Verify { cert, issuer_spki } => {
+            out.push(Op::Verify.id());
+            put_bytes(out, cert)?;
+            put_bytes(out, issuer_spki)?;
+        }
+        Request::Path {
+            certs,
+            leaf,
+            intermediates,
+            anchors,
+            context,
+        } => {
+            out.push(Op::Path.id());
+            put_u32(out, len32(certs.len(), "certs")?);
+            for cert in *certs {
+                put_bytes(out, cert)?;
+            }
+            let pool = len32(certs.len(), "certs")?;
+            for index in std::iter::once(leaf)
+                .chain(intermediates.iter())
+                .chain(anchors.iter())
+            {
+                if *index >= pool {
+                    return Err(EncodeError::BadIndex(*index));
+                }
+            }
+            put_u32(out, *leaf);
+            put_u32(out, len32(intermediates.len(), "intermediates")?);
+            for &index in *intermediates {
+                put_u32(out, index);
+            }
+            put_u32(out, len32(anchors.len(), "anchors")?);
+            for &index in *anchors {
+                put_u32(out, index);
+            }
+            put_context(out, context)?;
+        }
+    }
+    Ok(())
+}
+
+/// The time, then the optional items in a length-prefixed region, each item
+/// as in a field view.
+fn put_context(out: &mut Vec<u8>, context: &PathContext) -> Result<(), EncodeError> {
+    out.extend_from_slice(&context.time.to_le_bytes());
+    let at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    if let Some(purpose) = &context.purpose {
+        put_item(out, ContextItem::Purpose.id(), |o| {
+            match purpose {
+                Purpose::ServerAuth => o.push(PurposeKind::ServerAuth.id()),
+                Purpose::ClientAuth => o.push(PurposeKind::ClientAuth.id()),
+                Purpose::Any => o.push(PurposeKind::Any.id()),
+                Purpose::Oid(oid) => {
+                    o.push(PurposeKind::Oid.id());
+                    o.extend_from_slice(oid);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(name) = &context.peer_name {
+        name.validate()?;
+        put_item(out, ContextItem::PeerName.id(), |o| {
+            let (kind, bytes) = match name {
+                PeerName::Dns(b) => (PeerKind::Dns, b),
+                PeerName::Ip(b) => (PeerKind::Ip, b),
+                PeerName::Email(b) => (PeerKind::Email, b),
+            };
+            o.push(kind.id());
+            o.extend_from_slice(bytes);
+            Ok(())
+        })?;
+    }
+    if let Some(depth) = context.max_depth {
+        put_item(out, ContextItem::MaxDepth.id(), |o| {
+            o.push(depth);
+            Ok(())
+        })?;
+    }
+    if let Some(policy) = &context.policy {
+        put_item(out, ContextItem::Policy.id(), |o| {
+            put_bool(o, policy.explicit);
+            put_bool(o, policy.inhibit_any);
+            put_bool(o, policy.inhibit_map);
+            put_u32(o, len32(policy.initial.len(), "policy set")?);
+            for oid in &policy.initial {
+                put_bytes(o, oid)?;
+            }
+            Ok(())
+        })?;
+    }
+    let len = len32(out.len() - at - 4, "context")?;
+    out[at..at + 4].copy_from_slice(&len.to_le_bytes());
     Ok(())
 }
 
@@ -177,6 +273,16 @@ fn put_verdict(out: &mut Vec<u8>, verdict: &Verdict) -> Result<(), EncodeError> 
             put_view(out, view)?;
         }
         Verdict::Accept(Response::Verified) => out.push(VerdictKind::Verified.id()),
+        Verdict::Accept(Response::Path { chain }) => {
+            out.push(VerdictKind::PathOk.id());
+            put_bool(out, chain.is_some());
+            if let Some(chain) = chain {
+                put_u32(out, len32(chain.len(), "chain")?);
+                for &index in chain {
+                    put_u32(out, index);
+                }
+            }
+        }
         Verdict::Reject(reject) => {
             out.push(VerdictKind::Reject.id());
             out.push(reject.class.id());
@@ -478,17 +584,18 @@ pub(super) fn decode_payload<'a>(
                 });
             }
             let n = r.check_count("batch", count, MIN_REQUEST)?;
-            let mut requests = Vec::with_capacity(n);
+            let mut entries = Vec::with_capacity(n);
             for _ in 0..n {
-                requests.push(match r.id::<Op>()? {
-                    Op::Parse => Request::Parse { der: r.bytes()? },
-                    Op::Verify => Request::Verify {
+                entries.push(match r.id::<Op>()? {
+                    Op::Parse => Entry::Plain(Request::Parse { der: r.bytes()? }),
+                    Op::Verify => Entry::Plain(Request::Verify {
                         cert: r.bytes()?,
                         issuer_spki: r.bytes()?,
-                    },
+                    }),
+                    Op::Path => Entry::Path(get_path(&mut r)?),
                 });
             }
-            Message::Batch(requests)
+            Message::Batch(Batch::from_entries(entries))
         }
         MsgType::Verdict => {
             let index = r.u32()?;
@@ -505,6 +612,102 @@ pub(super) fn decode_payload<'a>(
     };
     r.finish()?;
     Ok(msg)
+}
+
+fn get_indices(r: &mut Reader<'_>, what: &'static str, pool: u32) -> Result<Vec<u32>, DecodeError> {
+    let count = r.u32()?;
+    let n = r.check_count(what, count, 4)?;
+    let mut indices = Vec::with_capacity(n);
+    for _ in 0..n {
+        indices.push(get_index(r, pool)?);
+    }
+    Ok(indices)
+}
+
+fn get_index(r: &mut Reader<'_>, pool: u32) -> Result<u32, DecodeError> {
+    let index = r.u32()?;
+    if index >= pool {
+        return Err(DecodeError::BadIndex(index));
+    }
+    Ok(index)
+}
+
+fn get_path<'a>(r: &mut Reader<'a>) -> Result<PathParts<'a>, DecodeError> {
+    let count = r.u32()?;
+    let n = r.check_count("certs", count, MIN_BYTES)?;
+    let mut certs = Vec::with_capacity(n);
+    for _ in 0..n {
+        certs.push(r.bytes()?);
+    }
+    let leaf = get_index(r, count)?;
+    let intermediates = get_indices(r, "intermediates", count)?;
+    let anchors = get_indices(r, "anchors", count)?;
+    let time = r.i64()?;
+    let mut context = PathContext {
+        time,
+        ..PathContext::default()
+    };
+    let mut items = Reader::new(r.bytes()?);
+    let mut prev = 0;
+    while !items.is_empty() {
+        let id = items.u8()?;
+        let kind = ContextItem::from_id(id).ok_or(DecodeError::UnknownId {
+            kind: ContextItem::NAME,
+            id,
+        })?;
+        if id <= prev {
+            return Err(DecodeError::NotAscending(ContextItem::NAME));
+        }
+        prev = id;
+        let mut item = Reader::new(items.bytes()?);
+        match kind {
+            ContextItem::Purpose => {
+                context.purpose = Some(match item.id::<PurposeKind>()? {
+                    PurposeKind::ServerAuth => Purpose::ServerAuth,
+                    PurposeKind::ClientAuth => Purpose::ClientAuth,
+                    PurposeKind::Any => Purpose::Any,
+                    PurposeKind::Oid => Purpose::Oid(item.rest().to_vec()),
+                });
+            }
+            ContextItem::PeerName => {
+                let kind = item.id::<PeerKind>()?;
+                let name = item.rest().to_vec();
+                let name = match kind {
+                    PeerKind::Dns => PeerName::Dns(name),
+                    PeerKind::Ip => PeerName::Ip(name),
+                    PeerKind::Email => PeerName::Email(name),
+                };
+                name.validate()?;
+                context.peer_name = Some(name);
+            }
+            ContextItem::MaxDepth => context.max_depth = Some(item.u8()?),
+            ContextItem::Policy => {
+                let explicit = item.bool()?;
+                let inhibit_any = item.bool()?;
+                let inhibit_map = item.bool()?;
+                let count = item.u32()?;
+                let n = item.check_count("policy set", count, MIN_BYTES)?;
+                let mut initial = Vec::with_capacity(n);
+                for _ in 0..n {
+                    initial.push(item.bytes()?.to_vec());
+                }
+                context.policy = Some(PolicyInput {
+                    initial,
+                    explicit,
+                    inhibit_any,
+                    inhibit_map,
+                });
+            }
+        }
+        item.finish()?;
+    }
+    Ok(PathParts {
+        certs,
+        leaf,
+        intermediates,
+        anchors,
+        context,
+    })
 }
 
 fn get_handshake(r: &mut Reader<'_>) -> Result<Handshake, DecodeError> {
@@ -567,6 +770,20 @@ fn get_verdict(r: &mut Reader<'_>) -> Result<Verdict, DecodeError> {
             Verdict::Accept(Response::Parsed(Box::new(view)))
         }
         VerdictKind::Verified => Verdict::Accept(Response::Verified),
+        VerdictKind::PathOk => {
+            let chain = if r.bool()? {
+                let count = r.u32()?;
+                let n = r.check_count("chain", count, 4)?;
+                let mut chain = Vec::with_capacity(n);
+                for _ in 0..n {
+                    chain.push(r.u32()?);
+                }
+                Some(chain)
+            } else {
+                None
+            };
+            Verdict::Accept(Response::Path { chain })
+        }
         VerdictKind::Reject => Verdict::Reject(Reject {
             class: r.id()?,
             detail: r.string()?,

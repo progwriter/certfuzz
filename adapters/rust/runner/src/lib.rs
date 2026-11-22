@@ -643,6 +643,7 @@ fn kind_text(kind: &Kind) -> String {
     let op = |op: &Op| match op {
         Op::Parse => "parse",
         Op::Verify => "verify",
+        Op::Path => "path",
     };
     match kind {
         Kind::Split(o) => format!("split {}", op(o)),

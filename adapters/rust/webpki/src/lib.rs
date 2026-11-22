@@ -64,13 +64,20 @@ impl Target for WebpkiTarget {
         }
     }
 
-    // `Unsupported` only for Verify, which is not declared; the harness does
-    // not send it.
+    // `Unsupported` only for Verify and Path, which are not declared; the
+    // harness does not send them.
     fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>) {
         out.extend(batch.iter().map(|request| match *request {
             Request::Parse { der } => parse(der),
             Request::Verify { .. } => Verdict::Unsupported(Capability {
                 op: Op::Verify,
+                sig_alg: None,
+                key_bits: None,
+                feature: None,
+            }),
+            // Not declared, so the harness does not send it.
+            Request::Path { .. } => Verdict::Unsupported(Capability {
+                op: Op::Path,
                 sig_alg: None,
                 key_bits: None,
                 feature: None,

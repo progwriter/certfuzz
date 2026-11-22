@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use certfuzz::host::process::{Process, ProcessLimits};
-use certfuzz_target::codec::{self, Hello, Limits, Message};
+use certfuzz_target::codec::{self, Batch, Hello, Limits, Message};
 use certfuzz_target::{
     BasicConstraints, Bytes, Capabilities, Extension, Feature, Field, FieldView, GeneralName,
     KeySizes, Op, Outcome, Provenance, Reject, RejectClass, Request, Response, SigAlg, Time,
@@ -573,7 +573,7 @@ fn hello() -> Message<'static> {
 
 fn golden_batches() -> Vec<Message<'static>> {
     vec![
-        Message::Batch(vec![
+        Message::Batch(Batch::new(&[
             Request::Parse {
                 der: &[0x30, 0x03, 0x02, 0x01, 0x05],
             },
@@ -582,11 +582,11 @@ fn golden_batches() -> Vec<Message<'static>> {
                 issuer_spki: &[0x30, 0x02, 0x05, 0x00],
             },
             Request::Parse { der: &[] },
-        ]),
-        Message::Batch(vec![]),
-        Message::Batch(vec![Request::Parse {
+        ])),
+        Message::Batch(Batch::new(&[])),
+        Message::Batch(Batch::new(&[Request::Parse {
             der: &[0x02, 0x01, 0x07, 0x00],
-        }]),
+        }])),
     ]
 }
 
@@ -801,7 +801,8 @@ fn a_batch_at_the_limits_is_answered() {
         return;
     };
     let inputs: Vec<Vec<u8>> = (0..64_u8).map(|i| vec![i; usize::from(i)]).collect();
-    let batch = Message::Batch(inputs.iter().map(|d| Request::Parse { der: d }).collect());
+    let requests: Vec<Request<'_>> = inputs.iter().map(|d| Request::Parse { der: d }).collect();
+    let batch = Message::Batch(Batch::new(&requests));
     let input = stream(&[hello(), batch, Message::Bye], STREAM_LIMITS);
     check(&path, &input, "64 requests");
     let run = run_raw(&path, &input);

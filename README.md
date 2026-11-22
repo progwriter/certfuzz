@@ -121,7 +121,11 @@ and `ci` prints `SKIP (.release-check-patterns not found)`.
 `spec/target-protocol.md` is the normative specification of the wire protocol between the host and a worker process
 (framing, messages, id tables, limits, versioning); `certfuzz_target::codec` implements it, and C, Go and Java workers
 are written from the text. Its tests pin every id and golden byte vector, so a change to the format shows up as a
-failing test and needs a new protocol version.
+failing test and needs a new protocol version. Version 2 adds the path operation (`Request::Path`: a pool of
+certificates, the leaf, intermediates and anchors as indices, and a validation context of a time and optional purpose,
+peer name, depth and policy inputs); the host speaks 1 and 2, never sends a path to a worker of version 1 (`NotRun`)
+and refuses a version 1 handshake that declares one. `PathRequirements::new` computes what a path request needs: the
+features its context asks for, and the algorithms of the edges, which the caller passes.
 
 `certfuzz::host::process::Process` (feature `host-subprocess`) is the host side: it starts a worker over pipes in its
 own process group (killing a worker kills what it started, also when the worker has died and a helper holds its output;

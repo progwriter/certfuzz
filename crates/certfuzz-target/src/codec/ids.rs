@@ -69,6 +69,33 @@ pub(super) enum VerdictKind {
     Verified,
     Reject,
     Unsupported,
+    PathOk,
+}
+
+/// The kind octet of the purpose of a path context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PurposeKind {
+    ServerAuth,
+    ClientAuth,
+    Any,
+    Oid,
+}
+
+/// The kind octet of the peer name of a path context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerKind {
+    Dns,
+    Ip,
+    Email,
+}
+
+/// The id of an optional item of a path context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContextItem {
+    Purpose,
+    PeerName,
+    MaxDepth,
+    Policy,
 }
 
 wire_ids!(MsgType, "message type", {
@@ -86,11 +113,33 @@ wire_ids!(VerdictKind, "verdict kind", {
     VerdictKind::Verified => 2,
     VerdictKind::Reject => 3,
     VerdictKind::Unsupported => 4,
+    VerdictKind::PathOk => 5,
+});
+
+wire_ids!(PurposeKind, "purpose", {
+    PurposeKind::ServerAuth => 1,
+    PurposeKind::ClientAuth => 2,
+    PurposeKind::Any => 3,
+    PurposeKind::Oid => 4,
+});
+
+wire_ids!(PeerKind, "peer name kind", {
+    PeerKind::Dns => 1,
+    PeerKind::Ip => 2,
+    PeerKind::Email => 3,
+});
+
+wire_ids!(ContextItem, "context item", {
+    ContextItem::Purpose => 1,
+    ContextItem::PeerName => 2,
+    ContextItem::MaxDepth => 3,
+    ContextItem::Policy => 4,
 });
 
 wire_ids!(Op, "op", {
     Op::Parse => 1,
     Op::Verify => 2,
+    Op::Path => 3,
 });
 
 wire_ids!(SigAlg, "signature algorithm", {
@@ -127,6 +176,25 @@ wire_ids!(Field, "field", {
 
 wire_ids!(Feature, "feature", {
     Feature::RejectsTrailingData => 1,
+    Feature::PeerNameDns => 2,
+    Feature::PeerNameIp => 3,
+    Feature::PeerNameEmail => 4,
+    Feature::PurposeCheck => 5,
+    Feature::PurposeOid => 6,
+    Feature::KeyUsageCheck => 7,
+    Feature::MaxDepth => 8,
+    Feature::PolicyCheck => 9,
+    Feature::NameConstraintsDns => 10,
+    Feature::NameConstraintsIp => 11,
+    Feature::NameConstraintsEmail => 12,
+    Feature::NameConstraintsDn => 13,
+    Feature::NameConstraintsUri => 14,
+    Feature::ChecksAnchorValidity => 15,
+    Feature::ChecksAnchorBasicConstraints => 16,
+    Feature::AnchorOfferedAsIntermediate => 17,
+    Feature::CaCertAsAnchor => 18,
+    Feature::BacktrackingPathBuilder => 19,
+    Feature::ReportsChain => 20,
 });
 
 wire_ids!(RejectClass, "reject class", {
@@ -139,6 +207,7 @@ wire_ids!(RejectClass, "reject class", {
     RejectClass::Usage => 7,
     RejectClass::Name => 8,
     RejectClass::Other => 9,
+    RejectClass::Path => 10,
 });
 
 wire_ids!(Provenance, "provenance", {
@@ -167,6 +236,9 @@ mod tests {
     fn every_table_round_trips_and_reserves_zero() {
         round_trips::<MsgType>();
         round_trips::<VerdictKind>();
+        round_trips::<PurposeKind>();
+        round_trips::<PeerKind>();
+        round_trips::<ContextItem>();
         round_trips::<Op>();
         round_trips::<SigAlg>();
         round_trips::<Field>();
@@ -210,9 +282,32 @@ mod tests {
                 (VerdictKind::Verified, 2),
                 (VerdictKind::Reject, 3),
                 (VerdictKind::Unsupported, 4),
+                (VerdictKind::PathOk, 5),
             ]
         );
-        assert_eq!(Op::TABLE, [(Op::Parse, 1), (Op::Verify, 2)]);
+        assert_eq!(
+            PurposeKind::TABLE,
+            [
+                (PurposeKind::ServerAuth, 1),
+                (PurposeKind::ClientAuth, 2),
+                (PurposeKind::Any, 3),
+                (PurposeKind::Oid, 4),
+            ]
+        );
+        assert_eq!(
+            PeerKind::TABLE,
+            [(PeerKind::Dns, 1), (PeerKind::Ip, 2), (PeerKind::Email, 3)]
+        );
+        assert_eq!(
+            ContextItem::TABLE,
+            [
+                (ContextItem::Purpose, 1),
+                (ContextItem::PeerName, 2),
+                (ContextItem::MaxDepth, 3),
+                (ContextItem::Policy, 4),
+            ]
+        );
+        assert_eq!(Op::TABLE, [(Op::Parse, 1), (Op::Verify, 2), (Op::Path, 3)]);
         assert_eq!(
             SigAlg::TABLE,
             [
@@ -249,7 +344,31 @@ mod tests {
                 (Field::SubjectAltName, 10),
             ]
         );
-        assert_eq!(Feature::TABLE, [(Feature::RejectsTrailingData, 1)]);
+        assert_eq!(
+            Feature::TABLE,
+            [
+                (Feature::RejectsTrailingData, 1),
+                (Feature::PeerNameDns, 2),
+                (Feature::PeerNameIp, 3),
+                (Feature::PeerNameEmail, 4),
+                (Feature::PurposeCheck, 5),
+                (Feature::PurposeOid, 6),
+                (Feature::KeyUsageCheck, 7),
+                (Feature::MaxDepth, 8),
+                (Feature::PolicyCheck, 9),
+                (Feature::NameConstraintsDns, 10),
+                (Feature::NameConstraintsIp, 11),
+                (Feature::NameConstraintsEmail, 12),
+                (Feature::NameConstraintsDn, 13),
+                (Feature::NameConstraintsUri, 14),
+                (Feature::ChecksAnchorValidity, 15),
+                (Feature::ChecksAnchorBasicConstraints, 16),
+                (Feature::AnchorOfferedAsIntermediate, 17),
+                (Feature::CaCertAsAnchor, 18),
+                (Feature::BacktrackingPathBuilder, 19),
+                (Feature::ReportsChain, 20),
+            ]
+        );
         assert_eq!(
             RejectClass::TABLE,
             [
@@ -262,6 +381,7 @@ mod tests {
                 (RejectClass::Usage, 7),
                 (RejectClass::Name, 8),
                 (RejectClass::Other, 9),
+                (RejectClass::Path, 10),
             ]
         );
         assert_eq!(

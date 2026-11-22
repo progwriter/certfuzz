@@ -9,7 +9,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use certfuzz::host::process::{Process, ProcessLimits, STDERR_TAIL, SpawnError};
-use certfuzz_target::{Outcome, Request, Verdict, Violation};
+use certfuzz_target::{
+    Outcome, PathContext, Reject, RejectClass, Request, Response, Verdict, Violation,
+};
 
 const TIMEOUT: Duration = Duration::from_millis(400);
 
@@ -131,12 +133,12 @@ fn spawn_refuses_what_it_cannot_use() {
 
 #[test]
 fn a_worker_of_a_version_the_host_does_not_implement_is_refused() {
-    for version in ["0", "2"] {
+    for version in ["0", "3"] {
         let refused = Process::spawn(worker(&["--preamble-version", version]), limits());
         assert!(
             matches!(
                 &refused,
-                Err(SpawnError::Violation(Violation::Protocol(m))) if m.contains("supported 1 to 1")
+                Err(SpawnError::Violation(Violation::Protocol(m))) if m.contains("supported 1 to 2")
             ),
             "{version}: {:?}",
             refused.map(|_| ())
@@ -299,6 +301,194 @@ fn the_contract_checks_of_the_in_process_host_apply() {
     };
     let outcomes = host.run(&[verify]);
     assert_eq!(outcomes, [Outcome::Violation(Violation::WrongResponseKind)]);
+}
+
+fn path<'a>(certs: &'a [&'a [u8]], context: &'a PathContext) -> Request<'a> {
+    Request::Path {
+        certs,
+        leaf: 1,
+        intermediates: &[0],
+        anchors: &[0],
+        context,
+    }
+}
+
+fn path_chain(chain: Option<Vec<u32>>) -> Outcome {
+    Outcome::Returned(Verdict::Accept(Response::Path { chain }))
+}
+
+#[test]
+fn a_path_request_goes_through_the_protocol_and_its_answer_is_checked() {
+    let mut host = host(&["--path"]);
+    let context = PathContext {
+        time: 7,
+        ..PathContext::default()
+    };
+    let pool: [&[u8]; 2] = [b"root", b"accept"];
+    let bad: [&[u8]; 2] = [b"root", b"bad-chain"];
+    let none: [&[u8]; 2] = [b"root", b"no-chain"];
+    let outcomes = host.run(&[
+        parse(b"accept"),
+        path(&pool, &context),
+        path(&bad, &context),
+        path(&none, &context),
+        parse(b"accept"),
+    ]);
+    assert!(returned(&outcomes[0]) && returned(&outcomes[4]));
+    assert_eq!(outcomes[1], path_chain(Some(vec![1, 0])));
+    assert_eq!(
+        outcomes[2],
+        Outcome::Violation(Violation::BadChain("has an index outside the pool"))
+    );
+    assert_eq!(
+        outcomes[3],
+        Outcome::Violation(Violation::BadChain(
+            "missing although ReportsChain is declared"
+        ))
+    );
+    assert_eq!(host.restarts(), 0);
+}
+
+#[test]
+fn a_worker_of_version_1_is_spoken_to_in_version_1_and_never_sent_a_path() {
+    let mut host = host(&["--preamble-version", "1"]);
+    let context = PathContext::default();
+    let pool: [&[u8]; 2] = [b"root", b"accept"];
+    let outcomes = host.run(&[
+        parse(b"accept"),
+        path(&pool, &context),
+        path(&pool, &context),
+        parse(b"accept"),
+    ]);
+    assert!(returned(&outcomes[0]) && returned(&outcomes[3]));
+    for outcome in &outcomes[1..3] {
+        assert!(
+            matches!(outcome, Outcome::NotRun { reason } if reason.contains("no path operation")),
+            "{outcome:?}"
+        );
+    }
+    // The worker is not at fault and is not replaced.
+    assert_eq!(host.restarts(), 0);
+    assert!(returned(&host.run(&[parse(b"accept")])[0]));
+    // A path alone as the whole batch is not sent either.
+    let alone = host.run(&[path(&pool, &context)]);
+    assert!(matches!(alone[0], Outcome::NotRun { .. }));
+}
+
+#[test]
+fn a_worker_of_version_1_that_answers_with_what_version_2_added_breaks_the_protocol() {
+    for (bytes, what) in [
+        (&b"reject-path"[..], "the reject class Path"),
+        (b"unsupported-path", "an Unsupported of the path operation"),
+        (
+            b"unsupported-feature",
+            "an Unsupported of the feature MaxDepth",
+        ),
+        (b"path-ok", "a PathOk verdict"),
+    ] {
+        let mut host = host(&["--preamble-version", "1"]);
+        let outcomes = host.run(&[
+            parse(b"accept"),
+            Request::Parse { der: bytes },
+            parse(b"accept"),
+        ]);
+        assert!(
+            returned(&outcomes[0]) && returned(&outcomes[2]),
+            "{outcomes:?}"
+        );
+        assert!(
+            matches!(
+                &outcomes[1],
+                Outcome::Violation(Violation::Protocol(m))
+                    if m.contains("version 1 sent") && m.contains(what)
+            ),
+            "{bytes:?}: {:?}",
+            outcomes[1]
+        );
+    }
+    // In version 2 the same answers are verdicts, which the contract checks.
+    let mut host = host(&[]);
+    let outcomes = host.run(&[parse(b"reject-path"), parse(b"path-ok")]);
+    assert_eq!(
+        outcomes,
+        [
+            Outcome::Returned(Verdict::Reject(Reject {
+                class: RejectClass::Path,
+                detail: "no path".into(),
+            })),
+            Outcome::Violation(Violation::WrongResponseKind),
+        ]
+    );
+    assert_eq!(host.restarts(), 0);
+}
+
+#[test]
+fn a_path_request_the_contract_does_not_allow_is_not_run_and_says_why() {
+    let mut host = host(&["--path"]);
+    let context = PathContext::default();
+    let pool: [&[u8]; 2] = [b"root", b"accept"];
+    let twice: [&[u8]; 3] = [b"root", b"accept", b"root"];
+    let outside = Request::Path {
+        certs: &pool,
+        leaf: 5,
+        intermediates: &[],
+        anchors: &[0],
+        context: &context,
+    };
+    let outcomes = host.run(&[
+        parse(b"accept"),
+        outside,
+        path(&twice, &context),
+        path(&pool, &context),
+    ]);
+    assert!(returned(&outcomes[0]), "{:?}", outcomes[0]);
+    // The cause, not the frame limit, which the request fits.
+    assert_eq!(
+        outcomes[1],
+        Outcome::NotRun {
+            reason: "path index 5 is outside the pool".to_owned()
+        }
+    );
+    assert_eq!(
+        outcomes[2],
+        Outcome::NotRun {
+            reason: "certificates 0 and 2 of the pool are the same".to_owned()
+        }
+    );
+    assert_eq!(outcomes[3], path_chain(Some(vec![1, 0])));
+    // The host is at fault, not the worker, which is not replaced.
+    assert_eq!(host.restarts(), 0);
+    let alone = host.run(&[outside]);
+    assert!(
+        matches!(&alone[0], Outcome::NotRun { reason } if !reason.contains("max_frame")),
+        "{alone:?}"
+    );
+    let short_ip = PathContext {
+        peer_name: Some(certfuzz_target::PeerName::Ip(vec![10, 0, 0])),
+        ..PathContext::default()
+    };
+    assert_eq!(
+        host.run(&[path(&pool, &short_ip)]),
+        [Outcome::NotRun {
+            reason: "invalid peer name: an IP peer name of 3 octets, not 4 or 16".to_owned()
+        }]
+    );
+}
+
+#[test]
+fn a_worker_of_version_1_that_declares_path_is_refused() {
+    let refused = Process::spawn(worker(&["--preamble-version", "1", "--path"]), limits());
+    assert!(
+        matches!(
+            &refused,
+            Err(SpawnError::Violation(Violation::Protocol(m)))
+                if m.contains("version 1 declares the path operation")
+        ),
+        "{:?}",
+        refused.map(|_| ())
+    );
+    // The same declaration is fine in version 2.
+    assert!(Process::spawn(worker(&["--path"]), limits()).is_ok());
 }
 
 #[test]

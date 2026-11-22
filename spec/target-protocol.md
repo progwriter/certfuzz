@@ -1,12 +1,12 @@
 # certfuzz target protocol
 
-Status: version 1. This document is normative. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
+Status: version 2. This document is normative. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 The protocol connects the certfuzz host to a worker: a separate process that wraps one X.509 stack (a C library behind a
-shim, a Go or Java program, a Rust adapter) and answers requests to parse a certificate or to verify its signature. The
-host and the worker exchange binary frames over two byte streams: the worker's standard input (host to worker) and
-standard output (worker to host). The worker MUST NOT write anything but frames to standard output; standard error is
-free text for humans.
+shim, a Go or Java program, a Rust adapter) and answers requests to parse a certificate, to verify its signature or
+(version 2) to build and validate a chain. The host and the worker exchange binary frames over two byte streams: the
+worker's standard input (host to worker) and standard output (worker to host). The worker MUST NOT write anything but
+frames to standard output; standard error is free text for humans.
 
 The Rust implementation is `certfuzz_target::codec`. Where this text and the code disagree, this text is right and the
 code is wrong.
@@ -32,7 +32,8 @@ A decoder MUST reject, with an error and without acting on any part of the messa
    MUST check this before allocating memory for the length or count;
 3. octets left over after a structure ended (including after a frame's payload);
 4. a `bool` other than 0 or 1, a flags octet with a reserved bit set, a string that is not UTF-8, ids that are not
-   strictly ascending where this document requires it, a general name tag above 30.
+   strictly ascending where this document requires it, a general name tag above 30, a PeerName item (5.7) whose name
+   is not ASCII (an octet above 0x7f) for the kinds Dns and Email or not 4 or 16 octets for the kind Ip.
 
 Consequently every message has exactly one encoding: a decoder accepts a byte string if and only if the encoder would
 produce it from the decoded message. Implementations SHOULD test this by decoding and re-encoding mutated messages.
@@ -46,7 +47,7 @@ Each side begins its output stream with the 6-octet preamble
 ```
 offset  size  field
 0       4     magic: the ASCII octets "CFZ1" (43 46 5a 31)
-4       2     protocol version, u16 (this document: 1)
+4       2     protocol version, u16 (this document: 2)
 ```
 
 The host writes its preamble at once; its version is the newest it implements. The worker answers with the version it
@@ -128,9 +129,9 @@ Direction: H is the host, W the worker. The payload of BATCH_END and BYE is empt
    converts it as for a Reject detail, section 5.4) and a receiver MUST reject a frame whose text is not.
 
 The host checks the worker's answers: the HANDSHAKE (the contract version of 5.2, and the consistency of the
-capabilities), the index and number of VERDICTs, and that a VERDICT kind fits the request: a request for `Parse`
-is answered by Parsed, Reject or Unsupported; for `Verify`, by Verified, Reject or Unsupported. A violation is a defect
-of the target, not of the protocol, and is reported as such.
+capabilities), the index and number of VERDICTs, and that a VERDICT kind fits the request: a request for `Parse` is
+answered by Parsed, Reject or Unsupported; for `Verify`, by Verified, Reject or Unsupported; for `Path`, by PathOk,
+Reject or Unsupported. A violation is a defect of the target, not of the protocol, and is reported as such.
 
 ### 5.1 HELLO
 
@@ -165,16 +166,17 @@ u16 + ids  features        Feature-list (table 6.5)
 The contract version is not the protocol version: it versions the meaning of the declarations and of the verdicts (what
 a field view means, what a capability gates). The host refuses a worker whose contract version it does not implement.
 
-`ops` are the operations the target performs. Each `sig_algs` entry declares an algorithm the target verifies; only
-`Verify` entries are meaningful. `min_bits` and `max_bits` give, inclusive, the key sizes in bits the target accepts
-(the RSA modulus or the DSA `p`) and are present only for algorithms whose key size varies (RSA and DSA). A `min_bits`
-is the smallest key size for which the target verifies a valid signature, not a policy minimum below which it would
-reject a key: a signature does not fit in a smaller modulus, so for the keys that a host can make the two coincide, and
-a target that accepts keys smaller than that declares the size at which signatures begin to fit. `fields` are
-the fields of table 6.4 that the target reports completely and exactly in every accepted parse; `features` are the
-behaviours it declares. The host validates the semantics (an entry for an operation that is not in `ops`, an entry for
-`Parse`, sizes on an algorithm of fixed size, `min_bits > max_bits`) and refuses an inconsistent declaration; the codec
-does not.
+`ops` are the operations the target performs. Each `sig_algs` entry declares an algorithm the target verifies, for the
+operation of its `op`: `Verify` entries gate a verification, `Path` entries gate a path (every signature along the chain
+must be of a declared algorithm and key size, 5.7); `Parse` has none. `min_bits` and `max_bits` give, inclusive, the key
+sizes in bits the target accepts (the RSA modulus or the DSA `p`) and are present only for algorithms whose key size
+varies (RSA and DSA). A `min_bits` is the smallest key size for which the target verifies a valid signature, not a
+policy minimum below which it would reject a key: a signature does not fit in a smaller modulus, so for the keys that a
+host can make the two coincide, and a target that accepts keys smaller than that declares the size at which signatures
+begin to fit. `fields` are the fields of table 6.4 that the target reports completely and exactly in every accepted
+parse; `features` are the behaviours it declares. The host validates the semantics (an entry for an operation that is
+not in `ops`, which for a `Path` entry means the target did not declare the path operation, an entry for `Parse`, sizes
+on an algorithm of fixed size, `min_bits > max_bits`) and refuses an inconsistent declaration; the codec does not.
 
 ### 5.3 BATCH
 
@@ -185,10 +187,20 @@ count requests, each:
   Parse (op 1):   bytes der            the certificate, possibly followed by garbage
   Verify (op 2):  bytes cert           the certificate DER
                   bytes issuer_spki    the issuer's full SubjectPublicKeyInfo TLV
+  Path (op 3):    u32   n              the number of certificates; n times `bytes` follow, each a certificate DER
+                  ...   n x bytes      the pool of the case
+                  u32   leaf           index of the end-entity certificate, below n
+                  u32   k              the number of intermediates; k times `u32` follow, each below n
+                  u32   a              the number of anchors; a times `u32` follow, each below n
+                  i64   time           the validation time, seconds since the Unix epoch
+                  bytes context        the optional items of the context (5.7), possibly none
 ```
 
-The host never sends a request outside the target's declaration. A worker that nevertheless gets one answers
-Unsupported.
+A Path request is in protocol version 2 and later; a host that speaks version 1 never sends one (section 7). The counts
+`n`, `k` and `a` are at most the octets that remain divided by 4. An index that is not below `n` is an error, so a
+worker need not check it again. No two certificates of the pool are equal (5.7); that is a rule of the host, which does
+not send such a request, and not of the decoder. The host never sends a request outside the target's declaration. A
+worker that nevertheless gets one answers Unsupported.
 
 ### 5.4 VERDICT
 
@@ -204,12 +216,13 @@ u8   kind                  id, table 6.7
 | 2    | Verified    | nothing                                                          |
 | 3    | Reject      | `u8` class (table 6.6), `str` detail                             |
 | 4    | Unsupported | the capability (5.6)                                             |
+| 5    | PathOk      | `bool` has chain, then (if set) `u32` count (at most the octets left divided by 4), count `u32` (5.7) |
 
-Parsed and Verified are the "accept" answers of `Parse` and `Verify`. A Reject's `detail` is the stack's own message or
-error name; it is kept verbatim, so a worker whose library produces text that is not UTF-8 MUST convert it (for example
-by replacing invalid octets with U+FFFD). A rejection that the adapter itself makes, not the library (it cannot find a
-part of the input that the library decoded, say), has a detail that starts with `shim:`, and the host marks it in the
-report. The class is for grouping only: two stacks that reject with different classes do not diverge.
+Parsed, Verified and PathOk are the "accept" answers of `Parse`, `Verify` and `Path`. A Reject's `detail` is the stack's
+own message or error name; it is kept verbatim, so a worker whose library produces text that is not UTF-8 MUST convert
+it (for example by replacing invalid octets with U+FFFD). A rejection that the adapter itself makes, not the library (it
+cannot find a part of the input that the library decoded, say), has a detail that starts with `shim:`, and the host
+marks it in the report. The class is for grouping only: two stacks that reject with different classes do not diverge.
 
 ### 5.5 The field view
 
@@ -276,6 +289,53 @@ u8   flags                 bit 0 (0x01): sig_alg follows; bit 1 (0x02): key_bits
 The optional items are present in this order. For a request inside the declaration, Unsupported is a violation of the
 contract.
 
+### 5.7 The path operation
+
+A `Path` request asks the target to build a chain from the certificate `certs[leaf]` to a trust anchor and to validate
+it as the target's own rules say, under the context below. The pool `certs` is in the order the host gave; a target that
+takes the first issuer it finds sees that order, so the order is part of the request. `intermediates` are the indices of
+the certificates offered as intermediates, in order, and `anchors` those of the trust anchors, in order. An index may
+occur in both lists and in either more than once. A certificate that is in the pool and in neither list is only in the
+pool.
+
+No two certificates of the pool are equal octet strings: the host does not send a request whose pool has two (it reports
+the request as not run), so a target that finds a certificate it chose by its bytes maps it back to one index. A target
+that cannot map the anchor or an intermediate it chose back to one index (its library hands back a copy that it cannot
+compare with the pool, say) reports the first index of the pool that matches.
+
+The time is any `i64`, before the epoch included; certfuzz generates times after it. A target whose library cannot
+represent a negative time MAY reject the request, with a detail that starts with `shim:` (5.4).
+
+The `context` of the request is the `bytes` that ends it: a sequence of optional items, each
+
+```
+u8     item id             table 6.11; items are in strictly ascending id order, so each occurs at most once
+bytes  value               below; it MUST be consumed exactly
+```
+
+| Id | Item     | Value                                                                                                        |
+|----|----------|--------------------------------------------------------------------------------------------------------------|
+| 1  | Purpose  | `u8` purpose (table 6.9), then, for Oid, rest: the OID content octets                                        |
+| 2  | PeerName | `u8` kind (table 6.10), then rest: the name (ASCII for DNS and email, 4 or 16 octets for an IP address)      |
+| 3  | MaxDepth | `u8`: the most intermediate certificates a chain may have                                                    |
+| 4  | Policy   | `bool` explicit, `bool` inhibit any, `bool` inhibit mapping, `u32` count (at most the octets left divided by 4), count `bytes` OID content octets: the initial policy set (empty: anyPolicy) |
+
+The time is not an item: it is always present, so that no verdict depends on the clock. An item that is absent is a
+check the harness does not ask for. Each item needs a feature (table 6.5): a PeerName the feature of its kind
+(`PeerNameDns`, `PeerNameIp`, `PeerNameEmail`), a Purpose `PurposeCheck` for ServerAuth, ClientAuth and Any and
+`PurposeOid` for Oid, MaxDepth `MaxDepth` and Policy `PolicyCheck`. The host sends a request with an item only to a
+target that declares its feature. The other features of the table describe how the target builds and checks a path,
+and the host reads them to know what a divergence means.
+
+A PathOk answer says that the target built and validated a chain. A target that declares `ReportsChain` sends the chain
+it built: `has chain` is 1, and the chain is the indices, in the pool of the request, of its certificates from the leaf
+to the anchor. Every index is below `n`, the first is `leaf`, the last is in `anchors`, every index between them is in
+`intermediates`, and no index occurs twice. So a chain of one index is a leaf that is itself an anchor, and a chain ends
+at the first anchor it reaches: an anchor between the ends is allowed only if it is also offered as an intermediate. The
+host checks all of these, and that the chain is sent exactly when `ReportsChain` is declared. A target that does not
+declare it sends `has chain` 0. A rejection is a Reject (class Path, or the class of the cause); the target's own
+message is the detail.
+
 ## 6. Id tables
 
 Ids are fixed forever: an id is never changed or reused, and a retired variant keeps its id reserved. Zero is never
@@ -300,6 +360,7 @@ version (section 7). The Rust tests pin every table.
 |----|--------|----------------------------------------------------------------------|
 | 1  | Parse  | decode a certificate and report whether the stack accepts it         |
 | 2  | Verify | check a certificate's signature against an issuer public key         |
+| 3  | Path   | build a chain to a trust anchor and validate it (version 2)          |
 
 ### 6.3 Signature algorithms
 
@@ -341,9 +402,39 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 
 ### 6.5 Features
 
-| Id | Name                | Meaning                                                                                 |
-|----|---------------------|-----------------------------------------------------------------------------------------|
-| 1  | RejectsTrailingData | the target, or its adapter, rejects bytes after the certificate; one that does not declare this accepts them |
+| Id | Name                         | Meaning                                                                                                           |
+|----|------------------------------|-------------------------------------------------------------------------------------------------------------------|
+| 1  | RejectsTrailingData          | the target, or its adapter, rejects bytes after the certificate; one that does not declare this accepts them      |
+| 2  | PeerNameDns                  | the target checks a PeerName item of kind Dns                                                                     |
+| 3  | PeerNameIp                   | the target checks a PeerName item of kind Ip                                                                      |
+| 4  | PeerNameEmail                | the target checks a PeerName item of kind Email                                                                   |
+| 5  | PurposeCheck                 | the target checks a Purpose item of kind ServerAuth, ClientAuth or Any                                            |
+| 6  | PurposeOid                   | the target checks a Purpose item of kind Oid                                                                      |
+| 7  | KeyUsageCheck                | the target checks keyUsage along the path (keyCertSign on every CA, and on the leaf what the purpose needs)       |
+| 8  | MaxDepth                     | the target limits the depth of a path as the MaxDepth item asks                                                   |
+| 9  | PolicyCheck                  | the target evaluates certificate policies as the Policy item asks                                                 |
+| 10 | NameConstraintsDns           | the target enforces nameConstraints on dNSName names                                                              |
+| 11 | NameConstraintsIp            | the target enforces nameConstraints on iPAddress names                                                            |
+| 12 | NameConstraintsEmail         | the target enforces nameConstraints on rfc822Name names                                                           |
+| 13 | NameConstraintsDn            | the target enforces nameConstraints on directoryName names                                                        |
+| 14 | NameConstraintsUri           | the target enforces nameConstraints on uniformResourceIdentifier names                                            |
+| 15 | ChecksAnchorValidity         | the target rejects a path whose anchor certificate is not valid at the validation time                            |
+| 16 | ChecksAnchorBasicConstraints | the target rejects a path whose anchor certificate is not a CA (no basicConstraints with cA true)                 |
+| 17 | AnchorOfferedAsIntermediate  | the target accepts a path that ends in an anchor whose index is also among the intermediates, and stops there     |
+| 18 | CaCertAsAnchor               | the target accepts as an anchor a CA certificate that is not self-signed, without asking for its issuer           |
+| 19 | BacktrackingPathBuilder      | the target tries other issuers when the first leads nowhere, so the order of the pool does not decide the verdict |
+| 20 | ReportsChain                 | an accepted path request reports the chain the target built                                                       |
+
+Features 2 to 20 are in version 2 and later. Features 2 to 6, 8 and 9 gate the items of a path request (5.7); the
+others describe how the target builds and checks a path, and the host never withholds a request because of them.
+
+The name-constraint features (10 to 14) are per kind of name. A target that does not declare the feature of a kind MAY
+reject a path whose nameConstraints have a subtree of that kind (fail closed) or MAY ignore those subtrees; certfuzz
+treats both answers as expected from that target. The anchor-check features (15, 16) say what the target does with the
+anchor certificate itself: a target that declares one rejects a path whose anchor breaks that rule, and from one that
+does not, both answers are expected (many targets trust an anchor as given). `AnchorOfferedAsIntermediate` (17) is about
+a certificate whose index is in both lists of a request; `CaCertAsAnchor` (18) about an anchor whose certificate is not
+self-signed.
 
 ### 6.6 Reject classes
 
@@ -358,6 +449,7 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 7  | Usage     | a key usage or extended key usage error         |
 | 8  | Name      | a name error                                    |
 | 9  | Other     | anything else                                   |
+| 10 | Path      | no path to an anchor, or a rule of path validation (basic constraints, length, name constraints, policies) that is not a time, usage, name or signature error (version 2) |
 
 ### 6.7 Verdict kinds
 
@@ -367,6 +459,7 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 2  | Verified    |
 | 3  | Reject      |
 | 4  | Unsupported |
+| 5  | PathOk      |
 
 ### 6.8 Provenance
 
@@ -375,16 +468,52 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 1  | Original  |
 | 2  | Reencoded |
 
+### 6.9 Purposes
+
+| Id | Name       | Meaning                                                       |
+|----|------------|---------------------------------------------------------------|
+| 1  | ServerAuth | TLS server authentication                                     |
+| 2  | ClientAuth | TLS client authentication                                     |
+| 3  | Any        | any purpose: no extended key usage restriction                |
+| 4  | Oid        | another purpose, as OID content octets                        |
+
+### 6.10 Peer name kinds
+
+| Id | Name  |
+|----|-------|
+| 1  | Dns   |
+| 2  | Ip    |
+| 3  | Email |
+
+### 6.11 Context items
+
+| Id | Name     |
+|----|----------|
+| 1  | Purpose  |
+| 2  | PeerName |
+| 3  | MaxDepth |
+| 4  | Policy   |
+
 ## 7. Versioning
 
-The protocol has one version number, the `u16` in the preamble and the HELLO (1 here), and no minor version. A host
-implements a range of versions from MIN_SUPPORTED to CURRENT; both are 1 in this document, and CURRENT is the version
-the host announces. A worker implements one or more versions and answers with one, the newest not above the host's
-(section 2); the host speaks the worker's version if it is in its range and otherwise reports the worker and does not
-use it. Any change to this document that an implementation of the previous version could not handle raises CURRENT: a
-new message type, a new id in a table, a new item or trailing octets in a payload, a changed layout or limit range.
+The protocol has one version number, the `u16` in the preamble and the HELLO (2 here), and no minor version. A host
+implements a range of versions from MIN_SUPPORTED to CURRENT; they are 1 and 2 in this document, and CURRENT is the
+version the host announces. A worker implements one or more versions and answers with one, the newest not above the
+host's (section 2); the host speaks the worker's version if it is in its range and otherwise reports the worker and does
+not use it. Any change to this document that an implementation of the previous version could not handle raises CURRENT:
+a new message type, a new id in a table, a new item or trailing octets in a payload, a changed layout or limit range.
 Because decoders reject trailing octets and unassigned ids, no extension is invisible to an old peer, and none is
 attempted: an extension is a new protocol version. A host raises MIN_SUPPORTED when it drops a version.
+
+Version 2 added the path operation: op 3 and its request (5.3), the verdict kind PathOk (5.4), the reject class Path,
+the features 2 to 20, and the tables 6.9 to 6.11. Version 1 has none of them. A host that speaks version 1 with a worker
+(the worker's preamble says 1) MUST NOT send a Path request, MUST refuse a HANDSHAKE that declares the path operation
+or a feature other than RejectsTrailingData, and MUST treat as a protocol violation a VERDICT that uses what version 2
+added (the kind PathOk, the reject class Path, or an Unsupported whose op is Path or whose feature is not
+RejectsTrailingData), since a worker of version 1 cannot know what they mean. The decoders of this document are the same
+for both versions, so the refusal is a check of the host and not of the codec; a worker of version 1 that is run
+against a host of version 2 sees no new id or message. A worker that implements version
+2 only stops at a host whose preamble says 1.
 
 The serve mode planned for a later milestone (certfuzz serving cases to other tools) is not this protocol: it has its
 own magic and its own version line, and the versions of the two are unrelated.
@@ -396,12 +525,12 @@ changes, without a change of the byte layout.
 
 All frames below use `max_frame` 65536 and `max_batch` 64. Octets are in hexadecimal; spaces only separate fields.
 
-Preamble: `43465a31 0100`.
+Preamble: `43465a31 0200`.
 
-HELLO (version 1, limits 65536 and 64):
+HELLO (version 2, limits 65536 and 64):
 
 ```
-0a000000 01  0100 00000100 40000000
+0a000000 01  0200 00000100 40000000
 ```
 
 HANDSHAKE (contract 1; name "demo", version "1.0", build "x"; ops Parse and Verify; Verify with Ed25519 of any key
@@ -424,6 +553,52 @@ BATCH with a Parse of `30 00` and a Verify of cert `30` against issuer SPKI `30 
 01 02000000 3000
 02 01000000 30  02000000 3000
 ```
+
+HANDSHAKE of a worker that declares the path operation (contract 1; name "p", version "2", empty build; ops Path; Path
+with Ed25519; no fields; features PeerNameDns and ReportsChain):
+
+```
+20000000 02
+01000000
+01000000 70   01000000 32   00000000
+0100 03
+0100  03 0c 00
+0000
+0200 02 14
+```
+
+BATCH with one Path request: a pool of three certificates `30 00`, `30` and the empty string; the leaf is certificate 1;
+the intermediates are 2 and 0; the anchor is 0; time 1000; the context asks for the purpose with the OID `2b 06`, the
+peer name DNS `a.b`, a depth of 3 and the policy inputs of explicit and inhibit mapping with the initial set `{55 1d}`:
+
+```
+65000000 03  01000000
+03                                                    op Path
+03000000  02000000 3000  01000000 30  00000000        the pool: three certificates
+01000000                                              leaf 1
+02000000  02000000 00000000                           intermediates 2, 0
+01000000  00000000                                    anchors 0
+e803000000000000                                      time 1000
+29000000                                              the context: 41 octets of items
+  01 03000000 04 2b06                                 Purpose: Oid 2b 06
+  02 04000000 01 612e62                               PeerName: Dns "a.b"
+  03 01000000 03                                      MaxDepth 3
+  04 0d000000 01 00 01 01000000 02000000 551d         Policy: explicit, not inhibit any, inhibit mapping, {55 1d}
+```
+
+BATCH with the smallest Path request: one certificate `30`, leaf 0, no intermediates, no anchors, time -1, no items:
+
+```
+26000000 03  01000000  03  01000000 01000000 30  00000000  00000000 00000000  ffffffffffffffff  00000000
+```
+
+VERDICT, request 1, PathOk, with the chain 1, 2, 0 (a target that declares ReportsChain):
+
+```
+16000000 04  01000000  05  01  03000000 01000000 02000000 00000000
+```
+
+VERDICT, request 0, PathOk, with no chain (a target that does not declare ReportsChain): `06000000 04 00000000 05 00`.
 
 VERDICT, request 3, Unsupported: Verify with RsaPkcs1Sha256 at 1024 bits and RejectsTrailingData:
 
@@ -460,7 +635,8 @@ VERDICT, request 1, Parsed, with every field:
 ## 9. Implementing a worker
 
 A worker is a loop: write the preamble (the newest version you implement that is not above the host's, which you know
-only after reading its preamble; with one version, write yours at once); read and check the host's preamble; read the
+only after reading its preamble; with one version, write yours at once; a worker that implements 2 only stops at a host
+of 1); read and check the host's preamble; read the
 HELLO; write the HANDSHAKE; then read a frame and answer it until BYE or end of input. Keep one buffer of `max_frame`
 octets at most and read frames into it. Read the 5-octet header first and compare the length with `max_frame` before
 touching the payload. Use the bytes of a request in place; they stay valid until the next read. Build each VERDICT in a

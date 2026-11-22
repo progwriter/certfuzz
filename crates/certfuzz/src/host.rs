@@ -30,6 +30,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -38,14 +39,9 @@ use std::time::{Duration, Instant};
 pub mod process;
 
 use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Capability, Field, FieldView, Handshake, Op, Outcome, Request,
-    Response, SigAlg, Target, Verdict, Violation,
+    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, FieldView, Handshake, Op, Outcome,
+    PeerName, Request, Requirement, Response, SigAlg, Target, Verdict, Violation,
 };
-
-/// What a verification request needs from the target: the signature
-/// algorithm and the issuer key size in bits, as
-/// [`Capabilities::supports`] takes them.
-pub type Requirement = (SigAlg, u32);
 
 /// Wall-clock time spent by the last [`InProcess::run`].
 ///
@@ -55,8 +51,9 @@ pub type Requirement = (SigAlg, u32);
 pub struct Elapsed {
     /// The whole call, including a replay and the rebuilds.
     pub batch: Duration,
-    /// One entry per request when the batch panicked and was replayed one
-    /// request at a time; empty otherwise.
+    /// One entry per request that ran (a request reported as not run has
+    /// none) when the batch panicked and was replayed one request at a time;
+    /// empty otherwise.
     pub replay: Vec<Duration>,
 }
 
@@ -147,9 +144,9 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
         self.run_with(batch, &[])
     }
 
-    /// Like [`run`](Self::run), with the requirement of each verification
-    /// request (`None` for a parse, or when unknown), so that an `Unsupported`
-    /// answer to a request the target declared is a
+    /// Like [`run`](Self::run), with the requirement of each verification or
+    /// path request (`None` for a parse, or when unknown), so that an
+    /// `Unsupported` answer to a request the target declared is a
     /// [`Violation::UnsupportedButDeclared`].
     ///
     /// # Panics
@@ -168,14 +165,46 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
         self.run_with(batch, requirements)
     }
 
+    /// Runs the requests the contract allows and reports the others as
+    /// [`Outcome::NotRun`], as the process host does: the target never sees
+    /// a path request with an index outside its pool or with two equal
+    /// certificates.
     fn run_with(
+        &mut self,
+        batch: &[Request<'_>],
+        requirements: &[Option<Requirement>],
+    ) -> Vec<Outcome> {
+        let refused: Vec<Option<String>> = batch.iter().map(refusal).collect();
+        if refused.iter().all(Option::is_none) {
+            return self.run_admitted(batch, requirements);
+        }
+        let (admitted, needs): (Vec<Request<'_>>, Vec<Option<Requirement>>) = batch
+            .iter()
+            .zip(&refused)
+            .enumerate()
+            .filter(|(_, (_, refused))| refused.is_none())
+            .map(|(i, (request, _))| (*request, requirements.get(i).cloned().flatten()))
+            .unzip();
+        let mut ran = self.run_admitted(&admitted, &needs).into_iter();
+        refused
+            .into_iter()
+            .map(|refused| match refused {
+                Some(reason) => Outcome::NotRun { reason },
+                None => ran
+                    .next()
+                    .expect("run_admitted returns one outcome per admitted request"),
+            })
+            .collect()
+    }
+
+    fn run_admitted(
         &mut self,
         batch: &[Request<'_>],
         requirements: &[Option<Requirement>],
     ) -> Vec<Outcome> {
         let start = Instant::now();
         self.unreproduced = None;
-        let requirement = |i: usize| requirements.get(i).copied().flatten();
+        let requirement = |i: usize| requirements.get(i).cloned().flatten();
         if self.target.is_none()
             && let Err(detail) = self.rebuild()
         {
@@ -197,7 +226,9 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
                     .iter()
                     .zip(verdicts)
                     .enumerate()
-                    .map(|(i, (request, verdict))| check(caps, request, verdict, requirement(i)))
+                    .map(|(i, (request, verdict))| {
+                        check(caps, request, verdict, requirement(i).as_ref())
+                    })
                     .collect();
                 (outcomes, Vec::new())
             }
@@ -261,8 +292,13 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
             let outcome = match result {
                 Ok(()) if verdicts.len() == 1 => {
                     let verdict = verdicts.remove(0);
-                    let requirement = requirements.get(i).copied().flatten();
-                    check(&self.handshake.capabilities, request, verdict, requirement)
+                    let requirement = requirements.get(i).cloned().flatten();
+                    check(
+                        &self.handshake.capabilities,
+                        request,
+                        verdict,
+                        requirement.as_ref(),
+                    )
                 }
                 Ok(()) => Outcome::Violation(Violation::WrongVerdictCount {
                     expected: 1,
@@ -416,7 +452,7 @@ fn check(
     caps: &Capabilities,
     request: &Request<'_>,
     verdict: Verdict,
-    requirement: Option<Requirement>,
+    requirement: Option<&Requirement>,
 ) -> Outcome {
     let violation = match &verdict {
         Verdict::Accept(response) => match (request, response) {
@@ -425,6 +461,9 @@ fn check(
                 .find(|&f| caps.reports(f) != reports(view, f))
                 .map(Violation::FieldViewMismatch),
             (Request::Verify { .. }, Response::Verified) => None,
+            (Request::Path { .. }, Response::Path { chain }) => {
+                bad_chain(caps, request, chain.as_deref()).map(Violation::BadChain)
+            }
             _ => Some(Violation::WrongResponseKind),
         },
         Verdict::Reject(_) => None,
@@ -438,19 +477,118 @@ fn check(
     }
 }
 
+/// Why the chain of a path response breaks the contract, if it does.
+fn bad_chain(
+    caps: &Capabilities,
+    request: &Request<'_>,
+    chain: Option<&[u32]>,
+) -> Option<&'static str> {
+    match (caps.has(Feature::ReportsChain), chain, request) {
+        (false, Some(_), _) => Some("reported without ReportsChain"),
+        (true, None, _) => Some("missing although ReportsChain is declared"),
+        (
+            true,
+            Some(chain),
+            Request::Path {
+                certs,
+                leaf,
+                intermediates,
+                anchors,
+                ..
+            },
+        ) => chain_breach(certs.len(), *leaf, intermediates, anchors, chain),
+        _ => None,
+    }
+}
+
+/// What is wrong with a reported chain: it must lie in the pool, start at
+/// the leaf, end at an anchor, pass only offered intermediates and repeat no
+/// index (spec 5.7). A chain of the leaf alone is a leaf that is an anchor.
+/// An anchor between the two ends is refused unless it is also offered as an
+/// intermediate: a target stops at the first anchor it reaches.
+fn chain_breach(
+    pool: usize,
+    leaf: u32,
+    intermediates: &[u32],
+    anchors: &[u32],
+    chain: &[u32],
+) -> Option<&'static str> {
+    let (Some(&first), Some(last)) = (chain.first(), chain.last()) else {
+        return Some("empty");
+    };
+    let mut seen = BTreeSet::new();
+    if chain
+        .iter()
+        .any(|&i| usize::try_from(i).map_or(true, |i| i >= pool))
+    {
+        Some("has an index outside the pool")
+    } else if first != leaf {
+        Some("does not start at the leaf")
+    } else if !chain.iter().all(|&i| seen.insert(i)) {
+        Some("repeats an index")
+    } else if !anchors.contains(last) {
+        Some("does not end at an anchor")
+    } else if chain
+        .get(1..chain.len() - 1)
+        .is_some_and(|middle| middle.iter().any(|i| !intermediates.contains(i)))
+    {
+        Some("passes a certificate that is not an offered intermediate")
+    } else {
+        None
+    }
+}
+
+/// Why the host does not run `request`, if it does not: a path request with
+/// an index outside its pool, a peer name of the wrong form, or two equal
+/// certificates in its pool (spec 1, 5.3 and 5.7). The codec refuses the
+/// first two; the third is a rule of the host, so that a target can map a
+/// certificate it chose back to one index, and the codec, which gives every
+/// message one encoding, does not check it.
+pub(crate) fn refusal(request: &Request<'_>) -> Option<String> {
+    let Request::Path {
+        certs,
+        leaf,
+        intermediates,
+        anchors,
+        context,
+    } = request
+    else {
+        return None;
+    };
+    if let Some(Err(e)) = context.peer_name.as_ref().map(PeerName::validate) {
+        return Some(format!("invalid peer name: {e}"));
+    }
+    if let Some(index) = std::iter::once(leaf)
+        .chain(intermediates.iter())
+        .chain(anchors.iter())
+        .find(|&&i| usize::try_from(i).map_or(true, |i| i >= certs.len()))
+    {
+        return Some(format!("path index {index} is outside the pool"));
+    }
+    let mut first_of: BTreeMap<&[u8], usize> = BTreeMap::new();
+    for (i, cert) in certs.iter().enumerate() {
+        if let Some(first) = first_of.insert(cert, i) {
+            return Some(format!(
+                "certificates {first} and {i} of the pool are the same"
+            ));
+        }
+    }
+    None
+}
+
 fn unsupported_but_declared(
     caps: &Capabilities,
     request: &Request<'_>,
     capability: &Capability,
-    requirement: Option<Requirement>,
+    requirement: Option<&Requirement>,
 ) -> Option<Violation> {
-    let declared = match request.op() {
+    let declared = match (request.op(), requirement) {
         // Parse is gated by the operation alone.
-        Op::Parse => caps.supports(Op::Parse, SigAlg::Ed25519, 0),
-        Op::Verify => match requirement {
-            Some((alg, bits)) => caps.supports(Op::Verify, alg, bits),
-            None => false,
-        },
+        (Op::Parse, _) => caps.supports(Op::Parse, SigAlg::Ed25519, 0),
+        (Op::Verify, Some(&Requirement::Verify(alg, bits))) => caps.supports(Op::Verify, alg, bits),
+        (Op::Path, Some(Requirement::Path(needs))) => caps.supports_path(needs),
+        // Without the requirement the host cannot tell.
+        _ => false,
     };
     let feature_declared = capability.feature.is_some_and(|f| caps.has(f));
     (declared || feature_declared).then_some(Violation::UnsupportedButDeclared)
@@ -462,7 +600,8 @@ mod tests {
     use std::rc::Rc;
 
     use certfuzz_target::{
-        Bytes, Feature, InvalidCapabilities, KeySizes, Provenance, Reject, RejectClass,
+        Bytes, Feature, InvalidCapabilities, KeySizes, PathContext, PathRequirements, Provenance,
+        Reject, RejectClass,
     };
 
     use super::*;
@@ -545,6 +684,16 @@ mod tests {
                         Verdict::Accept(Response::Parsed(Box::new(self.view.clone())))
                     }
                     (None, Request::Verify { .. }) => Verdict::Accept(Response::Verified),
+                    (None, Request::Path { leaf, anchors, .. }) => {
+                        // The leaf, then the first anchor unless the leaf is one.
+                        let mut chain = vec![*leaf];
+                        if !anchors.contains(leaf) {
+                            chain.extend(anchors.first());
+                        }
+                        Verdict::Accept(Response::Path {
+                            chain: self.caps.has(Feature::ReportsChain).then_some(chain),
+                        })
+                    }
                 });
             }
         }
@@ -937,15 +1086,15 @@ mod tests {
             host.run(&[verify()])[0],
             Outcome::Returned(Verdict::Unsupported(_))
         ));
-        let declared = Some((SigAlg::RsaPkcs1Sha256, 2048));
+        let declared = Some(Requirement::Verify(SigAlg::RsaPkcs1Sha256, 2048));
         assert_eq!(
             host.run_gated(&[verify()], &[declared]),
             [Outcome::Violation(Violation::UnsupportedButDeclared)]
         );
         // Out of the declared key size range, or an undeclared algorithm.
         for undeclared in [
-            Some((SigAlg::RsaPkcs1Sha256, 1024)),
-            Some((SigAlg::Ed25519, 256)),
+            Some(Requirement::Verify(SigAlg::RsaPkcs1Sha256, 1024)),
+            Some(Requirement::Verify(SigAlg::Ed25519, 256)),
         ] {
             assert!(matches!(
                 host.run_gated(&[verify()], &[undeclared])[0],
@@ -987,5 +1136,352 @@ mod tests {
         assert_eq!(host.elapsed(), &Elapsed::default());
         let _ = host.run(&[parse(b"a")]);
         assert!(host.elapsed().replay.is_empty());
+    }
+
+    fn path_dummy(reports_chain: bool) -> Dummy {
+        let mut d = dummy(&[]);
+        d.caps.ops.insert(Op::Path);
+        d.caps.sig_algs.insert((Op::Path, SigAlg::Ed25519), None);
+        d.caps.features.insert(Feature::PurposeCheck);
+        if reports_chain {
+            d.caps.features.insert(Feature::ReportsChain);
+        }
+        d
+    }
+
+    const POOL: [&[u8]; 3] = [&[0x30], &[0x31], &[0x32]];
+
+    fn path<'a>(context: &'a PathContext) -> Request<'a> {
+        Request::Path {
+            certs: &POOL,
+            leaf: 1,
+            intermediates: &[2],
+            anchors: &[0],
+            context,
+        }
+    }
+
+    fn path_chain(chain: Option<Vec<u32>>) -> Verdict {
+        Verdict::Accept(Response::Path { chain })
+    }
+
+    fn run_path(dummy: Dummy, verdict: Option<Verdict>) -> Outcome {
+        let context = PathContext::default();
+        let (mut host, _) = make_host(move || Dummy {
+            verdict: verdict.clone(),
+            ..dummy.clone()
+        });
+        host.run(&[path(&context)]).remove(0)
+    }
+
+    #[test]
+    fn a_path_answer_with_a_chain_the_contract_allows_is_returned() {
+        for chain in [vec![1, 0], vec![1, 2, 0]] {
+            let verdict = path_chain(Some(chain));
+            assert_eq!(
+                run_path(path_dummy(true), Some(verdict.clone())),
+                Outcome::Returned(verdict)
+            );
+        }
+        let none = path_chain(None);
+        assert_eq!(
+            run_path(path_dummy(false), Some(none.clone())),
+            Outcome::Returned(none)
+        );
+        // The default answer of the dummy is the leaf and the first anchor.
+        assert_eq!(
+            run_path(path_dummy(true), None),
+            Outcome::Returned(path_chain(Some(vec![1, 0])))
+        );
+    }
+
+    /// Runs one path request of `POOL` with these lists, answered `chain`.
+    fn run_lists(leaf: u32, intermediates: &[u32], anchors: &[u32], chain: Vec<u32>) -> Outcome {
+        let context = PathContext::default();
+        let verdict = path_chain(Some(chain));
+        let d = path_dummy(true);
+        let (mut host, _) = make_host(move || Dummy {
+            verdict: Some(verdict.clone()),
+            ..d.clone()
+        });
+        host.run(&[Request::Path {
+            certs: &POOL,
+            leaf,
+            intermediates,
+            anchors,
+            context: &context,
+        }])
+        .remove(0)
+    }
+
+    #[test]
+    fn a_chain_the_contract_forbids_is_a_violation() {
+        let bad = |violation: &'static str| Outcome::Violation(Violation::BadChain(violation));
+        let run = |reports: bool, chain: Option<Vec<u32>>| {
+            run_path(path_dummy(reports), Some(path_chain(chain)))
+        };
+        assert_eq!(
+            run(true, Some(vec![1, 3])),
+            bad("has an index outside the pool")
+        );
+        assert_eq!(
+            run(true, Some(vec![1, u32::MAX])),
+            bad("has an index outside the pool")
+        );
+        assert_eq!(
+            run(true, Some(vec![0, 1])),
+            bad("does not start at the leaf")
+        );
+        assert_eq!(run(true, Some(vec![])), bad("empty"));
+        assert_eq!(
+            run(true, None),
+            bad("missing although ReportsChain is declared")
+        );
+        assert_eq!(
+            run(false, Some(vec![1, 0])),
+            bad("reported without ReportsChain")
+        );
+        // The request offers 2 as an intermediate and 0 as the anchor.
+        assert_eq!(run(true, Some(vec![1])), bad("does not end at an anchor"));
+        assert_eq!(
+            run(true, Some(vec![1, 2])),
+            bad("does not end at an anchor")
+        );
+        assert_eq!(run(true, Some(vec![1, 0, 0])), bad("repeats an index"));
+        assert_eq!(run(true, Some(vec![1, 1, 0])), bad("repeats an index"));
+        assert_eq!(run(true, Some(vec![1, 2, 1])), bad("repeats an index"));
+        assert_eq!(run(true, Some(vec![1, 2, 2, 0])), bad("repeats an index"));
+    }
+
+    #[test]
+    fn a_chain_passes_offered_intermediates_and_ends_at_the_first_anchor() {
+        let bad = |violation: &'static str| Outcome::Violation(Violation::BadChain(violation));
+        let passes = "passes a certificate that is not an offered intermediate";
+        // An anchor in the middle that is not offered as an intermediate.
+        assert_eq!(run_lists(1, &[], &[0, 2], vec![1, 2, 0]), bad(passes));
+        // A certificate of the pool that is in neither list.
+        assert_eq!(run_lists(1, &[], &[0], vec![1, 2, 0]), bad(passes));
+        // An anchor that is also offered as an intermediate may be either.
+        let both = run_lists(1, &[2], &[0, 2], vec![1, 2, 0]);
+        assert!(matches!(both, Outcome::Returned(_)), "{both:?}");
+        let ends = run_lists(1, &[2], &[0, 2], vec![1, 2]);
+        assert!(matches!(ends, Outcome::Returned(_)), "{ends:?}");
+        // The leaf alone is a chain only when the leaf is an anchor.
+        let alone = run_lists(1, &[], &[1], vec![1]);
+        assert!(matches!(alone, Outcome::Returned(_)), "{alone:?}");
+        assert_eq!(
+            run_lists(1, &[1], &[0], vec![1]),
+            bad("does not end at an anchor")
+        );
+        // The last index is checked against the anchors, not the pool.
+        assert_eq!(
+            run_lists(1, &[0], &[2], vec![1, 0]),
+            bad("does not end at an anchor")
+        );
+    }
+
+    #[test]
+    fn a_path_request_the_contract_does_not_allow_is_not_run() {
+        let context = PathContext::default();
+        let calls = Rc::new(Cell::new(0));
+        let seen = Rc::clone(&calls);
+        let d = path_dummy(true);
+        let host = InProcess::new(Box::new(move || {
+            Box::new(Counting {
+                inner: d.clone(),
+                requests: Rc::clone(&seen),
+            }) as Box<dyn Target>
+        }) as Box<dyn FnMut() -> Box<dyn Target>>);
+        let mut host = host.expect("valid target");
+        let twice: [&[u8]; 3] = [&[0x30], &[0x31], &[0x30]];
+        let request = |certs, leaf, intermediates, anchors| Request::Path {
+            certs,
+            leaf,
+            intermediates,
+            anchors,
+            context: &context,
+        };
+        let outcomes = host.run(&[
+            parse(b"a"),
+            request(&POOL, 3, &[], &[0]),
+            request(&POOL, 1, &[3], &[0]),
+            request(&POOL, 1, &[], &[u32::MAX]),
+            request(&twice, 1, &[], &[0]),
+            request(&POOL, 1, &[2], &[0]),
+        ]);
+        let not_run = |reason: &str| Outcome::NotRun {
+            reason: reason.to_owned(),
+        };
+        assert!(matches!(outcomes[0], Outcome::Returned(_)));
+        assert_eq!(outcomes[1], not_run("path index 3 is outside the pool"));
+        assert_eq!(outcomes[2], not_run("path index 3 is outside the pool"));
+        assert_eq!(
+            outcomes[3],
+            not_run("path index 4294967295 is outside the pool")
+        );
+        assert_eq!(
+            outcomes[4],
+            not_run("certificates 0 and 2 of the pool are the same")
+        );
+        assert_eq!(outcomes[5], Outcome::Returned(path_chain(Some(vec![1, 0]))));
+        // The target saw the two requests that were allowed, and nothing of
+        // the others.
+        assert_eq!(calls.get(), 2);
+        // Nor a peer name of the wrong form, which the codec refuses too.
+        let ip = PathContext {
+            peer_name: Some(certfuzz_target::PeerName::Ip(vec![192, 0, 2])),
+            ..PathContext::default()
+        };
+        let dns = PathContext {
+            peer_name: Some(certfuzz_target::PeerName::Dns(b"\xff.example".to_vec())),
+            ..PathContext::default()
+        };
+        for (context, reason) in [
+            (
+                &ip,
+                "invalid peer name: an IP peer name of 3 octets, not 4 or 16",
+            ),
+            (
+                &dns,
+                "invalid peer name: a DNS or email peer name that is not ASCII",
+            ),
+        ] {
+            let outcomes = host.run(&[Request::Path {
+                certs: &POOL,
+                leaf: 1,
+                intermediates: &[],
+                anchors: &[0],
+                context,
+            }]);
+            assert_eq!(outcomes, [not_run(reason)]);
+        }
+        // A batch of refused requests alone does not reach the target either.
+        let alone = host.run(&[request(&twice, 0, &[], &[1])]);
+        assert!(matches!(alone[0], Outcome::NotRun { .. }));
+        assert_eq!(calls.get(), 2);
+    }
+
+    /// A dummy that counts the requests it is given.
+    struct Counting {
+        inner: Dummy,
+        requests: Rc<Cell<usize>>,
+    }
+
+    impl Target for Counting {
+        fn handshake(&self) -> Handshake {
+            self.inner.handshake()
+        }
+
+        fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>) {
+            self.requests.set(self.requests.get() + batch.len());
+            self.inner.run(batch, out);
+        }
+    }
+
+    #[test]
+    fn a_response_of_the_wrong_kind_for_a_path_is_a_violation() {
+        let wrong = Outcome::Violation(Violation::WrongResponseKind);
+        for verdict in [
+            Verdict::Accept(Response::Verified),
+            Verdict::Accept(Response::Parsed(Box::default())),
+        ] {
+            assert_eq!(run_path(path_dummy(true), Some(verdict)), wrong);
+        }
+        let mut d = path_dummy(true);
+        d.verdict = Some(path_chain(Some(vec![1, 0])));
+        let (mut host, _) = make_host(move || d.clone());
+        let context = PathContext::default();
+        let batch = [parse(b"a"), verify(), path(&context)];
+        let outcomes = host.run(&batch);
+        assert_eq!(outcomes[0], wrong);
+        assert_eq!(outcomes[1], wrong);
+        assert!(matches!(outcomes[2], Outcome::Returned(_)));
+    }
+
+    #[test]
+    fn unsupported_for_a_declared_path_is_a_violation() {
+        let unsupported_path = |feature| unsupported(Op::Path, Some(SigAlg::Ed25519), feature);
+        let run = |dummy: Dummy, requirement: Option<Requirement>| {
+            let context = PathContext {
+                purpose: Some(certfuzz_target::Purpose::Any),
+                ..PathContext::default()
+            };
+            let (mut host, _) = make_host(move || dummy.clone());
+            host.run_gated(&[path(&context)], &[requirement]).remove(0)
+        };
+        let context = PathContext {
+            purpose: Some(certfuzz_target::Purpose::Any),
+            ..PathContext::default()
+        };
+        let needs = |edges: &[(SigAlg, u32)]| {
+            Some(Requirement::Path(PathRequirements::new(
+                &context,
+                edges.iter().copied(),
+            )))
+        };
+        let declared = || Dummy {
+            verdict: Some(unsupported_path(None)),
+            ..path_dummy(false)
+        };
+        assert_eq!(
+            run(declared(), needs(&[(SigAlg::Ed25519, 256)])),
+            Outcome::Violation(Violation::UnsupportedButDeclared)
+        );
+        // An algorithm it did not declare for Path, or a feature it lacks,
+        // is a target that may say it cannot.
+        for requirement in [
+            needs(&[(SigAlg::Ed25519, 256), (SigAlg::RsaPkcs1Sha256, 2048)]),
+            needs(&[(SigAlg::MlDsa44, 0)]),
+        ] {
+            assert!(matches!(
+                run(declared(), requirement),
+                Outcome::Returned(Verdict::Unsupported(_))
+            ));
+        }
+        let mut no_purpose = declared();
+        no_purpose.caps.features.remove(&Feature::PurposeCheck);
+        assert!(matches!(
+            run(no_purpose, needs(&[(SigAlg::Ed25519, 256)])),
+            Outcome::Returned(Verdict::Unsupported(_))
+        ));
+        // Without a requirement the host cannot tell, as for Verify; a
+        // Verify requirement is not one for a path either.
+        assert!(matches!(
+            run(declared(), None),
+            Outcome::Returned(Verdict::Unsupported(_))
+        ));
+        assert!(matches!(
+            run(declared(), Some(Requirement::Verify(SigAlg::Ed25519, 256))),
+            Outcome::Returned(Verdict::Unsupported(_))
+        ));
+        // A path Unsupported that names a declared feature is a violation
+        // whatever the requirement.
+        let mut named = path_dummy(false);
+        named.verdict = Some(unsupported(Op::Path, None, Some(Feature::PurposeCheck)));
+        assert_eq!(
+            run(named, None),
+            Outcome::Violation(Violation::UnsupportedButDeclared)
+        );
+        // The op itself undeclared: it may say so.
+        let mut no_path = declared();
+        no_path.caps.ops.remove(&Op::Path);
+        no_path.caps.sig_algs.clear();
+        assert!(matches!(
+            run(no_path, needs(&[])),
+            Outcome::Returned(Verdict::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn a_declaration_with_path_algorithms_but_no_path_op_is_refused() {
+        let mut d = path_dummy(false);
+        d.caps.ops.remove(&Op::Path);
+        let result = InProcess::new(move || Box::new(d.clone()) as Box<dyn Target>);
+        assert!(matches!(
+            result,
+            Err(Violation::InvalidCapabilities(
+                InvalidCapabilities::UndeclaredOp(Op::Path, SigAlg::Ed25519)
+            ))
+        ));
     }
 }

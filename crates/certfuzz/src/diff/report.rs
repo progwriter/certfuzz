@@ -329,6 +329,9 @@ impl Observed {
             Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Verified))) => {
                 "accept (verified)".to_owned()
             }
+            Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Path { .. }))) => {
+                "accept (path)".to_owned()
+            }
             Observed::Ran(Outcome::Returned(Verdict::Reject(r))) => {
                 format!("reject {:?}: {}", r.class, r.detail)
             }

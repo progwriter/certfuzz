@@ -16,9 +16,7 @@ use certfuzz_target::{
 };
 use std::collections::BTreeMap;
 
-/// What a verification request needs from the target: the signature
-/// algorithm and the issuer key size in bits.
-pub type Requirement = (SigAlg, u32);
+pub use certfuzz_target::Requirement;
 
 /// A target as the differential sees it: a handshake and a batch call with
 /// requirements. `certfuzz::host::InProcess` is not one: `diff` never depends
@@ -30,7 +28,7 @@ pub trait Host {
 
     /// Runs a batch and returns one outcome per request, in order.
     /// `requirements` has one entry per request: the algorithm and key size
-    /// of a verification, `None` for a parse.
+    /// of a verification, the requirements of a path, `None` for a parse.
     fn run_gated(
         &mut self,
         batch: &[Request<'_>],
@@ -91,7 +89,8 @@ pub struct Differential<H: Host> {
 
 /// What a verify request of a case needs.
 struct Verification {
-    requirement: Requirement,
+    /// The signature algorithm and the issuer key size in bits.
+    requirement: (SigAlg, u32),
     /// A second algorithm the target must declare (see [`extra_hash`]).
     extra: Option<SigAlg>,
     issuer_spki: Vec<u8>,
@@ -268,7 +267,7 @@ fn run_host<H: Host>(
                 cert: &case.der,
                 issuer_spki: &v.issuer_spki,
             });
-            requirements.push(Some(v.requirement));
+            requirements.push(Some(Requirement::Verify(alg, bits)));
             slots.push(Slot::Verify(i));
         } else {
             results[i].verify = Some(Observed::Skipped(missing(caps, alg, bits)));
@@ -320,6 +319,7 @@ fn violation_name(violation: &Violation) -> String {
         Violation::UnsupportedButDeclared => "unsupported answer to a declared request",
         Violation::WrongVerdictCount { .. } => "wrong number of verdicts",
         Violation::WrongResponseKind => "response kind does not match the request",
+        Violation::BadChain(_) => "invalid chain",
         Violation::FieldViewMismatch(_) => "field view does not match the declaration",
         Violation::InvalidCapabilities(_) => "invalid declaration",
         Violation::HandshakeVersion { .. } => "wrong contract version",
@@ -348,6 +348,8 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
             .filter_map(|(i, t)| match op {
                 Op::Parse => Some((i, &t.parse)),
                 Op::Verify => t.verify.as_ref().map(|v| (i, v)),
+                // Paths are not compared yet: no case carries one.
+                Op::Path => None,
             })
             .collect();
         let report = |i: usize, o: &Observed| TargetReport {
@@ -529,6 +531,7 @@ mod tests {
                     let spki = match r {
                         Request::Verify { issuer_spki, .. } => Some(issuer_spki.to_vec()),
                         Request::Parse { .. } => None,
+                        Request::Path { .. } => unreachable!("no case has a path"),
                     };
                     self.seen.borrow_mut().push((r.op(), spki));
                     (self.answer)(r)
@@ -558,6 +561,7 @@ mod tests {
         match r {
             Request::Parse { .. } => accept(FieldView::default()),
             Request::Verify { .. } => verified(),
+            Request::Path { .. } => unreachable!("no case has a path"),
         }
     }
 
@@ -640,6 +644,7 @@ mod tests {
                     detail: detail.into(),
                 })),
                 Request::Verify { .. } => verified(),
+                Request::Path { .. } => unreachable!("no case has a path"),
             }
         };
         let a = mock("a", caps(Some(SigAlg::Ed25519)), accept_all);
@@ -749,6 +754,7 @@ mod tests {
         let b = mock("b", caps(Some(SigAlg::EcdsaP256Sha256)), |r| match r {
             Request::Parse { .. } => accept(FieldView::default()),
             Request::Verify { .. } => reject(),
+            Request::Path { .. } => unreachable!("no case has a path"),
         });
         let c = mock("c", caps(None), |_| verified());
         let (a_seen, b_seen, c_seen) = (a.seen.clone(), b.seen.clone(), c.seen.clone());
@@ -824,6 +830,7 @@ mod tests {
         let b = mock("b", caps(Some(SigAlg::Ed25519)), |r| match r {
             Request::Parse { .. } => accept(FieldView::default()),
             Request::Verify { .. } => reject(),
+            Request::Path { .. } => unreachable!("no case has a path"),
         });
         let (result, _) = run(vec![a, b], Violations::Never);
         let kinds: Vec<&Kind> = result.findings.iter().map(|f| &f.kind).collect();

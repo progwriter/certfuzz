@@ -6,6 +6,8 @@
 
 use std::io;
 
+use crate::InvalidPeerName;
+
 /// Frame limits that the codec cannot honour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidLimits {
@@ -71,6 +73,14 @@ pub enum DecodeError {
     /// of the wire format cannot carry.
     #[error("general name tag {0} is above 30")]
     GeneralNameTag(u8),
+    /// An index of a path request that is not less than the number of
+    /// certificates of its pool.
+    #[error("path index {0} is outside the pool")]
+    BadIndex(u32),
+    /// A peer name of a path context that is not ASCII (DNS, email) or not
+    /// 4 or 16 octets (IP).
+    #[error("invalid peer name: {0}")]
+    PeerName(#[from] InvalidPeerName),
     /// A HELLO with limits outside the allowed range.
     #[error("invalid limits: {0}")]
     InvalidLimits(#[from] InvalidLimits),
@@ -90,6 +100,14 @@ pub enum EncodeError {
     /// A general name whose tag number is above 30.
     #[error("general name tag {0} is above 30")]
     GeneralNameTag(u8),
+    /// An index of a path request that is not less than the number of
+    /// certificates of its pool.
+    #[error("path index {0} is outside the pool")]
+    BadIndex(u32),
+    /// A peer name of a path context that is not ASCII (DNS, email) or not
+    /// 4 or 16 octets (IP).
+    #[error("invalid peer name: {0}")]
+    PeerName(#[from] InvalidPeerName),
     /// A length or count does not fit its field.
     #[error("{0} is too long")]
     TooLong(&'static str),

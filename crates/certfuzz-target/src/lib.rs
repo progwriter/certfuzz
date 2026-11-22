@@ -17,9 +17,10 @@
 //! # Layout
 //!
 //! - [`Capabilities`] and [`Handshake`]: what a target declares.
-//! - [`Request`]: what the harness sends, and [`Verdict`]: what the adapter
-//!   answers. [`Outcome`] wraps a verdict with the failures only the harness
-//!   can observe: crashes and [`Violation`]s of the contract.
+//! - [`Request`]: what the harness sends (a [`PathContext`] comes with a
+//!   path validation), and [`Verdict`]: what the adapter answers.
+//!   [`Outcome`] wraps a verdict with the failures only the harness can
+//!   observe: crashes and [`Violation`]s of the contract.
 //! - [`FieldView`]: the fields an accepted parse reports, as DER bytes.
 //! - [`Target`]: the trait an adapter implements.
 //!
@@ -36,10 +37,10 @@ mod verdict;
 
 pub use capability::{
     CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, InvalidCapabilities,
-    KeySizes, Op, SigAlg,
+    KeySizes, Op, PathRequirements, Requirement, SigAlg,
 };
 pub use field::{
     BasicConstraints, Bytes, Extension, FieldView, GeneralName, Provenance, Time, Validity,
 };
-pub use target::{Request, Target};
+pub use target::{InvalidPeerName, PathContext, PeerName, PolicyInput, Purpose, Request, Target};
 pub use verdict::{Outcome, Reject, RejectClass, Response, Verdict, Violation};

@@ -1157,6 +1157,7 @@ fn mutated_certificates_do_not_crash_the_libraries() {
                         Request::Verify { cert, issuer_spki } => {
                             format!("{} with spki {}", hex(cert), hex(issuer_spki))
                         }
+                        Request::Path { .. } => unreachable!("the test sends no path"),
                     };
                     panic!("{lib}: {other:?} on {input}");
                 }
