@@ -17,14 +17,14 @@ use std::time::Duration;
 use certfuzz::asn1::{
     Body, Class, EncodeLimits, Limits, Node, Path, Tag, encode, node_at_mut, parse,
 };
-use certfuzz::diff::{path_context, path_requirements};
+use certfuzz::diff::{TargetModel, path_context, path_requirements};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::generate::sign_parts;
 use certfuzz::pki::{
-    AkiMode, AuthorityKeyIdentifier, CertificatePolicies, ChainProfile, Curve, EdgeDefect,
-    Expectation, Extension, GeneralName, KeyKind, KeyPool, PathCase, PolicyInformation, Role,
-    Serial, TrustGraph, bettertls_cases,
+    AkiMode, AuthorityKeyIdentifier, BetterTlsCase, CertificatePolicies, ChainProfile, Curve,
+    EdgeDefect, Expectation, Extension, GeneralName, InvalidReason, KeyKind, KeyPool, PathCase,
+    PolicyInformation, Role, Serial, TrustGraph, bettertls_cases,
 };
 use certfuzz_target::{
     Feature, Op, Outcome, PathContext, PathRequirements, PeerName, PolicyInput, Purpose, Reject,
@@ -1047,27 +1047,67 @@ fn anchors_end_the_chain_wherever_they_are_offered() {
 
 // ---- Fixtures and issuer choice ----
 
-/// BetterTLS's explicit path-building cases: no library accepts a case
-/// BetterTLS expects to fail, an accepted chain ends at the source node, the
-/// only anchor, and the LINEAR cases (one issuer per certificate) are
-/// answered as BetterTLS expects. The libraries do not backtrack, so on
-/// TWO_ROOTS and FIGURE_SEVEN they reject paths that need another issuer
-/// than the first they pick; those are printed, not asserted.
+/// What `lib` answers to a BetterTLS case: `Some(chain)` accepted with that
+/// chain, `None` rejected. LINEAR is answered as BetterTLS expects. The
+/// libraries are greedy and, with TRUSTED_FIRST, build no alternative
+/// chain (aws-lc x509_vfy.c:375, openssl x509_vfy.c:3374), so TWO_ROOTS
+/// from Root2 is rejected: the leaf's issuer ICA has two certificates and
+/// the first, by Root1, leads nowhere. AWS-LC and OpenSSL prefer an issuer
+/// valid at the time (find_issuer, get0_best_issuer_sk), so with Root1>ICA
+/// expired they take Root2>ICA; BoringSSL takes the first and rejects.
+/// FIGURE_SEVEN with invalid edges is rejected: the first issuer picked at
+/// some step is the invalid one.
+fn bettertls_answer(
+    lib: &str,
+    case: &BetterTlsCase,
+    reason: Option<InvalidReason>,
+) -> Option<Vec<u32>> {
+    let clean = case.invalid.is_empty();
+    match (case.graph, case.src) {
+        _ if case.expect_failure => None,
+        (TrustGraph::Linear, _) => Some(Vec::new()),
+        (TrustGraph::TwoRoots, "Root1") => Some(vec![1, 2, 0]),
+        (TrustGraph::TwoRoots, _) if clean => None,
+        (TrustGraph::TwoRoots, _) => {
+            (reason == Some(InvalidReason::Expired) && lib != "boringssl").then(|| vec![1, 3, 0])
+        }
+        (TrustGraph::FigureSeven, _) if clean => Some(vec![1, 2, 5, 4, 6, 0]),
+        (TrustGraph::FigureSeven, _) => None,
+    }
+}
+
+/// BetterTLS's explicit path-building cases, pinned per library
+/// ([`bettertls_answer`]; a LINEAR chain is not pinned, only that it runs
+/// from the leaf to the anchor). A rejected FIGURE_SEVEN case with invalid
+/// edges is rejected with its defect's class. The differential's model of
+/// each library (`diff::TargetModel`) predicts the same verdicts.
 #[test]
-fn the_bettertls_explicit_cases_are_never_accepted_when_bettertls_expects_failure() {
+fn the_bettertls_explicit_cases_are_answered_as_each_library_builds() {
     let pool = KeyPool::new(POOL_SEED);
     let cases = bettertls_cases(&pool, KeyKind::Ed25519).expect("builds");
     each_lib(|lib, host| {
+        let model = TargetModel::of(host.handshake());
         for (case, reason, built) in &cases {
             let at = format!("{lib} {case:?} {reason:?}");
             let answer = ask(host, built);
-            eprintln!("{at}: {answer:?}");
-            if let Answer::Accepted(chain) = &answer {
-                assert!(!case.expect_failure, "{at}");
-                assert_eq!(chain.first(), Some(&built.leaf), "{at}");
-                assert_eq!(chain.last(), built.anchors.first(), "{at}");
-            } else if case.graph == TrustGraph::Linear {
-                assert!(case.expect_failure, "{at}: {answer:?}");
+            let want = bettertls_answer(lib, case, *reason);
+            assert_eq!(model.predicts_accept(built), Some(want.is_some()), "{at}");
+            match (&answer, want) {
+                (Answer::Accepted(chain), Some(want)) if want.is_empty() => {
+                    assert_eq!(chain.first(), Some(&built.leaf), "{at}");
+                    assert_eq!(chain.last(), built.anchors.first(), "{at}");
+                }
+                (Answer::Accepted(chain), Some(want)) => assert_eq!(chain, &want, "{at}"),
+                (Answer::Rejected(reject), None) => {
+                    if case.graph == TrustGraph::FigureSeven {
+                        let defect = reason.and_then(InvalidReason::defect).expect("a defect");
+                        assert!(
+                            defect_classes(defect).contains(&reject.class),
+                            "{at}: {reject:?}"
+                        );
+                    }
+                }
+                (answer, want) => panic!("{at}: {answer:?}, want {want:?}"),
             }
         }
     });
