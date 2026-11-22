@@ -48,7 +48,13 @@ Required tools:
   and `cargo xtask ci` skip the gate with a warning, and `ci` prints `SKIP (duvet 0.4.3 is not installed)` for the step.
 - Optional: cargo-nextest (`cargo install --locked cargo-nextest`); used for tests when present, otherwise `cargo test`.
 
+- Optional, for the adapters workspace once it depends on aws-lc-sys: a C compiler (`cc`) and `cmake`. Without them
+  `cargo xtask adapters` skips with a reason, and `ci` prints `SKIP (aws-lc-sys needs ... which is not installed)`.
+
 Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands.
+`cargo xtask adapters` runs fmt, clippy, tests and `cargo deny` (with `adapters/rust/deny.toml`) on the separate
+`adapters/rust` workspace, which the root workspace excludes, and fails if any profile of either workspace sets
+`panic = "abort"`. `ci` runs it as the `adapters` step.
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without
 it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
 

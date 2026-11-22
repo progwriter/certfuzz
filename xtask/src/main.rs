@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod adapters;
 mod annotations;
 mod ci;
 mod duvet;
@@ -20,6 +21,10 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     (
         "fetch-specs",
         "download and convert the ITU-T X.680/X.690 texts",
+    ),
+    (
+        "adapters",
+        "fmt, clippy, test and deny for adapters/rust, and the unwind check",
     ),
     ("ci", "run the full local CI pipeline"),
 ];
@@ -84,6 +89,7 @@ fn main() -> ExitCode {
             }
         },
         Some("fetch-specs") => report(fetch::run(&repo_root())),
+        Some("adapters") => report(adapters::run(&repo_root())),
         Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");

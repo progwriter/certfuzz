@@ -436,11 +436,9 @@ pub fn check_metadata(root: &Path, meta: &Value) -> Vec<Violation> {
                 }
             }
 
-            let in_crates = manifest.starts_with("crates");
-            if in_crates
-                && path
-                    .and_then(relative)
-                    .is_some_and(|p| p.starts_with("adapters"))
+            if path
+                .and_then(relative)
+                .is_some_and(|p| p.starts_with("adapters"))
             {
                 out.push(manifest_violation(format!(
                     "`{name}` has a path dependency `{dep_name}` into adapters/"
@@ -611,6 +609,19 @@ mod tests {
             "certfuzz",
             "/r/crates/certfuzz/Cargo.toml",
             &json!([{"name": "runner", "kind": null, "path": "/r/adapters/rust/runner"}]),
+        );
+        assert_eq!(
+            check_metadata(Path::new("/r"), &json!({"packages": [p]})).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn adapters_path_dependency_is_rejected_for_every_root_member() {
+        let p = pkg(
+            "xtask",
+            "/r/xtask/Cargo.toml",
+            &json!([{"name": "runner", "kind": "dev", "path": "/r/adapters/rust/runner"}]),
         );
         assert_eq!(
             check_metadata(Path::new("/r"), &json!({"packages": [p]})).len(),

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{Outcome, duvet, layers, release};
+use crate::{Outcome, adapters, duvet, layers, release};
 
 const MSRV_TOOLCHAIN: &str = "1.98";
 
@@ -14,6 +14,7 @@ enum Action {
         args: Vec<String>,
         env: Vec<(&'static str, &'static str)>,
     },
+    Adapters,
     Layers,
     Duvet,
     ReleaseCheck,
@@ -122,6 +123,10 @@ fn steps(nextest: bool) -> Vec<Step> {
     ));
     v.push(cargo("deny", &["deny", "check"]));
     v.push(Step {
+        name: "adapters".to_owned(),
+        action: Action::Adapters,
+    });
+    v.push(Step {
         name: "check-layers".to_owned(),
         action: Action::Layers,
     });
@@ -212,6 +217,7 @@ fn execute(step: &Step, root: &Path) -> Result<Outcome, String> {
                 Err(format!("`cargo {}` failed ({status})", args.join(" ")))
             }
         }
+        Action::Adapters => adapters::run(root),
         Action::Layers => layers::run(root).map(|()| Outcome::Ran),
         Action::Duvet => duvet::run(root, false),
         Action::ReleaseCheck => release::run(root),
@@ -405,6 +411,13 @@ mod tests {
         assert!(!line.contains("PASS"), "{line}");
         assert!(summary_line("fmt", &Status::Pass, took).contains("PASS"));
         assert!(summary_line("fmt", &Status::Fail, took).contains("FAIL"));
+    }
+
+    #[test]
+    fn adapters_step_runs_after_deny() {
+        let n = names(false);
+        let deny = n.iter().position(|s| s == "deny").unwrap();
+        assert_eq!(n[deny + 1], "adapters");
     }
 
     #[test]

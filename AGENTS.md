@@ -165,7 +165,8 @@ commit.
 ## 7. Running the checks
 
 ```
-cargo xtask ci            # fmt, clippy, tests, docs, deny, check-layers, MSRV, release-check
+cargo xtask ci            # fmt, clippy, tests, docs, deny, adapters, check-layers, MSRV, release-check
+cargo xtask adapters      # fmt, clippy, tests and deny for adapters/rust; no panic = "abort" in any profile
 cargo xtask check-layers
 cargo xtask release-check # also scans for patterns from an untracked local .release-check-patterns file, if present
 ```
@@ -179,4 +180,5 @@ cargo xtask release-check # also scans for patterns from an untracked local .rel
 | check-layers: module edges, unknown modules, module/crate `use` aliases, `extern crate` renames, `#[path]` modules, renamed or non-allowlisted `certfuzz-target` dependencies, no path deps into `adapters/` | no placeholders; no hand-rolled parsers; comments explain why |
 | deny: listed bans and wrappers (including the RustCrypto PKI codecs), license allowlist, sources, advisories | dependency justification; `[workspace.dependencies]` policy |
 | release-check: forbidden patterns (with the local patterns file) | determinism; encoding and signing order; test and checker rules |
+| adapters: fmt, clippy `-D warnings`, tests and deny (`adapters/rust/deny.toml`) on `adapters/rust`, all `--locked`; `panic = "abort"` in no profile of either workspace; SKIP when the C toolchain aws-lc-sys needs is missing | adapters workspace members have `publish = false` and a licence |
 | tests with all features | commit format; every commit passes CI; fixup workflow; branch naming |
