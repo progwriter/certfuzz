@@ -181,7 +181,7 @@ pub fn scan_text(file: &str, text: &str) -> (Vec<Annotation>, Vec<String>) {
     (found, problems)
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+pub fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .collect::<Result<_, _>>()
@@ -331,14 +331,20 @@ fn inventory_diff(old: &str, new: &str) -> Vec<String> {
     out
 }
 
-/// Applies the annotation rules to the sources and compares (or, with
-/// `update`, rewrites) the ITU-T citation list.
-pub fn check(root: &Path, update: bool) -> Result<(), String> {
+/// The annotations of the sources if they follow the rules.
+pub fn check_rules(root: &Path) -> Result<Vec<Annotation>, String> {
     let (found, problems) = scan_tree(root)?;
-    if !problems.is_empty() {
-        return Err(problems.join("\n"));
+    if problems.is_empty() {
+        Ok(found)
+    } else {
+        Err(problems.join("\n"))
     }
-    let want = inventory(&found);
+}
+
+/// Compares the ITU-T citations in `found` with the committed list, or with
+/// `update` rewrites the list.
+pub fn sync_inventory(root: &Path, found: &[Annotation], update: bool) -> Result<(), String> {
+    let want = inventory(found);
     let path = root.join(INVENTORY);
     if update {
         return fs::write(&path, want).map_err(|e| format!("{}: {e}", path.display()));
@@ -354,6 +360,13 @@ pub fn check(root: &Path, update: bool) -> Result<(), String> {
          `cargo xtask duvet --update` and commit the file:\n{}",
         diff.join("\n")
     ))
+}
+
+/// Applies the annotation rules and syncs the list of ITU-T citations.
+#[cfg(test)]
+pub fn check(root: &Path, update: bool) -> Result<(), String> {
+    let found = check_rules(root)?;
+    sync_inventory(root, &found, update)
 }
 
 #[cfg(test)]

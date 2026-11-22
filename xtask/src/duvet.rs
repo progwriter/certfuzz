@@ -9,8 +9,10 @@
 //! with a warning, and `ci` reports the step as skipped.
 //!
 //! Before Duvet runs, [`annotations`] applies the annotation rules (see
-//! there) and the committed snapshot must not hold ITU-T text; the same is
-//! checked again after the run, so `--update` cannot commit such text.
+//! there), [`labels`] checks that every clause of every label has a
+//! `type=test` annotation, and the committed snapshot must not hold ITU-T
+//! text; the same is checked again after the run, so `--update` cannot
+//! commit such text.
 //!
 //! ITU-T annotations (`//~` and `//%` lines, read only by `.duvet/itu.toml`)
 //! are checked in a second run against the untracked texts that
@@ -31,7 +33,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{Outcome, annotations, fetch, specs};
+use crate::{Outcome, annotations, fetch, labels, specs};
 
 /// The Duvet release this gate is written and tested against. Duvet has no
 /// `--version`; [`installed_version`] finds it through `cargo install`.
@@ -167,7 +169,10 @@ fn check_snapshot_has_no_itu_text(root: &Path) -> Result<(), String> {
 /// of comparing against them.
 pub fn run(root: &Path, update: bool) -> Result<Outcome, String> {
     specs::verify_sums(&root.join(SUMS))?;
-    annotations::check(root, update)?;
+    let found = annotations::check_rules(root)?;
+    let labels = labels::check(root, &found)?;
+    println!("duvet: {labels} labels, each clause annotated");
+    annotations::sync_inventory(root, &found, update)?;
     if !update {
         check_snapshot_has_no_itu_text(root)?;
     }
@@ -250,6 +255,7 @@ mod tests {
         "//~ .duvet/specifications/itu/x.md#8-3-2\n//% The contents octets shall be minimal.\n";
     const ITU_BAD_CITE: &str =
         "//~ .duvet/specifications/itu/x.md#8-3-2\n//% The contents octets shall be maximal.\n";
+    const ITU_CITE_TEST: &str = "//~ .duvet/specifications/itu/x.md#8-3-2\n//~ type=test\n//% The contents octets shall be minimal.\n";
     const CITE: &str = "//= .duvet/specifications/s.md#1-rules\n//# The widget MUST be red.\n";
     const SOURCE: &str = "crates/x/a.rs";
 
@@ -535,6 +541,23 @@ mod tests {
         fs::write(dir.join(SOURCE), "").unwrap();
         let e = run(&dir, false).err().expect("must fail");
         assert!(e.contains("itu-citations.txt"), "{e}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run_fails_on_an_unannotated_label_and_does_not_rewrite_the_list_for_it() {
+        let label = "const L: Label = Label {\n    id: \"asn1.x\",\n    clause: &[\".duvet/specifications/itu/x.md#8-3-2\"],\n    kind: LabelKind::InvalidBer,\n};\n";
+        let dir = full_project("duvet-run-label", "");
+        fs::write(dir.join(SOURCE), label).unwrap();
+        let before = fs::read_to_string(dir.join(".duvet/itu-citations.txt")).unwrap();
+        for update in [false, true] {
+            let e = run(&dir, update).err().expect("must fail");
+            assert!(e.contains("label asn1.x cites"), "{e}");
+        }
+        let after = fs::read_to_string(dir.join(".duvet/itu-citations.txt")).unwrap();
+        assert_eq!(before, after);
+        fs::write(dir.join(SOURCE), format!("{ITU_CITE_TEST}{label}")).unwrap();
+        run(&dir, true).unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -8,6 +8,7 @@ mod annotations;
 mod ci;
 mod duvet;
 mod fetch;
+mod labels;
 mod layers;
 mod release;
 mod specs;
