@@ -1612,8 +1612,10 @@ const RESERVED_V4: &[(Ipv4Addr, u32)] = &[
 
 /// The blocks of the IANA IPv6 special-purpose address registry (as
 /// published in 2025), as for [`RESERVED_V4`]. 2001::/23 holds the
-/// registry's 2001:1::/32, 2001:2::/48, 2001:3::/32, 2001:4:112::/48 and
-/// the deprecated 2001:10::/28 blocks.
+/// registry's Teredo (2001::/32), the anycast addresses 2001:1::1, 2001:1::2
+/// and 2001:1::3 (each a /128), 2001:2::/48, 2001:3::/32, 2001:4:112::/48,
+/// the deprecated ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28 and DETs
+/// 2001:30::/28.
 const RESERVED_V6: &[(Ipv6Addr, u32)] = &[
     (Ipv6Addr::UNSPECIFIED, 128),
     (Ipv6Addr::LOCALHOST, 128),

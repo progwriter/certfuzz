@@ -48,8 +48,8 @@ Required tools:
   and `cargo xtask ci` skip the gate with a warning, and `ci` prints `SKIP (duvet 0.4.3 is not installed)` for the step.
 - Optional: cargo-nextest (`cargo install --locked cargo-nextest`); used for tests when present, otherwise `cargo test`.
 
-- Optional, for the adapters workspace once it depends on aws-lc-sys: a C compiler (`cc`) and `cmake`. Without them
-  `cargo xtask adapters` skips with a reason, and `ci` prints `SKIP (aws-lc-sys needs ... which is not installed)`.
+- Optional, for the adapters workspace once it depends on aws-lc-sys or ring: a C compiler (`cc`). Without it
+  `cargo xtask adapters` skips with a reason, and `ci` prints `SKIP (ring needs a C compiler ... which is not installed)`.
 
 Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands.
 `cargo xtask adapters` runs fmt, clippy, tests and `cargo deny` (with `adapters/rust/deny.toml`) on the separate

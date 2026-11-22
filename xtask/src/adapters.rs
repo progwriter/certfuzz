@@ -25,8 +25,9 @@ const PROFILE_FILES: &[&str] = &[
     "adapters/rust/.cargo/config.toml",
 ];
 
-/// The crate whose build needs a C compiler and cmake.
-const C_BUILD_CRATE: &str = "aws-lc-sys";
+/// The crates whose build needs a C compiler. aws-lc-sys builds with its `cc`
+/// builder by default on x86_64 Linux, so cmake is not required.
+const C_BUILD_CRATES: &[&str] = &["aws-lc-sys", "ring"];
 
 /// Profiles with `panic = "abort"`, as `profile` names. The host contains an
 /// adapter panic and reports it as a crash outcome, which `abort` would turn
@@ -43,6 +44,49 @@ fn abort_profiles(text: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Whether a rustflags value (a string or an array of strings) sets
+/// `-C panic=abort`, in either spelling (`-C panic=abort`, `-Cpanic=abort`).
+fn flags_abort(value: &toml::Value) -> bool {
+    let words: Vec<String> = match value {
+        toml::Value::String(s) => s.split_whitespace().map(str::to_owned).collect(),
+        toml::Value::Array(a) => a
+            .iter()
+            .filter_map(|v| v.as_str())
+            .flat_map(str::split_whitespace)
+            .map(str::to_owned)
+            .collect(),
+        _ => return false,
+    };
+    words
+        .iter()
+        .any(|w| w.strip_prefix("-C").unwrap_or(w).trim() == "panic=abort")
+        || words
+            .windows(2)
+            .any(|w| w[0] == "-C" && w[1] == "panic=abort")
+}
+
+/// Sections of a cargo config that set rustflags with `-C panic=abort`:
+/// `build.rustflags` and `target.*.rustflags`.
+fn abort_rustflags(text: &str) -> Result<Vec<String>, String> {
+    let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let mut found = Vec::new();
+    if doc
+        .get("build")
+        .and_then(|b| b.get("rustflags"))
+        .is_some_and(flags_abort)
+    {
+        found.push("build.rustflags".to_owned());
+    }
+    if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+        for (name, t) in targets {
+            if t.get("rustflags").is_some_and(flags_abort) {
+                found.push(format!("target.{name}.rustflags"));
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn check_panic_strategy(root: &Path) -> Result<(), String> {
     for file in PROFILE_FILES {
         let text = match fs::read_to_string(root.join(file)) {
@@ -56,6 +100,15 @@ fn check_panic_strategy(root: &Path) -> Result<(), String> {
                 "{file}: profile `{}` sets panic = \"abort\"; the panic strategy must be unwind",
                 aborting.join("`, `")
             ));
+        }
+        if file.ends_with("config.toml") {
+            let flags = abort_rustflags(&text).map_err(|e| format!("{file}: {e}"))?;
+            if !flags.is_empty() {
+                return Err(format!(
+                    "{file}: `{}` sets -C panic=abort; the panic strategy must be unwind",
+                    flags.join("`, `")
+                ));
+            }
         }
     }
     Ok(())
@@ -71,23 +124,11 @@ fn succeeds(program: &str, args: &[&str]) -> bool {
 }
 
 /// Why the C build prerequisites are missing, when the lockfile needs them.
-fn missing_c_toolchain(lock: &str, have_cc: bool, have_cmake: bool) -> Option<String> {
-    if !lock.contains(&format!("name = \"{C_BUILD_CRATE}\"")) {
-        return None;
-    }
-    let missing: Vec<&str> = [(have_cc, "a C compiler (cc)"), (have_cmake, "cmake")]
-        .into_iter()
-        .filter(|(have, _)| !have)
-        .map(|(_, name)| name)
-        .collect();
-    if missing.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{C_BUILD_CRATE} needs {}, which is not installed",
-            missing.join(" and ")
-        ))
-    }
+fn missing_c_toolchain(lock: &str, have_cc: bool) -> Option<String> {
+    let needed = C_BUILD_CRATES
+        .iter()
+        .find(|c| lock.contains(&format!("name = \"{c}\"")))?;
+    (!have_cc).then(|| format!("{needed} needs a C compiler (cc), which is not installed"))
 }
 
 /// The cargo invocations, in order. Each gets `--manifest-path`, and every one
@@ -142,6 +183,12 @@ fn aws_lc_overrides(vars: impl IntoIterator<Item = (String, String)>) -> Vec<Str
 }
 
 pub fn run(root: &Path) -> Result<Outcome, String> {
+    run_with(root, None)
+}
+
+/// [`run`] with a private cargo target directory, which keeps concurrent runs
+/// (the tests below) from sharing build artifacts.
+fn run_with(root: &Path, target_dir: Option<&Path>) -> Result<Outcome, String> {
     if !root.join(MANIFEST).is_file() {
         return Ok(Outcome::Skipped(format!("{MANIFEST} is absent")));
     }
@@ -154,11 +201,7 @@ pub fn run(root: &Path) -> Result<Outcome, String> {
         ));
     }
     let lock = fs::read_to_string(root.join(LOCKFILE)).map_err(|e| format!("{LOCKFILE}: {e}"))?;
-    if let Some(reason) = missing_c_toolchain(
-        &lock,
-        succeeds("cc", &["--version"]),
-        succeeds("cmake", &["--version"]),
-    ) {
+    if let Some(reason) = missing_c_toolchain(&lock, succeeds("cc", &["--version"])) {
         eprintln!("warning: adapters checks skipped: {reason}");
         return Ok(Outcome::Skipped(reason));
     }
@@ -167,9 +210,12 @@ pub fn run(root: &Path) -> Result<Outcome, String> {
     }
     for (name, args) in cargo_steps() {
         eprintln!("\n--> adapters: {name}");
-        let status = Command::new("cargo")
-            .args(&args)
-            .current_dir(root)
+        let mut command = Command::new("cargo");
+        command.args(&args).current_dir(root);
+        if let Some(dir) = target_dir {
+            command.env("CARGO_TARGET_DIR", dir);
+        }
+        let status = command
             .status()
             .map_err(|e| format!("failed to run cargo: {e}"))?;
         if !status.success() {
@@ -205,21 +251,51 @@ mod tests {
     }
 
     #[test]
-    fn c_toolchain_is_only_required_for_aws_lc_sys() {
+    fn c_compiler_is_only_required_for_c_building_crates() {
         let plain = "[[package]]\nname = \"serde\"\n";
         let aws = "[[package]]\nname = \"aws-lc-sys\"\nversion = \"0.1.0\"\n";
-        assert_eq!(missing_c_toolchain(plain, false, false), None);
-        assert_eq!(missing_c_toolchain(aws, true, true), None);
-        let reason = missing_c_toolchain(aws, true, false).unwrap();
+        let ring = "[[package]]\nname = \"ring\"\nversion = \"0.17.0\"\n";
+        assert_eq!(missing_c_toolchain(plain, false), None);
+        assert_eq!(missing_c_toolchain(aws, true), None);
+        let reason = missing_c_toolchain(aws, false).unwrap();
         assert!(
-            reason.contains("cmake") && !reason.contains("compiler"),
+            reason.contains("aws-lc-sys") && reason.contains("compiler"),
             "{reason}"
         );
-        let reason = missing_c_toolchain(aws, false, false).unwrap();
-        assert!(
-            reason.contains("compiler") && reason.contains("cmake"),
-            "{reason}"
-        );
+        assert!(!reason.contains("cmake"), "{reason}");
+        assert!(missing_c_toolchain(ring, false).unwrap().contains("ring"));
+    }
+
+    #[test]
+    fn finds_panic_abort_in_cargo_config_rustflags() {
+        for text in [
+            "[build]\nrustflags = [\"-C\", \"panic=abort\"]\n",
+            "[build]\nrustflags = [\"-Cpanic=abort\"]\n",
+            "[build]\nrustflags = \"-C panic=abort -O\"\n",
+            "[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-C panic=abort\"]\n",
+        ] {
+            assert_eq!(abort_rustflags(text).unwrap().len(), 1, "{text}");
+        }
+        for text in [
+            "[build]\nrustflags = [\"-C\", \"panic=unwind\"]\n",
+            "[build]\nrustflags = [\"-Ctarget-cpu=native\"]\n",
+            "[build]\njobs = 4\n",
+        ] {
+            assert!(abort_rustflags(text).unwrap().is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn abort_rustflags_in_a_config_fail_the_check() {
+        let f = Fixture::new("abort-flags", CLEAN);
+        fs::create_dir_all(f.0.join("adapters/rust/.cargo")).unwrap();
+        fs::write(
+            f.0.join("adapters/rust/.cargo/config.toml"),
+            "[build]\nrustflags = [\"-C\", \"panic=abort\"]\n",
+        )
+        .unwrap();
+        let err = check_panic_strategy(&f.0).unwrap_err();
+        assert!(err.contains("build.rustflags"), "{err}");
     }
 
     #[test]
@@ -271,6 +347,13 @@ mod tests {
     struct Fixture(PathBuf);
 
     impl Fixture {
+        /// Runs the checks with a target directory of the fixture's own: the
+        /// fixtures share a package name, so shared artifacts would clash
+        /// when `CARGO_TARGET_DIR` is set.
+        fn run(&self) -> Result<Outcome, String> {
+            run_with(&self.0, Some(&self.0.join("target")))
+        }
+
         fn new(name: &str, lib: &str) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("certfuzz-adapters-{}-{name}", std::process::id()));
@@ -318,7 +401,7 @@ mod tests {
     #[test]
     fn clean_workspace_passes() {
         let f = Fixture::new("clean", CLEAN);
-        assert!(matches!(run(&f.0), Ok(Outcome::Ran)));
+        assert!(matches!(f.run(), Ok(Outcome::Ran)));
     }
 
     #[test]
@@ -336,7 +419,7 @@ mod tests {
     #[test]
     fn bad_formatting_fails_the_fmt_step() {
         let f = Fixture::new("fmt", "pub fn one()->u32{1}\n");
-        let err = run(&f.0).err().expect("must fail");
+        let err = f.run().err().expect("must fail");
         assert!(err.starts_with("adapters fmt:"), "{err}");
     }
 
@@ -353,14 +436,14 @@ mod tests {
             "[package]\nname = \"m\"\nversion = \"0.0.0\"\nedition = \"2024\"\nlicense = \"Apache-2.0\"\npublish = false\n[lints]\nworkspace = true\n",
         )
         .unwrap();
-        let err = run(&f.0).err().expect("must fail");
+        let err = f.run().err().expect("must fail");
         assert!(err.starts_with("adapters clippy:"), "{err}");
     }
 
     #[test]
     fn failing_test_fails_the_test_step() {
         let f = Fixture::new("test", "#[test]\nfn fails() {\n    panic!();\n}\n");
-        let err = run(&f.0).err().expect("must fail");
+        let err = f.run().err().expect("must fail");
         assert!(err.starts_with("adapters test:"), "{err}");
     }
 
@@ -372,7 +455,7 @@ mod tests {
             .unwrap()
             .replace("[bans]\n", "[bans]\ndeny = [{ crate = \"m\" }]\n");
         fs::write(&deny, text).unwrap();
-        let err = run(&f.0).err().expect("must fail");
+        let err = f.run().err().expect("must fail");
         assert!(err.starts_with("adapters deny:"), "{err}");
     }
 
@@ -383,7 +466,7 @@ mod tests {
         let mut text = fs::read_to_string(&manifest).unwrap();
         text.push_str("[profile.release]\npanic = \"abort\"\n");
         fs::write(&manifest, text).unwrap();
-        let err = run(&f.0).err().expect("must fail");
+        let err = f.run().err().expect("must fail");
         assert!(
             err.starts_with(MANIFEST) && err.contains("release"),
             "{err}"

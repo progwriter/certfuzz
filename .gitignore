@@ -16,6 +16,3 @@ corpora/*
 *.swo
 *~
 .DS_Store
-
-# Adapters workspace build output
-adapters/rust/target/

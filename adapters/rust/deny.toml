@@ -23,11 +23,6 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
-    # Added for the stacks under test (aws-lc-sys, ring, webpki, x509-parser).
-    "MIT-0",
-    "OpenSSL",
-    "BSD-1-Clause",
-    "Apache-2.0 WITH LLVM-exception",
 ]
 unused-allowed-license = "allow"
 
