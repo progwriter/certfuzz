@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Generates a few certificates from fixed seeds and compares their digests
-//! with `parity.golden`.
+//! Generates a few certificates and chains from fixed seeds and compares
+//! their digests with `parity.golden`.
 //!
 //! Shared by this crate's `parity` test and the adapters workspace's, where
 //! cargo unifies the features of the dependencies differently: a digest that
 //! differs there means generation depends on how the crate is built.
 
 use certfuzz::engine::{Budget, TestCase};
-use certfuzz::pki::{ConfigError, KeyPool, profile_from_config};
+use certfuzz::pki::{ChainProfile, ConfigError, KeyPool, profile_from_config};
 use sha2::{Digest, Sha256};
 
 const GOLDEN: &str = include_str!("../parity.golden");
@@ -22,15 +22,21 @@ const CONFIGS: &[&str] = &[
     "rfc5280;subject=ed25519;issuer=ecdsa-p256;violations=random",
     "br-leaf;subject=ecdsa-p256;issuer=ecdsa-p256;violations=random",
     "br-leaf;subject=rsa-2048;issuer=rsa-2048;violations=random",
+    "br-root;subject=ecdsa-p256;issuer=ecdsa-p256;violations=random",
+    "br-intermediate;subject=ecdsa-p384;issuer=ecdsa-p256;violations=random",
+];
+const CHAIN_CONFIGS: &[&str] = &[
+    "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519",
+    "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ecdsa-p256,ed25519",
 ];
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The lines (`config`, tab, `seed=N`, tab, digest of the certificate) this
-/// build can make: a configuration naming a key kind that the build lacks is
-/// left out.
+/// The lines (`config`, tab, `seed=N`, tab, digest of the certificate, or of
+/// a chain's certificates each after its length) this build can make: a
+/// configuration naming a key kind that the build lacks is left out.
 pub fn lines() -> Vec<String> {
     let pool = KeyPool::new(POOL_SEED);
     let mut lines = Vec::new();
@@ -44,6 +50,29 @@ pub fn lines() -> Vec<String> {
             let mut tc = TestCase::random(seed, Budget::default());
             let digest = match profile.generate(&mut tc, &pool) {
                 Ok(case) => hex(&Sha256::digest(&case.der)),
+                Err(_) => "not-generated".to_owned(),
+            };
+            lines.push(format!("{config}\tseed={seed}\t{digest}"));
+        }
+    }
+    for config in CHAIN_CONFIGS {
+        let profile = match ChainProfile::from_config(config) {
+            Ok(profile) => profile,
+            Err(ConfigError::KeyKind(_)) => continue,
+            Err(error) => panic!("{config}: {error}"),
+        };
+        for seed in SEEDS {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let digest = match profile.generate(&mut tc, &pool) {
+                Ok(case) => {
+                    let mut hash = Sha256::new();
+                    for der in &case.certs {
+                        let length = u32::try_from(der.len()).expect("a certificate is small");
+                        hash.update(length.to_be_bytes());
+                        hash.update(der);
+                    }
+                    hex(&hash.finalize())
+                }
                 Err(_) => "not-generated".to_owned(),
             };
             lines.push(format!("{config}\tseed={seed}\t{digest}"));
