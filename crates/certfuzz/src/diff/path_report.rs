@@ -6,6 +6,7 @@
 //! contain target calls or the decision of which answers disagree.
 
 use super::differential::Observed;
+use super::path_model::Explanation;
 use super::report::{OpStats, Partition};
 use crate::engine::Choice;
 use crate::pki::{ChainContext, Expectation, PathCase};
@@ -102,12 +103,19 @@ pub struct PathTargetReport {
     /// For an accepted chain that is not a valid path, the ids of the rules
     /// it breaks (`ChainGraph::check_path`), sorted; empty otherwise.
     pub chain_breaks: Vec<&'static str>,
+    /// For a verdict that is not the expectation, or an invalid chain, what
+    /// explains it; `None` otherwise.
+    pub explanation: Option<Explanation>,
 }
 
-/// The identity of a group of path findings: the kind and the labels of the
-/// case. Like [`GroupKey`](super::GroupKey) it does not name the targets.
+/// The identity of a group of path findings: the explanation, the kind and
+/// the labels of the case, in that order, so that the unexplained groups
+/// come first. Like [`GroupKey`](super::GroupKey) it does not name the
+/// targets.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PathGroupKey {
+    /// What explains the finding.
+    pub explanation: Explanation,
     /// What the finding is about.
     pub kind: PathKind,
     /// The distinct ids of the case's labels (of every certificate and of
@@ -120,6 +128,10 @@ pub struct PathGroupKey {
 pub struct PathFinding {
     /// What it is about.
     pub kind: PathKind,
+    /// What explains it: for a split, the explanations of every target
+    /// whose verdict is not the expectation together; unexplained for a
+    /// crash, a timeout, a resource kill and a violation.
+    pub explanation: Explanation,
     /// The distinct ids of the case's labels, sorted.
     pub labels: Vec<&'static str>,
     /// The targets the finding is about: for a split the accepting ones
@@ -136,11 +148,13 @@ impl PathFinding {
     pub(super) fn new(
         case: &PathCase,
         kind: PathKind,
+        explanation: Explanation,
         targets: Vec<PathTargetReport>,
         classes: Vec<usize>,
     ) -> Self {
         Self {
             kind,
+            explanation,
             labels: case_labels(case),
             targets,
             classes,
@@ -152,6 +166,7 @@ impl PathFinding {
     #[must_use]
     pub fn key(&self) -> PathGroupKey {
         PathGroupKey {
+            explanation: self.explanation.clone(),
             kind: self.kind.clone(),
             labels: self.labels.clone(),
         }
@@ -279,7 +294,7 @@ impl PathReport {
     }
 
     /// The groups of the kinds that disagree: splits, verdicts against the
-    /// expectation and invalid chains.
+    /// expectation and invalid chains, the unexplained ones first.
     pub fn divergences(&self) -> impl Iterator<Item = (&PathGroupKey, &PathGroup)> {
         self.groups.iter().filter(|(key, _)| {
             matches!(
@@ -304,5 +319,14 @@ impl PathReport {
         self.groups
             .iter()
             .filter(|(key, _)| matches!(key.kind, PathKind::Violation(_)))
+    }
+}
+
+impl PathReport {
+    /// The groups of divergences that no class explains: the findings to
+    /// look at.
+    pub fn unexplained(&self) -> impl Iterator<Item = (&PathGroupKey, &PathGroup)> {
+        self.divergences()
+            .filter(|(key, _)| key.explanation == Explanation::Unexplained)
     }
 }

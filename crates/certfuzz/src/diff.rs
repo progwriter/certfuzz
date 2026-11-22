@@ -34,7 +34,14 @@
 //! needs, and reports a split of accept against reject, each verdict that
 //! is not the case's expectation, and each accepted chain that is not a
 //! valid path of the case's graph, in a [`PathReport`] grouped by
-//! [`PathGroupKey`].
+//! [`PathGroupKey`]. Each such divergence is classified (design 0007
+//! decision F) by a [`TargetModel`] of every target that answered against
+//! the expectation: a [`PathClass`] explains it when the model predicts
+//! the target's verdict and names why it is not the expectation (a greedy
+//! issuer choice, an authorityKeyIdentifier that names a decoy, keyUsage
+//! ignored, webpki's depth cap or budgets, OpenSSL's X509_STRICT, anchor
+//! checks, BoringSSL's policy constraints, a leaf that is an anchor). The
+//! [`Explanation::Unexplained`] groups come first: they are the findings.
 //!
 //! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
 //! own policy, not the stack's, and its name says so.
@@ -51,12 +58,14 @@ mod differential;
 mod normalize;
 mod path;
 mod path_diff;
+mod path_model;
 mod path_report;
 mod report;
 mod signing;
 
 pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
 pub use path::{exercised_features, path_context, path_requirements};
+pub use path_model::{Explanation, PathClass, TargetModel};
 pub use path_report::{
     PathCaseResult, PathFinding, PathGroup, PathGroupKey, PathKind, PathReplay, PathReport,
     PathTargetReport, PathTargetResult, PathTargetStats,

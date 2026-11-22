@@ -5,11 +5,11 @@
 //!
 //! Owns the positions of the TBSCertificate fields and the decoding of the
 //! few extension values those rules need (cA, a path length, the keyUsage
-//! bits). The decoding reads what BER allows too (a BOOLEAN that is any
-//! non-zero octet, a constructed OCTET STRING or BIT STRING, a BIT STRING
-//! with unused bits), and a value that cannot be decoded is [`Decoded::Unreadable`],
-//! not absent: a rule that needs it is skipped. Must not contain labels or
-//! builders.
+//! bits, requireExplicitPolicy). The decoding reads what BER allows too (a
+//! BOOLEAN that is any non-zero octet, a constructed OCTET STRING or BIT
+//! STRING, a BIT STRING with unused bits), and a value that cannot be
+//! decoded is [`Decoded::Unreadable`], not absent: a rule that needs it is
+//! skipped. Must not contain labels or builders.
 
 use super::alt_name::context;
 use super::oid;
@@ -286,10 +286,97 @@ pub(super) fn is_v3(tbs: &Node) -> bool {
         .is_some_and(|n| is_universal(n, 2) && matches!(&n.body, Body::Primitive(c) if c == &[2]))
 }
 
+impl super::Edge {
+    /// Whether the certificate has a subjectKeyIdentifier extension.
+    pub fn has_subject_key_identifier(&self) -> bool {
+        find_extension(&self.parts.tbs.extensions, oid::SUBJECT_KEY_IDENTIFIER).is_some()
+    }
+
+    /// The requireExplicitPolicy SkipCerts of the certificate's
+    /// policyConstraints (RFC 5280 4.2.1.11), `None` without the
+    /// extension, without the field or if it cannot be read.
+    pub fn require_explicit_policy(&self) -> Option<u64> {
+        let (extension, _) = find_extension(&self.parts.tbs.extensions, oid::POLICY_CONSTRAINTS)?;
+        let root = value_root(extension)?;
+        let Body::Constructed(fields) = &root.body else {
+            return None;
+        };
+        let field = fields.iter().find(|f| f.tag == context(0, false))?;
+        let Body::Primitive(octets) = &field.body else {
+            return None;
+        };
+        if octets.is_empty() || octets.len() > 9 || octets[0] & 0x80 != 0 {
+            return None;
+        }
+        let mut value: u64 = 0;
+        for &octet in octets {
+            value = value.checked_mul(256)?.checked_add(u64::from(octet))?;
+        }
+        Some(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::pki::{CertificatePolicies, PolicyInformation};
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn require_explicit_policy_is_read_from_policy_constraints() {
+        use crate::asn1::{implicit, integer_u64, sequence};
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::{ChainProfile, Extension, KeyKind, KeyPool};
+        let case = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .generate(
+                &mut TestCase::random(0, Budget::default()),
+                &KeyPool::new(1),
+            )
+            .expect("generates");
+        let plain = case.graph.edges[case.graph.leaf].clone();
+        assert_eq!(plain.require_explicit_policy(), None);
+        let with = |fields: Vec<Node>| {
+            let mut edge = plain.clone();
+            let value = sequence(fields);
+            let extension = Extension::new(oid::POLICY_CONSTRAINTS, true, value);
+            edge.parts
+                .tbs
+                .extensions
+                .push(extension.to_node().expect("encodes"));
+            edge.require_explicit_policy()
+        };
+        for skip in [0, 3, 300, u64::MAX] {
+            let field = implicit(context(0, false), integer_u64(skip));
+            assert_eq!(with(vec![field]), Some(skip), "{skip}");
+        }
+        // inhibitPolicyMapping alone.
+        assert_eq!(
+            with(vec![implicit(context(1, false), integer_u64(0))]),
+            None
+        );
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn a_subject_key_identifier_is_found_among_the_extensions() {
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::{ChainProfile, KeyKind, KeyPool};
+        let case = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .generate(
+                &mut TestCase::random(0, Budget::default()),
+                &KeyPool::new(1),
+            )
+            .expect("generates");
+        let mut edge = case.graph.edges[case.graph.leaf].clone();
+        assert!(edge.has_subject_key_identifier());
+        edge.parts
+            .tbs
+            .extensions
+            .retain(|e| extension_flags(e, oid::SUBJECT_KEY_IDENTIFIER).is_none());
+        assert!(!edge.has_subject_key_identifier());
+    }
 
     #[test]
     fn policy_ids_are_read_in_order_and_absent_without_the_extension() {

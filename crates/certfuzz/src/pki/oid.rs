@@ -119,6 +119,8 @@ pub const CRL_DISTRIBUTION_POINTS: Arcs = &[2, 5, 29, 31];
 pub const CERTIFICATE_POLICIES: Arcs = &[2, 5, 29, 32];
 /// id-ce-authorityKeyIdentifier.
 pub const AUTHORITY_KEY_IDENTIFIER: Arcs = &[2, 5, 29, 35];
+/// id-ce-policyConstraints.
+pub const POLICY_CONSTRAINTS: Arcs = &[2, 5, 29, 36];
 /// id-ce-extKeyUsage.
 pub const EXT_KEY_USAGE: Arcs = &[2, 5, 29, 37];
 /// id-pe-authorityInfoAccess.
@@ -205,6 +207,7 @@ mod tests {
         ("CRL_DISTRIBUTION_POINTS", CRL_DISTRIBUTION_POINTS),
         ("CERTIFICATE_POLICIES", CERTIFICATE_POLICIES),
         ("AUTHORITY_KEY_IDENTIFIER", AUTHORITY_KEY_IDENTIFIER),
+        ("POLICY_CONSTRAINTS", POLICY_CONSTRAINTS),
         ("EXT_KEY_USAGE", EXT_KEY_USAGE),
         ("AUTHORITY_INFO_ACCESS", AUTHORITY_INFO_ACCESS),
         ("ANY_POLICY", ANY_POLICY),

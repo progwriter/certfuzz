@@ -17,22 +17,19 @@
 
 use super::differential::{Differential, Host, Observed, violation_name};
 use super::path::{path_context, path_requirements};
+use super::path_model::{Explanation, PathClass, TargetModel};
 use super::path_report::{
     PathCaseResult, PathFinding, PathKind, PathReport, PathTargetReport, PathTargetResult,
 };
 use super::report::is_adapter_reject;
 use crate::engine::{Budget, TestCase};
-use crate::pki::{ChainProfile, Expectation, KeyPool, PathCase};
+use crate::pki::{ChainProfile, Expectation, KeyPool, PathCase, SEARCH_LIMIT};
 use certfuzz_target::{
     Capabilities, Capability, Op, Outcome, PathContext, PathRequirements, Request, Requirement,
     Response, Verdict, Violation,
 };
 
 const BATCH: u64 = 32;
-
-/// The id of the label the reachability search gives up with: the case's
-/// expectation is not known.
-const SEARCH_LIMIT: &str = "pki.chain.search-limit";
 
 impl<H: Host> Differential<H> {
     /// Generates `count` chains of `profile`, the first of seed
@@ -87,7 +84,9 @@ impl<H: Host> Differential<H> {
             .map(|c| c.certs.iter().map(Vec::as_slice).collect())
             .collect();
         let mut per_target = Vec::new();
+        let mut models = Vec::new();
         for host in self.hosts_mut() {
+            models.push(TargetModel::of(host.handshake()));
             per_target.push(run_host(host, cases, &pools, &contexts, &needs));
         }
         let names = self.names();
@@ -103,7 +102,7 @@ impl<H: Host> Differential<H> {
                         observed: results.next().expect("one result per case and target"),
                     })
                     .collect();
-                let findings = analyze(case, &targets);
+                let findings = analyze(case, &targets, &models);
                 PathCaseResult { targets, findings }
             })
             .collect()
@@ -198,7 +197,7 @@ fn missing(caps: &Capabilities, needs: &PathRequirements) -> Capability {
 pub(super) fn expected_reachable(case: &PathCase) -> Option<bool> {
     match &case.expected {
         Expectation::Reachable(_) => Some(true),
-        Expectation::Unreachable(labels) if labels.iter().any(|l| l.id == SEARCH_LIMIT) => None,
+        Expectation::Unreachable(labels) if labels.contains(&SEARCH_LIMIT) => None,
         Expectation::Unreachable(_) => Some(false),
     }
 }
@@ -230,30 +229,60 @@ fn report(target: &PathTargetResult) -> PathTargetReport {
         observed: target.observed.clone(),
         adapter_reject: is_adapter_reject(&target.observed),
         chain_breaks: Vec::new(),
+        explanation: None,
+    }
+}
+
+/// The explanation of what `target` answered to `case`, a verdict that is
+/// not the expectation.
+fn explain(case: &PathCase, target: &PathTargetResult, model: &TargetModel) -> Explanation {
+    match &target.observed {
+        Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => {
+            model.explain_verdict(case, true, "")
+        }
+        Observed::Ran(Outcome::Returned(Verdict::Reject(reject))) => {
+            model.explain_verdict(case, false, &reject.detail)
+        }
+        _ => Explanation::Unexplained,
     }
 }
 
 /// Every finding of one case: the crashes and violations, the split of
 /// accept against reject, each verdict against the expectation, then each
-/// accepted chain that is not a valid path.
-fn analyze(case: &PathCase, targets: &[PathTargetResult]) -> Vec<PathFinding> {
+/// accepted chain that is not a valid path, each explained by the model
+/// of its target.
+fn analyze(
+    case: &PathCase,
+    targets: &[PathTargetResult],
+    models: &[TargetModel],
+) -> Vec<PathFinding> {
     let mut findings = Vec::new();
     let one = |kind: PathKind, report: PathTargetReport| {
-        PathFinding::new(case, kind, vec![report], vec![0])
+        let explanation = report
+            .explanation
+            .clone()
+            .unwrap_or(Explanation::Unexplained);
+        PathFinding::new(case, kind, explanation, vec![report], vec![0])
+    };
+    let expected = expected_reachable(case);
+    let against = |target: &PathTargetResult, model: &TargetModel| {
+        let mut report = report(target);
+        report.explanation = Some(explain(case, target, model));
+        report
     };
     let (mut accepting, mut rejecting) = (Vec::new(), Vec::new());
-    for target in targets {
+    for (target, model) in targets.iter().zip(models) {
         let kind = match &target.observed {
             Observed::Ran(Outcome::Crash { .. }) => PathKind::Crash,
             Observed::Ran(Outcome::Timeout { .. }) => PathKind::Timeout,
             Observed::Ran(Outcome::Resource { .. }) => PathKind::Resource,
             Observed::Ran(Outcome::Violation(v)) => PathKind::Violation(violation_name(v)),
             Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => {
-                accepting.push(target);
+                accepting.push((target, model));
                 continue;
             }
             Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => {
-                rejecting.push(target);
+                rejecting.push((target, model));
                 continue;
             }
             Observed::Ran(Outcome::Returned(Verdict::Unsupported(_)) | Outcome::NotRun { .. })
@@ -262,25 +291,43 @@ fn analyze(case: &PathCase, targets: &[PathTargetResult]) -> Vec<PathFinding> {
         findings.push(one(kind, report(target)));
     }
     if !accepting.is_empty() && !rejecting.is_empty() {
-        let reports = accepting
+        let reports: Vec<PathTargetReport> = accepting
             .iter()
-            .chain(&rejecting)
-            .map(|t| report(t))
+            .map(|&(t, m)| (t, m, true))
+            .chain(rejecting.iter().map(|&(t, m)| (t, m, false)))
+            .map(|(t, m, accepted)| match expected {
+                Some(reachable) if reachable != accepted => against(t, m),
+                _ => report(t),
+            })
             .collect();
+        let explanation = match expected {
+            None => Explanation::Expected(vec![PathClass::SearchLimit]),
+            Some(_) => reports
+                .iter()
+                .filter_map(|r| r.explanation.clone())
+                .reduce(Explanation::and)
+                .unwrap_or(Explanation::Unexplained),
+        };
         let classes = accepting
             .iter()
             .map(|_| 0)
             .chain(rejecting.iter().map(|_| 1))
             .collect();
-        findings.push(PathFinding::new(case, PathKind::Split, reports, classes));
+        findings.push(PathFinding::new(
+            case,
+            PathKind::Split,
+            explanation,
+            reports,
+            classes,
+        ));
     }
-    if let Some(reachable) = expected_reachable(case) {
-        let against = if reachable { &rejecting } else { &accepting };
-        for target in against {
-            findings.push(one(PathKind::VsExpectation, report(target)));
+    if let Some(reachable) = expected {
+        let wrong = if reachable { &rejecting } else { &accepting };
+        for &(target, model) in wrong {
+            findings.push(one(PathKind::VsExpectation, against(target, model)));
         }
     }
-    for target in &accepting {
+    for &(target, model) in &accepting {
         let Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Path {
             chain: Some(chain),
         }))) = &target.observed
@@ -289,6 +336,7 @@ fn analyze(case: &PathCase, targets: &[PathTargetResult]) -> Vec<PathFinding> {
         };
         if let Some(breaks) = chain_breaks(case, chain) {
             let mut report = report(target);
+            report.explanation = Some(model.explain_chain(&breaks));
             report.chain_breaks = breaks;
             findings.push(one(PathKind::InvalidChain, report));
         }
@@ -502,6 +550,52 @@ mod tests {
             })
         );
         assert!(result.findings.is_empty());
+    }
+
+    /// A split is explained when every target against the expectation is,
+    /// by its model: webpki's acceptance of a path that only a missing
+    /// keyCertSign blocks is, another target's is not.
+    #[test]
+    fn a_split_is_explained_only_when_every_target_against_the_expectation_is() {
+        let case = case_where(|c| {
+            plain(c)
+                && matches!(&c.expected, Expectation::Unreachable(l)
+                    if l.len() == 1 && l[0].id == "pki.chain.issuer-no-key-cert-sign")
+        });
+        let unreported = || Outcome::Returned(Verdict::Accept(Response::Path { chain: None }));
+        let webpki = || {
+            mock(
+                "rustls-webpki",
+                &[Feature::BacktrackingPathBuilder],
+                move |_| unreported(),
+            )
+        };
+        let mut differential = Differential::new(vec![
+            webpki(),
+            mock("aws-lc", &[Feature::KeyUsageCheck], |_| reject()),
+        ]);
+        let result = differential.run_path_case(&case);
+        let ignored = Explanation::Expected(vec![PathClass::KeyUsageIgnored]);
+        assert_eq!(kinds(&result), [PathKind::Split, PathKind::VsExpectation]);
+        assert!(
+            result.findings.iter().all(|f| f.explanation == ignored),
+            "{:?}",
+            result.findings
+        );
+        assert_eq!(result.findings[0].targets[0].explanation, Some(ignored));
+        assert_eq!(result.findings[0].targets[1].explanation, None);
+        let mut differential = Differential::new(vec![
+            webpki(),
+            mock("other", &[Feature::KeyUsageCheck], move |_| unreported()),
+            mock("aws-lc", &[Feature::KeyUsageCheck], |_| reject()),
+        ]);
+        let result = differential.run_path_case(&case);
+        assert_eq!(result.findings[0].kind, PathKind::Split);
+        assert_eq!(result.findings[0].explanation, Explanation::Unexplained);
+        assert_eq!(
+            result.findings[0].key().explanation,
+            Explanation::Unexplained
+        );
     }
 
     #[test]

@@ -183,6 +183,7 @@ pub use chain_fixture::{
     BETTERTLS, BETTERTLS_CASES, BetterTlsCase, InvalidReason, TrustGraph, bettertls_case,
     bettertls_case_from_config, bettertls_cases,
 };
+pub use chain_reach::SEARCH_LIMIT;
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};

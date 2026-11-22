@@ -151,8 +151,11 @@ impl ChainGraph {
     }
 
     /// What stops a path through `edge`, a certificate that is not an
-    /// anchor, whichever path it is on.
-    fn edge_blocks(&self, edge: usize, context: &ChainContext) -> Vec<Label> {
+    /// anchor, whichever path it is on: its validity at the context's time,
+    /// its basicConstraints and keyCertSign, and the leaf's purpose. The
+    /// search does not apply it to an anchor; a validator that checks its
+    /// anchors (`ChecksAnchorValidity`) may.
+    pub fn edge_blocks(&self, edge: usize, context: &ChainContext) -> Vec<Label> {
         let Some(edge) = self.edges.get(edge) else {
             return Vec::new();
         };
@@ -319,9 +322,10 @@ fn excluded(name: &PeerName) -> bool {
 /// The most edges [`ChainGraph::reachable`] visits.
 const SEARCH_STEPS: usize = 1 << 18;
 
-/// The search gave up after [`SEARCH_STEPS`] visits, so the answer is not
-/// known. No rule is broken: how a path is found is outside RFC 5280 (6.1).
-pub(super) const SEARCH_LIMIT: Label = Label {
+/// The label of an answer of [`ChainGraph::reachable`] whose search gave
+/// up after 2^18 visits, so the answer is not known. No rule is broken:
+/// how a path is found is outside RFC 5280 (6.1).
+pub const SEARCH_LIMIT: Label = Label {
     id: "pki.chain.search-limit",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1"],
     kind: LabelKind::ValidDer,
