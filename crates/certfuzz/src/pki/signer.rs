@@ -27,7 +27,7 @@ pub trait Signer {
 
     /// The signature over `message`, which the signatureValue BIT STRING
     /// holds: for Ed25519 its 64 octets, for ECDSA the DER of the
-    /// `ECDSA-Sig-Value`. A caller that wants another encoding of it (a
+    /// `ECDSA-Sig-Value`, for RSA the `k` octets of the modulus length. A caller that wants another encoding of it (a
     /// non-minimal INTEGER) takes the parts from the key type instead, for
     /// example `EcdsaSigner::sign_parts`.
     ///
@@ -35,6 +35,14 @@ pub trait Signer {
     ///
     /// [`SignError`] if the key cannot sign.
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError>;
+}
+
+/// The INTEGER of a non-negative big-endian magnitude, minimal.
+#[cfg(any(feature = "ec", feature = "rsa"))]
+pub(super) fn unsigned(magnitude: &[u8]) -> Node {
+    let mut twos_complement = vec![0];
+    twos_complement.extend_from_slice(magnitude);
+    crate::asn1::integer_bytes(&twos_complement)
 }
 
 /// The built-in keys, one variant per enabled family.
@@ -49,6 +57,9 @@ pub enum KeySigner {
     /// An ECDSA key.
     #[cfg(feature = "ec")]
     Ecdsa(super::ecdsa::EcdsaSigner),
+    /// An RSA key.
+    #[cfg(feature = "rsa")]
+    Rsa(super::rsa::RsaSigner),
 }
 
 impl KeySigner {
@@ -58,7 +69,9 @@ impl KeySigner {
             Self::Ed25519(key) => key,
             #[cfg(feature = "ec")]
             Self::Ecdsa(key) => key,
-            #[cfg(not(any(feature = "ed25519", feature = "ec")))]
+            #[cfg(feature = "rsa")]
+            Self::Rsa(key) => key,
+            #[cfg(not(any(feature = "ed25519", feature = "ec", feature = "rsa")))]
             _ => match *self {},
         }
     }

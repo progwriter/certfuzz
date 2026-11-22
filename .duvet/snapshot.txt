@@ -39,6 +39,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
     TEXT[implementation,test]:    document MUST support the uncompressed form and MAY support the
     TEXT[implementation,test]:    compressed form of the ECC public key.
 
+SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
+  SECTION: [Signature Generation Operation](#section-8.2.1)
+    TEXT[implementation,test]:           c.  Convert the signature representative s to a signature S of
+    TEXT[implementation,test]:               length k octets (see Section 4.1):
+    TEXT[implementation,test]:                  S = I2OSP (s, k).
+
+  SECTION: [RSA Public Key Syntax](#appendix-A.1.1)
+    TEXT[implementation,test]:          RSAPublicKey ::= SEQUENCE {
+    TEXT[implementation,test]:              modulus           INTEGER,  -- n
+    TEXT[implementation,test]:              publicExponent    INTEGER   -- e
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8410
   SECTION: [Curve25519 and Curve448 Algorithm Identifiers](#section-3)
     TEXT[implementation,test]:    all of the OIDs, the parameters MUST be absent.

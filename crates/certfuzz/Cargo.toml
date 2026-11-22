@@ -24,6 +24,11 @@ ed25519 = ["dep:ed25519-dalek"]
 # the RustCrypto curve crates. Off by default: it adds three curve
 # implementations.
 ec = ["dep:p256", "dep:p384", "dep:p521", "dep:primeorder"]
+# RSA keys and signatures, RSASSA-PKCS1-v1_5 and RSASSA-PSS (RFC 8017), on the
+# RustCrypto rsa crate, which also provides the SHA-2 hashes (it re-exports
+# sha2). Off by default: key generation costs tens of milliseconds and the
+# crate brings a big-integer and a prime-generation stack.
+rsa = ["dep:rsa"]
 
 [[bin]]
 name = "certfuzz"
@@ -37,6 +42,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast"], 
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
 p521 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], optional = true }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]

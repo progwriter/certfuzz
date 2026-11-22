@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: Apache-2.0
+//! RSA keys and signatures (RFC 8017) on the RustCrypto `rsa` crate.
+//!
+//! The `rsa` crate does the big-integer arithmetic, the key generation, the
+//! padding and the hashes: it is built without its `encoding` feature, so
+//! the SubjectPublicKeyInfo and the `RSAPublicKey` inside it are encoded
+//! here, with the `asn1` module, and its default `getrandom` feature is off,
+//! so nothing here can draw OS randomness.
+
+use super::algorithm::{Hash, PublicKeyAlgorithm, SignatureAlgorithm};
+use super::signer::{SignError, Signer, unsigned};
+use super::{public_key_algorithm, signature_algorithm};
+use crate::asn1::{EncodeLimits, Node, bit_string, encode, sequence};
+use ::rsa::sha2::digest::const_oid::AssociatedOid;
+use ::rsa::sha2::{Digest, Sha256, Sha384, Sha512};
+use ::rsa::traits::PublicKeyParts;
+use ::rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey};
+
+/// The two integers of an `RSAPublicKey`, as big-endian magnitudes, so that
+/// the encoding of each is chosen by whoever builds the INTEGERs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RsaPublicKey {
+    /// The modulus, `n`.
+    pub modulus: Vec<u8>,
+    /// The public exponent, `e`.
+    pub exponent: Vec<u8>,
+}
+
+impl RsaPublicKey {
+    /// `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER
+    /// }` in minimal DER.
+    pub fn to_node(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.1.1
+        //= type=implementation
+        //# RSAPublicKey ::= SEQUENCE {
+        //#     modulus           INTEGER,  -- n
+        //#     publicExponent    INTEGER   -- e
+        //# }
+        sequence(vec![unsigned(&self.modulus), unsigned(&self.exponent)])
+    }
+
+    /// The DER of [`Self::to_node`], which is what the BIT STRING of the
+    /// SubjectPublicKeyInfo holds.
+    pub fn to_der(&self) -> Vec<u8> {
+        encode(&self.to_node(), &EncodeLimits::default())
+            .expect("a SEQUENCE of two INTEGERs is far below the default limit")
+    }
+}
+
+/// An RSA key with the signature algorithm it signs with, by default
+/// RSASSA-PKCS1-v1_5 with SHA-256.
+///
+/// Signatures are the raw `k` octets of the signature representative (`k`
+/// is the length of the modulus), as the signatureValue BIT STRING holds
+/// them.
+#[derive(Clone, Debug)]
+pub struct RsaSigner {
+    key: PrivateKey,
+    algorithm: SignatureAlgorithm,
+}
+
+fn failed(error: impl std::fmt::Display) -> SignError {
+    SignError::Failed(error.to_string())
+}
+
+/// `octets` without the leading zeros that the fixed width of the integers
+/// of `rsa` adds.
+fn magnitude(octets: &[u8]) -> Vec<u8> {
+    let zeros = octets.iter().take_while(|&&b| b == 0).count();
+    octets.get(zeros..).unwrap_or_default().to_vec()
+}
+
+fn integer(octets: &[u8]) -> Result<BoxedUint, SignError> {
+    let bits = u32::try_from(octets.len() * 8).map_err(failed)?;
+    BoxedUint::from_be_slice(octets, bits).map_err(failed)
+}
+
+impl RsaSigner {
+    /// A key of `bits` bits and the public exponent 65537, generated from
+    /// `rng` by the `rsa` crate (`PrivateKey::new`).
+    ///
+    /// Generation takes tens of milliseconds, which is why [`KeyPool`]
+    /// keeps its keys. The key is a function of the stream of `rng` and of
+    /// the versions of `rsa`, `crypto-primes` and `crypto-bigint`, which
+    /// own prime generation: unlike ECDSA's, the derivation is not ours
+    /// (owning it would mean writing a prime sieve and primality tests),
+    /// so a `Cargo.lock` bump can change the keys of a pool seed.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError`] if `bits` is below 1024, which `rsa` refuses.
+    ///
+    /// [`KeyPool`]: super::KeyPool
+    pub fn generate(
+        bits: usize,
+        rng: &mut impl rand_core::TryCryptoRng,
+    ) -> Result<Self, SignError> {
+        let key = PrivateKey::new(rng, bits).map_err(failed)?;
+        Ok(Self::new(key))
+    }
+
+    /// The key of the given components, big-endian: modulus, public and
+    /// private exponent and the two primes.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError`] if they do not make a valid key.
+    pub fn from_components(
+        n: &[u8],
+        e: &[u8],
+        d: &[u8],
+        p: &[u8],
+        q: &[u8],
+    ) -> Result<Self, SignError> {
+        let primes = vec![integer(p)?, integer(q)?];
+        let key = PrivateKey::from_components(integer(n)?, integer(e)?, integer(d)?, primes)
+            .map_err(failed)?;
+        Ok(Self::new(key))
+    }
+
+    fn new(key: PrivateKey) -> Self {
+        Self {
+            key,
+            algorithm: SignatureAlgorithm::RsaPkcs1(Hash::Sha256),
+        }
+    }
+
+    /// The same key, signing with `algorithm` from now on.
+    ///
+    /// `algorithm` is checked when signing, so that a key can carry any
+    /// identifier.
+    #[must_use]
+    pub fn with_algorithm(mut self, algorithm: SignatureAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
+    /// The algorithm the key signs with.
+    pub fn algorithm(&self) -> SignatureAlgorithm {
+        self.algorithm
+    }
+
+    /// The length `k` of the modulus in octets, which is the length of every
+    /// signature.
+    pub fn size(&self) -> usize {
+        self.key.size()
+    }
+
+    /// The public key as its two integers.
+    pub fn public_key(&self) -> RsaPublicKey {
+        RsaPublicKey {
+            modulus: magnitude(&self.key.n().as_ref().to_be_bytes()),
+            exponent: magnitude(&self.key.e().to_be_bytes()),
+        }
+    }
+
+    /// The signature of `message` with `algorithm` instead of the key's own.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError`] if the algorithm is not an RSA one, or the key is too
+    /// small for it (the padded hash must fit in `k` octets).
+    pub fn sign_as(
+        &self,
+        algorithm: SignatureAlgorithm,
+        message: &[u8],
+    ) -> Result<Vec<u8>, SignError> {
+        match algorithm {
+            SignatureAlgorithm::RsaPkcs1(Hash::Sha256) => self.pkcs1v15::<Sha256>(message),
+            SignatureAlgorithm::RsaPkcs1(Hash::Sha384) => self.pkcs1v15::<Sha384>(message),
+            SignatureAlgorithm::RsaPkcs1(Hash::Sha512) => self.pkcs1v15::<Sha512>(message),
+            other => Err(SignError::Failed(format!(
+                "{other:?} is not signed by RSA keys"
+            ))),
+        }
+    }
+
+    /// RSASSA-PKCS1-v1_5: deterministic, and without blinding, which would
+    /// need randomness and does not change the signature.
+    fn pkcs1v15<D: Digest + AssociatedOid>(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-8.2.1
+        //= type=implementation
+        //# c.  Convert the signature representative s to a signature S of
+        //#     length k octets (see Section 4.1):
+        //#
+        //#        S = I2OSP (s, k).
+        self.key
+            .sign(Pkcs1v15Sign::new::<D>(), &D::digest(message))
+            .map_err(failed)
+    }
+}
+
+impl Signer for RsaSigner {
+    fn signature_algorithm(&self) -> Node {
+        signature_algorithm(self.algorithm)
+    }
+
+    fn subject_public_key_info(&self) -> Node {
+        sequence(vec![
+            public_key_algorithm(PublicKeyAlgorithm::Rsa),
+            bit_string(&self.public_key().to_der(), 0),
+        ])
+    }
+
+    /// The `k` octets of the signature, which the BIT STRING of the
+    /// signature holds.
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+        self.sign_as(self.algorithm, message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asn1::{Limits, collect_labels, parse};
+    use crate::pki::{KeyKind, KeyPool};
+
+    // A 2048-bit key made by python3 `cryptography`
+    // (rsa.generate_private_key(65537, 2048)), its SubjectPublicKeyInfo as
+    // that library encodes it, and its PKCS#1 v1.5 signatures of "sample".
+    // None of it comes from the code under test.
+    const N: &str = concat!(
+        "9ec284355c6e2fbc89a73b5ee4a76125159bd3b4ca76710f6fdc99c2c427f376",
+        "55651aadcbca0594fe8b08902dbffaf5ded0242b6f4103773da941295ec41326",
+        "519de3edcad98fb2fcef3f81e02d00c65fdd11bf5d1b4a6b610ab5abd909996f",
+        "ab19d109e9c6a1186d796bd8e999b33c03a3acfc428b304725b73177135b6a9e",
+        "260dfd482b56888923ba6382ab2fe91792f5bbaf313fc1eb09be9565c2f22ff0",
+        "3a21260877f359add8a0e4f25270c83a2ae4c5f56c85fec89760581bbe60209d",
+        "96d4205ea2589ceb7608942f8a36a10b4cd8af4f008815010b9282594d09ac10",
+        "5ab58c598a6530934d1c24db3a95030d5f3040ba5a572874dc36066a79e156f1",
+    );
+
+    const E: &str = "010001";
+
+    const D: &str = concat!(
+        "06462daf662dbc9938df710b39021c66b8c9e5bdf95a60f1793c409f5fdd2c53",
+        "fadffa03f04fd594a3d29ece03e0d86c2b1812b5dcb9b707595a7d06c3860033",
+        "bd79fdee01dc433f919b6ae91910ee3ce8c0f5d8983761e3887c41ddbec0105e",
+        "4766c7ca1a810d10c812ca5e522d0ed64a568799988fa3a2cc2cc739ab7c2b64",
+        "70b0c8a79bb223d99e3c20c452d3de737a909242cacfb3a7d0696687e4a3d201",
+        "1b098d46c6a99d59489b3cfa71711d36f09da01ce03e7ae616aa10e090134853",
+        "6b630b904f9cc85912da2ba701463535d54f09890c23cc60f0a0cb18ab521ebb",
+        "73b398e8b19f69c12b437fd15c2bd682f9edfba06473283116fd280249505cb9",
+    );
+
+    const P: &str = concat!(
+        "cce3910c08faf914884acb7d38552820def5fcfe8f91c6fd98ac5bb0d0fc151a",
+        "60948f39146fd231f84dc2fdaa34a6929d2b93a2b477b5b857eab675257da74a",
+        "80ef039fb236bae4334cddb4ba182a81e5aa59dcee59abf094500214e2af7fe7",
+        "d4e404b479dd8505676a30e821e0c0bcaa73c1a56b52ae3ad88e7ef1a4c9862f",
+    );
+
+    const Q: &str = concat!(
+        "c65d182e430013ed622200bfb4dc9aad75b949b96bdc63bf5ff34b2c3aef51e5",
+        "c25af086a5b2f8dd894adef8f6f4e68ab566e365dbe6702609476b39c6f5cea7",
+        "8654b59e66d4fced71761410c358edeef60521d783c40167be0e899c8a7f2251",
+        "014452d5a462f66b33b6c9c21275216b59826bde902c8b33f7924747ad18ccdf",
+    );
+
+    const SPKI: &str = concat!(
+        "30820122300d06092a864886f70d01010105000382010f003082010a02820101",
+        "009ec284355c6e2fbc89a73b5ee4a76125159bd3b4ca76710f6fdc99c2c427f3",
+        "7655651aadcbca0594fe8b08902dbffaf5ded0242b6f4103773da941295ec413",
+        "26519de3edcad98fb2fcef3f81e02d00c65fdd11bf5d1b4a6b610ab5abd90999",
+        "6fab19d109e9c6a1186d796bd8e999b33c03a3acfc428b304725b73177135b6a",
+        "9e260dfd482b56888923ba6382ab2fe91792f5bbaf313fc1eb09be9565c2f22f",
+        "f03a21260877f359add8a0e4f25270c83a2ae4c5f56c85fec89760581bbe6020",
+        "9d96d4205ea2589ceb7608942f8a36a10b4cd8af4f008815010b9282594d09ac",
+        "105ab58c598a6530934d1c24db3a95030d5f3040ba5a572874dc36066a79e156",
+        "f10203010001",
+    );
+
+    const PKCS1_SHA256: &str = concat!(
+        "0f645ff309b9cf43a201587ee19bd224307dc5806a228fcbf8f0d7ac8085a08b",
+        "08b5ba7ca28e8b87d80f3a74db3ab2599c635be237c92a9f52c8b0c300bfd419",
+        "b91cb90f2447d63e76d3f96c7e2e436265632030b5f9779fb0b1b46ff44102d5",
+        "4432f629fa3f796366d5891ba48311bc75a54663e2d6daa5bbefc3e3f6d76f8e",
+        "690994da41e89b9b2209a05b9e6b1bb84794f4a661841056c1d8a8bed6241932",
+        "604ab7744ea8ceeb25e8df72266447b332f6b8d8379c5e2974a1b1036d63f911",
+        "e3228d50f5f8a7847500387be5366e1aa32c3f1124fef9738bd02272fa40ff3e",
+        "5a0d77e4b15f8881d1b741c4ff0e997face8469f8b9ffbd31d488eac0a1db769",
+    );
+
+    const PKCS1_SHA384: &str = concat!(
+        "7f29f7e49887bd221bcaa6f88583e6e6c91e0b8ca6e5ae72bf9d9de27a0b91e3",
+        "ddc7d02149ff98f60c2e3ee1187f1728a88f973aeea668aa347d71ec5213d6d1",
+        "b5c2cb550c881f6e92b472131f1a399e4e4032e800c6b2c3bcae0547bc325151",
+        "66a62ab7f3e01ee7dd7449f88a5d986cf2f8d6ce90bff82d7f7b3b41622d66fd",
+        "51c9db96676561d85285e9f15c12681976e134ace99af5c8a583adbcc0ce3960",
+        "691e286d7ee3b795038a92ed267788c783d39e3b70bc86e0ac709ea317739fb9",
+        "190840834bab009552e7a742f8d1b807dd0a3d25699acde00b52fb49277312aa",
+        "c38bc0fb11362a4cc1ae0f08e2cb88bd8a2095cd73032adb5cb7b1f4940e0b79",
+    );
+
+    const PKCS1_SHA512: &str = concat!(
+        "9977bf2a74a0cfb3f2c1107d9380fc8127b1af55599b0ad402b7ebe14b121221",
+        "c708b62e660323b8bcbf850cfb051424c77a52f74ee97c0c6b7cebc4a645e0a7",
+        "8fbac7dbca82ce9f82334c0a27838df7442177fae34b703893361a362e2a9410",
+        "0332a6d80ae2256275b66958bde4ed0e9899e4c744cea3b0846595f0c7cc8d6b",
+        "cd4612f5c6eed4ce138ddd0a5877b974d0d55aceb2afcdf6983cb27a4df38405",
+        "9e62a06f5dde9280156a91db98b24df3a68078bc41dedd273453775b8b5716fd",
+        "126a6e109e200b7dff5086f761e2d92ff91c51e7329f26a7e31d52983cd695cc",
+        "0fb99ec887af743dd69cd9eb32a26673dd9af03b2733fd15fba231161027c785",
+    );
+
+    fn hex(text: &str) -> Vec<u8> {
+        let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_hexdigit).collect();
+        digits
+            .chunks(2)
+            .map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16)
+                    .expect("hex digits")
+            })
+            .collect()
+    }
+
+    fn der(node: &Node) -> Vec<u8> {
+        assert!(collect_labels(node).is_empty());
+        encode(node, &EncodeLimits::default()).expect("encodes")
+    }
+
+    fn fixed() -> RsaSigner {
+        RsaSigner::from_components(&hex(N), &hex(E), &hex(D), &hex(P), &hex(Q)).expect("valid key")
+    }
+
+    #[test]
+    fn pkcs1_v1_5_signatures_equal_those_of_an_independent_implementation() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-8.2.1
+        //= type=test
+        //# c.  Convert the signature representative s to a signature S of
+        //#     length k octets (see Section 4.1):
+        //#
+        //#        S = I2OSP (s, k).
+        let key = fixed();
+        for (hash, golden) in [
+            (Hash::Sha256, PKCS1_SHA256),
+            (Hash::Sha384, PKCS1_SHA384),
+            (Hash::Sha512, PKCS1_SHA512),
+        ] {
+            let signature = key
+                .sign_as(SignatureAlgorithm::RsaPkcs1(hash), b"sample")
+                .expect("signs");
+            assert_eq!(signature, hex(golden), "{hash:?}");
+            assert_eq!(signature.len(), key.size());
+        }
+    }
+
+    #[test]
+    fn the_default_algorithm_is_pkcs1_v1_5_with_sha_256_and_signing_is_deterministic() {
+        let key = fixed();
+        assert_eq!(key.algorithm(), SignatureAlgorithm::RsaPkcs1(Hash::Sha256));
+        assert_eq!(
+            der(&key.signature_algorithm()),
+            hex("300d06092a864886f70d01010b0500")
+        );
+        let signature = key.sign(b"sample").expect("signs");
+        assert_eq!(signature, hex(PKCS1_SHA256));
+        assert_eq!(key.sign(b"sample").expect("signs"), signature);
+        assert_ne!(key.sign(b"other").expect("signs"), signature);
+    }
+
+    #[test]
+    fn signatures_verify_with_the_rsa_crates_verifier() {
+        let key = fixed();
+        let public = key.key.to_public_key();
+        let hashed = Sha384::digest(b"sample");
+        let signature = key
+            .sign_as(SignatureAlgorithm::RsaPkcs1(Hash::Sha384), b"sample")
+            .expect("signs");
+        assert!(
+            public
+                .verify(Pkcs1v15Sign::new::<Sha384>(), &hashed, &signature)
+                .is_ok()
+        );
+        let other = Sha384::digest(b"samples");
+        assert!(
+            public
+                .verify(Pkcs1v15Sign::new::<Sha384>(), &other, &signature)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_public_key_info_is_rsa_encryption_with_null_and_the_rsa_public_key() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.1.1
+        //= type=test
+        //# RSAPublicKey ::= SEQUENCE {
+        //#     modulus           INTEGER,  -- n
+        //#     publicExponent    INTEGER   -- e
+        //# }
+        let spki = der(&fixed().subject_public_key_info());
+        // The AlgorithmIdentifier is the BR 7.1.3.1.1 bytes.
+        assert_eq!(spki[4..19], hex("300d06092a864886f70d0101010500")[..]);
+        assert_eq!(spki, hex(SPKI));
+    }
+
+    #[test]
+    fn the_public_key_reads_back_as_minimal_der_without_facts() {
+        let key = fixed().public_key();
+        let bytes = der(&key.to_node());
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+        assert_eq!(key.modulus, hex(N));
+        assert_eq!(key.exponent, hex(E));
+        let spki = der(&fixed().subject_public_key_info());
+        let parsed = parse(&spki, Limits::default()).expect("parses");
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+    }
+
+    #[test]
+    fn a_signature_algorithm_that_is_not_rsa_is_refused() {
+        let key = fixed();
+        assert!(key.sign_as(SignatureAlgorithm::Ed25519, b"x").is_err());
+    }
+
+    #[test]
+    fn a_key_from_components_that_do_not_fit_is_refused() {
+        assert!(RsaSigner::from_components(&hex(N), &hex(E), &hex(D), &hex(P), &hex(P)).is_err());
+    }
+
+    #[test]
+    fn the_pool_gives_the_same_2048_bit_key_for_the_same_seed_and_index() {
+        let spki = |seed: u64, index: u8| {
+            der(&KeyPool::new(seed)
+                .signer(KeyKind::Rsa(2048), index)
+                .expect("in range")
+                .subject_public_key_info())
+        };
+        assert_eq!(spki(1, 2), spki(1, 2));
+        assert_ne!(spki(1, 2), spki(1, 3));
+        assert_ne!(spki(1, 2), spki(2, 2));
+        // 294 octets: the 24-octet header, the 270-octet RSAPublicKey; the
+        // exponent 65537 closes it.
+        let spki = spki(1, 2);
+        assert_eq!(spki.len(), 294);
+        assert_eq!(spki[spki.len() - 5..], hex("0203010001")[..]);
+        let pool = KeyPool::new(1);
+        let key = pool.signer(KeyKind::Rsa(2048), 2).expect("in range");
+        assert_eq!(key.sign(b"tbs").expect("signs").len(), 256);
+    }
+
+    #[test]
+    fn key_zero_of_pool_zero_is_pinned() {
+        // A change of this value is a change of every stored key: a
+        // Cargo.lock bump (rsa, crypto-primes, crypto-bigint) or a code
+        // change altered key derivation. It is the SHA-256 of the
+        // SubjectPublicKeyInfo.
+        let pool = KeyPool::new(0);
+        let key = pool.signer(KeyKind::Rsa(2048), 0).expect("in range");
+        let digest = Sha256::digest(der(&key.subject_public_key_info()));
+        let got: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            got,
+            "a505085b933cf6f09af7b4636da9be62ab80513dd6c32323c92b0c3738986d05"
+        );
+    }
+
+    #[test]
+    fn a_size_the_pool_does_not_hold_is_an_unknown_kind() {
+        let pool = KeyPool::new(0);
+        assert_eq!(
+            pool.signer(KeyKind::Rsa(1000), 0).err(),
+            Some(crate::pki::PoolError::UnknownKind(KeyKind::Rsa(1000)))
+        );
+    }
+}

@@ -9,6 +9,8 @@ use super::ecdsa::EcdsaSigner;
 #[cfg(feature = "ed25519")]
 use super::ed25519::Ed25519Signer;
 use super::rng::SeedRng;
+#[cfg(feature = "rsa")]
+use super::rsa::RsaSigner;
 use super::signer::KeySigner;
 use crate::engine::Rng;
 use crate::engine::{Generator, SpanLabel, Stop, TestCase, integers, labeled};
@@ -35,6 +37,11 @@ pub enum KeyKind {
     /// ECDSA on a NIST curve.
     #[cfg(feature = "ec")]
     Ecdsa(Curve),
+    /// RSA with a modulus of this many bits and the public exponent 65537.
+    /// The pool holds 2048, 3072 and 4096; any other size is
+    /// [`PoolError::UnknownKind`].
+    #[cfg(feature = "rsa")]
+    Rsa(u16),
 }
 
 impl KeyKind {
@@ -48,6 +55,12 @@ impl KeyKind {
         Self::Ecdsa(Curve::P384),
         #[cfg(feature = "ec")]
         Self::Ecdsa(Curve::P521),
+        #[cfg(feature = "rsa")]
+        Self::Rsa(2048),
+        #[cfg(feature = "rsa")]
+        Self::Rsa(3072),
+        #[cfg(feature = "rsa")]
+        Self::Rsa(4096),
     ];
 
     /// A stable name, which keys are derived from: it changes only with the
@@ -62,6 +75,14 @@ impl KeyKind {
             Self::Ecdsa(Curve::P384) => "ecdsa-p384",
             #[cfg(feature = "ec")]
             Self::Ecdsa(Curve::P521) => "ecdsa-p521",
+            #[cfg(feature = "rsa")]
+            Self::Rsa(2048) => "rsa-2048",
+            #[cfg(feature = "rsa")]
+            Self::Rsa(3072) => "rsa-3072",
+            #[cfg(feature = "rsa")]
+            Self::Rsa(4096) => "rsa-4096",
+            #[cfg(feature = "rsa")]
+            Self::Rsa(_) => "rsa-other",
         }
     }
 }
@@ -106,7 +127,7 @@ fn key_seed(pool_seed: u64, kind: KeyKind, index: u8) -> [u8; 32] {
 // Keep the `any` list in step with the family features (also in
 // `KeySigner::key`).
 #[cfg_attr(
-    not(any(feature = "ed25519", feature = "ec")),
+    not(any(feature = "ed25519", feature = "ec", feature = "rsa")),
     expect(unused_variables, reason = "without a family there is no key to make")
 )]
 fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
@@ -115,6 +136,11 @@ fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
         KeyKind::Ed25519 => KeySigner::Ed25519(Ed25519Signer::generate(rng)),
         #[cfg(feature = "ec")]
         KeyKind::Ecdsa(curve) => KeySigner::Ecdsa(EcdsaSigner::generate(curve, rng)),
+        #[cfg(feature = "rsa")]
+        KeyKind::Rsa(bits) => KeySigner::Rsa(
+            RsaSigner::generate(usize::from(bits), rng)
+                .expect("the sizes in KeyKind::ALL are valid and SeedRng does not fail"),
+        ),
     }
 }
 

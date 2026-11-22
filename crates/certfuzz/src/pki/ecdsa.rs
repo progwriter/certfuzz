@@ -9,9 +9,9 @@
 //! build, so nothing here can draw OS randomness.
 
 use super::algorithm::{Curve, PublicKeyAlgorithm, SignatureAlgorithm};
-use super::signer::{SignError, Signer};
+use super::signer::{SignError, Signer, unsigned};
 use super::{public_key_algorithm, signature_algorithm};
-use crate::asn1::{EncodeLimits, Node, bit_string, encode, integer_bytes, sequence};
+use crate::asn1::{EncodeLimits, Node, bit_string, encode, sequence};
 use p256::ecdsa::signature::{RandomizedSigner as _, Signer as _};
 
 #[derive(Clone, Debug)]
@@ -78,13 +78,6 @@ impl EcdsaSignature {
         encode(&self.to_node(), &EncodeLimits::default())
             .map_err(|e| SignError::Failed(e.to_string()))
     }
-}
-
-/// The INTEGER of a non-negative big-endian magnitude, minimal.
-fn unsigned(magnitude: &[u8]) -> Node {
-    let mut twos_complement = vec![0];
-    twos_complement.extend_from_slice(magnitude);
-    integer_bytes(&twos_complement)
 }
 
 /// The octets of a private scalar (and of `r` and `s`) on `curve`: the width

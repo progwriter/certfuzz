@@ -26,7 +26,9 @@
 //!   that derives and keeps the keys, from which a case draws an index
 //!   only; Ed25519 (RFC 8410) behind the `ed25519` feature, and ECDSA on
 //!   P-256, P-384 and P-521 (RFC 5480, RFC 6979, `EcdsaSigner`) behind
-//!   `ec`, which also gives the signature value as two integers.
+//!   `ec`, which also gives the signature value as two integers; RSA
+//!   (RFC 8017, `RsaSigner`) behind `rsa`: PKCS#1 v1.5 signatures with
+//!   SHA-256, SHA-384 and SHA-512.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -41,6 +43,8 @@ mod keys;
 mod name;
 pub mod oid;
 mod rng;
+#[cfg(feature = "rsa")]
+mod rsa;
 mod serial;
 mod signer;
 mod time;
@@ -55,6 +59,8 @@ pub use ed25519::Ed25519Signer;
 pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 pub use name::{Attribute, EmptyRdn, Name, Rdn, StringType, empty_issuer, preferred_string_type};
 pub use rng::SeedRng;
+#[cfg(feature = "rsa")]
+pub use rsa::{RsaPublicKey, RsaSigner};
 pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
 pub use signer::{KeySigner, SignError, Signer};
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
