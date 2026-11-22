@@ -15,31 +15,31 @@ use crate::asn1::{
     collect_labels, encode, explicit, implicit, integer_u64, octet_string, oid, sequence,
 };
 
-const NOT_V3_WITH_EXTENSIONS: Label = Label {
+pub(super) const NOT_V3_WITH_EXTENSIONS: Label = Label {
     id: "pki.version.not-v3-with-extensions",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const V1_EXPLICIT: Label = Label {
+pub(super) const V1_EXPLICIT: Label = Label {
     id: "pki.version.v1-explicit",
     clause: &[".duvet/specifications/itu/x690.md#11-5"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
-const EXTENSION_DUPLICATE: Label = Label {
+pub(super) const EXTENSION_DUPLICATE: Label = Label {
     id: "pki.extension.duplicate",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const CRITICAL_FALSE_EXPLICIT: Label = Label {
+pub(super) const CRITICAL_FALSE_EXPLICIT: Label = Label {
     id: "pki.extension.critical-false-explicit",
     clause: &[".duvet/specifications/itu/x690.md#11-5"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
-const ALGORITHM_MISMATCH: Label = Label {
+pub(super) const ALGORITHM_MISMATCH: Label = Label {
     id: "pki.algorithm.mismatch",
     clause: &[
         "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2",
@@ -48,25 +48,25 @@ const ALGORITHM_MISMATCH: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const ALGORITHM_NOT_SIGNER: Label = Label {
+pub(super) const ALGORITHM_NOT_SIGNER: Label = Label {
     id: "pki.signature.algorithm-not-signer",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const SIGNATURE_STALE: Label = Label {
+pub(super) const SIGNATURE_STALE: Label = Label {
     id: "pki.signature.stale",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const UNIQUE_ID_PRESENT: Label = Label {
+pub(super) const UNIQUE_ID_PRESENT: Label = Label {
     id: "pki.unique-id.present",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.8"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const UNIQUE_ID_V1: Label = Label {
+pub(super) const UNIQUE_ID_V1: Label = Label {
     id: "pki.unique-id.v1",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.8"],
     kind: LabelKind::ValidDer,

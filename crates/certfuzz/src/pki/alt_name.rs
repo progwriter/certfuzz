@@ -18,25 +18,25 @@ use crate::asn1::{
     oid as oid_node, sequence,
 };
 
-const EMPTY: Label = Label {
+pub(super) const EMPTY: Label = Label {
     id: "pki.san.empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const NOT_CRITICAL_WITH_EMPTY_SUBJECT: Label = Label {
+pub(super) const NOT_CRITICAL_WITH_EMPTY_SUBJECT: Label = Label {
     id: "pki.san.not-critical-with-empty-subject",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const MISSING_WITH_EMPTY_SUBJECT: Label = Label {
+pub(super) const MISSING_WITH_EMPTY_SUBJECT: Label = Label {
     id: "pki.san.missing-with-empty-subject",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const IP_BAD_LENGTH: Label = Label {
+pub(super) const IP_BAD_LENGTH: Label = Label {
     id: "pki.san.ip-bad-length",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
@@ -45,19 +45,19 @@ const IP_BAD_LENGTH: Label = Label {
 /// `Schema`: the contents sit in an IA5String of a GeneralName, inside an
 /// OCTET STRING the reader does not look into. `InvalidBer`: an IA5String
 /// holds ASCII only (X.680 41.4), so the bytes are not a valid IA5String.
-const DNS_NOT_IA5: Label = Label {
+pub(super) const DNS_NOT_IA5: Label = Label {
     id: "pki.san.dns-not-ia5",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Schema,
 };
-const RFC822_NOT_IA5: Label = Label {
+pub(super) const RFC822_NOT_IA5: Label = Label {
     id: "pki.san.rfc822-not-ia5",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Schema,
 };
-const URI_NOT_IA5: Label = Label {
+pub(super) const URI_NOT_IA5: Label = Label {
     id: "pki.san.uri-not-ia5",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::InvalidBer,

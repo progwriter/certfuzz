@@ -14,61 +14,61 @@ use super::tbs_view::{ca_asserted, extension_flags, extensions_mut};
 use super::{ViolationError, oid};
 use crate::asn1::{Label, LabelKind, Node, Visibility, implicit, integer_u64, sequence};
 
-const NOT_CRITICAL: Label = Label {
+pub(super) const NOT_CRITICAL: Label = Label {
     id: "pki.name-constraints.not-critical",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const EMPTY: Label = Label {
+pub(super) const EMPTY: Label = Label {
     id: "pki.name-constraints.empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const EMPTY_SUBTREES: Label = Label {
+pub(super) const EMPTY_SUBTREES: Label = Label {
     id: "pki.name-constraints.empty-subtrees",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const IP_MASK_NON_CONTIGUOUS: Label = Label {
+pub(super) const IP_MASK_NON_CONTIGUOUS: Label = Label {
     id: "pki.name-constraints.ip-mask-non-contiguous",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const IP_HOST_BITS_SET: Label = Label {
+pub(super) const IP_HOST_BITS_SET: Label = Label {
     id: "pki.name-constraints.ip-host-bits-set",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const MINIMUM_ZERO_EXPLICIT: Label = Label {
+pub(super) const MINIMUM_ZERO_EXPLICIT: Label = Label {
     id: "pki.name-constraints.minimum-zero-explicit",
     clause: &[".duvet/specifications/itu/x690.md#11-5"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
-const MINIMUM_NON_ZERO: Label = Label {
+pub(super) const MINIMUM_NON_ZERO: Label = Label {
     id: "pki.name-constraints.minimum-non-zero",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const MAXIMUM_PRESENT: Label = Label {
+pub(super) const MAXIMUM_PRESENT: Label = Label {
     id: "pki.name-constraints.maximum-present",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const IP_BAD_LENGTH: Label = Label {
+pub(super) const IP_BAD_LENGTH: Label = Label {
     id: "pki.name-constraints.ip-bad-length",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const IN_END_ENTITY: Label = Label {
+pub(super) const IN_END_ENTITY: Label = Label {
     id: "pki.name-constraints.in-end-entity",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
     kind: LabelKind::ValidDer,

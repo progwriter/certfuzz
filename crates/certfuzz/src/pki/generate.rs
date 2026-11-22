@@ -16,10 +16,11 @@ use super::oid::{self, Arcs};
 use super::policies::{
     CertificatePolicies, DisplayText, PolicyInformation, PolicyQualifier, UserNotice,
 };
+use super::rules::label_certificate_rules;
 use super::serial::Serial;
 use super::signer::Signer;
 use super::time::{Time, Validity};
-use crate::asn1::{CivilTime, EncodeLimits, Label, collect_labels, encode, octet_string};
+use crate::asn1::{CivilTime, EncodeLimits, Label, Node, collect_labels, encode, octet_string};
 use crate::engine::{
     Generator, SpanLabel, Stop, TestCase, booleans, bytes, integers, labeled, vec,
 };
@@ -46,7 +47,7 @@ const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 
 /// The OID of the extension that generated certificates may carry: under
 /// an arbitrary private arc, so that no profile gives it a meaning.
-const OPAQUE_EXTENSION: Arcs = &[1, 3, 6, 1, 4, 1, 99999, 1];
+pub(super) const OPAQUE_EXTENSION: Arcs = &[1, 3, 6, 1, 4, 1, 99999, 1];
 
 /// The attribute types names are drawn from.
 const ATTRIBUTES: &[Arcs] = &[
@@ -510,6 +511,16 @@ pub struct CertParts {
     pub issuer_index: u8,
 }
 
+impl CertParts {
+    /// The TBSCertificate SEQUENCE, labeled with every certificate-level
+    /// rule that is broken in it ([`label_certificate_rules`]).
+    pub fn tbs_node(&self) -> Node {
+        let mut node = self.tbs.to_node();
+        label_certificate_rules(&mut node);
+        node
+    }
+}
+
 /// The parts of a conforming v3 certificate: a random serial number,
 /// issuer, validity and subject, the subject's key of `subject_kind` from
 /// the pool, the signature algorithm of the `issuer` key, whose kind may
@@ -630,6 +641,29 @@ pub fn tbs_parts(
     })
 }
 
+/// The Certificate SEQUENCE of `parts`, signed last with the key of
+/// `issuer_kind` at `parts.issuer_index`, and the index of the TBS's
+/// `signature` field.
+///
+/// # Errors
+///
+/// [`Stop`] if the case is rejected because the key does not exist or
+/// cannot sign, or the certificate cannot be built.
+pub fn sign_parts_node(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    issuer_kind: KeyKind,
+    parts: &CertParts,
+) -> Result<(Node, usize), Stop> {
+    let issuer_key = pool
+        .signer(issuer_kind, parts.issuer_index)
+        .map_err(|_| tc.reject())?;
+    let tbs = parts.tbs_node();
+    let index = parts.tbs.signature_index();
+    let certificate = assemble(tbs, index, issuer_key).map_err(|_| tc.reject())?;
+    Ok((certificate, index))
+}
+
 /// Signs `parts` last with the key of `issuer_kind` at `parts.issuer_index`
 /// and returns the certificate as DER and the labels of its tree.
 ///
@@ -643,12 +677,7 @@ pub fn sign_parts(
     issuer_kind: KeyKind,
     parts: &CertParts,
 ) -> Result<(Vec<u8>, Vec<Label>), Stop> {
-    let issuer_key = pool
-        .signer(issuer_kind, parts.issuer_index)
-        .map_err(|_| tc.reject())?;
-    let tbs = parts.tbs.to_node();
-    let certificate =
-        assemble(tbs, parts.tbs.signature_index(), issuer_key).map_err(|_| tc.reject())?;
+    let (certificate, _) = sign_parts_node(tc, pool, issuer_kind, parts)?;
     let der = encode(&certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
     let labels = collect_labels(&certificate)
         .into_iter()

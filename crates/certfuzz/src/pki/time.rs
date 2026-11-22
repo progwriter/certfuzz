@@ -13,19 +13,19 @@ const LAST_UTC_YEAR: u16 = 2049;
 const FIRST_YEAR: u16 = 1950;
 const LAST_YEAR: u16 = 9999;
 
-const UTC_AFTER_2049: Label = Label {
+pub(super) const UTC_AFTER_2049: Label = Label {
     id: "pki.time.utc-after-2049",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const GENERALIZED_BEFORE_2050: Label = Label {
+pub(super) const GENERALIZED_BEFORE_2050: Label = Label {
     id: "pki.time.generalized-before-2050",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const FRACTIONAL_SECONDS: Label = Label {
+pub(super) const FRACTIONAL_SECONDS: Label = Label {
     id: "pki.time.fractional-seconds",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.2"],
     kind: LabelKind::ValidDer,
@@ -74,6 +74,36 @@ fn days_in_month(year: u16, month: u8) -> u8 {
         4 | 6 | 9 | 11 => 30,
         _ => 31,
     }
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The date of a number of days since 1970-01-01 (`civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 /// A time in a certificate. The year decides the type: UTCTime through
@@ -131,6 +161,33 @@ impl Time {
     /// The civil time.
     pub fn civil(&self) -> &CivilTime {
         &self.civil
+    }
+
+    /// This time `days` days later, at the same time of day (a day is 86400
+    /// seconds; there are no leap seconds). The fraction of a second is
+    /// kept.
+    ///
+    /// # Errors
+    ///
+    /// [`TimeError::Year`] if the result is after the year 9999.
+    pub fn add_days(&self, days: u32) -> Result<Self, TimeError> {
+        let CivilTime {
+            year, month, day, ..
+        } = self.civil;
+        let total =
+            days_from_civil(i64::from(year), i64::from(month), i64::from(day)) + i64::from(days);
+        let (year, month, day) = civil_from_days(total);
+        let year = u16::try_from(year).map_err(|_| TimeError::Year(u16::MAX))?;
+        Self::new(CivilTime {
+            year,
+            month: u8::try_from(month).map_err(|_| TimeError::Month(u8::MAX))?,
+            day: u8::try_from(day).map_err(|_| TimeError::Day {
+                year,
+                month: 0,
+                day: u8::MAX,
+            })?,
+            ..self.civil
+        })
     }
 
     fn whole_seconds(&self) -> CivilTime {
@@ -261,6 +318,48 @@ mod tests {
             nanos,
         })
         .expect("year in range")
+    }
+
+    #[test]
+    fn adding_days_follows_the_gregorian_calendar() {
+        // Dates added with python's datetime.
+        type Date = (u16, u8, u8);
+        let cases: [(Date, u32, Date); 11] = [
+            ((2024, 2, 28), 1, (2024, 2, 29)),
+            ((2024, 2, 28), 2, (2024, 3, 1)),
+            ((2023, 12, 31), 1, (2024, 1, 1)),
+            ((2049, 12, 31), 1, (2050, 1, 1)),
+            ((2000, 1, 1), 36525, (2100, 1, 1)),
+            ((1999, 3, 1), 365, (2000, 2, 29)),
+            ((2060, 1, 1), 3650, (2069, 12, 29)),
+            ((2100, 2, 28), 1, (2100, 3, 1)),
+            ((1950, 1, 1), 0, (1950, 1, 1)),
+            ((2024, 2, 29), 366, (2025, 3, 1)),
+            ((9999, 1, 1), 364, (9999, 12, 31)),
+        ];
+        for ((year, month, day), days, (y, m, d)) in cases {
+            let civil = CivilTime {
+                year,
+                month,
+                day,
+                hour: 12,
+                minute: 30,
+                second: 45,
+                nanos: 7,
+            };
+            let later = Time::new(civil)
+                .expect("valid")
+                .add_days(days)
+                .expect("in range");
+            let want = CivilTime {
+                year: y,
+                month: m,
+                day: d,
+                ..civil
+            };
+            assert_eq!(later.civil(), &want, "{year}-{month}-{day} + {days}");
+        }
+        assert!(at(9999, 0).add_days(365).is_err());
     }
 
     fn text(node: &Node) -> String {

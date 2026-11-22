@@ -7,13 +7,13 @@ use super::certificate::Extension;
 use super::{ViolationError, oid};
 use crate::asn1::{Label, LabelKind, Node, Visibility, oid as oid_node, sequence};
 
-const CRITICAL: Label = Label {
+pub(super) const CRITICAL: Label = Label {
     id: "pki.aia.critical",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.1"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const EMPTY: Label = Label {
+pub(super) const EMPTY: Label = Label {
     id: "pki.aia.empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.1"],
     kind: LabelKind::ValidDer,

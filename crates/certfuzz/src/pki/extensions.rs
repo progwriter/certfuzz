@@ -25,43 +25,43 @@ use crate::asn1::{
     Label, LabelKind, Node, Visibility, bit_string, boolean, integer_u64, oid as oid_node, sequence,
 };
 
-const CA_NOT_CRITICAL: Label = Label {
+pub(super) const CA_NOT_CRITICAL: Label = Label {
     id: "pki.basic-constraints.ca-not-critical",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const PATHLEN_WITHOUT_KEY_CERT_SIGN: Label = Label {
+pub(super) const PATHLEN_WITHOUT_KEY_CERT_SIGN: Label = Label {
     id: "pki.basic-constraints.pathlen-without-key-cert-sign",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const PATHLEN_WITHOUT_CA: Label = Label {
+pub(super) const PATHLEN_WITHOUT_CA: Label = Label {
     id: "pki.basic-constraints.pathlen-without-ca",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const CA_FALSE_EXPLICIT: Label = Label {
+pub(super) const CA_FALSE_EXPLICIT: Label = Label {
     id: "pki.basic-constraints.ca-false-explicit",
     clause: &[".duvet/specifications/itu/x690.md#11-5"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
-const KEY_USAGE_EMPTY: Label = Label {
+pub(super) const KEY_USAGE_EMPTY: Label = Label {
     id: "pki.key-usage.empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const KEY_USAGE_TRAILING_ZERO_BITS: Label = Label {
+pub(super) const KEY_USAGE_TRAILING_ZERO_BITS: Label = Label {
     id: "pki.key-usage.trailing-zero-bits",
     clause: &[".duvet/specifications/itu/x690.md#11-2-2"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
-const CERT_SIGN_WITHOUT_CA: Label = Label {
+pub(super) const CERT_SIGN_WITHOUT_CA: Label = Label {
     id: "pki.key-usage.cert-sign-without-ca",
     clause: &[
         "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3",
@@ -70,7 +70,7 @@ const CERT_SIGN_WITHOUT_CA: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const EXT_KEY_USAGE_EMPTY: Label = Label {
+pub(super) const EXT_KEY_USAGE_EMPTY: Label = Label {
     id: "pki.ext-key-usage.empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
     kind: LabelKind::ValidDer,

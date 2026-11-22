@@ -6,19 +6,19 @@ use crate::asn1::{Label, LabelKind, Node, Visibility, integer_bytes, integer_u64
 /// The most octets RFC 5280 allows in the INTEGER of a serial number.
 pub const SERIAL_MAX_OCTETS: usize = 20;
 
-const TOO_LONG: Label = Label {
+pub(super) const TOO_LONG: Label = Label {
     id: "pki.serial.too-long",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const NON_POSITIVE: Label = Label {
+pub(super) const NON_POSITIVE: Label = Label {
     id: "pki.serial.non-positive",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const ZERO: Label = Label {
+pub(super) const ZERO: Label = Label {
     id: "pki.serial.zero",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
     kind: LabelKind::ValidDer,

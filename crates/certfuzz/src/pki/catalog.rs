@@ -1,0 +1,994 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The violation catalog: every `pki.*` label, the part of a certificate it
+//! lives in, and how to apply it to a conforming certificate.
+//!
+//! An entry changes the [`CertParts`] of a conforming certificate before it
+//! is signed ([`Apply::Parts`]), or the signed certificate
+//! ([`Apply::Signed`], for the labels about the signature), and
+//! [`CatalogEntry::build`] does the rest: the certificate is signed last
+//! and every label it now carries is in its tree. A violation draws from
+//! the case only what it needs (a value to break, a year), so shrinking
+//! moves it to the simplest one. The requirement x stack matrix of a later
+//! milestone is built on this list.
+//!
+//! Owns the list and the exclusion list. Must not contain the profile that
+//! picks entries, nor the rules ([`label_certificate_rules`]) that decide
+//! labels about a whole certificate: an entry only arranges that the rule
+//! is broken, and the label follows from the tree.
+//!
+//! [`label_certificate_rules`]: super::label_certificate_rules
+
+use super::aia::{AuthorityInfoAccess, AuthorityInfoAccessViolation};
+use super::alt_name::{GeneralName, SubjectAltName};
+use super::certificate::{Extension, Version, deviate_signed, unique_id};
+use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName};
+use super::extensions::{
+    BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
+};
+use super::generate::{
+    CertParts, OPAQUE_EXTENSION, authority_info_access, name_constraints, serials, sign_parts_node,
+};
+use super::key_id::{
+    AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
+    SubjectKeyIdentifierViolation,
+};
+use super::keys::{KeyKind, KeyPool};
+use super::name::{Attribute, Name, Rdn, empty_issuer};
+use super::name_constraints::{GeneralSubtree, NameConstraints, NameConstraintsViolation};
+use super::oid::{self, Arcs};
+use super::policies::{
+    CertificatePolicies, DisplayText, NoticeReference, PolicyInformation, PolicyQualifier,
+    UserNotice,
+};
+use super::serial::SerialViolation;
+use super::signer::Signer;
+use super::tbs_view::{basic_constraints, extension_flags};
+use super::time::{Time, TimeViolation};
+use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
+use super::{name_constraints as nc, policies, serial, time};
+use crate::asn1::{
+    Body, CivilTime, EncodeLimits, Label, Node, Path, encode, octet_string, oid as oid_node,
+    sequence,
+};
+use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers};
+
+/// The part of a certificate a violation is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// A field of the TBSCertificate: version, serial number, names,
+    /// validity, unique identifiers, the set of extensions, the
+    /// `signature` algorithm.
+    Tbs,
+    /// The extension with this `extnID`.
+    Extension(Arcs),
+    /// The signed certificate: the signature value and the
+    /// `signatureAlgorithm`.
+    Certificate,
+}
+
+/// What an entry is given when it changes a signed certificate.
+pub struct Signing<'a> {
+    /// The index of the TBS's `signature` field in the TBS, as
+    /// [`deviate_signed`] takes it.
+    pub signature_index: usize,
+    /// The key that signed the certificate.
+    pub signer: &'a dyn Signer,
+}
+
+/// A change before the certificate is signed.
+pub type PartsFn = fn(&mut CertParts, &mut TestCase) -> Result<(), ViolationError>;
+/// A change to the signed certificate.
+pub type SignedFn = fn(&mut Node, &Signing<'_>, &mut TestCase) -> Result<(), ViolationError>;
+
+/// How an entry changes a certificate.
+#[derive(Clone, Copy)]
+pub enum Apply {
+    /// Before signing, so the signature covers the change.
+    Parts(PartsFn),
+    /// After signing, as [`deviate_signed`] does, so the signature does
+    /// not cover it.
+    Signed(SignedFn),
+}
+
+/// A violation: its label, where it is, and how to apply it.
+#[derive(Clone, Copy)]
+pub struct CatalogEntry {
+    /// The label the violation carries (it may carry others besides).
+    pub label: Label,
+    /// The part of a certificate it is in.
+    pub applies_to: Scope,
+    /// How to apply it.
+    pub apply: Apply,
+}
+
+impl CatalogEntry {
+    /// The certificate of `parts`, which should be conforming, with this
+    /// violation, signed last by the issuer key of `issuer_kind` at
+    /// `parts.issuer_index`.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`] if the case ends, or is rejected because the violation
+    /// does not apply to these parts or the certificate cannot be built.
+    pub fn build(
+        &self,
+        tc: &mut TestCase,
+        pool: &KeyPool,
+        issuer_kind: KeyKind,
+        mut parts: CertParts,
+    ) -> Result<Node, Stop> {
+        let stop = |tc: &mut TestCase, error: ViolationError| match error {
+            ViolationError::Draw(stop) => stop,
+            _ => tc.reject(),
+        };
+        match self.apply {
+            Apply::Parts(apply) => {
+                apply(&mut parts, tc).map_err(|e| stop(tc, e))?;
+                Ok(sign_parts_node(tc, pool, issuer_kind, &parts)?.0)
+            }
+            Apply::Signed(apply) => {
+                let (mut certificate, signature_index) =
+                    sign_parts_node(tc, pool, issuer_kind, &parts)?;
+                let signer = pool
+                    .signer(issuer_kind, parts.issuer_index)
+                    .map_err(|_| tc.reject())?;
+                let signing = Signing {
+                    signature_index,
+                    signer,
+                };
+                apply(&mut certificate, &signing, tc).map_err(|e| stop(tc, e))?;
+                Ok(certificate)
+            }
+        }
+    }
+}
+
+/// Labels that no entry can apply generically, each with the reason. Every
+/// `pki.*` label is in [`catalog`] or here.
+pub const EXCLUDED: &[(&str, &str)] = &[];
+
+const fn parts(label: Label, applies_to: Scope, apply: PartsFn) -> CatalogEntry {
+    CatalogEntry {
+        label,
+        applies_to,
+        apply: Apply::Parts(apply),
+    }
+}
+
+const fn signed(label: Label, applies_to: Scope, apply: SignedFn) -> CatalogEntry {
+    CatalogEntry {
+        label,
+        applies_to,
+        apply: Apply::Signed(apply),
+    }
+}
+
+/// Replaces the extension with the `extnID` of `extension`, in its place,
+/// or adds it last.
+fn set(parts: &mut CertParts, extension: &Extension) -> Result<(), ViolationError> {
+    set_node(parts, &extension.oid, extension.to_node()?);
+    Ok(())
+}
+
+fn set_node(parts: &mut CertParts, arcs: &[u64], node: Node) {
+    let list = &mut parts.tbs.extensions;
+    match list.iter_mut().find(|e| extension_flags(e, arcs).is_some()) {
+        Some(slot) => *slot = node,
+        None => list.push(node),
+    }
+}
+
+fn remove(parts: &mut CertParts, arcs: &[u64]) {
+    parts
+        .tbs
+        .extensions
+        .retain(|e| extension_flags(e, arcs).is_none());
+}
+
+fn opaque(tc: &mut TestCase) -> Result<Extension, ViolationError> {
+    let value = octet_string(&bytes(0..=8).draw(tc)?);
+    Ok(Extension::new(OPAQUE_EXTENSION, false, value))
+}
+
+/// At least one extension, for a violation about the extensions as a set.
+fn ensure_extensions(parts: &mut CertParts, tc: &mut TestCase) -> Result<(), ViolationError> {
+    if parts.tbs.extensions.is_empty() {
+        set(parts, &opaque(tc)?)?;
+    }
+    Ok(())
+}
+
+/// No cA, no name constraints (a CA's) and no keyUsage, which may carry
+/// keyCertSign.
+fn end_entity(parts: &mut CertParts) {
+    for arcs in [
+        oid::BASIC_CONSTRAINTS,
+        oid::NAME_CONSTRAINTS,
+        oid::KEY_USAGE,
+    ] {
+        remove(parts, arcs);
+    }
+}
+
+/// A basicConstraints without the path length, if the parts have one with
+/// it: a keyUsage that is replaced may no longer assert keyCertSign.
+fn drop_path_len(parts: &mut CertParts) -> Result<(), ViolationError> {
+    let has = parts.tbs.extensions.iter().any(|e| {
+        extension_flags(e, oid::BASIC_CONSTRAINTS).is_some()
+            && basic_constraints(e).is_some_and(|(ca, path_len)| ca && path_len)
+    });
+    if has {
+        set(parts, &BasicConstraints::ca(None).to_extension())?;
+    }
+    Ok(())
+}
+
+/// A CA: basicConstraints with cA and `path_len` (critical or not) and a
+/// subjectKeyIdentifier. A keyUsage the parts have stays.
+fn ca(parts: &mut CertParts, path_len: Option<u64>, critical: bool) -> Result<(), ViolationError> {
+    let value = BasicConstraints::ca(path_len).value();
+    set(
+        parts,
+        &Extension::new(oid::BASIC_CONSTRAINTS, critical, value),
+    )?;
+    if let Some(ski) = SubjectKeyIdentifier::from_spki(&parts.tbs.spki) {
+        set(parts, &ski.to_extension())?;
+    }
+    Ok(())
+}
+
+/// A subject and issuer that differ, so that the certificate is not
+/// self-issued (and a missing authorityKeyIdentifier is a violation).
+fn not_self_issued(parts: &mut CertParts) {
+    let named = |value: &str| Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, value))]);
+    let subject = encode(&parts.tbs.subject, &EncodeLimits::default()).ok();
+    let issuer = encode(&parts.tbs.issuer, &EncodeLimits::default()).ok();
+    if subject == issuer {
+        parts.tbs.issuer = named("issuer").to_node();
+    }
+}
+
+/// Replaces `notBefore` (index 0) or `notAfter` (1) of the validity.
+fn set_validity(parts: &mut CertParts, index: usize, time: Node) -> Result<(), ViolationError> {
+    let Body::Constructed(children) = &mut parts.tbs.validity.body else {
+        return Err(ViolationError::NotApplicable);
+    };
+    *children
+        .get_mut(index)
+        .ok_or(ViolationError::NotApplicable)? = time;
+    Ok(())
+}
+
+/// A time of a year in `years`, whole seconds, or with `fraction`
+/// nanoseconds.
+fn time_in(
+    tc: &mut TestCase,
+    years: std::ops::RangeInclusive<u64>,
+    fraction: bool,
+) -> Result<Time, ViolationError> {
+    let mut field = |lo: u64, hi: u64| integers(lo..=hi).draw(tc);
+    let narrow = |value: u64| u8::try_from(value).map_err(|_| ViolationError::NotApplicable);
+    let civil = CivilTime {
+        year: u16::try_from(field(*years.start(), *years.end())?)
+            .map_err(|_| ViolationError::NotApplicable)?,
+        month: narrow(field(1, 12)?)?,
+        day: narrow(field(1, 28)?)?,
+        hour: narrow(field(0, 23)?)?,
+        minute: narrow(field(0, 59)?)?,
+        second: narrow(field(0, 59)?)?,
+        nanos: if fraction {
+            u32::try_from(field(1, 999_999_999)?).map_err(|_| ViolationError::NotApplicable)?
+        } else {
+            0
+        },
+    };
+    Time::new(civil).map_err(|_| ViolationError::NotApplicable)
+}
+
+/// An algorithm identifier that is not `current`.
+fn another_algorithm(current: &Node) -> Node {
+    let ed25519 = sequence(vec![oid_node(oid::ED25519)]);
+    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
+    if der(current) == der(&ed25519) {
+        sequence(vec![oid_node(oid::ECDSA_WITH_SHA256)])
+    } else {
+        ed25519
+    }
+}
+
+fn policy_with(notice: UserNotice) -> CertificatePolicies {
+    CertificatePolicies {
+        policies: vec![PolicyInformation {
+            policy: oid::ANY_POLICY.to_vec(),
+            qualifiers: vec![PolicyQualifier::UserNotice(notice)],
+        }],
+    }
+}
+
+fn names_of(names: Vec<GeneralName>) -> SubjectAltName {
+    SubjectAltName { names }
+}
+
+fn constraints_of(subtree: GeneralSubtree) -> NameConstraints {
+    NameConstraints {
+        permitted: Some(vec![subtree]),
+        excluded: None,
+    }
+}
+
+fn common_name(value: &str) -> Name {
+    Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, value))])
+}
+
+/// Every violation, one entry per label. See [`EXCLUDED`] for the labels
+/// that have none.
+///
+/// The order is the order of the labels in the source, grouped by
+/// [`Scope`]; a profile picks an index, so it is part of the replay
+/// contract of a profile and entries are added at the end.
+pub fn catalog() -> &'static [CatalogEntry] {
+    CATALOG
+}
+
+const TBS: Scope = Scope::Tbs;
+
+static CATALOG: &[CatalogEntry] = &[
+    // The version, the set of extensions and the unique identifiers.
+    parts(certificate::NOT_V3_WITH_EXTENSIONS, TBS, |p, tc| {
+        p.tbs.version = if booleans().draw(tc)? {
+            Version::V1
+        } else {
+            Version::V2
+        };
+        ensure_extensions(p, tc)
+    }),
+    parts(certificate::V1_EXPLICIT, TBS, |p, _| {
+        p.tbs.version = Version::V1Explicit;
+        p.tbs.extensions.clear();
+        Ok(())
+    }),
+    parts(certificate::EXTENSION_DUPLICATE, TBS, |p, tc| {
+        ensure_extensions(p, tc)?;
+        if let Some(first) = p.tbs.extensions.first().cloned() {
+            p.tbs.extensions.push(first);
+        }
+        Ok(())
+    }),
+    parts(certificate::CRITICAL_FALSE_EXPLICIT, TBS, |p, tc| {
+        remove(p, OPAQUE_EXTENSION);
+        let node = opaque(tc)?.to_node_with_explicit_false()?;
+        p.tbs.extensions.push(node);
+        Ok(())
+    }),
+    parts(certificate::UNIQUE_ID_PRESENT, TBS, |p, tc| {
+        p.tbs.subject_unique_id = Some(unique_id(2, &bytes(1..=8).draw(tc)?));
+        Ok(())
+    }),
+    parts(certificate::UNIQUE_ID_V1, TBS, |p, tc| {
+        p.tbs.version = Version::V1;
+        p.tbs.extensions.clear();
+        p.tbs.issuer_unique_id = Some(unique_id(1, &bytes(1..=8).draw(tc)?));
+        Ok(())
+    }),
+    // Names, serial number and times.
+    parts(serial::TOO_LONG, TBS, |p, tc| {
+        p.tbs.serial = SerialViolation::TooLong.apply(&serials().draw(tc)?);
+        Ok(())
+    }),
+    parts(serial::NON_POSITIVE, TBS, |p, tc| {
+        p.tbs.serial = SerialViolation::Negative.apply(&serials().draw(tc)?);
+        Ok(())
+    }),
+    parts(serial::ZERO, TBS, |p, tc| {
+        p.tbs.serial = SerialViolation::Zero.apply(&serials().draw(tc)?);
+        Ok(())
+    }),
+    parts(time::UTC_AFTER_2049, TBS, |p, tc| {
+        let node = time_in(tc, 2061..=2100, false)?.to_node_with(TimeViolation::UtcAfter2049)?;
+        set_validity(p, 1, node)
+    }),
+    parts(time::GENERALIZED_BEFORE_2050, TBS, |p, tc| {
+        let node =
+            time_in(tc, 1990..=1999, false)?.to_node_with(TimeViolation::GeneralizedBefore2050)?;
+        set_validity(p, 0, node)
+    }),
+    parts(time::FRACTIONAL_SECONDS, TBS, |p, tc| {
+        let node =
+            time_in(tc, 2061..=2100, true)?.to_node_with(TimeViolation::FractionalSeconds)?;
+        set_validity(p, 1, node)
+    }),
+    parts(name::EMPTY_ISSUER, TBS, |p, _| {
+        p.tbs.issuer = empty_issuer();
+        Ok(())
+    }),
+    parts(name::EMPTY_RDN, TBS, |p, tc| {
+        let name = super::generate::names().draw(tc)?;
+        let at = usize::try_from(integers(0..=u64::try_from(name.0.len()).unwrap_or(0)).draw(tc)?)
+            .map_err(|_| ViolationError::NotApplicable)?;
+        p.tbs.subject = name.to_node_with_empty_rdn(at)?;
+        Ok(())
+    }),
+    parts(certificate::ALGORITHM_MISMATCH, TBS, |p, _| {
+        p.tbs.signature = another_algorithm(&p.tbs.signature);
+        Ok(())
+    }),
+    // The signature, after signing.
+    signed(
+        certificate::SIGNATURE_STALE,
+        Scope::Certificate,
+        |certificate, signing, _| {
+            deviate_signed(
+                certificate,
+                signing.signature_index,
+                signing.signer,
+                &Path(vec![2]),
+                |value| {
+                    if let Body::Primitive(contents) = &mut value.body
+                        && let Some(last) = contents.last_mut()
+                    {
+                        *last ^= 1;
+                    }
+                },
+            )
+        },
+    ),
+    signed(
+        certificate::ALGORITHM_NOT_SIGNER,
+        Scope::Certificate,
+        |certificate, signing, _| {
+            deviate_signed(
+                certificate,
+                signing.signature_index,
+                signing.signer,
+                &Path(vec![1]),
+                |algorithm| *algorithm = another_algorithm(algorithm),
+            )
+        },
+    ),
+    // basicConstraints, keyUsage, extKeyUsage.
+    parts(
+        extensions::CA_FALSE_EXPLICIT,
+        Scope::Extension(oid::BASIC_CONSTRAINTS),
+        |p, _| {
+            end_entity(p);
+            let node =
+                BasicConstraintsViolation::CaFalseExplicit.apply(&BasicConstraints::end_entity())?;
+            set_node(p, oid::BASIC_CONSTRAINTS, node);
+            Ok(())
+        },
+    ),
+    parts(
+        extensions::CA_NOT_CRITICAL,
+        Scope::Extension(oid::BASIC_CONSTRAINTS),
+        |p, _| ca(p, None, false),
+    ),
+    parts(
+        extensions::PATHLEN_WITHOUT_CA,
+        Scope::Extension(oid::BASIC_CONSTRAINTS),
+        |p, tc| {
+            end_entity(p);
+            let value = BasicConstraints {
+                ca: false,
+                path_len: Some(integers(0..=10).draw(tc)?),
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        extensions::PATHLEN_WITHOUT_KEY_CERT_SIGN,
+        Scope::Extension(oid::BASIC_CONSTRAINTS),
+        |p, tc| {
+            remove(p, oid::KEY_USAGE);
+            ca(p, Some(integers(0..=10).draw(tc)?), true)
+        },
+    ),
+    parts(
+        extensions::KEY_USAGE_EMPTY,
+        Scope::Extension(oid::KEY_USAGE),
+        |p, _| {
+            drop_path_len(p)?;
+            set(
+                p,
+                &Extension::new(oid::KEY_USAGE, true, KeyUsage::NONE.value()),
+            )
+        },
+    ),
+    parts(
+        extensions::KEY_USAGE_TRAILING_ZERO_BITS,
+        Scope::Extension(oid::KEY_USAGE),
+        |p, _| {
+            drop_path_len(p)?;
+            let node = KeyUsageViolation::TrailingZeroBits.apply(KeyUsage::DIGITAL_SIGNATURE)?;
+            set_node(p, oid::KEY_USAGE, node);
+            Ok(())
+        },
+    ),
+    parts(
+        extensions::CERT_SIGN_WITHOUT_CA,
+        Scope::Extension(oid::KEY_USAGE),
+        |p, _| {
+            end_entity(p);
+            let usage = KeyUsage::DIGITAL_SIGNATURE | KeyUsage::KEY_CERT_SIGN;
+            set(p, &Extension::new(oid::KEY_USAGE, true, usage.value()))
+        },
+    ),
+    parts(
+        extensions::EXT_KEY_USAGE_EMPTY,
+        Scope::Extension(oid::EXT_KEY_USAGE),
+        |p, _| {
+            set(
+                p,
+                &ExtKeyUsage {
+                    purposes: Vec::new(),
+                }
+                .to_extension(),
+            )
+        },
+    ),
+    // subjectAltName.
+    parts(
+        alt_name::EMPTY,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| set(p, &names_of(Vec::new()).to_extension(false)),
+    ),
+    parts(
+        alt_name::IP_BAD_LENGTH,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| {
+            set(
+                p,
+                &names_of(vec![GeneralName::Ip(vec![1; 5])]).to_extension(false),
+            )
+        },
+    ),
+    parts(
+        alt_name::DNS_NOT_IA5,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| {
+            set(
+                p,
+                &names_of(vec![GeneralName::Dns(vec![0xc3, 0xbc])]).to_extension(false),
+            )
+        },
+    ),
+    parts(
+        alt_name::RFC822_NOT_IA5,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| {
+            set(
+                p,
+                &names_of(vec![GeneralName::Rfc822(vec![0xc3, 0xbc])]).to_extension(false),
+            )
+        },
+    ),
+    parts(
+        alt_name::URI_NOT_IA5,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| {
+            set(
+                p,
+                &names_of(vec![GeneralName::Uri(vec![0xc3, 0xbc])]).to_extension(false),
+            )
+        },
+    ),
+    parts(
+        alt_name::NOT_CRITICAL_WITH_EMPTY_SUBJECT,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| {
+            p.tbs.subject = Name::default().to_node();
+            set(
+                p,
+                &names_of(vec![GeneralName::dns("a")]).to_extension(false),
+            )
+        },
+    ),
+    parts(
+        alt_name::MISSING_WITH_EMPTY_SUBJECT,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| {
+            p.tbs.subject = Name::default().to_node();
+            remove(p, oid::SUBJECT_ALT_NAME);
+            Ok(())
+        },
+    ),
+    // authorityKeyIdentifier and subjectKeyIdentifier.
+    parts(
+        key_id::AKI_CRITICAL,
+        Scope::Extension(oid::AUTHORITY_KEY_IDENTIFIER),
+        |p, tc| {
+            let value = AuthorityKeyIdentifier::from_key_id(bytes(20..=20).draw(tc)?);
+            let node = AuthorityKeyIdentifierViolation::Critical.apply(&value)?;
+            set_node(p, oid::AUTHORITY_KEY_IDENTIFIER, node);
+            Ok(())
+        },
+    ),
+    parts(
+        key_id::AKI_MISSING,
+        Scope::Extension(oid::AUTHORITY_KEY_IDENTIFIER),
+        |p, _| {
+            not_self_issued(p);
+            remove(p, oid::AUTHORITY_KEY_IDENTIFIER);
+            Ok(())
+        },
+    ),
+    parts(
+        key_id::AKI_NO_KEY_ID,
+        Scope::Extension(oid::AUTHORITY_KEY_IDENTIFIER),
+        |p, tc| {
+            let value = AuthorityKeyIdentifier {
+                key_id: None,
+                issuer: Some(vec![GeneralName::Directory(common_name("a"))]),
+                serial: Some(serials().draw(tc)?),
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        key_id::SKI_CRITICAL,
+        Scope::Extension(oid::SUBJECT_KEY_IDENTIFIER),
+        |p, _| {
+            let value = SubjectKeyIdentifier::from_spki(&p.tbs.spki)
+                .ok_or(ViolationError::NotApplicable)?;
+            let node = SubjectKeyIdentifierViolation::Critical.apply(&value)?;
+            set_node(p, oid::SUBJECT_KEY_IDENTIFIER, node);
+            Ok(())
+        },
+    ),
+    parts(
+        key_id::SKI_MISSING_IN_CA,
+        Scope::Extension(oid::SUBJECT_KEY_IDENTIFIER),
+        |p, _| {
+            ca(p, None, true)?;
+            remove(p, oid::SUBJECT_KEY_IDENTIFIER);
+            Ok(())
+        },
+    ),
+    // certificatePolicies.
+    parts(
+        policies::EMPTY,
+        Scope::Extension(oid::CERTIFICATE_POLICIES),
+        |p, _| {
+            set(
+                p,
+                &CertificatePolicies {
+                    policies: Vec::new(),
+                }
+                .to_extension(),
+            )
+        },
+    ),
+    parts(
+        policies::DUPLICATE_POLICY,
+        Scope::Extension(oid::CERTIFICATE_POLICIES),
+        |p, _| {
+            let policy = PolicyInformation::new(oid::ANY_POLICY);
+            let value = CertificatePolicies {
+                policies: vec![policy.clone(), policy],
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        policies::EXPLICIT_TEXT_TOO_LONG,
+        Scope::Extension(oid::CERTIFICATE_POLICIES),
+        |p, _| {
+            set(
+                p,
+                &policy_with(UserNotice::text(&"a".repeat(201))).to_extension(),
+            )
+        },
+    ),
+    parts(
+        policies::EXPLICIT_TEXT_TYPE,
+        Scope::Extension(oid::CERTIFICATE_POLICIES),
+        |p, _| {
+            let notice = UserNotice {
+                notice_ref: None,
+                explicit_text: Some(DisplayText::Ia5(b"a".to_vec())),
+            };
+            set(p, &policy_with(notice).to_extension())
+        },
+    ),
+    parts(
+        policies::DISPLAY_TEXT_EMPTY,
+        Scope::Extension(oid::CERTIFICATE_POLICIES),
+        |p, _| set(p, &policy_with(UserNotice::text("")).to_extension()),
+    ),
+    parts(
+        policies::ORGANIZATION_TOO_LONG,
+        Scope::Extension(oid::CERTIFICATE_POLICIES),
+        |p, _| {
+            let notice = UserNotice {
+                notice_ref: Some(NoticeReference {
+                    organization: DisplayText::Utf8("a".repeat(201)),
+                    numbers: vec![1],
+                }),
+                explicit_text: None,
+            };
+            set(p, &policy_with(notice).to_extension())
+        },
+    ),
+    // nameConstraints, which belong to a CA.
+    parts(
+        nc::NOT_CRITICAL,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, tc| {
+            ca(p, None, true)?;
+            let value = name_constraints().draw(tc)?;
+            let node = NameConstraintsViolation::NotCritical.apply(&value)?;
+            set_node(p, oid::NAME_CONSTRAINTS, node);
+            Ok(())
+        },
+    ),
+    parts(
+        nc::EMPTY,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| {
+            ca(p, None, true)?;
+            let value = NameConstraints {
+                permitted: None,
+                excluded: None,
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        nc::EMPTY_SUBTREES,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| {
+            ca(p, None, true)?;
+            let value = NameConstraints {
+                permitted: Some(Vec::new()),
+                excluded: None,
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        nc::MINIMUM_ZERO_EXPLICIT,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| subtree(p, |s| s.minimum = Some(0), GeneralName::dns("a")),
+    ),
+    parts(
+        nc::MINIMUM_NON_ZERO,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| subtree(p, |s| s.minimum = Some(1), GeneralName::dns("a")),
+    ),
+    parts(
+        nc::MAXIMUM_PRESENT,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| subtree(p, |s| s.maximum = Some(1), GeneralName::dns("a")),
+    ),
+    parts(
+        nc::IP_BAD_LENGTH,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| subtree(p, |_| {}, GeneralName::Ip(vec![1; 7])),
+    ),
+    parts(
+        nc::IP_MASK_NON_CONTIGUOUS,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| {
+            subtree(
+                p,
+                |_| {},
+                GeneralName::Ip(vec![10, 0, 0, 0, 255, 0, 255, 0]),
+            )
+        },
+    ),
+    parts(
+        nc::IP_HOST_BITS_SET,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, _| subtree(p, |_| {}, GeneralName::Ip(vec![10, 0, 0, 1, 255, 0, 0, 0])),
+    ),
+    parts(
+        nc::IN_END_ENTITY,
+        Scope::Extension(oid::NAME_CONSTRAINTS),
+        |p, tc| {
+            end_entity(p);
+            set(p, &name_constraints().draw(tc)?.to_extension())
+        },
+    ),
+    // cRLDistributionPoints.
+    parts(
+        crl_dp::EMPTY,
+        Scope::Extension(oid::CRL_DISTRIBUTION_POINTS),
+        |p, _| {
+            set(
+                p,
+                &CrlDistributionPoints { points: Vec::new() }.to_extension(),
+            )
+        },
+    ),
+    parts(
+        crl_dp::EMPTY_POINT,
+        Scope::Extension(oid::CRL_DISTRIBUTION_POINTS),
+        |p, _| {
+            let point = DistributionPoint {
+                name: None,
+                reasons: None,
+                crl_issuer: None,
+            };
+            set(
+                p,
+                &CrlDistributionPoints {
+                    points: vec![point],
+                }
+                .to_extension(),
+            )
+        },
+    ),
+    parts(
+        crl_dp::EMPTY_GENERAL_NAMES,
+        Scope::Extension(oid::CRL_DISTRIBUTION_POINTS),
+        |p, _| {
+            let point = DistributionPoint::full_name(Vec::new());
+            set(
+                p,
+                &CrlDistributionPoints {
+                    points: vec![point],
+                }
+                .to_extension(),
+            )
+        },
+    ),
+    parts(
+        crl_dp::RELATIVE_NAME_WITH_MULTIPLE_ISSUERS,
+        Scope::Extension(oid::CRL_DISTRIBUTION_POINTS),
+        |p, _| {
+            let point = DistributionPoint {
+                name: Some(DistributionPointName::RelativeToIssuer(Rdn::single(
+                    Attribute::new(oid::COMMON_NAME, "a"),
+                ))),
+                reasons: None,
+                crl_issuer: Some(vec![
+                    GeneralName::Directory(common_name("a")),
+                    GeneralName::Directory(common_name("b")),
+                ]),
+            };
+            set(
+                p,
+                &CrlDistributionPoints {
+                    points: vec![point],
+                }
+                .to_extension(),
+            )
+        },
+    ),
+    // authorityInfoAccess.
+    parts(
+        aia::CRITICAL,
+        Scope::Extension(oid::AUTHORITY_INFO_ACCESS),
+        |p, tc| {
+            let value = authority_info_access().draw(tc)?;
+            let node = AuthorityInfoAccessViolation::Critical.apply(&value)?;
+            set_node(p, oid::AUTHORITY_INFO_ACCESS, node);
+            Ok(())
+        },
+    ),
+    parts(
+        aia::EMPTY,
+        Scope::Extension(oid::AUTHORITY_INFO_ACCESS),
+        |p, _| {
+            let value = AuthorityInfoAccess {
+                descriptions: Vec::new(),
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+];
+
+/// A CA with one permitted subtree of `base`, changed by `change`.
+fn subtree(
+    parts: &mut CertParts,
+    change: impl FnOnce(&mut GeneralSubtree),
+    base: GeneralName,
+) -> Result<(), ViolationError> {
+    ca(parts, None, true)?;
+    let mut subtree = GeneralSubtree::new(base);
+    change(&mut subtree);
+    set(parts, &constraints_of(subtree).to_extension())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// The ids of the labels defined in the source of this directory.
+    fn defined_ids() -> BTreeSet<String> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/pki");
+        let mut ids = BTreeSet::new();
+        for entry in std::fs::read_dir(dir).expect("the source directory") {
+            let path = entry.expect("an entry").path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("a source file");
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("id: \"pki.")
+                    && let Some(id) = rest.split('"').next()
+                {
+                    assert!(ids.insert(format!("pki.{id}")), "{id} is defined twice");
+                }
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn every_pki_label_is_in_the_catalog_or_excluded_with_a_reason() {
+        let defined = defined_ids();
+        assert!(defined.len() > 50, "found only {}", defined.len());
+        let cataloged: Vec<&str> = catalog().iter().map(|e| e.label.id).collect();
+        let unique: BTreeSet<&str> = cataloged.iter().copied().collect();
+        assert_eq!(unique.len(), cataloged.len(), "a label has two entries");
+        let excluded: BTreeSet<&str> = EXCLUDED.iter().map(|(id, _)| *id).collect();
+        assert!(EXCLUDED.iter().all(|(_, reason)| !reason.is_empty()));
+        for id in &defined {
+            assert!(
+                unique.contains(id.as_str()) != excluded.contains(id.as_str()),
+                "{id} must be in the catalog or on the exclusion list, not both or neither"
+            );
+        }
+        for id in unique.iter().chain(&excluded) {
+            assert!(defined.contains(*id), "{id} is not a label");
+        }
+    }
+
+    #[test]
+    fn entries_have_the_scope_their_label_says() {
+        for entry in catalog() {
+            let signature = entry.label.id.starts_with("pki.signature.");
+            assert_eq!(
+                matches!(entry.apply, Apply::Signed(_)),
+                signature,
+                "{}",
+                entry.label.id
+            );
+            assert_eq!(
+                entry.applies_to == Scope::Certificate,
+                signature,
+                "{}",
+                entry.label.id
+            );
+            assert!(!entry.label.clause.is_empty(), "{}", entry.label.id);
+        }
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn every_entry_applies_to_generated_parts_and_its_label_follows() {
+        use crate::asn1::{Limits, collect_labels, parse};
+        use crate::engine::Budget;
+        use crate::pki::generate::tbs_parts;
+        use crate::pki::keys::key_indices;
+
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ed25519;
+        for entry in catalog() {
+            let mut built = 0;
+            for seed in 0..40 {
+                let mut tc = TestCase::random(seed, Budget::default());
+                let issuer = key_indices().draw(&mut tc).expect("draws");
+                let parts = tbs_parts(&pool, kind, (kind, issuer))
+                    .draw(&mut tc)
+                    .expect("draws");
+                let Ok(certificate) = entry.build(&mut tc, &pool, kind, parts) else {
+                    continue;
+                };
+                built += 1;
+                let labels = collect_labels(&certificate);
+                assert!(
+                    labels.iter().any(|(_, l)| *l == entry.label),
+                    "{} seed {seed}: {:?}",
+                    entry.label.id,
+                    labels.iter().map(|(_, l)| l.id).collect::<Vec<_>>()
+                );
+                let der = encode(&certificate, &EncodeLimits::default()).expect("encodes");
+                parse(&der, Limits::default()).expect("parses");
+            }
+            assert!(built >= 30, "{} built {built} of 40", entry.label.id);
+        }
+    }
+}

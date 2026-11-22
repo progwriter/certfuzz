@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Rules that hold or not for a whole certificate, and the labels that say
+//! so: [`label_certificate_rules`], which labels a built TBSCertificate with
+//! every one that is broken, and [`check_certificate`], which finds them
+//! again in any certificate tree.
+//!
+//! Owns the list of certificate-level rules and how each is decided from a
+//! tree. Must not contain builders, nor decide what a profile generates.
+
+use super::alt_name::context;
+use super::certificate::{
+    ALGORITHM_MISMATCH, CRITICAL_FALSE_EXPLICIT, EXTENSION_DUPLICATE, NOT_V3_WITH_EXTENSIONS,
+    UNIQUE_ID_PRESENT, UNIQUE_ID_V1, V1_EXPLICIT,
+};
+use super::tbs_view::{extension_list, fields};
+use super::{
+    ViolationError, label_aki_without_key_id, label_ca_not_critical, label_cert_sign_without_ca,
+    label_missing_aki, label_missing_san, label_missing_ski_in_ca,
+    label_name_constraints_in_end_entity, label_noncritical_san,
+    label_pathlen_without_key_cert_sign,
+};
+use crate::asn1::{Body, Class, EncodeLimits, Label, Node, collect_labels, encode};
+
+/// The rules of [`label_certificate_rules`], each the function of the same
+/// name that decides from the tree.
+type Rule = fn(&mut Node) -> Result<(), ViolationError>;
+
+const RULES: &[Rule] = &[
+    label_missing_aki,
+    label_noncritical_san,
+    label_name_constraints_in_end_entity,
+    label_ca_not_critical,
+    label_cert_sign_without_ca,
+    label_pathlen_without_key_cert_sign,
+    label_missing_ski_in_ca,
+    label_aki_without_key_id,
+    label_missing_san,
+];
+
+/// Labels the built TBSCertificate `tbs` with every rule of a whole
+/// certificate that is broken in it: [`label_missing_aki`] (not for a
+/// certificate whose issuer and subject names are equal, which is taken as
+/// self-signed and may omit the extension, RFC 5280 4.2.1.1),
+/// [`label_noncritical_san`], [`label_name_constraints_in_end_entity`],
+/// [`label_ca_not_critical`], [`label_cert_sign_without_ca`],
+/// [`label_pathlen_without_key_cert_sign`], [`label_missing_ski_in_ca`],
+/// [`label_aki_without_key_id`] and [`label_missing_san`]. A rule that does
+/// not apply is skipped; a rule that does is labeled once.
+///
+/// Whether the keys of a self-issued certificate match is not decided
+/// here: a caller that builds a certificate with a key that is not its
+/// issuer's, under the name of its subject, and no authorityKeyIdentifier,
+/// has a label to add itself.
+pub fn label_certificate_rules(tbs: &mut Node) {
+    let self_issued = fields(tbs).is_some_and(|f| {
+        let Body::Constructed(children) = &tbs.body else {
+            return false;
+        };
+        children
+            .get(f.subject - 2)
+            .zip(children.get(f.subject))
+            .is_some_and(|(issuer, subject)| der(issuer) == der(subject))
+    });
+    for (index, rule) in RULES.iter().enumerate() {
+        if index == 0 && self_issued {
+            continue;
+        }
+        let _ = rule(tbs);
+    }
+}
+
+/// The ids of the labels [`check_certificate`] can find: the rules it
+/// decides from the tree of a certificate, which needs no decoding of an
+/// extension value beyond cA, the path length, the keyUsage bits and the
+/// first fields of the authorityKeyIdentifier.
+pub const CHECKED: &[&str] = &[
+    "pki.version.not-v3-with-extensions",
+    "pki.version.v1-explicit",
+    "pki.unique-id.present",
+    "pki.unique-id.v1",
+    "pki.extension.duplicate",
+    "pki.extension.critical-false-explicit",
+    "pki.algorithm.mismatch",
+    "pki.aki.missing",
+    "pki.aki.no-key-identifier",
+    "pki.san.not-critical-with-empty-subject",
+    "pki.san.missing-with-empty-subject",
+    "pki.name-constraints.in-end-entity",
+    "pki.basic-constraints.ca-not-critical",
+    "pki.basic-constraints.pathlen-without-key-cert-sign",
+    "pki.key-usage.cert-sign-without-ca",
+    "pki.ski.missing-in-ca",
+];
+
+/// Removes the content labels of `node` and every node below it.
+fn strip_labels(node: &mut Node) {
+    node.content_labels.clear();
+    if let Body::Constructed(children) = &mut node.body {
+        for child in children {
+            strip_labels(child);
+        }
+    }
+}
+
+fn der(node: &Node) -> Option<Vec<u8>> {
+    encode(node, &EncodeLimits::default()).ok()
+}
+
+fn integer_contents(node: &Node) -> Option<&[u8]> {
+    match (&node.body, node.tag.class, node.tag.number) {
+        (Body::Primitive(contents), Class::Universal, 2) => Some(contents),
+        _ => None,
+    }
+}
+
+/// The version and unique identifier labels of a TBSCertificate.
+fn field_labels(tbs: &Node, found: &mut Vec<Label>) {
+    let Body::Constructed(children) = &tbs.body else {
+        return;
+    };
+    let version = children
+        .first()
+        .filter(|c| c.tag == context(0, true))
+        .map(|wrapper| match &wrapper.body {
+            Body::Constructed(inner) => inner.first().and_then(integer_contents),
+            _ => None,
+        });
+    // An absent version is v1; a `[0]` that does not hold an INTEGER is
+    // not any version.
+    let (is_v1, is_v3) = match version {
+        None => (true, false),
+        Some(Some(contents)) => (contents == [0], contents == [2]),
+        Some(None) => (false, false),
+    };
+    if version.is_some() && is_v1 {
+        found.push(V1_EXPLICIT);
+    }
+    for child in children {
+        let unique = child.tag.class == Class::ContextSpecific
+            && matches!(child.tag.number, 1 | 2)
+            && !child.tag.constructed;
+        if unique {
+            found.push(UNIQUE_ID_PRESENT);
+            if is_v1 {
+                found.push(UNIQUE_ID_V1);
+            }
+        }
+    }
+    if !is_v3 && extension_list(tbs).is_some_and(|list| !list.is_empty()) {
+        found.push(NOT_V3_WITH_EXTENSIONS);
+    }
+}
+
+/// The extension labels that follow from the extension SEQUENCEs alone.
+fn extension_labels(tbs: &Node, found: &mut Vec<Label>) {
+    let Some(list) = extension_list(tbs) else {
+        return;
+    };
+    let mut seen: Vec<&[u8]> = Vec::new();
+    for extension in list {
+        let Body::Constructed(parts) = &extension.body else {
+            continue;
+        };
+        if let Some(Body::Primitive(id)) = parts.first().map(|p| &p.body) {
+            if seen.contains(&id.as_slice()) {
+                found.push(EXTENSION_DUPLICATE);
+            }
+            seen.push(id);
+        }
+        let explicit_false = parts.len() == 3
+            && matches!(parts.get(1).map(|p| &p.body), Some(Body::Primitive(flag)) if flag == &[0]);
+        if explicit_false {
+            found.push(CRITICAL_FALSE_EXPLICIT);
+        }
+    }
+}
+
+/// The profile rules that can be decided from the tree of `cert`, a
+/// Certificate SEQUENCE (built, or read back with `Parsed::to_node`), as
+/// labels; the ids are [`CHECKED`]. Labels already on the tree are
+/// ignored: they are what a generator claimed, and this is the check of
+/// that claim from the structure.
+///
+/// A certificate whose issuer and subject names are equal is taken as
+/// self-signed and may omit the authorityKeyIdentifier (RFC 5280 4.2.1.1);
+/// whether the keys match is not checked. Rules about an extension that
+/// is absent (or a name that is missing) are decided from the tree, so a
+/// value that cannot be read from the tree never makes a rule hold or
+/// fail.
+///
+/// Not checked: the labels of one value (a criticality of a single
+/// extension, an empty list, a string type), the serial number and time
+/// labels, the signature labels (`pki.signature.*`), which need the
+/// signer, and anything about the algorithm of the key.
+pub fn check_certificate(cert: &Node) -> Vec<Label> {
+    let Body::Constructed(parts) = &cert.body else {
+        return Vec::new();
+    };
+    let [tbs, algorithm, _] = parts.as_slice() else {
+        return Vec::new();
+    };
+    let mut tbs = tbs.clone();
+    strip_labels(&mut tbs);
+    let mut found = Vec::new();
+    field_labels(&tbs, &mut found);
+    extension_labels(&tbs, &mut found);
+    let signature_index = usize::from(
+        matches!(&tbs.body, Body::Constructed(c) if c.first().is_some_and(|f| f.tag == context(0, true))),
+    ) + 1;
+    if let Body::Constructed(fields) = &tbs.body
+        && fields
+            .get(signature_index)
+            .is_some_and(|field| der(field) != der(algorithm))
+    {
+        found.push(ALGORITHM_MISMATCH);
+    }
+    label_certificate_rules(&mut tbs);
+    found.extend(collect_labels(&tbs).into_iter().map(|(_, label)| label));
+    found
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::asn1::{Limits, parse};
+    use crate::engine::{Budget, Generator, TestCase};
+    use crate::pki::catalog;
+    use crate::pki::generate::{CertParts, sign_parts_node, tbs_parts};
+    use crate::pki::keys::{KeyKind, KeyPool, key_indices};
+
+    const KIND: KeyKind = KeyKind::Ed25519;
+
+    fn ids(labels: &[Label]) -> BTreeSet<&'static str> {
+        labels.iter().map(|l| l.id).collect()
+    }
+
+    fn conforming(pool: &KeyPool, seed: u64) -> (TestCase, CertParts) {
+        let mut tc = TestCase::random(seed, Budget::default());
+        let issuer = key_indices().draw(&mut tc).expect("draws");
+        let parts = tbs_parts(pool, KIND, (KIND, issuer))
+            .draw(&mut tc)
+            .expect("draws");
+        (tc, parts)
+    }
+
+    fn read_back(certificate: &Node) -> Node {
+        let der = encode(certificate, &EncodeLimits::default()).expect("encodes");
+        parse(&der, Limits::default())
+            .expect("parses")
+            .to_node()
+            .expect("one root")
+    }
+
+    #[test]
+    fn conforming_certificates_have_no_label_and_read_back_the_same() {
+        let pool = KeyPool::new(1);
+        for seed in 0..200 {
+            let (mut tc, parts) = conforming(&pool, seed);
+            let (certificate, _) = sign_parts_node(&mut tc, &pool, KIND, &parts).expect("signs");
+            assert!(collect_labels(&certificate).is_empty(), "seed {seed}");
+            assert!(check_certificate(&certificate).is_empty(), "seed {seed}");
+            assert!(
+                check_certificate(&read_back(&certificate)).is_empty(),
+                "seed {seed}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_finds_each_checked_rule_in_the_tree_and_in_the_bytes_read_back() {
+        let pool = KeyPool::new(1);
+        let mut checked = BTreeSet::new();
+        for entry in catalog() {
+            if !CHECKED.contains(&entry.label.id) {
+                continue;
+            }
+            let mut found = false;
+            for seed in 0..20 {
+                let (mut tc, parts) = conforming(&pool, seed);
+                let Ok(certificate) = entry.build(&mut tc, &pool, KIND, parts) else {
+                    continue;
+                };
+                found = true;
+                let claimed: BTreeSet<&str> = collect_labels(&certificate)
+                    .iter()
+                    .map(|(_, l)| l.id)
+                    .filter(|id| CHECKED.contains(id))
+                    .collect();
+                // The labels on the tree and what the structure says agree.
+                assert_eq!(ids(&check_certificate(&certificate)), claimed, "{seed}");
+                assert!(claimed.contains(entry.label.id), "{}", entry.label.id);
+                // The reader's tree has no labels, and check needs none.
+                let read = check_certificate(&read_back(&certificate));
+                assert_eq!(ids(&read), claimed, "{} seed {seed}", entry.label.id);
+            }
+            assert!(found, "{} never built", entry.label.id);
+            checked.insert(entry.label.id);
+        }
+        // Every id of CHECKED is a catalog label that was exercised.
+        assert_eq!(checked, CHECKED.iter().copied().collect());
+    }
+
+    #[test]
+    fn a_self_issued_certificate_may_omit_the_aki_and_a_missing_one_is_found_otherwise() {
+        let pool = KeyPool::new(1);
+        let (mut tc, mut parts) = conforming(&pool, 3);
+        parts.tbs.issuer = parts.tbs.subject.clone();
+        parts.tbs.extensions.retain(|e| {
+            crate::pki::tbs_view::extension_flags(e, crate::pki::oid::AUTHORITY_KEY_IDENTIFIER)
+                .is_none()
+        });
+        let (certificate, _) = sign_parts_node(&mut tc, &pool, KIND, &parts).expect("signs");
+        assert!(check_certificate(&certificate).is_empty());
+        parts.tbs.issuer = crate::pki::Name::default().to_node();
+        let (certificate, _) = sign_parts_node(&mut tc, &pool, KIND, &parts).expect("signs");
+        assert!(ids(&check_certificate(&certificate)).contains("pki.aki.missing"));
+    }
+
+    #[test]
+    fn check_ignores_what_it_does_not_decide() {
+        // The labels of one value are not rules of the certificate.
+        let pool = KeyPool::new(1);
+        for entry in catalog() {
+            if CHECKED.contains(&entry.label.id) || entry.label.id.starts_with("pki.signature.") {
+                continue;
+            }
+            let (mut tc, parts) = conforming(&pool, 5);
+            let Ok(certificate) = entry.build(&mut tc, &pool, KIND, parts) else {
+                continue;
+            };
+            let found = check_certificate(&certificate);
+            assert!(
+                !ids(&found).contains(entry.label.id),
+                "{} is claimed to be unchecked",
+                entry.label.id
+            );
+        }
+        assert!(check_certificate(&crate::asn1::sequence(Vec::new())).is_empty());
+    }
+}

@@ -62,7 +62,12 @@
 //!   the Certificate (`pki.algorithm.mismatch` when the two algorithm
 //!   identifiers differ), [`deviate_signed`] to change a node afterwards,
 //!   which leaves the signature stale (`pki.signature.stale`), and
-//!   [`resign`].
+//!   [`resign`];
+//! - the violation [`catalog`]: one [`CatalogEntry`] for every `pki.*`
+//!   label (or a reason on [`EXCLUDED`]), which applies it to the
+//!   [`generate::CertParts`] of a conforming certificate or to the signed
+//!   certificate, and [`label_certificate_rules`] and [`check_certificate`],
+//!   which decide the labels about a whole certificate from its tree.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -70,6 +75,7 @@
 mod aia;
 mod algorithm;
 mod alt_name;
+mod catalog;
 mod certificate;
 mod crl_dp;
 #[cfg(feature = "dsa")]
@@ -91,6 +97,7 @@ mod policies;
 mod rng;
 #[cfg(feature = "rsa")]
 mod rsa;
+mod rules;
 mod serial;
 mod signer;
 mod tbs_view;
@@ -102,6 +109,7 @@ pub use algorithm::{
     signature_algorithm,
 };
 pub use alt_name::{GeneralName, SubjectAltName, label_missing_san, label_noncritical_san};
+pub use catalog::{Apply, CatalogEntry, EXCLUDED, PartsFn, Scope, SignedFn, Signing, catalog};
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
 };
@@ -136,6 +144,7 @@ pub use policies::{
 pub use rng::SeedRng;
 #[cfg(feature = "rsa")]
 pub use rsa::{RsaPublicKey, RsaSigner};
+pub use rules::{CHECKED, check_certificate, label_certificate_rules};
 pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
 pub use signer::{KeySigner, SignError, Signer};
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
@@ -153,4 +162,7 @@ pub enum ViolationError {
     /// The result could not be encoded.
     #[error("{0}")]
     Encode(#[from] crate::asn1::EncodeError),
+    /// The case ended while a value for the violation was drawn.
+    #[error("{0}")]
+    Draw(#[from] crate::engine::Stop),
 }

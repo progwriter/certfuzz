@@ -31,31 +31,31 @@ const BIT_STRING: u32 = 3;
 /// length of the SHA-1 hash RFC 5280 describes.
 const KEY_IDENTIFIER_OCTETS: usize = 20;
 
-const AKI_CRITICAL: Label = Label {
+pub(super) const AKI_CRITICAL: Label = Label {
     id: "pki.aki.critical",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const AKI_MISSING: Label = Label {
+pub(super) const AKI_MISSING: Label = Label {
     id: "pki.aki.missing",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const AKI_NO_KEY_ID: Label = Label {
+pub(super) const AKI_NO_KEY_ID: Label = Label {
     id: "pki.aki.no-key-identifier",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const SKI_MISSING_IN_CA: Label = Label {
+pub(super) const SKI_MISSING_IN_CA: Label = Label {
     id: "pki.ski.missing-in-ca",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.2"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const SKI_CRITICAL: Label = Label {
+pub(super) const SKI_CRITICAL: Label = Label {
     id: "pki.ski.critical",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.2"],
     kind: LabelKind::ValidDer,

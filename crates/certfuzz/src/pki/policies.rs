@@ -13,31 +13,31 @@ use crate::asn1::{
     visible,
 };
 
-const EMPTY: Label = Label {
+pub(super) const EMPTY: Label = Label {
     id: "pki.certificate-policies.empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const DUPLICATE_POLICY: Label = Label {
+pub(super) const DUPLICATE_POLICY: Label = Label {
     id: "pki.certificate-policies.duplicate-policy",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const EXPLICIT_TEXT_TOO_LONG: Label = Label {
+pub(super) const EXPLICIT_TEXT_TOO_LONG: Label = Label {
     id: "pki.certificate-policies.explicit-text-too-long",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const DISPLAY_TEXT_EMPTY: Label = Label {
+pub(super) const DISPLAY_TEXT_EMPTY: Label = Label {
     id: "pki.certificate-policies.display-text-empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const ORGANIZATION_TOO_LONG: Label = Label {
+pub(super) const ORGANIZATION_TOO_LONG: Label = Label {
     id: "pki.certificate-policies.organization-too-long",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
     kind: LabelKind::ValidDer,
@@ -46,7 +46,7 @@ const ORGANIZATION_TOO_LONG: Label = Label {
 /// RFC 6818 3 replaces the paragraph of RFC 5280 4.2.1.4 on `explicitText`:
 /// IA5String is the type a conforming CA must not use, and VisibleString
 /// and BMPString are acceptable (UTF8String is still recommended).
-const EXPLICIT_TEXT_TYPE: Label = Label {
+pub(super) const EXPLICIT_TEXT_TYPE: Label = Label {
     id: "pki.certificate-policies.explicit-text-type",
     clause: &["https://www.rfc-editor.org/rfc/rfc6818#section-3"],
     kind: LabelKind::ValidDer,

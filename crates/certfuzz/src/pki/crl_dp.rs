@@ -10,25 +10,25 @@ use super::name::Rdn;
 use super::oid;
 use crate::asn1::{Label, LabelKind, Node, Visibility, bit_string, explicit, implicit, sequence};
 
-const EMPTY: Label = Label {
+pub(super) const EMPTY: Label = Label {
     id: "pki.crl-dp.empty",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const EMPTY_GENERAL_NAMES: Label = Label {
+pub(super) const EMPTY_GENERAL_NAMES: Label = Label {
     id: "pki.crl-dp.empty-general-names",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const RELATIVE_NAME_WITH_MULTIPLE_ISSUERS: Label = Label {
+pub(super) const RELATIVE_NAME_WITH_MULTIPLE_ISSUERS: Label = Label {
     id: "pki.crl-dp.relative-name-with-multiple-issuers",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-const EMPTY_POINT: Label = Label {
+pub(super) const EMPTY_POINT: Label = Label {
     id: "pki.crl-dp.empty-point",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
     kind: LabelKind::ValidDer,

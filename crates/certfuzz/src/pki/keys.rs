@@ -264,6 +264,11 @@ impl KeyPool {
         }
     }
 
+    /// The pool seed the keys are derived from.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
     /// The key `(kind, index)`, derived on first use.
     ///
     /// # Errors
