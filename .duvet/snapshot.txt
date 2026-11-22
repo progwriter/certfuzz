@@ -361,6 +361,7 @@ SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
     TEXT[test]: Subscriber Certificates issued on or after 2026-03-15 and before 2027-03-15 SHOULD NOT have a Validity Period greater than 199 days and MUST NOT have a Validity Period greater than 200 days.
     TEXT[test]: Subscriber Certificates issued on or after 2027-03-15 and before 2029-03-15 SHOULD NOT have a Validity Period greater than 99 days and MUST NOT have a Validity Period greater than 100 days.
     TEXT[test]: Subscriber Certificates issued on or after 2029-03-15 SHOULD NOT have a Validity Period greater than 46 days and MUST NOT have a Validity Period greater than 47 days.
+    TEXT[implementation]: For the purpose of calculations, a day is measured as 86,400 seconds. Any amount of time greater than this, including fractional seconds and/or leap seconds, shall represent an additional day. For this reason, Subscriber Certificates SHOULD NOT be issued for the maximum permissible time by default, in order to account for such adjustments.
 
   SECTION: [7.1.1 Version number(s)](#7-1-1-version-number-s)
     TEXT[test]: Certificates MUST be of type X.509 v3.
@@ -474,10 +475,10 @@ SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
     TEXT[test]: | `notAfter`  | The time of signing | Unspecified |
 
   SECTION: [7.1.2.10.2 CA Certificate Naming](#7-1-2-10-2-ca-certificate-naming)
-    TEXT[test]: | `countryName`            | MUST            | The two-letter ISO 3166-1 country code for the country in which the CA's place of business is located. | [Section 3.2.2.3](#3223-verification-of-country) |
-    TEXT[test]: | `organizationName`       | MUST            | The CA's name or DBA. The CA MAY include information in this field that differs slightly from the verified name, such as common variations or abbreviations, provided that the CA documents the difference and any abbreviations used are locally accepted abbreviations; e.g. if the official record shows "Company Name Incorporated", the CA MAY use "Company Name Inc." or "Company Name". | [Section 3.2.2.2](#3222-dbatradename) |
+    TEXT[implementation,test]: | `countryName`            | MUST            | The two-letter ISO 3166-1 country code for the country in which the CA's place of business is located. | [Section 3.2.2.3](#3223-verification-of-country) |
+    TEXT[implementation,test]: | `organizationName`       | MUST            | The CA's name or DBA. The CA MAY include information in this field that differs slightly from the verified name, such as common variations or abbreviations, provided that the CA documents the difference and any abbreviations used are locally accepted abbreviations; e.g. if the official record shows "Company Name Incorporated", the CA MAY use "Company Name Inc." or "Company Name". | [Section 3.2.2.2](#3222-dbatradename) |
     TEXT[test]: | `organizationalUnitName`  | This attribute MUST NOT be included in Root CA Certificates defined in [Section 7.1.2.1](#7121-root-ca-certificate-profile) or TLS Subordinate CA Certificates defined in [Section 7.1.2.5](#7125-technically-constrained-tls-subordinate-ca-certificate-profile) or Technically-Constrained TLS Subordinate CA Certificates defined in [Section 7.1.2.6](#7126-tls-subordinate-ca-certificate-profile). This attribute SHOULD NOT be included in other types of CA Certificates. | -           | -           |
-    TEXT[test]: | `commonName`             | MUST            | The contents SHOULD be an identifier for the certificate such that the certificate's Name is unique across all certificates issued by the issuing certificate. | |
+    TEXT[implementation,test]: | `commonName`             | MUST            | The contents SHOULD be an identifier for the certificate such that the certificate's Name is unique across all certificates issued by the issuing certificate. | |
 
   SECTION: [7.1.2.10.3 CA Certificate Authority Information Access](#7-1-2-10-3-ca-certificate-authority-information-access)
     TEXT[test]: | Any other value                             | -                           | MUST NOT     | -          | No other `accessMethod`s may be used. |
@@ -487,7 +488,7 @@ SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
 
   SECTION: [7.1.2.10.5 CA Certificate Certificate Policies](#7-1-2-10-5-ca-certificate-certificate-policies)
     TEXT[test]: |     `anyPolicy`          | MUST NOT        | The `anyPolicy` Policy Identifier MUST NOT be present. |
-    TEXT[test]: The Policy Restricted profile RECOMMENDS that the first `PolicyInformation` value within the Certificate Policies extension contains the Reserved Certificate Policy Identifier (see [7.1.6.1](#7161-reserved-certificate-policy-identifiers))[^first_policy_note]. Regardless of the order of `PolicyInformation` values, the Certificate Policies extension MUST contain exactly one Reserved Certificate Policy Identifier.
+    TEXT[implementation,test]: The Policy Restricted profile RECOMMENDS that the first `PolicyInformation` value within the Certificate Policies extension contains the Reserved Certificate Policy Identifier (see [7.1.6.1](#7161-reserved-certificate-policy-identifiers))[^first_policy_note]. Regardless of the order of `PolicyInformation` values, the Certificate Policies extension MUST contain exactly one Reserved Certificate Policy Identifier.
     TEXT[test]: | Any other qualifier                  | MUST NOT     | -              | -             |
 
   SECTION: [7.1.2.10.6 CA Certificate Extended Key Usage](#7-1-2-10-6-ca-certificate-extended-key-usage)

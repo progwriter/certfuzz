@@ -106,9 +106,9 @@ const POLICY_OIDS: [&[u8]; 2] = [
     &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x02],
 ];
 
-/// The most days after the signing time that a validation time is drawn:
-/// inside the validity of every certificate of the chain.
-const TIME_DAYS_MAX: u64 = 364;
+/// The most days after the signing time that a validation time is drawn
+/// for a chain of minimal certificates: inside the validity of every one.
+pub(super) const TIME_DAYS_MAX: u64 = 364;
 
 /// The deepest `max_depth` drawn.
 const MAX_DEPTH_DRAWN: u64 = 6;
@@ -131,7 +131,9 @@ fn present(tc: &mut TestCase, one_in: u64) -> Result<bool, Stop> {
 
 /// A context drawn from `tc` for a chain signed at `signing` whose leaf has
 /// the SAN names `names`. Every option is a draw whose smallest value is
-/// "not set", and the time is the signing time at its smallest.
+/// "not set", and the time is the signing time at its smallest and
+/// `days_max` days after it at most, which is inside the validity of every
+/// certificate.
 ///
 /// # Errors
 ///
@@ -139,9 +141,10 @@ fn present(tc: &mut TestCase, one_in: u64) -> Result<bool, Stop> {
 pub(super) fn draw_context(
     tc: &mut TestCase,
     signing: i64,
+    days_max: u64,
     names: &[PeerName],
 ) -> Result<ChainContext, Stop> {
-    let days = integers(0..=TIME_DAYS_MAX).draw(tc)?;
+    let days = integers(0..=days_max).draw(tc)?;
     let days = i64::try_from(days).map_err(|_| Stop::Invalid)?;
     let purpose = if present(tc, PURPOSE_ONE_IN)? {
         Some(match integers(0..=2).draw(tc)? {
@@ -207,7 +210,7 @@ mod tests {
         let runs = 4000;
         for seed in 0..runs {
             let mut tc = TestCase::random(seed, Budget::default());
-            let c = draw_context(&mut tc, 0, &names).expect("draws");
+            let c = draw_context(&mut tc, 0, TIME_DAYS_MAX, &names).expect("draws");
             let set = [
                 c.purpose.is_some(),
                 c.peer_name.is_some(),

@@ -18,7 +18,7 @@
 //! test checks it).
 
 use super::chain::{
-    AkiMode, Anchor, Build, Link, PathCase, Role, Topology, build_graph, sign_graph,
+    AkiMode, Anchor, Build, EdgeProfile, Link, PathCase, Role, Topology, build_graph, sign_graph,
 };
 use super::chain_context::{ChainContext, leaf_names};
 use super::chain_defect::EdgeDefect;
@@ -285,7 +285,8 @@ pub fn bettertls_case(
         return Err(Stop::Invalid);
     }
     let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
-    let signing = signing_times(2000..=2060).draw(&mut tc)?.unix_seconds();
+    let signing_time = signing_times(2000..=2060).draw(&mut tc)?;
+    let signing = signing_time.unix_seconds();
     let names = leaf_names(false);
     let context = ChainContext {
         time: signing,
@@ -305,9 +306,11 @@ pub fn bettertls_case(
             names,
             time: signing,
             order,
+            profile: EdgeProfile::Minimal,
+            signing: signing_time,
         },
     )?;
-    let mut built = sign_graph(&mut tc, pool, graph_built, context)?;
+    let mut built = sign_graph(&mut tc, pool, graph_built, context, EdgeProfile::Minimal)?;
     let invalid: Vec<String> = case
         .invalid
         .iter()

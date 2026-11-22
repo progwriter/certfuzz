@@ -144,6 +144,9 @@ pub(super) fn value_root(extension: &Node) -> Option<Node> {
 /// The policyIdentifier of each PolicyInformation of the
 /// certificatePolicies among `extensions`, as OID contents octets, in
 /// order; empty without the extension or if its value cannot be read.
+/// Reachability reads it from certificates the generator built, which are
+/// canonical, so an unreadable value does not come up there; it would read
+/// as no policy, which stops an explicit policy rather than meeting one.
 pub(super) fn policy_ids(extensions: &[Node]) -> Vec<Vec<u8>> {
     let Some(root) = find_extension(extensions, oid::CERTIFICATE_POLICIES)
         .and_then(|(extension, _)| value_root(extension))

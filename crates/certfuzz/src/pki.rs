@@ -86,7 +86,8 @@
 //!   case and generate certificates that conform at every level
 //!   ([`BrLevel`]), [`check_br`], which decides the `br.*` rules of
 //!   [`BR_LABELS`] from a tree, and [`br_catalog`], the violations of the
-//!   profiles, each of which makes one rule fail.
+//!   profiles, each of which makes one rule fail. The parts of each role come
+//!   from [`generate_parts`], which a chain uses too ([`BrInput::Edge`]).
 //! - the chain backbone ([`ChainGraph`] of [`Entity`]s and [`Edge`]s, a
 //!   certificate each) and [`ChainProfile`], which generates a straight
 //!   chain from a root through CAs (up to four by default, [`DEPTH_LIMIT`]
@@ -98,9 +99,11 @@
 //!   [`EdgeDefect`]s change one edge each, most of them to break a step of
 //!   RFC 5280 section 6 (a purpose or a peer name the leaf lacks is the
 //!   application's rule, labelled on the case), and the expectation then
-//!   names the labels that stop every path. [`bettertls_cases`] builds the
-//!   explicit test cases of the BetterTLS path-building suite (Netflix) on
-//!   its LINEAR, TWO_ROOTS and FIGURE_SEVEN [`TrustGraph`]s as chain cases.
+//!   names the labels that stop every path. The certificates are minimal
+//!   or, with [`ChainProfile::br`], those of the Baseline Requirements for
+//!   each role ([`EdgeProfile`]). [`bettertls_cases`] builds the explicit
+//!   test cases of the BetterTLS path-building suite (Netflix) on its
+//!   LINEAR, TWO_ROOTS and FIGURE_SEVEN [`TrustGraph`]s as chain cases.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -156,8 +159,8 @@ pub use algorithm::{
 };
 pub use alt_name::{GeneralName, SubjectAltName, label_missing_san, label_noncritical_san};
 pub use br::{
-    BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrError, BrIntermediate, BrLeaf, BrParts, BrRoot, LeafNames,
-    br_parts, ca_name, check_key_kind, label_br, leaf_validity_days,
+    BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrEdge, BrError, BrInput, BrIntermediate, BrLeaf, BrParts,
+    BrRoot, LeafNames, ca_name, check_key_kind, generate_parts, label_br, leaf_validity_days,
 };
 pub use br_catalog::{BR_EXCLUDED, BrEntry, BrFn, br_catalog};
 pub use br_rules::{
@@ -171,7 +174,7 @@ pub use certificate::{
 };
 pub use chain::{
     AkiMode, Anchor, CHAIN, ChainGraph, ChainProfile, DEFAULT_DEFECTS_MAX, DEFAULT_DEPTH_MAX,
-    DEPTH_LIMIT, Edge, Entity, EntityId, Expectation, PathCase, Role, chain_cases,
+    DEPTH_LIMIT, Edge, EdgeProfile, Entity, EntityId, Expectation, PathCase, Role, chain_cases,
 };
 pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
 pub use chain_defect::EdgeDefect;

@@ -24,9 +24,14 @@
 //! delegated or assigned. The other labels are random LDH strings, which
 //! the CA is not expected to have validated.
 //!
-//! Owns the generation of conforming certificates and the signing-time
-//! rules of the generator. Must not contain the rules ([`check_br`]) or the
-//! violations.
+//! The parts of each role come from [`generate_parts`], for a certificate
+//! of its own or for one of a chain ([`BrInput::Edge`]), which fixes the
+//! keys, names and validity, and the extensions that path validation reads
+//! (see [`BrEdge`]).
+//!
+//! Owns the generation of conforming certificates, their parts for a chain
+//! and the signing-time rules of the generator. Must not contain the rules
+//! ([`check_br`]), the violations or the chain's graph.
 
 use super::aia::{AccessDescription, AuthorityInfoAccess};
 use super::alt_name::{GeneralName, SubjectAltName};
@@ -50,6 +55,7 @@ use super::profile::{
     Case, KeyPair, Picked, Profile, Violations, config_string, make_case, pick_violation,
     signing_times,
 };
+use super::serial::Serial;
 use super::signer::Signer;
 use super::time::{Time, Validity};
 use super::{Tbs, ViolationError};
@@ -359,38 +365,63 @@ fn extension(tc: &mut TestCase, e: Extension) -> Result<Node, Stop> {
     e.to_node().map_err(|_| tc.reject())
 }
 
-/// The parts of a conforming certificate of `role`, signed at `signing`
-/// (drawn if `None`), whose subject is a key of `subject` and whose issuer
-/// is a key of `issuer` (the subject's own, for a root).
-///
-/// # Errors
-///
-/// [`Stop`] if the case ends or is rejected.
-pub fn br_parts(
-    tc: &mut TestCase,
-    pool: &KeyPool,
-    role: BrRole,
-    (subject, issuer): (KeyKind, KeyKind),
-    signing: Option<Time>,
-) -> Result<BrParts, Stop> {
-    let signing = match signing {
-        Some(time) => time,
-        None => signing_times(2016..=2035).draw(tc)?,
-    };
-    let (subject_index, subject_key) = pool.draw(tc, subject)?;
-    let issuer_index = if role == BrRole::Root {
-        subject_index
-    } else {
-        key_indices().draw(tc)?
-    };
-    let issuer_key = pool.signer(issuer, issuer_index).map_err(|_| tc.reject())?;
-    let serial = serials().draw(tc)?;
-    let issuer_name = ca_names().draw(tc)?;
-    let subject_spki = subject_key.subject_public_key_info();
-    let issuer_spki = issuer_key.subject_public_key_info();
-    let signing_seconds = signing.unix_seconds();
+/// What a chain decides about one of its certificates
+/// ([`BrInput::Edge`]): the keys, the names, the validity and the signing
+/// time. What path validation reads of the extensions is fixed rather
+/// than drawn, so that reachability knows it: a CA asserts the
+/// domain-validated policy (2.23.140.1.2.1, the one a Subscriber
+/// certificate asserts) and has no pathLenConstraint, and the extKeyUsage
+/// of a CA or a leaf has serverAuth and clientAuth. Then no purpose of the
+/// context and no pathLenConstraint stops a path through it (the context's
+/// depth limit still may), and an explicit policy is
+/// met if the user-initial-policy-set is any-policy or holds the
+/// domain-validated policy; a set of other policies is not met, which
+/// reachability expects. The rest is drawn as for one certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrEdge {
+    /// The signing time of the chain.
+    pub signing: Time,
+    /// The subject's key, as its kind and pool index.
+    pub subject: (KeyKind, u8),
+    /// The issuer's key, which signs (the subject's, for a root).
+    pub issuer: (KeyKind, u8),
+    /// The subject of a CA certificate; for a leaf, the subject follows
+    /// from `leaf`.
+    pub subject_name: Name,
+    /// The issuer name (the subject's, for a root).
+    pub issuer_name: Name,
+    /// The names of a subscriber certificate, which a leaf needs.
+    pub leaf: Option<LeafNames>,
+    /// `notBefore` and `notAfter`, in Unix seconds.
+    pub validity: (i64, i64),
+    /// The index of the certificate among the chain's, which sets the first
+    /// octet of its serial number.
+    pub link: usize,
+}
 
-    let (not_before, not_after) = match role {
+/// What [`generate_parts`] is given; it draws everything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrInput {
+    /// One certificate, as the single-certificate profiles make it: the key
+    /// kinds and, if given, the signing time; the keys, the names and the
+    /// validity are drawn.
+    Drawn {
+        /// The kind of the subject's key.
+        subject: KeyKind,
+        /// The kind of the issuer's key.
+        issuer: KeyKind,
+        /// The signing time, drawn between 2016 and 2035 if `None`.
+        signing: Option<Time>,
+    },
+    /// A certificate of a chain.
+    Edge(BrEdge),
+}
+
+/// The notBefore and notAfter, in Unix seconds, of a certificate of `role`
+/// signed at `signing`, drawn as 6.3.2 and the profile tables allow.
+fn drawn_validity(tc: &mut TestCase, role: BrRole, signing: Time) -> Result<(i64, i64), Stop> {
+    let signing_seconds = signing.unix_seconds();
+    Ok(match role {
         BrRole::Root => {
             let back = i64::try_from(integers(0..=86_400).draw(tc)?).map_err(|_| Stop::Invalid)?;
             let days = i64::try_from(integers(2923..=9131).draw(tc)?).map_err(|_| Stop::Invalid)?;
@@ -414,6 +445,152 @@ pub fn br_parts(
             let start = signing_seconds + if early { -offset } else { offset };
             (start, start + days * DAY)
         }
+    })
+}
+
+/// The validity of a chain's certificate of `role` signed at `signing`
+/// (Unix seconds): from a day before signing, ten years for a root, five
+/// for a subordinate CA and, for a leaf, two days less than the longest
+/// 6.3.2 allows at the signing time, so that its inclusive count stays at
+/// the SHOULD NOT bound as [`generate_parts`] draws it. Every validity
+/// holds the signing time and [`edge_time_days`] days after it.
+//= .duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods
+//= type=implementation
+//# For the purpose of calculations, a day is measured as 86,400 seconds. Any amount of time greater than this, including fractional seconds and/or leap seconds, shall represent an additional day. For this reason, Subscriber Certificates SHOULD NOT be issued for the maximum permissible time by default, in order to account for such adjustments.
+pub(super) fn edge_validity(role: BrRole, signing: i64) -> (i64, i64) {
+    let days = match role {
+        BrRole::Root => 3650,
+        BrRole::Intermediate => 1825,
+        BrRole::Leaf => max_leaf_validity_days(signing) - 2,
+    };
+    let start = signing - DAY;
+    (start, start + days * DAY)
+}
+
+/// The most whole days after `signing` (Unix seconds) that a time is inside
+/// the validity of every certificate of [`edge_validity`].
+pub(super) fn edge_time_days(signing: i64) -> u64 {
+    // A day before the leaf's notAfter, which is the longest validity less
+    // three days after signing.
+    (max_leaf_validity_days(signing) - 4).unsigned_abs()
+}
+
+/// The CA name of 7.1.2.10.2 for an entity of a chain named `name`: a
+/// countryName and an organizationName before its attributes, in the order
+/// of 7.1.4.2. Different names stay different.
+//= .duvet/specifications/cabforum/BR.md#7-1-2-10-2-ca-certificate-naming
+//= type=implementation
+//# | `countryName`            | MUST            | The two-letter ISO 3166-1 country code for the country in which the CA's place of business is located. | [Section 3.2.2.3](#3223-verification-of-country) |
+//= .duvet/specifications/cabforum/BR.md#7-1-2-10-2-ca-certificate-naming
+//= type=implementation
+//# | `organizationName`       | MUST            | The CA's name or DBA. The CA MAY include information in this field that differs slightly from the verified name, such as common variations or abbreviations, provided that the CA documents the difference and any abbreviations used are locally accepted abbreviations; e.g. if the official record shows "Company Name Incorporated", the CA MAY use "Company Name Inc." or "Company Name". | [Section 3.2.2.2](#3222-dbatradename) |
+//= .duvet/specifications/cabforum/BR.md#7-1-2-10-2-ca-certificate-naming
+//= type=implementation
+//# | `commonName`             | MUST            | The contents SHOULD be an identifier for the certificate such that the certificate's Name is unique across all certificates issued by the issuing certificate. | |
+pub(super) fn entity_ca_name(name: &Name) -> Name {
+    let mut rdns = vec![
+        Rdn::single(Attribute::new(oid::COUNTRY_NAME, "US")),
+        Rdn::single(Attribute::new(oid::ORGANIZATION_NAME, "certfuzz")),
+    ];
+    rdns.extend(name.0.iter().cloned());
+    Name(rdns)
+}
+
+/// `drawn` with its first octet replaced by one more than `link`, so that
+/// no two certificates of a chain share a serial number (RFC 5280 4.1.2.2:
+/// unique per issuer), also when shrinking draws the same serial for all.
+/// The drawn octets after the first are kept, which are at least 64 bits
+/// (7.1.2: at least 64 bits of CSPRNG output, non-sequential), and the
+/// first octet stays below 0x80, so the serial stays positive and as long
+/// as drawn (at most 20 octets).
+fn edge_serial(drawn: &Serial, link: usize) -> Result<Serial, Stop> {
+    let first = link
+        .checked_add(1)
+        .and_then(|b| u8::try_from(b).ok())
+        .filter(|&b| b < 0x80)
+        .ok_or(Stop::Invalid)?;
+    let mut magnitude = drawn.contents().to_vec();
+    *magnitude.first_mut().ok_or(Stop::Invalid)? = first;
+    Serial::from_magnitude(&magnitude).map_err(|_| Stop::Invalid)
+}
+
+/// The parts of a conforming certificate of `role` from `input`: for
+/// [`BrInput::Drawn`], a subject's key of its subject kind and an issuer's
+/// key of its issuer kind (the subject's own, for a root), names, validity
+/// and extensions all drawn; for [`BrInput::Edge`], the chain's keys,
+/// names and validity, and the extensions as [`BrEdge`] says.
+///
+/// # Errors
+///
+/// [`Stop`] if the case ends or is rejected.
+pub fn generate_parts(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    role: BrRole,
+    input: &BrInput,
+) -> Result<BrParts, Stop> {
+    let edge = match input {
+        BrInput::Drawn { .. } => None,
+        BrInput::Edge(edge) => Some(edge),
+    };
+    let (subject, issuer, signing) = match input {
+        BrInput::Drawn {
+            subject,
+            issuer,
+            signing,
+        } => {
+            let signing = match signing {
+                Some(time) => *time,
+                None => signing_times(2016..=2035).draw(tc)?,
+            };
+            (*subject, *issuer, signing)
+        }
+        BrInput::Edge(edge) => (edge.subject.0, edge.issuer.0, edge.signing),
+    };
+    let (subject_index, subject_key) = match edge {
+        Some(edge) => (
+            edge.subject.1,
+            pool.signer(subject, edge.subject.1)
+                .map_err(|_| tc.reject())?,
+        ),
+        None => pool.draw(tc, subject)?,
+    };
+    let issuer_index = match edge {
+        Some(edge) => edge.issuer.1,
+        None if role == BrRole::Root => subject_index,
+        None => key_indices().draw(tc)?,
+    };
+    let issuer_key = pool.signer(issuer, issuer_index).map_err(|_| tc.reject())?;
+    let mut serial = serials().draw(tc)?;
+    if let Some(edge) = edge {
+        serial = edge_serial(&serial, edge.link)?;
+    }
+    let subject_spki = subject_key.subject_public_key_info();
+    let issuer_spki = issuer_key.subject_public_key_info();
+
+    let (issuer_name, (not_before, not_after), subject_name, names) = match edge {
+        Some(edge) => {
+            if role == BrRole::Leaf && edge.leaf.is_none() {
+                return Err(tc.reject());
+            }
+            (
+                edge.issuer_name.clone(),
+                edge.validity,
+                edge.subject_name.clone(),
+                edge.leaf.clone().filter(|_| role == BrRole::Leaf),
+            )
+        }
+        None => {
+            let issuer_name = ca_names().draw(tc)?;
+            let validity = drawn_validity(tc, role, signing)?;
+            let subject_name = ca_names().draw(tc)?;
+            let names = if role == BrRole::Leaf {
+                Some(leaf_names().draw(tc)?)
+            } else {
+                None
+            };
+            (issuer_name, validity, subject_name, names)
+        }
     };
     let (Ok(from), Ok(to)) = (
         Time::from_unix_seconds(not_before),
@@ -426,12 +603,6 @@ pub fn br_parts(
         not_after: to,
     };
 
-    let subject_name = ca_names().draw(tc)?;
-    let names = if role == BrRole::Leaf {
-        Some(leaf_names().draw(tc)?)
-    } else {
-        None
-    };
     let (subject_node, issuer_node) = match (role, &names) {
         (BrRole::Root, _) => (subject_name.to_node(), subject_name.to_node()),
         (_, Some(names)) => (names.subject().to_node(), issuer_name.to_node()),
@@ -450,7 +621,10 @@ pub fn br_parts(
     let aki = key_identifier(&issuer_spki)
         .map(AuthorityKeyIdentifier::from_key_id)
         .ok_or_else(|| tc.reject())?;
-    let with_clients = booleans().draw(tc)?;
+    let with_clients = match edge {
+        Some(_) => true,
+        None => booleans().draw(tc)?,
+    };
     let purposes: &[&[u64]] = if with_clients {
         &[oid::KP_SERVER_AUTH, oid::KP_CLIENT_AUTH]
     } else {
@@ -474,24 +648,35 @@ pub fn br_parts(
         }
         BrRole::Intermediate => {
             let digital = booleans().draw(tc)?;
-            let with_path_len = booleans().draw(tc)?;
-            let path_len = integers(0..=5).draw(tc)?;
-            let any = booleans().draw(tc)?;
-            let reserved = integers(0..=2).draw(tc)?;
+            let (path_len, policy) = match edge {
+                //= .duvet/specifications/cabforum/BR.md#7-1-2-10-5-ca-certificate-certificate-policies
+                //= type=implementation
+                //# The Policy Restricted profile RECOMMENDS that the first `PolicyInformation` value within the Certificate Policies extension contains the Reserved Certificate Policy Identifier (see [7.1.6.1](#7161-reserved-certificate-policy-identifiers))[^first_policy_note]. Regardless of the order of `PolicyInformation` values, the Certificate Policies extension MUST contain exactly one Reserved Certificate Policy Identifier.
+                // Fixed for a chain: a drawn pathLenConstraint, anyPolicy or
+                // other reserved policy would change which paths are valid.
+                Some(_) => (None, DOMAIN_VALIDATED),
+                None => {
+                    let with_path_len = booleans().draw(tc)?;
+                    let path_len = integers(0..=5).draw(tc)?;
+                    let any = booleans().draw(tc)?;
+                    let reserved = integers(0..=2).draw(tc)?;
+                    let policy = if any {
+                        oid::ANY_POLICY
+                    } else {
+                        let at = usize::try_from(reserved).map_err(|_| Stop::Invalid)?;
+                        RESERVED_POLICIES
+                            .get(at)
+                            .copied()
+                            .ok_or_else(|| tc.reject())?
+                    };
+                    (with_path_len.then_some(path_len), policy)
+                }
+            };
             let with_ocsp = booleans().draw(tc)?;
             let access = authority_info_access(with_ocsp).draw(tc)?;
             let points = crl_distribution_points().draw(tc)?;
-            let policy = if any {
-                oid::ANY_POLICY
-            } else {
-                let at = usize::try_from(reserved).map_err(|_| Stop::Invalid)?;
-                RESERVED_POLICIES
-                    .get(at)
-                    .copied()
-                    .ok_or_else(|| tc.reject())?
-            };
             extensions.push(aki.to_extension());
-            extensions.push(BasicConstraints::ca(with_path_len.then_some(path_len)).to_extension());
+            extensions.push(BasicConstraints::ca(path_len).to_extension());
             extensions.push(
                 CertificatePolicies {
                     policies: vec![PolicyInformation::new(policy)],
@@ -633,7 +818,12 @@ impl BrProfile {
         )
     )]
     fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
-        let b = br_parts(tc, pool, self.role, (self.subject, self.issuer), None)?;
+        let input = BrInput::Drawn {
+            subject: self.subject,
+            issuer: self.issuer,
+            signing: None,
+        };
+        let b = generate_parts(tc, pool, self.role, &input)?;
         let entries = br_catalog();
         let applicable: Vec<usize> = entries
             .iter()
@@ -1260,7 +1450,17 @@ print('OK', n)
     fn leaf_at(signing: Time, seed: u64, pool: &KeyPool) -> (BrParts, TestCase) {
         let mut tc = TestCase::random(seed, Budget::default());
         let kind = KeyKind::Ecdsa(Curve::P256);
-        let b = br_parts(&mut tc, pool, BrRole::Leaf, (kind, kind), Some(signing)).expect("builds");
+        let b = generate_parts(
+            &mut tc,
+            pool,
+            BrRole::Leaf,
+            &BrInput::Drawn {
+                subject: kind,
+                issuer: kind,
+                signing: Some(signing),
+            },
+        )
+        .expect("builds");
         (b, tc)
     }
 
@@ -1337,7 +1537,17 @@ print('OK', n)
         ];
         for (usage, flagged) in cases {
             let mut tc = TestCase::random(0, Budget::default());
-            let mut b = br_parts(&mut tc, &pool, BrRole::Leaf, (kind, kind), None).expect("builds");
+            let mut b = generate_parts(
+                &mut tc,
+                &pool,
+                BrRole::Leaf,
+                &BrInput::Drawn {
+                    subject: kind,
+                    issuer: kind,
+                    signing: None,
+                },
+            )
+            .expect("builds");
             set(&mut b.parts, &KeyUsage::from_bits(usage).to_extension()).expect("sets");
             let cert = b.sign(&mut tc, &pool).expect("signs");
             let found = ids(&check_br(BrRole::Leaf, &cert));
@@ -1450,7 +1660,17 @@ print('OK', n)
     fn leaf_parts(pool: &KeyPool) -> (BrParts, TestCase) {
         let mut tc = TestCase::random(0, Budget::default());
         let kind = KeyKind::Ecdsa(Curve::P256);
-        let b = br_parts(&mut tc, pool, BrRole::Leaf, (kind, kind), None).expect("builds");
+        let b = generate_parts(
+            &mut tc,
+            pool,
+            BrRole::Leaf,
+            &BrInput::Drawn {
+                subject: kind,
+                issuer: kind,
+                signing: None,
+            },
+        )
+        .expect("builds");
         (b, tc)
     }
 
@@ -1577,7 +1797,17 @@ print('OK', n)
         for (id, differs) in [(None, false), (Some(vec![1, 2, 3, 4]), true)] {
             let mut tc = TestCase::random(0, Budget::default());
             let kind = KeyKind::Ecdsa(Curve::P256);
-            let mut b = br_parts(&mut tc, &pool, BrRole::Root, (kind, kind), None).expect("builds");
+            let mut b = generate_parts(
+                &mut tc,
+                &pool,
+                BrRole::Root,
+                &BrInput::Drawn {
+                    subject: kind,
+                    issuer: kind,
+                    signing: None,
+                },
+            )
+            .expect("builds");
             let id = id.unwrap_or_else(|| key_identifier(&b.parts.issuer_spki).expect("an id"));
             let value = sequence(vec![constructed(Class::ContextSpecific, 0, &id)]);
             set(
@@ -1593,7 +1823,17 @@ print('OK', n)
 
     fn root_parts(pool: &KeyPool, kind: KeyKind) -> (BrParts, TestCase) {
         let mut tc = TestCase::random(0, Budget::default());
-        let b = br_parts(&mut tc, pool, BrRole::Root, (kind, kind), None).expect("builds");
+        let b = generate_parts(
+            &mut tc,
+            pool,
+            BrRole::Root,
+            &BrInput::Drawn {
+                subject: kind,
+                issuer: kind,
+                signing: None,
+            },
+        )
+        .expect("builds");
         (b, tc)
     }
 
@@ -1711,7 +1951,17 @@ print('OK', n)
         for role in [BrRole::Root, BrRole::Intermediate] {
             for (extra, flagged) in [(2, false), (1, false), (0, false), (-1, true)] {
                 let mut tc = TestCase::random(0, Budget::default());
-                let mut b = br_parts(&mut tc, &pool, role, (kind, kind), None).expect("builds");
+                let mut b = generate_parts(
+                    &mut tc,
+                    &pool,
+                    role,
+                    &BrInput::Drawn {
+                        subject: kind,
+                        issuer: kind,
+                        signing: None,
+                    },
+                )
+                .expect("builds");
                 let start = b.not_before;
                 // notAfter == notBefore is a period of one second.
                 b.set_validity(start, start + extra).expect("times");

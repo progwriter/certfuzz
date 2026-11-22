@@ -28,6 +28,7 @@ const CONFIGS: &[&str] = &[
 const CHAIN_CONFIGS: &[&str] = &[
     "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519",
     "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ecdsa-p256,ed25519",
+    "chain;profile=br;depth-max=4;defects-max=2;extras-max=2;kinds=ecdsa-p256,rsa-2048",
 ];
 
 fn hex(bytes: &[u8]) -> String {
