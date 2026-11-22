@@ -34,7 +34,12 @@
 //!   `dsa`, on fixed 2048/256 domain parameters;
 //! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
 //!   replace, and [`Extension`], with the labels that follow from the fields
-//!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`).
+//!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`);
+//! - [`assemble`], which encodes the TBS once, signs those bytes and builds
+//!   the Certificate (`pki.algorithm.mismatch` when the two algorithm
+//!   identifiers differ), [`deviate_signed`] to change a node afterwards,
+//!   which leaves the signature stale (`pki.signature.stale`), and
+//!   [`resign`].
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -64,7 +69,9 @@ pub use algorithm::{
     Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
     signature_algorithm,
 };
-pub use certificate::{Extension, Tbs, Version, unique_id};
+pub use certificate::{
+    Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
+};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
 #[cfg(feature = "ec")]

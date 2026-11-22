@@ -8,7 +8,8 @@
 //! [`Tbs::to_node`]; labels of the other deviations travel on the nodes
 //! that carry them.
 
-use crate::asn1::Body;
+use super::{SignError, Signer, ViolationError};
+use crate::asn1::{Body, Path, node_at_mut};
 use crate::asn1::{
     Class, EncodeError, EncodeLimits, Label, LabelKind, Node, Tag, Visibility, bit_string, boolean,
     collect_labels, encode, explicit, implicit, integer_u64, octet_string, oid, sequence,
@@ -36,6 +37,27 @@ const CRITICAL_FALSE_EXPLICIT: Label = Label {
     id: "pki.extension.critical-false-explicit",
     clause: &[".duvet/specifications/itu/x690.md#11-5"],
     kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
+};
+const ALGORITHM_MISMATCH: Label = Label {
+    id: "pki.algorithm.mismatch",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.3",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const ALGORITHM_NOT_SIGNER: Label = Label {
+    id: "pki.signature.algorithm-not-signer",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const SIGNATURE_STALE: Label = Label {
+    id: "pki.signature.stale",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3"],
+    kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
 const UNIQUE_ID_PRESENT: Label = Label {
@@ -313,6 +335,165 @@ fn extension_id(extension: &Node) -> Option<&[u8]> {
         Body::Primitive(contents) => Some(contents),
         _ => None,
     }
+}
+
+/// The Certificate SEQUENCE of `tbs`, signed by `signer` last: the TBS is
+/// encoded once, those exact bytes are signed, and the result is
+/// `SEQUENCE { tbs, signatureAlgorithm, BIT STRING signature }`. The
+/// `signatureAlgorithm` is the signer's; see [`assemble_with`] to choose it.
+/// `signature_index` is the index of the TBS's `signature` field among its
+/// children, [`Tbs::signature_index`].
+///
+/// The children of the result are, as paths, `[0]` the TBS, `[1]` the
+/// algorithm and `[2]` the signature value.
+///
+/// # Errors
+///
+/// [`SignError`] if the TBS cannot be encoded or the signer fails.
+pub fn assemble(tbs: Node, signature_index: usize, signer: &dyn Signer) -> Result<Node, SignError> {
+    assemble_with(tbs, signature_index, signer.signature_algorithm(), signer)
+}
+
+/// Like [`assemble`] with `algorithm` as the `signatureAlgorithm`. If its
+/// encoding differs from the TBS's `signature` field, `algorithm` gets the
+/// label `pki.algorithm.mismatch`; if it differs from the algorithm of
+/// `signer`, which made the signature, `pki.signature.algorithm-not-signer`.
+///
+/// # Errors
+///
+/// [`SignError`] if the TBS cannot be encoded or the signer fails.
+pub fn assemble_with(
+    tbs: Node,
+    signature_index: usize,
+    algorithm: Node,
+    signer: &dyn Signer,
+) -> Result<Node, SignError> {
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1
+    //= type=implementation
+    //# For signature
+    //# calculation, the data that is to be signed is encoded using the ASN.1
+    //# distinguished encoding rules (DER) [X.690].
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3
+    //= type=implementation
+    //# The ASN.1 DER encoded
+    //# tbsCertificate is used as the input to the signature function.
+    let bytes = encode_tbs(&tbs)?;
+    let signature = signer.sign(&bytes)?;
+    let mut certificate = sequence(vec![tbs, algorithm, bit_string(&signature, 0)]);
+    label_algorithm(&mut certificate, signature_index, signer);
+    Ok(certificate)
+}
+
+fn encode_tbs(node: &Node) -> Result<Vec<u8>, SignError> {
+    encode(node, &EncodeLimits::default()).map_err(|e| SignError::Failed(e.to_string()))
+}
+
+/// Sets the labels that compare the `signatureAlgorithm` of `certificate`
+/// with the `signature` field of its TBS (at `signature_index`) and with
+/// the algorithm of `signer`, from the current trees: each label is
+/// removed first, then added again if it applies.
+fn label_algorithm(certificate: &mut Node, signature_index: usize, signer: &dyn Signer) {
+    let Body::Constructed(children) = &mut certificate.body else {
+        return;
+    };
+    let [tbs, algorithm, _] = children.as_mut_slice() else {
+        return;
+    };
+    algorithm
+        .content_labels
+        .retain(|l| *l != ALGORITHM_MISMATCH && *l != ALGORITHM_NOT_SIGNER);
+    let claimed = encode_tbs(algorithm).ok();
+    let field = match &tbs.body {
+        Body::Constructed(fields) => fields.get(signature_index),
+        _ => None,
+    };
+    if field.is_some_and(|field| encode_tbs(field).ok() != claimed) {
+        algorithm.content_labels.push(ALGORITHM_MISMATCH);
+    }
+    if encode_tbs(&signer.signature_algorithm()).ok() != claimed {
+        algorithm.content_labels.push(ALGORITHM_NOT_SIGNER);
+    }
+}
+
+/// Replaces the signature value of the assembled `certificate` with a
+/// signature of its current TBS by `signer`, which undoes the label
+/// `pki.signature.stale`. The `signatureAlgorithm` is left as it is, and
+/// its labels `pki.algorithm.mismatch` and
+/// `pki.signature.algorithm-not-signer` are set again for the current TBS
+/// and signer.
+///
+/// # Errors
+///
+/// [`SignError`] if `certificate` is not a three-child SEQUENCE, the TBS
+/// cannot be encoded or the signer fails.
+pub fn resign(
+    certificate: &mut Node,
+    signature_index: usize,
+    signer: &dyn Signer,
+) -> Result<(), SignError> {
+    let Body::Constructed(children) = &mut certificate.body else {
+        return Err(SignError::Failed("not a certificate".to_owned()));
+    };
+    let [tbs, _, value] = children.as_mut_slice() else {
+        return Err(SignError::Failed("not a certificate".to_owned()));
+    };
+    let signature = signer.sign(&encode_tbs(tbs)?)?;
+    *value = bit_string(&signature, 0);
+    label_algorithm(certificate, signature_index, signer);
+    Ok(())
+}
+
+/// Applies `change` to the node at `path` of an assembled `certificate`
+/// without signing again. The tree encodes afresh, so the change shows in
+/// the next encoding.
+///
+/// The signature value gets the label `pki.signature.stale` if `path`
+/// starts at it, `[2]`, or the encoding of the TBS is not what it was
+/// before `change`, since the signature no longer covers the bytes; a
+/// change to the algorithm `[1]` alone leaves it as it was. The labels of
+/// the algorithm, `pki.algorithm.mismatch` against the TBS's `signature`
+/// field (at `signature_index`) and `pki.signature.algorithm-not-signer`
+/// against `signer`, are set again from the changed tree.
+///
+/// The labels that [`Tbs::to_node`] derives from the fields of a [`Tbs`]
+/// (`pki.extension.duplicate`, `pki.version.not-v3-with-extensions`, the
+/// unique identifier labels, `pki.version.v1-explicit`) are not derived
+/// again: a change that makes an extension repeat, or turns the version
+/// into v1, carries no such label unless `change` adds it.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `certificate` is not a three-child
+/// SEQUENCE, or `path` is empty, leaves the tree or does not start at one
+/// of the three children.
+pub fn deviate_signed(
+    certificate: &mut Node,
+    signature_index: usize,
+    signer: &dyn Signer,
+    path: &Path,
+    change: impl FnOnce(&mut Node),
+) -> Result<(), ViolationError> {
+    let in_certificate = path.0.first().is_some_and(|&i| i < 3);
+    let three = matches!(&certificate.body, Body::Constructed(c) if c.len() == 3);
+    if !in_certificate || !three {
+        return Err(ViolationError::NotApplicable);
+    }
+    let tbs_bytes = |certificate: &Node| match &certificate.body {
+        Body::Constructed(children) => children.first().and_then(|tbs| encode_tbs(tbs).ok()),
+        _ => None,
+    };
+    let before = tbs_bytes(certificate);
+    change(node_at_mut(certificate, path).ok_or(ViolationError::NotApplicable)?);
+    let stale = path.0.first() == Some(&2) || tbs_bytes(certificate) != before;
+    if let Body::Constructed(children) = &mut certificate.body
+        && let Some(value) = children.get_mut(2)
+        && stale
+        && !value.content_labels.contains(&SIGNATURE_STALE)
+    {
+        value.content_labels.push(SIGNATURE_STALE);
+    }
+    label_algorithm(certificate, signature_index, signer);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -606,5 +787,308 @@ mod tests {
             .to_node()
             .unwrap();
         assert_eq!(ids(&node), ["pki.unique-id.present"]);
+    }
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod signing_tests {
+    use super::super::{Ed25519Signer, Signer};
+    use super::*;
+    use crate::asn1::{LengthForm, Limits, node_at, parse};
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    fn signer() -> Ed25519Signer {
+        Ed25519Signer::from_secret(&[7; 32])
+    }
+
+    fn tbs(signer: &Ed25519Signer) -> Tbs {
+        Tbs::new(
+            signer.signature_algorithm(),
+            integer_u64(1),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            signer.subject_public_key_info(),
+        )
+    }
+
+    fn der(node: &Node) -> Vec<u8> {
+        encode(node, &EncodeLimits::default()).expect("encodes")
+    }
+
+    fn ids(node: &Node) -> Vec<&'static str> {
+        collect_labels(node).iter().map(|(_, l)| l.id).collect()
+    }
+
+    /// The TBS bytes, as emitted, and the signature, of an encoded
+    /// certificate; the signature verifies if it covers those bytes.
+    fn verifies(signer: &Ed25519Signer, certificate: &[u8]) -> bool {
+        let parsed = parse(certificate, Limits::default()).expect("parses");
+        let root = parsed.node(parsed.roots()[0]).expect("a root");
+        let [tbs, _, value] = parsed.children(root) else {
+            panic!("three children");
+        };
+        let tbs = parsed.tlv_bytes(parsed.node(*tbs).unwrap());
+        let value = parsed.node(*value).unwrap();
+        let bits = parsed.bytes(&value.contents);
+        assert_eq!(bits[0], 0, "no unused bits");
+        let Ok(signature) = Signature::from_slice(&bits[1..]) else {
+            return false;
+        };
+        let key = VerifyingKey::from_bytes(&signer.public_key()).unwrap();
+        key.verify(tbs, &signature).is_ok()
+    }
+
+    #[test]
+    fn assemble_signs_the_exact_tbs_bytes_and_repeats_the_algorithm() {
+        let signer = signer();
+        let tbs = tbs(&signer).to_node();
+        let certificate = assemble(tbs.clone(), 2, &signer).unwrap();
+        assert!(ids(&certificate).is_empty());
+        let bytes = der(&certificate);
+        assert!(verifies(&signer, &bytes));
+        // The same TBS signs to the same certificate: the signature is
+        // deterministic and covers nothing but the TBS encoding.
+        assert_eq!(der(&assemble(tbs.clone(), 2, &signer).unwrap()), bytes);
+        let parsed = parse(&bytes, Limits::default()).unwrap();
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+        let (inner, outer) = (
+            node_at(&certificate, &Path(vec![0, 2])).unwrap(),
+            node_at(&certificate, &Path(vec![1])).unwrap(),
+        );
+        assert_eq!(der(inner), der(outer));
+    }
+
+    #[test]
+    fn a_different_outer_algorithm_is_labeled_as_a_mismatch() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2
+        //= type=test
+        //# This field MUST contain the same algorithm identifier as the
+        //# signature field in the sequence tbsCertificate
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.3
+        //= type=test
+        //# This field MUST contain the same algorithm identifier as the
+        //# signatureAlgorithm field in the sequence Certificate
+        let signer = signer();
+        let other = sequence(vec![oid(&[1, 2, 840, 113_549, 1, 1, 11])]);
+        let certificate = assemble_with(tbs(&signer).to_node(), 2, other, &signer).unwrap();
+        assert_eq!(
+            ids(&certificate),
+            [
+                "pki.algorithm.mismatch",
+                "pki.signature.algorithm-not-signer"
+            ]
+        );
+        assert_eq!(collect_labels(&certificate)[0].0, Path(vec![1]));
+        // A v1 TBS has the field one place earlier.
+        let mut t = tbs(&signer);
+        t.version = Version::V1;
+        let same = assemble(t.to_node(), t.signature_index(), &signer).unwrap();
+        assert!(ids(&same).is_empty());
+        t.signature = sequence(Vec::new());
+        let differs = assemble(t.to_node(), t.signature_index(), &signer).unwrap();
+        assert_eq!(ids(&differs), ["pki.algorithm.mismatch"]);
+    }
+
+    #[test]
+    fn deviating_after_signing_leaves_a_stale_labeled_signature() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3
+        //= type=test
+        //# The ASN.1 DER encoded
+        //# tbsCertificate is used as the input to the signature function.
+        let signer = signer();
+        let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![0, 1]), |n| {
+            *n = integer_u64(2);
+        })
+        .unwrap();
+        assert_eq!(ids(&certificate), ["pki.signature.stale"]);
+        assert_eq!(collect_labels(&certificate)[0].0, Path(vec![2]));
+        let stale = der(&certificate);
+        assert!(!verifies(&signer, &stale));
+        // A second deviation does not repeat the label.
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![0, 1]), |n| {
+            *n = integer_u64(3);
+        })
+        .unwrap();
+        assert_eq!(ids(&certificate), ["pki.signature.stale"]);
+
+        resign(&mut certificate, 2, &signer).unwrap();
+        assert!(ids(&certificate).is_empty());
+        let fresh = der(&certificate);
+        assert_ne!(fresh, stale);
+        assert!(verifies(&signer, &fresh));
+    }
+
+    #[test]
+    fn deviating_the_signature_value_or_the_tbs_is_stale() {
+        let signer = signer();
+        for path in [vec![2], vec![0, 1], vec![0, 2]] {
+            let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+            deviate_signed(&mut certificate, 2, &signer, &Path(path), |n| {
+                n.content_labels.clear();
+                n.body = Body::Primitive(vec![0, 1]);
+            })
+            .unwrap();
+            assert!(ids(&certificate).contains(&"pki.signature.stale"));
+        }
+    }
+
+    #[test]
+    fn a_change_that_leaves_the_tbs_bytes_alone_is_not_stale() {
+        let signer = signer();
+        let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+        for path in [vec![0], vec![0, 1], vec![0, 2]] {
+            deviate_signed(&mut certificate, 2, &signer, &Path(path), |_| ()).unwrap();
+        }
+        assert!(ids(&certificate).is_empty());
+        let bytes = der(&certificate);
+        assert!(verifies(&signer, &bytes));
+    }
+
+    fn other_algorithm() -> Node {
+        sequence(vec![oid(&[1, 2, 840, 113_549, 1, 1, 11])])
+    }
+
+    #[test]
+    fn deviating_the_algorithm_is_a_mismatch_and_not_stale() {
+        let signer = signer();
+        let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![1]), |n| {
+            *n = other_algorithm();
+        })
+        .unwrap();
+        assert_eq!(
+            ids(&certificate),
+            [
+                "pki.algorithm.mismatch",
+                "pki.signature.algorithm-not-signer"
+            ]
+        );
+        assert!(verifies(&signer, &der(&certificate)));
+        // Changing it back clears both.
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![1]), |n| {
+            *n = signer.signature_algorithm();
+        })
+        .unwrap();
+        assert!(ids(&certificate).is_empty());
+    }
+
+    #[test]
+    fn a_tbs_algorithm_changed_after_signing_is_a_mismatch_that_resigning_keeps() {
+        let signer = signer();
+        let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![0, 2]), |n| {
+            *n = other_algorithm();
+        })
+        .unwrap();
+        assert_eq!(
+            ids(&certificate),
+            ["pki.algorithm.mismatch", "pki.signature.stale"]
+        );
+        resign(&mut certificate, 2, &signer).unwrap();
+        assert_eq!(ids(&certificate), ["pki.algorithm.mismatch"]);
+        assert!(verifies(&signer, &der(&certificate)));
+    }
+
+    #[test]
+    fn a_deviation_that_makes_the_algorithms_match_again_removes_the_mismatch() {
+        let signer = signer();
+        let mut certificate =
+            assemble_with(tbs(&signer).to_node(), 2, other_algorithm(), &signer).unwrap();
+        assert_eq!(
+            ids(&certificate),
+            [
+                "pki.algorithm.mismatch",
+                "pki.signature.algorithm-not-signer"
+            ]
+        );
+        deviate_signed(&mut certificate, 2, &signer, &Path(vec![0, 2]), |n| {
+            *n = other_algorithm();
+        })
+        .unwrap();
+        assert_eq!(
+            ids(&certificate),
+            ["pki.signature.algorithm-not-signer", "pki.signature.stale"]
+        );
+    }
+
+    #[test]
+    fn an_algorithm_that_is_not_the_signers_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2
+        //= type=test
+        //# The signatureAlgorithm field contains the identifier for the
+        //# cryptographic algorithm used by the CA to sign this certificate.
+        let signer = signer();
+        // The TBS agrees with the claim, but the signer used another
+        // algorithm.
+        let mut t = tbs(&signer);
+        t.signature = other_algorithm();
+        let certificate = assemble_with(t.to_node(), 2, other_algorithm(), &signer).unwrap();
+        assert_eq!(ids(&certificate), ["pki.signature.algorithm-not-signer"]);
+        assert_eq!(collect_labels(&certificate)[0].0, Path(vec![1]));
+        // The TBS differs from the signer's algorithm but not from the
+        // claim made by assemble.
+        let certificate = assemble(t.to_node(), 2, &signer).unwrap();
+        assert_eq!(ids(&certificate), ["pki.algorithm.mismatch"]);
+    }
+
+    /// Invariant of design 0002 5: every `Bytes` label of a built tree is
+    /// among the reader's facts at the same node.
+    fn assert_bytes_labels_covered(node: &Node) {
+        let bytes = der(node);
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        for (path, label) in collect_labels(node) {
+            if label.visibility != Visibility::Bytes {
+                continue;
+            }
+            let mut at = parsed.node(parsed.roots()[0]).expect("a root");
+            for &index in &path.0 {
+                let child = parsed.children(at).get(index).expect("the same shape");
+                at = parsed.node(*child).expect("a node");
+            }
+            assert!(
+                at.facts.iter().any(|f| f.id == label.id),
+                "{} at {path:?} is not reported",
+                label.id
+            );
+        }
+    }
+
+    #[test]
+    fn an_assembled_certificate_with_a_labeled_extension_value_is_covered_by_the_reader() {
+        let signer = signer();
+        let mut value = octet_string(b"x");
+        value.encoding.length = LengthForm::Long { octets: 1 };
+        let mut t = tbs(&signer);
+        t.extensions.push(
+            Extension::new(&[1, 3, 6, 1, 4, 1, 99999, 1], false, value)
+                .to_node()
+                .unwrap(),
+        );
+        let certificate = assemble(t.to_node(), 2, &signer).unwrap();
+        assert_eq!(ids(&certificate), ["asn1.length.long-form-short"]);
+        assert_bytes_labels_covered(&certificate);
+    }
+
+    #[test]
+    fn deviate_signed_rejects_paths_outside_the_certificate() {
+        let signer = signer();
+        let mut certificate = assemble(tbs(&signer).to_node(), 2, &signer).unwrap();
+        for path in [vec![], vec![3], vec![0, 99]] {
+            assert_eq!(
+                deviate_signed(&mut certificate, 2, &signer, &Path(path), |_| panic!(
+                    "not called"
+                )),
+                Err(ViolationError::NotApplicable)
+            );
+        }
+        assert!(ids(&certificate).is_empty());
+        let mut not_a_certificate = sequence(Vec::new());
+        assert_eq!(
+            deviate_signed(&mut not_a_certificate, 2, &signer, &Path(vec![0]), |_| ()),
+            Err(ViolationError::NotApplicable)
+        );
+        assert!(resign(&mut not_a_certificate, 2, &signer).is_err());
     }
 }

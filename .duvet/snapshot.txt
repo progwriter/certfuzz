@@ -15,6 +15,21 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc3279
     TEXT[implementation,test]:    data element.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
+  SECTION: [Basic Certificate Fields](#section-4.1)
+    TEXT[implementation]: For signature
+    TEXT[implementation]:    calculation, the data that is to be signed is encoded using the ASN.1
+    TEXT[implementation]:    distinguished encoding rules (DER) [X.690].
+
+  SECTION: [signatureAlgorithm](#section-4.1.1.2)
+    TEXT[test]:    The signatureAlgorithm field contains the identifier for the
+    TEXT[test]:    cryptographic algorithm used by the CA to sign this certificate.
+    TEXT[test]:    This field MUST contain the same algorithm identifier as the
+    TEXT[test]:    signature field in the sequence tbsCertificate
+
+  SECTION: [signatureValue](#section-4.1.1.3)
+    TEXT[implementation,test]: The ASN.1 DER encoded
+    TEXT[implementation,test]:    tbsCertificate is used as the input to the signature function.
+
   SECTION: [Version](#section-4.1.2.1)
     TEXT[test]: When
     TEXT[test]:    extensions are used, as expected in this profile, version MUST be 3
@@ -25,6 +40,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    each certificate.
     TEXT[test]: Conforming CAs MUST NOT
     TEXT[test]:    use serialNumber values longer than 20 octets.
+
+  SECTION: [Signature](#section-4.1.2.3)
+    TEXT[test]:    This field MUST contain the same algorithm identifier as the
+    TEXT[test]:    signatureAlgorithm field in the sequence Certificate
 
   SECTION: [Issuer](#section-4.1.2.4)
     TEXT[test]: The issuer field MUST contain a non-empty distinguished
