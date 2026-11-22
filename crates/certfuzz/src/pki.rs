@@ -43,6 +43,11 @@
 //!   (`pki.aki.*`, `pki.ski.critical`; identifiers are SHA-256 truncated to
 //!   160 bits, [`key_identifier`]), and the certificate-level labels
 //!   [`label_noncritical_san`] and [`label_missing_aki`];
+//! - the other labels of rules that compare extensions with each other or
+//!   with the subject, put on a built TBSCertificate by
+//!   [`label_ca_not_critical`], [`label_cert_sign_without_ca`],
+//!   [`label_pathlen_without_key_cert_sign`], [`label_missing_ski_in_ca`],
+//!   [`label_aki_without_key_id`] and [`label_missing_san`];
 //! - certificatePolicies ([`CertificatePolicies`],
 //!   `pki.certificate-policies.*`) and nameConstraints
 //!   ([`NameConstraints`], `pki.name-constraints.*`, with the
@@ -88,6 +93,7 @@ mod rng;
 mod rsa;
 mod serial;
 mod signer;
+mod tbs_view;
 mod time;
 
 pub use aia::{AccessDescription, AuthorityInfoAccess, AuthorityInfoAccessViolation};
@@ -95,7 +101,7 @@ pub use algorithm::{
     Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
     signature_algorithm,
 };
-pub use alt_name::{GeneralName, SubjectAltName, label_noncritical_san};
+pub use alt_name::{GeneralName, SubjectAltName, label_missing_san, label_noncritical_san};
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
 };
@@ -108,10 +114,12 @@ pub use ecdsa::{EcdsaSignature, EcdsaSigner};
 pub use ed25519::Ed25519Signer;
 pub use extensions::{
     BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
+    label_ca_not_critical, label_cert_sign_without_ca, label_pathlen_without_key_cert_sign,
 };
 pub use key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
-    SubjectKeyIdentifierViolation, key_identifier, label_missing_aki,
+    SubjectKeyIdentifierViolation, key_identifier, label_aki_without_key_id, label_missing_aki,
+    label_missing_ski_in_ca,
 };
 pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 #[cfg(feature = "ml-dsa")]

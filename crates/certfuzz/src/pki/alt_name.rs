@@ -9,9 +9,12 @@
 
 use super::certificate::Extension;
 use super::name::Name;
+use super::tbs_view::{
+    extension_flags, extension_list, extensions_mut, fields, find_extension, name_is_empty,
+};
 use super::{ViolationError, oid};
 use crate::asn1::{
-    Body, Class, Label, LabelKind, Node, Tag, Visibility, explicit, ia5, implicit, octet_string,
+    Class, Label, LabelKind, Node, Tag, Visibility, explicit, ia5, implicit, octet_string,
     oid as oid_node, sequence,
 };
 
@@ -27,16 +30,37 @@ const NOT_CRITICAL_WITH_EMPTY_SUBJECT: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+const MISSING_WITH_EMPTY_SUBJECT: Label = Label {
+    id: "pki.san.missing-with-empty-subject",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 const IP_BAD_LENGTH: Label = Label {
     id: "pki.san.ip-bad-length",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// `Schema`: the contents sit in an IA5String of a GeneralName, inside an
+/// OCTET STRING the reader does not look into. `InvalidBer`: an IA5String
+/// holds ASCII only (X.680 41.4), so the bytes are not a valid IA5String.
 const DNS_NOT_IA5: Label = Label {
     id: "pki.san.dns-not-ia5",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
-    kind: LabelKind::ValidDer,
+    kind: LabelKind::InvalidBer,
+    visibility: Visibility::Schema,
+};
+const RFC822_NOT_IA5: Label = Label {
+    id: "pki.san.rfc822-not-ia5",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::InvalidBer,
+    visibility: Visibility::Schema,
+};
+const URI_NOT_IA5: Label = Label {
+    id: "pki.san.uri-not-ia5",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::InvalidBer,
     visibility: Visibility::Schema,
 };
 
@@ -49,7 +73,8 @@ pub(super) fn context(number: u32, constructed: bool) -> Tag {
 }
 
 /// A `GeneralName`. The text variants hold octets, so that a value outside
-/// IA5String can be built; only [`GeneralName::Dns`] labels it.
+/// IA5String can be built; each of [`GeneralName::Rfc822`],
+/// [`GeneralName::Dns`] and [`GeneralName::Uri`] labels it with its own id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GeneralName {
     /// `otherName [0]`: the `type-id` and the `value`, which goes inside
@@ -60,18 +85,30 @@ pub enum GeneralName {
         /// The `value`.
         value: Node,
     },
-    /// `rfc822Name [1]`.
+    /// `rfc822Name [1]`; an octet of 0x80 or more is labeled
+    /// `pki.san.rfc822-not-ia5`.
     Rfc822(Vec<u8>),
     /// `dNSName [2]`; an octet of 0x80 or more is labeled
     /// `pki.san.dns-not-ia5`.
     Dns(Vec<u8>),
     /// `directoryName [4]`, explicitly tagged as a CHOICE must be.
     Directory(Name),
-    /// `uniformResourceIdentifier [6]`.
+    /// `uniformResourceIdentifier [6]`; an octet of 0x80 or more is labeled
+    /// `pki.san.uri-not-ia5`.
     Uri(Vec<u8>),
     /// `iPAddress [7]`: four or sixteen octets, else labeled
     /// `pki.san.ip-bad-length`.
     Ip(Vec<u8>),
+}
+
+/// A `[number] IMPLICIT IA5String` of `octets`, with `label` if an octet
+/// is 0x80 or more.
+fn ia5_name(number: u32, octets: &[u8], label: Label) -> Node {
+    let mut node = implicit(context(number, false), ia5(octets));
+    if !octets.is_ascii() {
+        node.content_labels.push(label);
+    }
+    node
 }
 
 impl GeneralName {
@@ -100,20 +137,16 @@ impl GeneralName {
                     explicit(context(0, true), value.clone()),
                 ]),
             ),
-            Self::Rfc822(octets) => implicit(context(1, false), ia5(octets)),
+            Self::Rfc822(octets) => ia5_name(1, octets, RFC822_NOT_IA5),
             Self::Dns(octets) => {
                 //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
                 //= type=implementation
                 //# When the subjectAltName extension contains a domain name system
                 //# label, the domain name MUST be stored in the dNSName (an IA5String).
-                let mut node = implicit(context(2, false), ia5(octets));
-                if !octets.is_ascii() {
-                    node.content_labels.push(DNS_NOT_IA5);
-                }
-                node
+                ia5_name(2, octets, DNS_NOT_IA5)
             }
             Self::Directory(name) => explicit(context(4, true), name.to_node()),
-            Self::Uri(octets) => implicit(context(6, false), ia5(octets)),
+            Self::Uri(octets) => ia5_name(6, octets, URI_NOT_IA5),
             Self::Ip(octets) => Self::ip_node(octets, &[4, 16], IP_BAD_LENGTH),
         }
     }
@@ -180,52 +213,6 @@ impl SubjectAltName {
     }
 }
 
-/// The index of the subject and the extension SEQUENCEs of a built
-/// TBSCertificate.
-fn subject_and_extensions(tbs: &Node) -> Option<(usize, usize)> {
-    let Body::Constructed(children) = &tbs.body else {
-        return None;
-    };
-    let versioned = children.first().is_some_and(|c| c.tag == context(0, true));
-    let subject = usize::from(versioned) + 4;
-    let wrapper = children.iter().rposition(|c| c.tag == context(3, true))?;
-    Some((subject, wrapper))
-}
-
-/// Whether `extension` has the extnID `arcs`, and its `critical` flag.
-pub(super) fn extension_flags(extension: &Node, arcs: &[u64]) -> Option<bool> {
-    let Body::Constructed(parts) = &extension.body else {
-        return None;
-    };
-    let want = oid_node(arcs);
-    let (Body::Primitive(want), Body::Primitive(have)) = (&want.body, &parts.first()?.body) else {
-        return None;
-    };
-    if want != have {
-        return None;
-    }
-    let critical = matches!(
-        parts.get(1).map(|p| &p.body),
-        Some(Body::Primitive(flag)) if flag == &[0xff] && parts.len() == 3
-    );
-    Some(critical)
-}
-
-/// The mutable extension SEQUENCEs of a built TBSCertificate.
-pub(super) fn extensions_mut(tbs: &mut Node) -> Option<&mut Vec<Node>> {
-    let (_, wrapper) = subject_and_extensions(tbs)?;
-    let Body::Constructed(children) = &mut tbs.body else {
-        return None;
-    };
-    let Body::Constructed(list) = &mut children.get_mut(wrapper)?.body else {
-        return None;
-    };
-    let Body::Constructed(extensions) = &mut list.first_mut()?.body else {
-        return None;
-    };
-    Some(extensions)
-}
-
 /// Labels the subjectAltName of the built TBSCertificate `tbs`
 /// `pki.san.not-critical-with-empty-subject`, if it is not critical and the
 /// subject is the empty sequence.
@@ -236,16 +223,8 @@ pub(super) fn extensions_mut(tbs: &mut Node) -> Option<&mut Vec<Node>> {
 /// extensions, has no subjectAltName, the extension is critical or the
 /// subject is not empty.
 pub fn label_noncritical_san(tbs: &mut Node) -> Result<(), ViolationError> {
-    let (subject, _) = subject_and_extensions(tbs).ok_or(ViolationError::NotApplicable)?;
-    let empty = matches!(
-        &tbs.body,
-        Body::Constructed(children)
-            if matches!(
-                children.get(subject).map(|s| &s.body),
-                Some(Body::Constructed(rdns)) if rdns.is_empty()
-            )
-    );
-    if !empty {
+    let fields = fields(tbs).ok_or(ViolationError::NotApplicable)?;
+    if !name_is_empty(tbs, fields.subject) {
         return Err(ViolationError::NotApplicable);
     }
     let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
@@ -254,6 +233,26 @@ pub fn label_noncritical_san(tbs: &mut Node) -> Result<(), ViolationError> {
         .find(|e| extension_flags(e, oid::SUBJECT_ALT_NAME) == Some(false))
         .ok_or(ViolationError::NotApplicable)?;
     san.content_labels.push(NOT_CRITICAL_WITH_EMPTY_SUBJECT);
+    Ok(())
+}
+
+/// Labels the built TBSCertificate `tbs`, whose subject is the empty
+/// sequence, `pki.san.missing-with-empty-subject`: it has no
+/// subjectAltName. The label sits on the TBSCertificate SEQUENCE, as an
+/// absence has no node.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` is not a TBSCertificate, its
+/// subject is not empty, or it has a subjectAltName.
+pub fn label_missing_san(tbs: &mut Node) -> Result<(), ViolationError> {
+    let fields = fields(tbs).ok_or(ViolationError::NotApplicable)?;
+    let has_san = extension_list(tbs)
+        .is_some_and(|list| find_extension(list, oid::SUBJECT_ALT_NAME).is_some());
+    if !name_is_empty(tbs, fields.subject) || has_san {
+        return Err(ViolationError::NotApplicable);
+    }
+    tbs.content_labels.push(MISSING_WITH_EMPTY_SUBJECT);
     Ok(())
 }
 
@@ -397,6 +396,53 @@ mod tests {
         assert_eq!(ids(&name.to_node()), ["pki.san.dns-not-ia5"]);
         assert_eq!(facts(&name.to_node()), 0);
         assert!(ids(&GeneralName::dns("\u{7f}").to_node()).is_empty());
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# When the subjectAltName extension contains a URI, the name MUST be
+        //# stored in the uniformResourceIdentifier (an IA5String).
+        let uri = GeneralName::uri("http://b\u{fc}cher.example");
+        assert_eq!(ids(&uri.to_node()), ["pki.san.uri-not-ia5"]);
+        assert_eq!(facts(&uri.to_node()), 0);
+        let mailbox = GeneralName::rfc822("b\u{fc}@example.com");
+        assert_eq!(ids(&mailbox.to_node()), ["pki.san.rfc822-not-ia5"]);
+        assert_eq!(facts(&mailbox.to_node()), 0);
+        assert!(ids(&GeneralName::uri("http://a").to_node()).is_empty());
+        assert!(ids(&GeneralName::rfc822("a@b").to_node()).is_empty());
+        for label in [DNS_NOT_IA5, RFC822_NOT_IA5, URI_NOT_IA5] {
+            assert_eq!(label.kind, LabelKind::InvalidBer);
+        }
+    }
+
+    #[test]
+    fn an_empty_subject_without_a_san_is_labeled_on_the_tbs() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# If the subject field
+        //# contains an empty sequence, then the issuing CA MUST include a
+        //# subjectAltName extension that is marked as critical.
+        let mut node = Tbs::new(
+            sequence(Vec::new()),
+            integer_u64(7),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+        )
+        .to_node();
+        label_missing_san(&mut node).expect("applies");
+        assert_eq!(ids(&node), ["pki.san.missing-with-empty-subject"]);
+        assert_eq!(facts(&node), 0);
+        let mut with_san = tbs(Name(Vec::new()), true);
+        assert_eq!(
+            label_missing_san(&mut with_san),
+            Err(ViolationError::NotApplicable)
+        );
+        let named = Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, "a"))]);
+        let mut with_subject = tbs(named, true);
+        assert_eq!(
+            label_missing_san(&mut with_subject),
+            Err(ViolationError::NotApplicable)
+        );
     }
 
     fn tbs(subject: Name, san_critical: bool) -> Node {

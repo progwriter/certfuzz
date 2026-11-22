@@ -6,13 +6,20 @@
 //!
 //! Labels that follow from the fields of a value (an empty keyUsage, an
 //! empty extKeyUsage, a pathLenConstraint without cA) are added by the
-//! value builder; the others (a criticality, a non-DER encoding of the
-//! same value) are applied by a violation, which returns the whole
-//! `Extension` SEQUENCE so that a label can sit on it.
+//! value builder; a non-DER encoding of the same value is applied by a
+//! violation, which returns the whole `Extension` SEQUENCE. The rules that
+//! compare extensions with each other (a CA that is not critical, keyCertSign
+//! without cA, a path length without keyCertSign) hold or not for a whole
+//! certificate, so they are labeled on a built TBSCertificate by
+//! [`label_ca_not_critical`], [`label_cert_sign_without_ca`] and
+//! [`label_pathlen_without_key_cert_sign`].
 
 use std::ops::BitOr;
 
 use super::certificate::Extension;
+use super::tbs_view::{
+    basic_constraints, ca_asserted, extension_flags, extensions_mut, key_usage_bits,
+};
 use super::{ViolationError, oid};
 use crate::asn1::{
     Label, LabelKind, Node, Visibility, bit_string, boolean, integer_u64, oid as oid_node, sequence,
@@ -20,6 +27,12 @@ use crate::asn1::{
 
 const CA_NOT_CRITICAL: Label = Label {
     id: "pki.basic-constraints.ca-not-critical",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const PATHLEN_WITHOUT_KEY_CERT_SIGN: Label = Label {
+    id: "pki.basic-constraints.pathlen-without-key-cert-sign",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
@@ -63,13 +76,6 @@ const EXT_KEY_USAGE_EMPTY: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-
-/// The extension SEQUENCE of `extension` with `label` on it.
-fn labeled(extension: &Extension, label: Label) -> Result<Node, ViolationError> {
-    let mut node = extension.to_node()?;
-    node.content_labels.push(label);
-    Ok(node)
-}
 
 /// The value of a basicConstraints extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -139,9 +145,6 @@ impl BasicConstraints {
 /// show.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BasicConstraintsViolation {
-    /// A CA extension that is not critical, labeled
-    /// `pki.basic-constraints.ca-not-critical`. Needs `ca`.
-    CaNotCritical,
     /// `cA` FALSE written out although it is the DEFAULT, labeled
     /// `pki.basic-constraints.ca-false-explicit`; the bytes are BER, not
     /// DER. Needs `ca` unset.
@@ -157,16 +160,86 @@ impl BasicConstraintsViolation {
     /// violation needs.
     pub fn apply(self, value: &BasicConstraints) -> Result<Node, ViolationError> {
         match self {
-            Self::CaNotCritical if value.ca => labeled(
-                &Extension::new(oid::BASIC_CONSTRAINTS, false, value.value()),
-                CA_NOT_CRITICAL,
-            ),
             Self::CaFalseExplicit if !value.ca => {
                 Ok(Extension::new(oid::BASIC_CONSTRAINTS, false, value.node(true)).to_node()?)
             }
-            _ => Err(ViolationError::NotApplicable),
+            Self::CaFalseExplicit => Err(ViolationError::NotApplicable),
         }
     }
+}
+
+/// Labels the basicConstraints of the built TBSCertificate `tbs`
+/// `pki.basic-constraints.ca-not-critical`: it asserts `cA` and is not
+/// critical. Whether a certificate is a CA is a fact about the whole
+/// extension, so the label sits on the extension, not on a value.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` has no basicConstraints that
+/// asserts `cA` without being critical.
+pub fn label_ca_not_critical(tbs: &mut Node) -> Result<(), ViolationError> {
+    let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
+    let extension = extensions
+        .iter_mut()
+        .find(|e| {
+            extension_flags(e, oid::BASIC_CONSTRAINTS) == Some(false)
+                && basic_constraints(e).is_some_and(|(ca, _)| ca)
+        })
+        .ok_or(ViolationError::NotApplicable)?;
+    extension.content_labels.push(CA_NOT_CRITICAL);
+    Ok(())
+}
+
+/// Labels the keyUsage of the built TBSCertificate `tbs`
+/// `pki.key-usage.cert-sign-without-ca`: it asserts keyCertSign and the
+/// certificate has no basicConstraints that asserts `cA`.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` has no keyUsage with
+/// keyCertSign, or has a basicConstraints that asserts `cA`.
+pub fn label_cert_sign_without_ca(tbs: &mut Node) -> Result<(), ViolationError> {
+    let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
+    let cert_sign = key_usage_bits(extensions)
+        .is_some_and(|bits| KeyUsage::from_bits(bits).contains(KeyUsage::KEY_CERT_SIGN));
+    if !cert_sign || ca_asserted(extensions) {
+        return Err(ViolationError::NotApplicable);
+    }
+    let usage = extensions
+        .iter_mut()
+        .find(|e| extension_flags(e, oid::KEY_USAGE).is_some())
+        .ok_or(ViolationError::NotApplicable)?;
+    usage.content_labels.push(CERT_SIGN_WITHOUT_CA);
+    Ok(())
+}
+
+/// Labels the basicConstraints of the built TBSCertificate `tbs`
+/// `pki.basic-constraints.pathlen-without-key-cert-sign`: it asserts `cA`
+/// and has a `pathLenConstraint`, and the certificate has no keyUsage with
+/// keyCertSign (a certificate without keyUsage has none). A path length
+/// without `cA` is `pki.basic-constraints.pathlen-without-ca`, which sits
+/// on the value.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` has no such basicConstraints,
+/// or keyUsage asserts keyCertSign.
+pub fn label_pathlen_without_key_cert_sign(tbs: &mut Node) -> Result<(), ViolationError> {
+    let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
+    let cert_sign = key_usage_bits(extensions)
+        .is_some_and(|bits| KeyUsage::from_bits(bits).contains(KeyUsage::KEY_CERT_SIGN));
+    if cert_sign {
+        return Err(ViolationError::NotApplicable);
+    }
+    let extension = extensions
+        .iter_mut()
+        .find(|e| {
+            extension_flags(e, oid::BASIC_CONSTRAINTS).is_some()
+                && basic_constraints(e).is_some_and(|(ca, path_len)| ca && path_len)
+        })
+        .ok_or(ViolationError::NotApplicable)?;
+    extension.content_labels.push(PATHLEN_WITHOUT_KEY_CERT_SIGN);
+    Ok(())
 }
 
 /// The highest set bit of a named bit list, if any.
@@ -293,10 +366,6 @@ pub enum KeyUsageViolation {
     /// `pki.key-usage.trailing-zero-bits`; the bytes are BER, not DER.
     /// Needs a bit set.
     TrailingZeroBits,
-    /// keyCertSign added, labeled `pki.key-usage.cert-sign-without-ca`.
-    /// The label holds only if the certificate has no basicConstraints
-    /// with `cA` asserted, which the caller arranges.
-    CertSignWithoutCa,
 }
 
 impl KeyUsageViolation {
@@ -307,16 +376,12 @@ impl KeyUsageViolation {
     /// [`ViolationError::NotApplicable`] if `usage` is empty and the
     /// violation needs a bit.
     pub fn apply(self, usage: KeyUsage) -> Result<Node, ViolationError> {
-        let value = match self {
-            Self::TrailingZeroBits if usage != KeyUsage::NONE => usage.node(true),
-            Self::TrailingZeroBits => return Err(ViolationError::NotApplicable),
-            Self::CertSignWithoutCa => {
-                let mut node = (usage | KeyUsage::KEY_CERT_SIGN).value();
-                node.content_labels.push(CERT_SIGN_WITHOUT_CA);
-                node
+        match self {
+            Self::TrailingZeroBits if usage != KeyUsage::NONE => {
+                Ok(Extension::new(oid::KEY_USAGE, true, usage.node(true)).to_node()?)
             }
-        };
-        Ok(Extension::new(oid::KEY_USAGE, true, value).to_node()?)
+            Self::TrailingZeroBits => Err(ViolationError::NotApplicable),
+        }
     }
 }
 
@@ -357,7 +422,8 @@ impl ExtKeyUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::asn1::{EncodeLimits, Limits, collect_labels, encode, parse};
+    use crate::asn1::{EncodeLimits, Limits, collect_labels, encode, integer_u64, parse};
+    use crate::pki::Tbs;
 
     fn der(node: &Node) -> Vec<u8> {
         encode(node, &EncodeLimits::default()).expect("encodes")
@@ -426,29 +492,126 @@ mod tests {
         }
     }
 
+    /// A built TBSCertificate with the extensions `values`, each critical
+    /// or not as given.
+    fn tbs_with(extensions: &[(&[u64], bool, Node)]) -> Node {
+        let mut tbs = Tbs::new(
+            sequence(Vec::new()),
+            integer_u64(1),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+        );
+        for (arcs, critical, value) in extensions {
+            tbs.extensions.push(
+                Extension::new(arcs, *critical, value.clone())
+                    .to_node()
+                    .unwrap(),
+            );
+        }
+        tbs.to_node()
+    }
+
     #[test]
-    fn a_non_critical_ca_is_labeled() {
+    fn a_non_critical_ca_is_labeled_on_the_extension() {
         //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
         //= type=test
         //# Conforming CAs MUST include this extension in all CA certificates
         //# that contain public keys used to validate digital signatures on
         //# certificates and MUST mark the extension as critical in such
         //# certificates.
-        let value = BasicConstraints::ca(Some(1));
-        let node = BasicConstraintsViolation::CaNotCritical
-            .apply(&value)
-            .expect("applies");
-        assert_eq!(ids(&node), ["pki.basic-constraints.ca-not-critical"]);
+        let ca = BasicConstraints::ca(Some(1)).value();
+        let mut tbs = tbs_with(&[(oid::BASIC_CONSTRAINTS, false, ca.clone())]);
+        label_ca_not_critical(&mut tbs).expect("applies");
+        assert_eq!(ids(&tbs), ["pki.basic-constraints.ca-not-critical"]);
+        assert_eq!(facts(&tbs), 0);
+        let mut critical = tbs_with(&[(oid::BASIC_CONSTRAINTS, true, ca)]);
         assert_eq!(
-            der(&node),
-            [
-                0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x08, 0x30, 0x06, 0x01, 0x01, 0xff,
-                0x02, 0x01, 0x01
-            ]
+            label_ca_not_critical(&mut critical),
+            Err(ViolationError::NotApplicable)
         );
-        assert_eq!(facts(&node), 0);
+        let mut end_entity = tbs_with(&[(
+            oid::BASIC_CONSTRAINTS,
+            false,
+            BasicConstraints::end_entity().value(),
+        )]);
         assert_eq!(
-            BasicConstraintsViolation::CaNotCritical.apply(&BasicConstraints::end_entity()),
+            label_ca_not_critical(&mut end_entity),
+            Err(ViolationError::NotApplicable)
+        );
+        assert!(ids(&end_entity).is_empty());
+    }
+
+    #[test]
+    fn cert_sign_without_ca_is_decided_from_the_decoded_extensions() {
+        // A BER cA (any non-zero octet is TRUE) is a CA.
+        let ber_ca = sequence(vec![
+            crate::asn1::boolean_with(true, crate::asn1::BooleanDeviation::NonFfTrue(0x01))
+                .unwrap(),
+        ]);
+        let usage = KeyUsage::KEY_CERT_SIGN.value();
+        let mut ber = tbs_with(&[
+            (oid::KEY_USAGE, true, usage.clone()),
+            (oid::BASIC_CONSTRAINTS, true, ber_ca),
+        ]);
+        assert_eq!(
+            label_cert_sign_without_ca(&mut ber),
+            Err(ViolationError::NotApplicable)
+        );
+        // cA FALSE written out is not.
+        let explicit_false = sequence(vec![crate::asn1::boolean(false)]);
+        let mut tbs = tbs_with(&[
+            (oid::KEY_USAGE, true, usage.clone()),
+            (oid::BASIC_CONSTRAINTS, false, explicit_false),
+        ]);
+        label_cert_sign_without_ca(&mut tbs).expect("applies");
+        assert_eq!(ids(&tbs), ["pki.key-usage.cert-sign-without-ca"]);
+        // No basicConstraints at all, and a usage without keyCertSign.
+        let mut bare = tbs_with(&[(oid::KEY_USAGE, true, usage)]);
+        label_cert_sign_without_ca(&mut bare).expect("applies");
+        let mut other = tbs_with(&[(oid::KEY_USAGE, true, KeyUsage::DIGITAL_SIGNATURE.value())]);
+        assert_eq!(
+            label_cert_sign_without_ca(&mut other),
+            Err(ViolationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn a_path_length_needs_ca_and_key_cert_sign() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=test
+        //# CAs MUST NOT include the pathLenConstraint field unless the cA
+        //# boolean is asserted and the key usage extension asserts the
+        //# keyCertSign bit.
+        let ca = BasicConstraints::ca(Some(2)).value();
+        let signs = KeyUsage::KEY_CERT_SIGN | KeyUsage::DIGITAL_SIGNATURE;
+        let mut without_usage = tbs_with(&[(oid::BASIC_CONSTRAINTS, true, ca.clone())]);
+        label_pathlen_without_key_cert_sign(&mut without_usage).expect("applies");
+        assert_eq!(
+            ids(&without_usage),
+            ["pki.basic-constraints.pathlen-without-key-cert-sign"]
+        );
+        let mut wrong_usage = tbs_with(&[
+            (oid::KEY_USAGE, true, KeyUsage::DIGITAL_SIGNATURE.value()),
+            (oid::BASIC_CONSTRAINTS, true, ca.clone()),
+        ]);
+        label_pathlen_without_key_cert_sign(&mut wrong_usage).expect("applies");
+        let mut fine = tbs_with(&[
+            (oid::KEY_USAGE, true, signs.value()),
+            (oid::BASIC_CONSTRAINTS, true, ca),
+        ]);
+        assert_eq!(
+            label_pathlen_without_key_cert_sign(&mut fine),
+            Err(ViolationError::NotApplicable)
+        );
+        let mut no_length = tbs_with(&[(
+            oid::BASIC_CONSTRAINTS,
+            true,
+            BasicConstraints::ca(None).value(),
+        )]);
+        assert_eq!(
+            label_pathlen_without_key_cert_sign(&mut no_length),
             Err(ViolationError::NotApplicable)
         );
     }
@@ -582,18 +745,29 @@ mod tests {
         //# If the cA boolean is not asserted,
         //# then the keyCertSign bit in the key usage extension MUST NOT be
         //# asserted.
-        let node = KeyUsageViolation::CertSignWithoutCa
-            .apply(KeyUsage::DIGITAL_SIGNATURE)
-            .expect("applies");
-        assert_eq!(ids(&node), ["pki.key-usage.cert-sign-without-ca"]);
+        let mut tbs = tbs_with(&[
+            (oid::KEY_USAGE, true, KeyUsage::KEY_CERT_SIGN.value()),
+            (
+                oid::BASIC_CONSTRAINTS,
+                false,
+                BasicConstraints::end_entity().value(),
+            ),
+        ]);
+        label_cert_sign_without_ca(&mut tbs).expect("applies");
+        assert_eq!(ids(&tbs), ["pki.key-usage.cert-sign-without-ca"]);
+        assert_eq!(facts(&tbs), 0);
+        let mut ca = tbs_with(&[
+            (oid::KEY_USAGE, true, KeyUsage::KEY_CERT_SIGN.value()),
+            (
+                oid::BASIC_CONSTRAINTS,
+                true,
+                BasicConstraints::ca(None).value(),
+            ),
+        ]);
         assert_eq!(
-            der(&node),
-            [
-                0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02,
-                0x02, 0x84
-            ]
+            label_cert_sign_without_ca(&mut ca),
+            Err(ViolationError::NotApplicable)
         );
-        assert_eq!(facts(&node), 0);
     }
 
     #[test]
@@ -634,6 +808,7 @@ mod tests {
         for (label, kind) in [
             (CA_NOT_CRITICAL, LabelKind::ValidDer),
             (PATHLEN_WITHOUT_CA, LabelKind::ValidDer),
+            (PATHLEN_WITHOUT_KEY_CERT_SIGN, LabelKind::ValidDer),
             (CA_FALSE_EXPLICIT, LabelKind::BerNotDer),
             (KEY_USAGE_EMPTY, LabelKind::ValidDer),
             (KEY_USAGE_TRAILING_ZERO_BITS, LabelKind::BerNotDer),

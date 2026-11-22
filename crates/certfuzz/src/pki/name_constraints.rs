@@ -8,10 +8,11 @@
 //! rule that the extension belongs to CA certificates only is checked on a
 //! built TBSCertificate by [`label_name_constraints_in_end_entity`].
 
-use super::alt_name::{GeneralName, context, extension_flags, extensions_mut};
+use super::alt_name::{GeneralName, context};
 use super::certificate::Extension;
+use super::tbs_view::{ca_asserted, extension_flags, extensions_mut};
 use super::{ViolationError, oid};
-use crate::asn1::{Body, Label, LabelKind, Node, Visibility, implicit, integer_u64, sequence};
+use crate::asn1::{Label, LabelKind, Node, Visibility, implicit, integer_u64, sequence};
 
 const NOT_CRITICAL: Label = Label {
     id: "pki.name-constraints.not-critical",
@@ -205,18 +206,6 @@ impl NameConstraintsViolation {
     }
 }
 
-/// Whether the basicConstraints `extension` asserts `cA`: its extnValue
-/// starts with `30 len 01 01 ff`.
-fn asserts_ca(extension: &Node) -> bool {
-    let Body::Constructed(parts) = &extension.body else {
-        return false;
-    };
-    let Some(Body::Primitive(value)) = parts.last().map(|p| &p.body) else {
-        return false;
-    };
-    value.first() == Some(&0x30) && value.get(2..5) == Some(&[0x01, 0x01, 0xff])
-}
-
 /// Labels the nameConstraints extension of the built TBSCertificate `tbs`
 /// `pki.name-constraints.in-end-entity` if the certificate is not a CA
 /// certificate, that is, has no basicConstraints with `cA` asserted.
@@ -232,10 +221,7 @@ pub fn label_name_constraints_in_end_entity(tbs: &mut Node) -> Result<(), Violat
     //# certificate, indicates a name space within which all subject names in
     //# subsequent certificates in a certification path MUST be located.
     let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
-    let ca = extensions
-        .iter()
-        .any(|e| extension_flags(e, oid::BASIC_CONSTRAINTS).is_some() && asserts_ca(e));
-    if ca {
+    if ca_asserted(extensions) {
         return Err(ViolationError::NotApplicable);
     }
     let constraints = extensions

@@ -89,6 +89,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    Conforming CAs MUST mark this extension as non-critical.
 
   SECTION: [Subject Key Identifier](#section-4.2.1.2)
+    TEXT[test]:    To facilitate certification path construction, this extension MUST
+    TEXT[test]:    appear in all conforming CA certificates, that is, all certificates
+    TEXT[test]:    including the basic constraints extension (Section 4.2.1.9) where the
+    TEXT[test]:    value of cA is TRUE.
     TEXT[implementation]:    Where a key identifier has not been previously established, this
     TEXT[implementation]:    specification RECOMMENDS use of one of these methods for generating
     TEXT[implementation]:    keyIdentifiers or use of a similar method that uses a different hash
@@ -122,6 +126,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    [RFC2460], the octet string MUST contain exactly sixteen octets.
     TEXT[implementation,test]:    When the subjectAltName extension contains a domain name system
     TEXT[implementation,test]:    label, the domain name MUST be stored in the dNSName (an IA5String).
+    TEXT[test]:    When the subjectAltName extension contains a URI, the name MUST be
+    TEXT[test]:    stored in the uniformResourceIdentifier (an IA5String).
     TEXT[test]:    If the subjectAltName extension is present, the sequence MUST contain
     TEXT[test]:    at least one entry.
 

@@ -233,10 +233,26 @@ impl Tbs {
         if self.version == Version::V1 { 1 } else { 2 }
     }
 
+    /// Whether the version field says v3: [`Version::V3`], or
+    /// [`Version::Other`] holding the INTEGER 2.
+    fn is_v3(&self) -> bool {
+        match &self.version {
+            Version::V3 => true,
+            Version::Other(node) => {
+                node.tag.class == Class::Universal
+                    && !node.tag.constructed
+                    && node.tag.number == 2
+                    && matches!(&node.body, Body::Primitive(contents) if contents == &[2])
+            }
+            Version::V1 | Version::V1Explicit | Version::V2 => false,
+        }
+    }
+
     /// The TBSCertificate SEQUENCE.
     ///
     /// Labels added here: `pki.version.not-v3-with-extensions` on the
-    /// `[3]` node when a v1 or v2 certificate has extensions;
+    /// `[3]` node when the version is not v3 and there are extensions
+    /// (also for a [`Version::Other`] that is not the INTEGER 2);
     /// `pki.version.v1-explicit` on the version when it is written as the
     /// INTEGER 0, whether by [`Version::V1Explicit`] or [`Version::Other`];
     /// `pki.extension.duplicate` on every extension whose OID an earlier
@@ -306,10 +322,7 @@ impl Tbs {
                 list.push(extension);
             }
             let mut wrapped = explicit(context(3, true), sequence(list));
-            if matches!(
-                self.version,
-                Version::V1 | Version::V1Explicit | Version::V2
-            ) {
+            if !self.is_v3() {
                 wrapped.content_labels.push(NOT_V3_WITH_EXTENSIONS);
             }
             children.push(wrapped);
@@ -450,10 +463,14 @@ pub fn resign(
 /// The signature value gets the label `pki.signature.stale` if `path`
 /// starts at it, `[2]`, or the encoding of the TBS is not what it was
 /// before `change`, since the signature no longer covers the bytes; a
-/// change to the algorithm `[1]` alone leaves it as it was. The labels of
+/// change to the algorithm `[1]` alone leaves it as it was. The label
+/// stays until [`resign`], even if a later change restores the bytes that
+/// were signed: the tree does not keep them, so it cannot tell. The labels of
 /// the algorithm, `pki.algorithm.mismatch` against the TBS's `signature`
 /// field (at `signature_index`) and `pki.signature.algorithm-not-signer`
-/// against `signer`, are set again from the changed tree.
+/// against `signer`, are set again from the changed tree. `signature_index`
+/// is the index of the TBS's `signature` field in the tree after `change`,
+/// so a change of the version that moves it needs the new index.
 ///
 /// The labels that [`Tbs::to_node`] derives from the fields of a [`Tbs`]
 /// (`pki.extension.duplicate`, `pki.version.not-v3-with-extensions`, the
@@ -692,6 +709,23 @@ mod tests {
         let mut t = tbs();
         t.version = Version::V2;
         assert!(ids(&t.to_node()).is_empty(), "no extensions, no label");
+        // Any other version value is not v3 either, and INTEGER 2 is.
+        for (other, labeled) in [
+            (integer_u64(0), true),
+            (integer_u64(1), true),
+            (integer_u64(2), false),
+            (integer_u64(3), true),
+            (null(), true),
+        ] {
+            let mut t = tbs();
+            t.version = Version::Other(other.clone());
+            t.extensions = vec![extension(TEST_EXTENSION)];
+            let count = ids(&t.to_node())
+                .iter()
+                .filter(|id| id.ends_with("not-v3-with-extensions"))
+                .count();
+            assert_eq!(count, usize::from(labeled), "{other:?}");
+        }
     }
 
     #[test]
