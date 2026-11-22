@@ -57,6 +57,44 @@ impl ChainGraph {
         self.reachable_within(context, SEARCH_STEPS)
     }
 
+    /// Whether `path` (edges, leaf first, anchor last) is valid in
+    /// `context` by the rules [`reachable`](Self::reachable) applies:
+    /// every certificate issued by the next one's subject (name and key),
+    /// every certificate but the last valid on its own, and the path as a
+    /// whole within its constraints. The last certificate is taken as the
+    /// trust anchor, so it is not validated; that it is one is the
+    /// caller's to check, as is that the path starts at the leaf.
+    ///
+    /// It accepts two paths the search never returns, both valid under
+    /// RFC 5280: one that comes back to an entity through another of its
+    /// certificates (a loop RFC 4158 5.2 tells a builder to avoid, not a
+    /// rule of section 6), and one that passes through a trust anchor's
+    /// certificate before its last (validated there as any other).
+    ///
+    /// # Errors
+    ///
+    /// The labels of every rule the path breaks, sorted by id and without
+    /// repeats; an empty path or an edge outside the graph breaks the
+    /// issuer name rule (`pki.chain.wrong-issuer-name`).
+    pub fn check_path(&self, path: &[usize], context: &ChainContext) -> Result<(), Vec<Label>> {
+        if path.is_empty() || path.iter().any(|&edge| edge >= self.edges.len()) {
+            return Err(vec![WRONG_ISSUER_NAME]);
+        }
+        let mut blocked = Vec::new();
+        for pair in path.windows(2) {
+            blocked.extend(self.edge_blocks(pair[0], context));
+            blocked.extend(self.step_blocks(pair[0], pair[1]));
+        }
+        blocked.extend(self.path_blocks(path, context));
+        blocked.sort_by_key(|label| label.id);
+        blocked.dedup();
+        if blocked.is_empty() {
+            Ok(())
+        } else {
+            Err(blocked)
+        }
+    }
+
     pub(super) fn reachable_within(
         &self,
         context: &ChainContext,
@@ -384,6 +422,84 @@ mod tests {
     use crate::pki::{
         ChainContext, ChainProfile, Expectation, KeyKind, KeyPool, PathCase, PolicyInput,
     };
+
+    fn edges(case: &PathCase, path: &[u32]) -> Vec<usize> {
+        path.iter()
+            .map(|&at| case.graph.pool[usize::try_from(at).expect("an index")])
+            .collect()
+    }
+
+    /// The expected path of a reachable case passes `check_path`; on an
+    /// unreachable chain without extras the backbone breaks only rules the
+    /// expectation names, and the backbone with two links swapped or cut
+    /// short breaks the issuer step.
+    #[test]
+    fn a_path_is_checked_by_the_rules_of_the_search() {
+        let pool = KeyPool::new(31);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_defects_max(2)
+            .with_extras_max(0);
+        let (mut valid, mut broken) = (0, 0);
+        for seed in 0..300 {
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            let graph = &case.graph;
+            // Without extras the edges are the backbone, root first.
+            let backbone: Vec<usize> = (0..graph.edges.len()).rev().collect();
+            assert_eq!(backbone[0], graph.leaf, "seed {seed}");
+            match &case.expected {
+                Expectation::Reachable(path) => {
+                    assert_eq!(graph.check_path(&edges(&case, path), &case.context), Ok(()));
+                    valid += 1;
+                }
+                Expectation::Unreachable(labels) => {
+                    let got = graph
+                        .check_path(&backbone, &case.context)
+                        .expect_err("no valid path");
+                    assert!(got.iter().all(|l| labels.contains(l)), "seed {seed}");
+                    broken += 1;
+                }
+            }
+            if backbone.len() >= 3 {
+                let mut swapped = backbone.clone();
+                swapped.swap(0, 1);
+                let got = graph
+                    .check_path(&swapped, &case.context)
+                    .expect_err("swapped");
+                assert!(got.contains(&super::BAD_SIGNATURE), "seed {seed}: {got:?}");
+                let skipped: Vec<usize> = [backbone[0]]
+                    .into_iter()
+                    .chain(backbone[2..].iter().copied())
+                    .collect();
+                let got = graph
+                    .check_path(&skipped, &case.context)
+                    .expect_err("skipped");
+                assert!(
+                    got.contains(&super::WRONG_ISSUER_NAME),
+                    "seed {seed}: {got:?}"
+                );
+            }
+        }
+        assert!(valid > 50 && broken > 50, "{valid} {broken}");
+    }
+
+    #[test]
+    fn an_empty_path_or_an_edge_outside_the_graph_is_no_path() {
+        let pool = KeyPool::new(31);
+        let case = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .generate(&mut TestCase::random(0, Budget::default()), &pool)
+            .expect("generates");
+        let graph = &case.graph;
+        let wrong = Err(vec![super::WRONG_ISSUER_NAME]);
+        assert_eq!(graph.check_path(&[], &case.context), wrong);
+        assert_eq!(
+            graph.check_path(&[graph.leaf, graph.edges.len()], &case.context),
+            wrong
+        );
+    }
 
     fn subjects_repeat(case: &PathCase, path: &[u32]) -> bool {
         let mut seen = std::collections::BTreeSet::new();
