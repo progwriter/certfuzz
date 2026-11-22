@@ -113,6 +113,12 @@ impl<H: Host> Differential<H> {
         &mut self.hosts
     }
 
+    /// The handshakes of the targets, in order.
+    #[must_use]
+    pub fn handshakes(&self) -> Vec<Handshake> {
+        self.hosts.iter().map(|h| h.handshake().clone()).collect()
+    }
+
     /// The handshake names of the targets, in order.
     #[must_use]
     pub fn names(&self) -> Vec<String> {

@@ -88,7 +88,9 @@ anchor checks, BoringSSL's policy constraints, a leaf that is an anchor); the un
 for each example a replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf,
 the intermediates, the anchors, the context, the expectation, each certificate's labels and each target's answer);
 `--replay FILE` replays a chain from its configuration and choices and a BetterTLS case from its configuration alone.
-With `random`, a third of the cases are conforming, a third carry one violation of the
+The test `tests/path_differential.rs` runs a few hundred chains of three profiles and the BetterTLS cases through
+webpki and the three C libraries and fails on any unexplained divergence and on any verdict a model mispredicts. With
+`random`, a third of the cases are conforming, a third carry one violation of the
 profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS before it is
 signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE); `entry=N` forces the catalog entry
 N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last deviation is a

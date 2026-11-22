@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The path differential over the targets that declare the path operation:
+//! rustls-webpki in process and the AWS-LC, OpenSSL and BoringSSL workers
+//! (each skipped, with a note, when its worker is not built).
+//!
+//! Every divergence of a generated chain or a BetterTLS case must be
+//! explained (`diff::path_model`), but for the known findings of
+//! [`ALLOWLIST`], and each target's model must predict its verdict on
+//! every case it was sent, not only on the divergences.
+
+use std::collections::BTreeMap;
+
+use certfuzz::diff::{Differential, Host, Observed, PathKind, PathReport, TargetModel};
+use certfuzz::engine::{Budget, TestCase};
+use certfuzz::pki::{ChainProfile, KeyKind, KeyPool, PathCase, bettertls_cases};
+use certfuzz_rust::{
+    Options, Stats, Unreproduced, differential_for, explanation_text, export_path, plan, run_path,
+};
+use certfuzz_target::{Outcome, Verdict};
+
+const POOL_SEED: u64 = 41;
+const CASES: u64 = 300;
+
+/// Unexplained divergences that are known findings, by the labels of the
+/// case and the target, with the finding that explains them: none so far.
+const ALLOWLIST: &[(&str, &str, &str)] = &[];
+
+fn options() -> Options {
+    Options {
+        targets: vec!["all".to_owned()],
+        ..Options::default()
+    }
+}
+
+/// The differential over every target; the C libraries whose worker is
+/// not built are left out with a note.
+fn differential() -> Differential<Box<dyn Host>> {
+    let options = options();
+    for note in plan(&options).expect("a plan").skipped {
+        eprintln!("skipped: {note}");
+    }
+    differential_for(&options, &Unreproduced::default(), &Stats::default())
+        .expect("the targets start")
+}
+
+/// What a run found besides the report: per target how many verdicts its
+/// model predicted and how many it could not tell, and the verdicts it
+/// predicted wrong.
+#[derive(Default)]
+struct Model {
+    predicted: BTreeMap<String, (u64, u64)>,
+    wrong: Vec<String>,
+}
+
+fn run(differential: &mut Differential<Box<dyn Host>>, cases: &[PathCase]) -> (PathReport, Model) {
+    let models: Vec<(String, TargetModel)> = differential
+        .handshakes()
+        .iter()
+        .map(|h| (h.name.clone(), TargetModel::of(h)))
+        .collect();
+    let mut report = PathReport::new(&differential.names());
+    let mut model = Model::default();
+    for (case, result) in cases.iter().zip(differential.run_path_cases(cases)) {
+        report.add(&result);
+        for (target, (name, target_model)) in result.targets.iter().zip(&models) {
+            let accepted = match &target.observed {
+                Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => true,
+                Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => false,
+                _ => continue,
+            };
+            let entry = model.predicted.entry(name.clone()).or_default();
+            match target_model.predicts_accept(case) {
+                Some(predicted) if predicted == accepted => entry.0 += 1,
+                Some(_) => model.wrong.push(format!(
+                    "{name}: {} choices {:?}: {}",
+                    case.profile,
+                    case.choices.len(),
+                    target.observed.describe()
+                )),
+                None => entry.1 += 1,
+            }
+        }
+    }
+    (report, model)
+}
+
+/// The findings by kind and explanation, per target.
+fn classes(report: &PathReport) -> BTreeMap<(String, String), u64> {
+    let mut out = BTreeMap::new();
+    for (key, group) in report.divergences() {
+        if key.kind == PathKind::Split {
+            continue;
+        }
+        for (count, example) in group.partitions.values() {
+            for target in &example.targets {
+                let name = format!("{:?} [{}]", key.kind, explanation_text(&key.explanation));
+                *out.entry((target.target.clone(), name)).or_insert(0) += count;
+            }
+        }
+    }
+    out
+}
+
+fn allowed(labels: &[&str], target: &str) -> bool {
+    ALLOWLIST
+        .iter()
+        .any(|(l, t, _)| *t == target && labels.join(",") == *l)
+}
+
+fn check(name: &str, report: &PathReport, model: &Model) {
+    eprintln!("{name}: {} cases", report.cases);
+    for t in &report.targets {
+        eprintln!(
+            "  {:<28} accept {} reject {} gated {}",
+            t.target, t.path.accept, t.path.reject, t.path.skipped
+        );
+    }
+    for ((target, class), n) in classes(report) {
+        eprintln!("  {n:5} {target}: {class}");
+    }
+    for (target, (predicted, unknown)) in &model.predicted {
+        eprintln!("  model {target}: {predicted} predicted, {unknown} not told");
+    }
+    assert_eq!(report.crashes().count(), 0, "{name}: crashes");
+    assert_eq!(report.violations().count(), 0, "{name}: violations");
+    let unexplained: Vec<String> = report
+        .unexplained()
+        .flat_map(|(key, group)| {
+            group.partitions.values().filter_map(move |(_, example)| {
+                let targets: Vec<&str> =
+                    example.targets.iter().map(|t| t.target.as_str()).collect();
+                (!targets.iter().all(|t| allowed(&key.labels, t))).then(|| {
+                    format!(
+                        "{:?} {:?} {} {:?}: {:?}",
+                        key.kind,
+                        key.labels,
+                        example.replay.profile,
+                        example.replay.choices,
+                        example
+                            .targets
+                            .iter()
+                            .map(|t| (t.target.as_str(), t.observed.describe()))
+                            .collect::<Vec<_>>()
+                    )
+                })
+            })
+        })
+        .collect();
+    assert!(unexplained.is_empty(), "{name}: {unexplained:#?}");
+    assert!(model.wrong.is_empty(), "{name}: {:#?}", model.wrong);
+}
+
+fn generated(config: &str, cases: u64) -> Vec<PathCase> {
+    let profile = ChainProfile::from_config(config).expect("a profile");
+    let pool = KeyPool::new(POOL_SEED);
+    (0..cases)
+        .map(|seed| {
+            profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates")
+        })
+        .collect()
+}
+
+/// A few hundred chains of each chain profile through every target that
+/// declares the path operation: no unexplained divergence, no crash, no
+/// violation, and every verdict the models predict is the target's.
+#[test]
+fn generated_chains_have_no_unexplained_divergence() {
+    let mut differential = differential();
+    for config in [
+        "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519,ecdsa-p256",
+        "chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p384,rsa-2048,ml-dsa-65",
+        "chain;profile=br;depth-max=4;defects-max=2;extras-max=2;kinds=ecdsa-p256,rsa-2048,ecdsa-p384",
+    ] {
+        let cases = generated(config, CASES);
+        let (report, model) = run(&mut differential, &cases);
+        check(config, &report, &model);
+        assert!(report.targets.iter().any(|t| t.path.accept > 0), "{config}");
+    }
+}
+
+/// The BetterTLS explicit cases: the same, with webpki answering each as
+/// BetterTLS expects.
+#[test]
+fn the_bettertls_cases_have_no_unexplained_divergence() {
+    let mut differential = differential();
+    let pool = KeyPool::new(POOL_SEED);
+    let cases: Vec<PathCase> = bettertls_cases(&pool, KeyKind::Ed25519)
+        .expect("builds")
+        .into_iter()
+        .map(|(_, _, case)| case)
+        .collect();
+    let (report, model) = run(&mut differential, &cases);
+    check("bettertls", &report, &model);
+    let against_webpki = report
+        .divergences()
+        .filter(|(k, _)| k.kind == PathKind::VsExpectation)
+        .flat_map(|(_, g)| g.partitions.keys())
+        .filter(|p| p.iter().any(|(t, _)| t == "rustls-webpki"))
+        .count();
+    assert_eq!(against_webpki, 0);
+}
+
+/// An exported example of a chain run and of a fixture run replays to the
+/// same case and the same finding.
+#[test]
+fn exported_examples_replay_to_the_same_finding() {
+    for profile in [
+        "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519".to_owned(),
+        "bettertls".to_owned(),
+    ] {
+        // The webpki adapter answers every BetterTLS case as expected, so
+        // the fixtures need the C libraries for a finding to export.
+        let targets = if profile == "bettertls" {
+            "all"
+        } else {
+            "rust"
+        };
+        let options = Options {
+            profile: profile.clone(),
+            cases: 200,
+            seed: POOL_SEED,
+            targets: vec![targets.to_owned()],
+            ..Options::default()
+        };
+        if plan(&options).expect("a plan").c.is_empty() && targets == "all" {
+            eprintln!("skipped: {profile}: no C worker is built");
+            continue;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "certfuzz-path-export-{}-{}",
+            std::process::id(),
+            profile.len()
+        ));
+        let (_, report) =
+            run_path(&options, &Unreproduced::default(), &Stats::default()).expect("runs");
+        let written = export_path(&dir, &report).expect("writes");
+        assert!(written > 0, "{profile}: a finding to export");
+        let (key, group) = report.groups.iter().next().expect("a group");
+        let example = &group.partitions.values().next().expect("an example").1;
+        for (at, der) in example.replay.certs.iter().enumerate() {
+            assert_eq!(
+                &std::fs::read(dir.join(format!("000.{at}.der"))).expect("a DER"),
+                der
+            );
+        }
+        let sidecar = std::fs::read_to_string(dir.join("000.case.txt")).expect("the sidecar");
+        assert!(
+            sidecar.contains(&format!("leaf={}\n", example.replay.leaf)),
+            "{sidecar}"
+        );
+        assert!(sidecar.contains("expected="), "{sidecar}");
+        let replayed = Options {
+            replay: Some(dir.join("000.replay")),
+            ..options
+        };
+        let (_, again) =
+            run_path(&replayed, &Unreproduced::default(), &Stats::default()).expect("replays");
+        assert_eq!(again.cases, 1);
+        let same = again.groups.get(key).expect("the same finding again");
+        let replayed_example = &same.partitions.values().next().expect("an example").1;
+        assert_eq!(
+            replayed_example.replay.certs, example.replay.certs,
+            "{profile}"
+        );
+        assert_eq!(replayed_example.replay.profile, example.replay.profile);
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+}
+
+/// The binary runs a chain profile and prints the path report and, with
+/// `--stats`, the per-target counts.
+#[test]
+fn the_runner_runs_a_chain_profile() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-rust"))
+        .args([
+            "--profile",
+            "chain",
+            "--cases",
+            "30",
+            "--seed",
+            "3",
+            "--targets",
+            "rust",
+            "--stats",
+        ])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.starts_with("path profile chain kind ed25519 seed 3: 30 cases"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("unexplained divergences: 0 groups"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("rustls-webpki") && stderr.contains("gated"),
+        "{stderr}"
+    );
+}
