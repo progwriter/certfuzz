@@ -45,7 +45,7 @@ mod report;
 mod signing;
 
 pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
-pub use path::path_context;
+pub use path::{path_context, path_requirements};
 pub use report::{
     ADAPTER_DETAIL_PREFIX, Finding, Group, GroupKey, Kind, OpStats, Partition, Replay, Report,
     TargetReport, TargetStats,

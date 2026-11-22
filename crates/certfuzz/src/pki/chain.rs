@@ -827,6 +827,20 @@ mod tests {
         assert_eq!(seen, [true; 5]);
     }
 
+    /// Targets may reject a time before the epoch (spec 5.7), so the
+    /// generator never draws one: the earliest is the simplest case's.
+    #[test]
+    fn the_validation_time_is_never_before_the_epoch() {
+        const YEAR_2000: i64 = 946_684_800;
+        let pool = KeyPool::new(8);
+        let profile = profile(kinds());
+        assert!(simplest(&profile, &pool).context.time >= YEAR_2000);
+        for seed in 0..200 {
+            let time = random(&profile, &pool, seed).context.time;
+            assert!(time >= YEAR_2000, "seed {seed}: {time}");
+        }
+    }
+
     #[test]
     fn the_validation_time_is_inside_every_validity_and_the_san_loads_in_python() {
         let pool = KeyPool::new(8);

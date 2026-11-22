@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The validation context a target is sent.
+//! The validation context a target is sent, and what a chain case needs
+//! from a target.
 //!
 //! Owns the mapping from the generator's [`ChainContext`] to the contract's
-//! [`PathContext`]. It must not contain request building or any comparison.
+//! [`PathContext`], and from a [`PathCase`] to its [`PathRequirements`]. It
+//! must not contain request building or any comparison.
 
-use crate::pki::{ChainContext, PeerName, PolicyInput, Purpose};
+use super::signing::{extra_hash, signing};
+use crate::pki::{ChainContext, PathCase, PeerName, PolicyInput, Purpose};
+use certfuzz_target::PathRequirements;
 
 /// The [`certfuzz_target::PathContext`] that asks what `context` describes.
 #[must_use]
@@ -35,6 +39,26 @@ pub fn path_context(context: &ChainContext) -> certfuzz_target::PathContext {
             },
         ),
     }
+}
+
+/// What a path request for `case` needs from a target: the features of its
+/// context and the signature of every certificate of the pool except the
+/// trust anchors, whose self-signatures a target does not check (see
+/// [`PathRequirements::edges`]). An ECDSA signature with a hash that is not
+/// the curve's own needs the algorithm of that hash too, as for a
+/// verification.
+#[must_use]
+pub fn path_requirements(case: &PathCase) -> PathRequirements {
+    let edges = case
+        .requirements
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| u32::try_from(*at).map_or(true, |at| !case.anchors.contains(&at)))
+        .flat_map(|(_, with)| {
+            let (alg, bits) = signing(with);
+            std::iter::once((alg, bits)).chain(extra_hash(with).map(|extra| (extra, 0)))
+        });
+    PathRequirements::new(&path_context(&case.context), edges)
 }
 
 #[cfg(all(test, feature = "ed25519"))]
@@ -113,6 +137,33 @@ mod tests {
             let sent = path_context(&case.context);
             assert_eq!(sent.time, case.context.time);
             assert_eq!(sent.peer_name.is_some(), case.context.peer_name.is_some());
+        }
+    }
+
+    #[test]
+    fn the_requirements_of_a_case_leave_out_the_anchor_signatures() {
+        let pool = KeyPool::new(4);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
+        for seed in 0..40 {
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            let needs = path_requirements(&case);
+            assert_eq!(
+                needs.edges.len(),
+                case.certs.len() - case.anchors.len(),
+                "seed {seed}"
+            );
+            assert!(
+                needs
+                    .edges
+                    .iter()
+                    .all(|&(alg, _)| alg == certfuzz_target::SigAlg::Ed25519)
+            );
+            assert_eq!(
+                needs.features,
+                PathRequirements::new(&path_context(&case.context), []).features
+            );
         }
     }
 }
