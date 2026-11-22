@@ -11,21 +11,22 @@
 use super::alt_name::GeneralName;
 use super::alt_name::SubjectAltName;
 use super::certificate::Extension;
+use super::certificate::Tbs;
 use super::chain_context::{
     ChainContext, EXCLUDED_DNS, PeerName, draw_context, leaf_names, mismatching,
 };
 use super::chain_defect::EdgeDefect;
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
-use super::generate::{CertParts, sign_parts, tbs_parts_with};
+use super::generate::{CertParts, serials, sign_parts};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
-use super::keys::{KEYS_PER_KIND, KeyKind, KeyPool};
+use super::keys::{KEY_SLOTS, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
 use super::name_constraints::{GeneralSubtree, NameConstraints};
 use super::oid;
 use super::profile::{ConfigError, signing_times};
 use super::signer::{SignedWith, Signer};
 use super::time::{Time, Validity};
-use crate::asn1::{Label, Node};
+use crate::asn1::{Label, Node, sequence};
 use crate::engine::{Choice, Generator, Stop, TestCase, booleans, integers, vec};
 
 /// The id of the chain profile, the start of its configuration.
@@ -39,12 +40,13 @@ pub const DEFAULT_DEFECTS_MAX: u8 = 2;
 
 /// The key index of each kind that no entity owns, which a bad signature is
 /// made with, so that it cannot verify with the key of any entity.
-const BAD_SIGNATURE_KEY: u8 = KEYS_PER_KIND - 1;
+const BAD_SIGNATURE_KEY: u8 = KEY_SLOTS - 1;
 
-/// The most intermediates a chain can have: every entity has a key of its
-/// own, which the pool limits to [`KEYS_PER_KIND`] per kind, less the one
-/// kept for bad signatures and the root and the leaf.
-pub const DEPTH_LIMIT: u8 = KEYS_PER_KIND - 3;
+/// The most intermediates a chain can have. Every entity has a key of its
+/// own: the n-th entity of a kind has key n of that kind, so a chain needs
+/// at most as many keys of a kind as it has entities, which stays below
+/// the key index kept for bad signatures (a test checks it).
+pub const DEPTH_LIMIT: u8 = 8;
 
 /// The index of an entity in [`ChainGraph::entities`].
 pub type EntityId = usize;
@@ -334,18 +336,19 @@ impl ChainProfile {
                 _ => Role::Ca,
             };
             let name = entity_name(role, id);
-            // Entity `id` has key `id` of its kind, so no two entities
+            // The n-th entity of a kind has key n of it, so no two entities
             // share a key and a signature by the wrong parent cannot verify.
-            let key_index = u8::try_from(id).map_err(|_| tc.reject())?;
+            let earlier = kinds.iter().take(id).filter(|&&k| k == kind).count();
+            let key_index = u8::try_from(earlier).map_err(|_| tc.reject())?;
             let (issuer_id, issuer_key) = match id {
                 0 => (0, (kind, key_index)),
                 _ => (id - 1, entity_key(&entities, id - 1, tc)?),
             };
-            let mut parts = tbs_parts_with(pool, kind, Some(key_index), issuer_key).draw(tc)?;
             let issuer_name = match id {
                 0 => name.to_node(),
                 _ => entity_ref(&entities, issuer_id, tc)?.name.to_node(),
             };
+            let mut parts = edge_parts(tc, pool, (kind, key_index), issuer_key)?;
             let entity = Entity {
                 name,
                 key: (kind, parts.subject_index),
@@ -505,6 +508,36 @@ pub fn chain_cases<'a>(
     profile: &'a ChainProfile,
 ) -> impl Generator<PathCase> + 'a {
     move |tc: &mut TestCase| profile.generate(tc, pool)
+}
+
+/// The parts of a certificate for the key `subject` signed by the key
+/// `issuer`, with only a serial number drawn: the names, the validity and
+/// the extensions are the chain's to set, so drawing them would leave dead
+/// choices (and a deep chain over the choice budget).
+fn edge_parts(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    subject: (KeyKind, u8),
+    issuer: (KeyKind, u8),
+) -> Result<CertParts, Stop> {
+    let subject_key = pool.signer(subject.0, subject.1).map_err(|_| tc.reject())?;
+    let issuer_key = pool.signer(issuer.0, issuer.1).map_err(|_| tc.reject())?;
+    let serial = serials().draw(tc)?;
+    let empty = Name(Vec::new()).to_node();
+    let tbs = Tbs::new(
+        issuer_key.signature_algorithm(),
+        serial.to_node(),
+        empty.clone(),
+        sequence(Vec::new()),
+        empty,
+        subject_key.subject_public_key_info(),
+    );
+    Ok(CertParts {
+        tbs,
+        subject_index: subject.1,
+        issuer_index: issuer.1,
+        issuer_spki: issuer_key.subject_public_key_info(),
+    })
 }
 
 fn entity_ref<'a>(
@@ -1351,6 +1384,7 @@ print('OK', len(ders))
         // The deepest chain has a key of each kind left over.
         let entities = usize::from(DEPTH_LIMIT) + 2;
         assert!(entities <= usize::from(BAD_SIGNATURE_KEY));
+        assert!(pool.signer(KeyKind::Ed25519, BAD_SIGNATURE_KEY).is_ok());
     }
 
     #[test]

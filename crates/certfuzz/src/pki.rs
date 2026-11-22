@@ -186,7 +186,7 @@ pub use key_id::{
     SubjectKeyIdentifierViolation, key_identifier, label_aki_without_key_id, label_missing_aki,
     label_missing_ski_in_ca,
 };
-pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
+pub use keys::{KEY_SLOTS, KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 #[cfg(feature = "ml-dsa")]
 pub use ml_dsa::MlDsaSigner;
 pub use name::{Attribute, EmptyRdn, Name, Rdn, StringType, empty_issuer, preferred_string_type};

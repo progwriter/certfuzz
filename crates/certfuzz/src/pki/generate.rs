@@ -1416,14 +1416,14 @@ mod tests {
             return;
         };
         let mut tc = case(1);
-        let parts = tbs_parts(&pool, kind, (kind, crate::pki::KEYS_PER_KIND));
+        let parts = tbs_parts(&pool, kind, (kind, crate::pki::KEY_SLOTS));
         assert_eq!(parts.draw(&mut tc).map(|_| ()), Err(Stop::Invalid));
         let mut tc = case(1);
         let good = tbs_parts(&pool, kind, (kind, 0))
             .draw(&mut tc)
             .expect("draws");
         let bad = CertParts {
-            issuer_index: crate::pki::KEYS_PER_KIND,
+            issuer_index: crate::pki::KEY_SLOTS,
             ..good
         };
         assert_eq!(sign_parts(&mut tc, &pool, kind, &bad), Err(Stop::Invalid));

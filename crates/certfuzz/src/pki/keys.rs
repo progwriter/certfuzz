@@ -30,6 +30,13 @@ use std::collections::BTreeMap;
 /// cross-signing need, while keeping the cache small.
 pub const KEYS_PER_KIND: u8 = 8;
 
+/// The number of keys per kind the pool can derive: [`key_indices`] draws
+/// below [`KEYS_PER_KIND`], and the indices above it are for callers that
+/// name keys themselves, such as a chain that gives each of its entities a
+/// key of its own. Keys are derived on first use, so the unused slots cost
+/// nothing.
+pub const KEY_SLOTS: u8 = 32;
+
 const KEY: SpanLabel = SpanLabel::from_name("pki.key");
 
 /// A family of keys with its parameters, the part of a key's identity that
@@ -170,8 +177,8 @@ impl KeyKind {
 /// Why the pool gave no key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PoolError {
-    /// The index is not below [`KEYS_PER_KIND`].
-    #[error("key index {0} is not below {KEYS_PER_KIND}")]
+    /// The index is not below [`KEY_SLOTS`].
+    #[error("key index {0} is not below {KEY_SLOTS}")]
     Index(u8),
     /// The pool holds no keys of this kind.
     #[error("the pool holds no keys of kind {0:?}")]
@@ -286,7 +293,7 @@ impl KeyPool {
             slots: KeyKind::ALL
                 .iter()
                 .map(|&kind| {
-                    let slots = (0..KEYS_PER_KIND).map(|_| OnceCell::new()).collect();
+                    let slots = (0..KEY_SLOTS).map(|_| OnceCell::new()).collect();
                     (kind, slots)
                 })
                 .collect(),
@@ -302,7 +309,7 @@ impl KeyPool {
     ///
     /// # Errors
     ///
-    /// [`PoolError::Index`] if `index` is not below [`KEYS_PER_KIND`];
+    /// [`PoolError::Index`] if `index` is not below [`KEY_SLOTS`];
     /// [`PoolError::UnknownKind`] if the pool has no keys of `kind`.
     pub fn signer(&self, kind: KeyKind, index: u8) -> Result<&KeySigner, PoolError> {
         let slot = self
@@ -374,9 +381,8 @@ mod tests {
     #[test]
     fn another_index_or_pool_seed_gives_another_key() {
         let pool = KeyPool::new(1);
-        let keys: std::collections::BTreeSet<_> =
-            (0..KEYS_PER_KIND).map(|i| spki(&pool, i)).collect();
-        assert_eq!(keys.len(), usize::from(KEYS_PER_KIND));
+        let keys: std::collections::BTreeSet<_> = (0..KEY_SLOTS).map(|i| spki(&pool, i)).collect();
+        assert_eq!(keys.len(), usize::from(KEY_SLOTS));
         assert_ne!(spki(&KeyPool::new(1), 0), spki(&KeyPool::new(2), 0));
     }
 
@@ -404,10 +410,10 @@ mod tests {
     #[test]
     fn an_index_beyond_the_range_is_an_error() {
         let pool = KeyPool::new(0);
-        assert!(pool.signer(KeyKind::Ed25519, KEYS_PER_KIND - 1).is_ok());
+        assert!(pool.signer(KeyKind::Ed25519, KEY_SLOTS - 1).is_ok());
         assert_eq!(
-            pool.signer(KeyKind::Ed25519, KEYS_PER_KIND).err(),
-            Some(PoolError::Index(KEYS_PER_KIND))
+            pool.signer(KeyKind::Ed25519, KEY_SLOTS).err(),
+            Some(PoolError::Index(KEY_SLOTS))
         );
     }
 
@@ -434,7 +440,7 @@ mod tests {
             Some(PoolError::UnknownKind(KeyKind::Ed25519))
         );
         assert_eq!(
-            pool.signer(KeyKind::Ed25519, KEYS_PER_KIND).err(),
+            pool.signer(KeyKind::Ed25519, KEY_SLOTS).err(),
             Some(PoolError::UnknownKind(KeyKind::Ed25519))
         );
     }
