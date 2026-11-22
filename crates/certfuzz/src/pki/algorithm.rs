@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `AlgorithmIdentifier` builders for the SubjectPublicKeyInfo and signature
 //! algorithms the CA/Browser Forum Baseline Requirements permit (7.1.3),
-//! encoded byte for byte as they prescribe, and Ed25519 (RFC 8410).
+//! encoded byte for byte as they prescribe, and Ed25519 (RFC 8410) and ML-DSA
+//! (RFC 9881).
 
 use super::oid::{self, Arcs};
 use crate::asn1::{Class, Node, Tag, explicit, integer_u64, null, oid as oid_node, sequence};
@@ -57,6 +58,30 @@ pub enum Curve {
     P521,
 }
 
+/// An ML-DSA parameter set (FIPS 204), named by its NIST security category.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    /// ML-DSA-44 (category 2): 1312-octet public keys, 2420-octet
+    /// signatures.
+    L44,
+    /// ML-DSA-65 (category 3): 1952-octet public keys, 3309-octet
+    /// signatures.
+    L65,
+    /// ML-DSA-87 (category 5): 2592-octet public keys, 4627-octet
+    /// signatures.
+    L87,
+}
+
+impl Level {
+    fn arcs(self) -> Arcs {
+        match self {
+            Level::L44 => oid::ML_DSA_44,
+            Level::L65 => oid::ML_DSA_65,
+            Level::L87 => oid::ML_DSA_87,
+        }
+    }
+}
+
 /// The algorithm of a subject public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PublicKeyAlgorithm {
@@ -66,6 +91,8 @@ pub enum PublicKeyAlgorithm {
     Ecdsa(Curve),
     /// Ed25519 (RFC 8410), which the Baseline Requirements do not list.
     Ed25519,
+    /// ML-DSA (RFC 9881), which the Baseline Requirements do not list.
+    MlDsa(Level),
 }
 
 /// A signature algorithm with the parameters the Baseline Requirements fix.
@@ -82,6 +109,9 @@ pub enum SignatureAlgorithm {
     /// Ed25519 in pure mode (RFC 8410), which the Baseline Requirements do
     /// not list.
     Ed25519,
+    /// ML-DSA (RFC 9881) with the empty context string, which the
+    /// Baseline Requirements do not list.
+    MlDsa(Level),
 }
 
 fn context(number: u32) -> Tag {
@@ -135,13 +165,24 @@ fn ed25519() -> Node {
     sequence(vec![oid_node(oid::ED25519)])
 }
 
+//= https://www.rfc-editor.org/rfc/rfc9881#section-3
+//= type=implementation
+//# The parameters of these signature
+//# algorithms MUST be absent, as explained in Section 2.  That is, the
+//# AlgorithmIdentifier SHALL be a SEQUENCE of one component, the OID id-
+//# ml-dsa-*, where * is 44, 65, or 87 -- see Section 2.
+fn ml_dsa(level: Level) -> Node {
+    sequence(vec![oid_node(level.arcs())])
+}
+
 /// The `AlgorithmIdentifier` of a SubjectPublicKeyInfo (BR 7.1.3.1; RFC 8410
-/// section 3 for Ed25519).
+/// section 3 for Ed25519; RFC 9881 section 4 for ML-DSA).
 pub fn public_key_algorithm(algorithm: PublicKeyAlgorithm) -> Node {
     match algorithm {
         PublicKeyAlgorithm::Rsa => rsa_key(),
         PublicKeyAlgorithm::Ecdsa(curve) => ecdsa_key(curve),
         PublicKeyAlgorithm::Ed25519 => ed25519(),
+        PublicKeyAlgorithm::MlDsa(level) => ml_dsa(level),
     }
 }
 
@@ -205,7 +246,7 @@ fn ecdsa(curve: Curve) -> Node {
 //# for public keys.  When used to identify signature algorithms, the
 //# parameters MUST be absent.
 /// The signature `AlgorithmIdentifier` of a certificate (BR 7.1.3.2; RFC
-/// 8410 sections 3 and 6 for Ed25519): both the `signature` field of the
+/// 8410 sections 3 and 6 for Ed25519; RFC 9881 section 3 for ML-DSA): both the `signature` field of the
 /// TBSCertificate and `signatureAlgorithm`.
 pub fn signature_algorithm(algorithm: SignatureAlgorithm) -> Node {
     match algorithm {
@@ -213,6 +254,7 @@ pub fn signature_algorithm(algorithm: SignatureAlgorithm) -> Node {
         SignatureAlgorithm::RsaPss(hash) => rsa_pss(hash),
         SignatureAlgorithm::Ecdsa(curve) => ecdsa(curve),
         SignatureAlgorithm::Ed25519 => ed25519(),
+        SignatureAlgorithm::MlDsa(level) => ml_dsa(level),
     }
 }
 
@@ -394,12 +436,38 @@ mod tests {
     }
 
     #[test]
+    fn ml_dsa_identifiers_are_the_oid_alone_for_keys_and_signatures() {
+        //= https://www.rfc-editor.org/rfc/rfc9881#section-3
+        //= type=test
+        //# The parameters of these signature
+        //# algorithms MUST be absent, as explained in Section 2.  That is, the
+        //# AlgorithmIdentifier SHALL be a SEQUENCE of one component, the OID id-
+        //# ml-dsa-*, where * is 44, 65, or 87 -- see Section 2.
+        // The bytes of the example certificates of RFC 9881 appendix C.3.
+        for (level, want) in [
+            (Level::L44, "300b0609608648016503040311"),
+            (Level::L65, "300b0609608648016503040312"),
+            (Level::L87, "300b0609608648016503040313"),
+        ] {
+            let want = hex(want);
+            let key = public_key_algorithm(PublicKeyAlgorithm::MlDsa(level));
+            let signature = signature_algorithm(SignatureAlgorithm::MlDsa(level));
+            assert_eq!(der(&key), want, "{level:?}");
+            assert_eq!(der(&signature), want, "{level:?}");
+        }
+    }
+
+    #[test]
     fn every_identifier_parses_back_without_facts() {
         let mut nodes = vec![
             public_key_algorithm(PublicKeyAlgorithm::Rsa),
             public_key_algorithm(PublicKeyAlgorithm::Ed25519),
             signature_algorithm(SignatureAlgorithm::Ed25519),
         ];
+        for level in [Level::L44, Level::L65, Level::L87] {
+            nodes.push(public_key_algorithm(PublicKeyAlgorithm::MlDsa(level)));
+            nodes.push(signature_algorithm(SignatureAlgorithm::MlDsa(level)));
+        }
         for curve in [Curve::P256, Curve::P384, Curve::P521] {
             nodes.push(public_key_algorithm(PublicKeyAlgorithm::Ecdsa(curve)));
             nodes.push(signature_algorithm(SignatureAlgorithm::Ecdsa(curve)));

@@ -50,6 +50,12 @@ pub const ECDSA_WITH_SHA384: Arcs = &[1, 2, 840, 10_045, 4, 3, 3];
 pub const ECDSA_WITH_SHA512: Arcs = &[1, 2, 840, 10_045, 4, 3, 4];
 /// id-Ed25519 (RFC 8410 section 3).
 pub const ED25519: Arcs = &[1, 3, 101, 112];
+/// id-ml-dsa-44 (RFC 9881 section 2).
+pub const ML_DSA_44: Arcs = &[2, 16, 840, 1, 101, 3, 4, 3, 17];
+/// id-ml-dsa-65 (RFC 9881 section 2).
+pub const ML_DSA_65: Arcs = &[2, 16, 840, 1, 101, 3, 4, 3, 18];
+/// id-ml-dsa-87 (RFC 9881 section 2).
+pub const ML_DSA_87: Arcs = &[2, 16, 840, 1, 101, 3, 4, 3, 19];
 
 /// id-at-commonName. The `id-at` identifiers through
 /// [`ORGANIZATION_IDENTIFIER`] are from RFC 5280 appendix A.1, except
@@ -150,6 +156,9 @@ mod tests {
         ("ECDSA_WITH_SHA384", ECDSA_WITH_SHA384),
         ("ECDSA_WITH_SHA512", ECDSA_WITH_SHA512),
         ("ED25519", ED25519),
+        ("ML_DSA_44", ML_DSA_44),
+        ("ML_DSA_65", ML_DSA_65),
+        ("ML_DSA_87", ML_DSA_87),
         ("COMMON_NAME", COMMON_NAME),
         ("SERIAL_NUMBER", SERIAL_NUMBER),
         ("COUNTRY_NAME", COUNTRY_NAME),

@@ -37,6 +37,10 @@ rsa = ["dep:rsa"]
 # exponent check.
 weak-crypto = ["rsa", "rsa/hazmat", "dep:sha1"]
 
+# ML-DSA-44, -65 and -87 keys and signatures (FIPS 204, RFC 9881) on the
+# RustCrypto ml-dsa crate. Off by default.
+ml-dsa = ["dep:ml-dsa"]
+
 [[bin]]
 name = "certfuzz"
 path = "src/main.rs"
@@ -51,9 +55,11 @@ p384 = { version = "0.14", default-features = false, features = ["ecdsa", "preco
 p521 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], optional = true }
 sha1 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
+ml-dsa = { version = "0.1", default-features = false, features = ["rand_core"], optional = true }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
+sha2 = { version = "0.11", default-features = false }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

@@ -28,7 +28,8 @@
 //!   P-256, P-384 and P-521 (RFC 5480, RFC 6979, `EcdsaSigner`) behind
 //!   `ec`, which also gives the signature value as two integers; RSA
 //!   (RFC 8017, `RsaSigner`) behind `rsa`: PKCS#1 v1.5 and PSS signatures
-//!   with SHA-256, SHA-384 and SHA-512.
+//!   with SHA-256, SHA-384 and SHA-512; ML-DSA-44, -65 and -87 (FIPS 204,
+//!   RFC 9881, `MlDsaSigner`) behind `ml-dsa`, deterministic by default.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -40,6 +41,8 @@ mod ecdsa;
 mod ed25519;
 pub mod generate;
 mod keys;
+#[cfg(feature = "ml-dsa")]
+mod ml_dsa;
 mod name;
 pub mod oid;
 mod rng;
@@ -50,13 +53,16 @@ mod signer;
 mod time;
 
 pub use algorithm::{
-    Curve, Hash, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm, signature_algorithm,
+    Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
+    signature_algorithm,
 };
 #[cfg(feature = "ec")]
 pub use ecdsa::{EcdsaSignature, EcdsaSigner};
 #[cfg(feature = "ed25519")]
 pub use ed25519::Ed25519Signer;
 pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
+#[cfg(feature = "ml-dsa")]
+pub use ml_dsa::MlDsaSigner;
 pub use name::{Attribute, EmptyRdn, Name, Rdn, StringType, empty_issuer, preferred_string_type};
 pub use rng::SeedRng;
 #[cfg(feature = "rsa")]

@@ -36,7 +36,8 @@ pub trait Signer {
 
     /// The signature over `message`, which the signatureValue BIT STRING
     /// holds: for Ed25519 its 64 octets, for ECDSA the DER of the
-    /// `ECDSA-Sig-Value`, for RSA the `k` octets of the modulus length. A caller that wants another encoding of it (a
+    /// `ECDSA-Sig-Value`, for RSA the `k` octets of the modulus length, for ML-DSA the raw
+    /// signature. A caller that wants another encoding of it (a
     /// non-minimal INTEGER) takes the parts from the key type instead, for
     /// example `EcdsaSigner::sign_parts`.
     ///
@@ -54,7 +55,9 @@ pub(super) fn unsigned(magnitude: &[u8]) -> Node {
     crate::asn1::integer_bytes(&twos_complement)
 }
 
-/// The built-in keys, one variant per enabled family.
+/// The built-in keys, one variant per enabled family. The keys are boxed:
+/// they range from tens of octets to hundreds, so unboxed the enum would
+/// be as large as its largest enabled family, in every pool slot.
 ///
 /// Without any family feature there is no value of this type.
 #[derive(Clone, Debug)]
@@ -62,25 +65,35 @@ pub(super) fn unsigned(magnitude: &[u8]) -> Node {
 pub enum KeySigner {
     /// An Ed25519 key.
     #[cfg(feature = "ed25519")]
-    Ed25519(super::ed25519::Ed25519Signer),
+    Ed25519(Box<super::ed25519::Ed25519Signer>),
     /// An ECDSA key.
     #[cfg(feature = "ec")]
-    Ecdsa(super::ecdsa::EcdsaSigner),
+    Ecdsa(Box<super::ecdsa::EcdsaSigner>),
     /// An RSA key.
     #[cfg(feature = "rsa")]
-    Rsa(super::rsa::RsaSigner),
+    Rsa(Box<super::rsa::RsaSigner>),
+    /// An ML-DSA key.
+    #[cfg(feature = "ml-dsa")]
+    MlDsa(super::ml_dsa::MlDsaSigner),
 }
 
 impl KeySigner {
     fn key(&self) -> &dyn Signer {
         match self {
             #[cfg(feature = "ed25519")]
-            Self::Ed25519(key) => key,
+            Self::Ed25519(key) => key.as_ref(),
             #[cfg(feature = "ec")]
-            Self::Ecdsa(key) => key,
+            Self::Ecdsa(key) => key.as_ref(),
             #[cfg(feature = "rsa")]
-            Self::Rsa(key) => key,
-            #[cfg(not(any(feature = "ed25519", feature = "ec", feature = "rsa")))]
+            Self::Rsa(key) => key.as_ref(),
+            #[cfg(feature = "ml-dsa")]
+            Self::MlDsa(key) => key,
+            #[cfg(not(any(
+                feature = "ed25519",
+                feature = "ec",
+                feature = "rsa",
+                feature = "ml-dsa"
+            )))]
             _ => match *self {},
         }
     }

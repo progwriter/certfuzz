@@ -4,10 +4,14 @@
 
 #[cfg(feature = "ec")]
 use super::algorithm::Curve;
+#[cfg(feature = "ml-dsa")]
+use super::algorithm::Level;
 #[cfg(feature = "ec")]
 use super::ecdsa::EcdsaSigner;
 #[cfg(feature = "ed25519")]
 use super::ed25519::Ed25519Signer;
+#[cfg(feature = "ml-dsa")]
+use super::ml_dsa::MlDsaSigner;
 use super::rng::SeedRng;
 #[cfg(feature = "rsa")]
 use super::rsa::RsaSigner;
@@ -46,6 +50,9 @@ pub enum KeyKind {
     /// forbid, and a modulus of 1024 or 2048 bits.
     #[cfg(feature = "weak-crypto")]
     RsaExponent3(u16),
+    /// ML-DSA of a parameter set.
+    #[cfg(feature = "ml-dsa")]
+    MlDsa(Level),
 }
 
 impl KeyKind {
@@ -73,6 +80,12 @@ impl KeyKind {
         Self::RsaExponent3(1024),
         #[cfg(feature = "weak-crypto")]
         Self::RsaExponent3(2048),
+        #[cfg(feature = "ml-dsa")]
+        Self::MlDsa(Level::L44),
+        #[cfg(feature = "ml-dsa")]
+        Self::MlDsa(Level::L65),
+        #[cfg(feature = "ml-dsa")]
+        Self::MlDsa(Level::L87),
     ];
 
     /// A stable name, which keys are derived from: it changes only with the
@@ -105,6 +118,12 @@ impl KeyKind {
             Self::RsaExponent3(2048) => "rsa-e3-2048",
             #[cfg(feature = "weak-crypto")]
             Self::RsaExponent3(_) => "rsa-e3-other",
+            #[cfg(feature = "ml-dsa")]
+            Self::MlDsa(Level::L44) => "ml-dsa-44",
+            #[cfg(feature = "ml-dsa")]
+            Self::MlDsa(Level::L65) => "ml-dsa-65",
+            #[cfg(feature = "ml-dsa")]
+            Self::MlDsa(Level::L87) => "ml-dsa-87",
         }
     }
 }
@@ -149,19 +168,26 @@ fn key_seed(pool_seed: u64, kind: KeyKind, index: u8) -> [u8; 32] {
 // Keep the `any` list in step with the family features (also in
 // `KeySigner::key`).
 #[cfg_attr(
-    not(any(feature = "ed25519", feature = "ec", feature = "rsa")),
+    not(any(
+        feature = "ed25519",
+        feature = "ec",
+        feature = "rsa",
+        feature = "ml-dsa"
+    )),
     expect(unused_variables, reason = "without a family there is no key to make")
 )]
 fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
     match kind {
         #[cfg(feature = "ed25519")]
-        KeyKind::Ed25519 => KeySigner::Ed25519(Ed25519Signer::generate(rng)),
+        KeyKind::Ed25519 => KeySigner::Ed25519(Box::new(Ed25519Signer::generate(rng))),
         #[cfg(feature = "ec")]
-        KeyKind::Ecdsa(curve) => KeySigner::Ecdsa(EcdsaSigner::generate(curve, rng)),
+        KeyKind::Ecdsa(curve) => KeySigner::Ecdsa(Box::new(EcdsaSigner::generate(curve, rng))),
         #[cfg(feature = "rsa")]
-        KeyKind::Rsa(bits) => KeySigner::Rsa(rsa_key(bits, 65_537, rng)),
+        KeyKind::Rsa(bits) => KeySigner::Rsa(Box::new(rsa_key(bits, 65_537, rng))),
         #[cfg(feature = "weak-crypto")]
-        KeyKind::RsaExponent3(bits) => KeySigner::Rsa(rsa_key(bits, 3, rng)),
+        KeyKind::RsaExponent3(bits) => KeySigner::Rsa(Box::new(rsa_key(bits, 3, rng))),
+        #[cfg(feature = "ml-dsa")]
+        KeyKind::MlDsa(level) => KeySigner::MlDsa(MlDsaSigner::generate(level, rng)),
     }
 }
 

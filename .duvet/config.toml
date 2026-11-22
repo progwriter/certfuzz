@@ -10,7 +10,7 @@
 # requirement of every text. Quotes are still checked against the committed
 # texts (an annotation on a text that is absent is an error).
 #
-# - RFC 5280, RFC 5480, RFC 8017 and RFC 8410: cited as
+# - RFC 5280, RFC 5480, RFC 8017, RFC 8410 and RFC 9881: cited as
 #   https://www.rfc-editor.org/rfc/rfc<number>#section-<n>. Duvet finds
 #   rfc<number>.txt in specifications/www.rfc-editor.org/rfc/ and does not
 #   download it.
