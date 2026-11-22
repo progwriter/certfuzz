@@ -452,7 +452,7 @@ void cf_unsupported(cf_sink *s, cf_sig_alg sig_alg, const uint32_t *key_bits,
 	if (!usable(s))
 		return;
 	if ((unsigned)sig_alg > CF_SIG_DSA_SHA256 ||
-	    (unsigned)feature > CF_FEATURE_REPORTS_CHAIN) {
+	    (unsigned)feature > CF_FEATURE_AKID_ISSUER_MATCHING) {
 		misuse(s, "an unassigned id in an unsupported verdict");
 		return;
 	}

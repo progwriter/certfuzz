@@ -424,8 +424,9 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 18 | CaCertAsAnchor               | the target accepts as an anchor a CA certificate that is not self-signed, without asking for its issuer           |
 | 19 | BacktrackingPathBuilder      | the target tries other issuers when the first leads nowhere, so the order of the pool does not decide the verdict |
 | 20 | ReportsChain                 | an accepted path request reports the chain the target built                                                       |
+| 21 | AkidIssuerMatching           | the target takes as issuers only certificates whose subject key identifier is the authorityKeyIdentifier          |
 
-Features 2 to 20 are in version 2 and later. Features 2 to 6, 8 and 9 gate the items of a path request (5.7); the
+Features 2 to 21 are in version 2 and later. Features 2 to 6, 8 and 9 gate the items of a path request (5.7); the
 others describe how the target builds and checks a path, and the host never withholds a request because of them.
 
 The name-constraint features (10 to 14) are per kind of name. A target that does not declare the feature of a kind MAY
@@ -434,7 +435,9 @@ treats both answers as expected from that target. The anchor-check features (15,
 anchor certificate itself: a target that declares one rejects a path whose anchor breaks that rule, and from one that
 does not, both answers are expected (many targets trust an anchor as given). `AnchorOfferedAsIntermediate` (17) is about
 a certificate whose index is in both lists of a request; `CaCertAsAnchor` (18) about an anchor whose certificate is not
-self-signed.
+self-signed. `AkidIssuerMatching` (21) is about a certificate whose authorityKeyIdentifier names another key of its
+issuer's name: a target that declares it does not take the issuer that signed it, and one that matches by name alone
+may.
 
 ### 6.6 Reject classes
 
@@ -506,7 +509,7 @@ Because decoders reject trailing octets and unassigned ids, no extension is invi
 attempted: an extension is a new protocol version. A host raises MIN_SUPPORTED when it drops a version.
 
 Version 2 added the path operation: op 3 and its request (5.3), the verdict kind PathOk (5.4), the reject class Path,
-the features 2 to 20, and the tables 6.9 to 6.11. Version 1 has none of them. A host that speaks version 1 with a worker
+the features 2 to 21, and the tables 6.9 to 6.11. Version 1 has none of them. A host that speaks version 1 with a worker
 (the worker's preamble says 1) MUST NOT send a Path request, MUST refuse a HANDSHAKE that declares the path operation
 or a feature other than RejectsTrailingData, and MUST treat as a protocol violation a VERDICT that uses what version 2
 added (the kind PathOk, the reject class Path, or an Unsupported whose op is Path or whose feature is not

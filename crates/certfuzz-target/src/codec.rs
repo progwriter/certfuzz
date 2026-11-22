@@ -966,8 +966,8 @@ mod tests {
             unknown("signature algorithm", 17)
         );
         assert_eq!(
-            decode_err(4, &[0, 0, 0, 0, 4, 1, 0x04, 21]),
-            unknown("feature", 21)
+            decode_err(4, &[0, 0, 0, 0, 4, 1, 0x04, 22]),
+            unknown("feature", 22)
         );
         assert_eq!(
             decode_err(4, &[0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 3]),

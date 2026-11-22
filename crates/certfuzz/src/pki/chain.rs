@@ -19,7 +19,8 @@ use super::chain_context::{
 };
 use super::chain_defect::{EdgeDefect, Placement};
 use super::chain_extra::{
-    AKI_MISMATCH, AMBIGUOUS_ISSUER, DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra, draw_extras,
+    AKI_MISMATCH, AKI_NAMES_DECOY, AMBIGUOUS_ISSUER, DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra,
+    draw_extras,
 };
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, serials, sign_parts};
@@ -165,7 +166,8 @@ impl ChainGraph {
     }
 
     /// How many other certificates have `edge`'s issuer name as their
-    /// subject: more than one makes the issuer step ambiguous.
+    /// subject, leaving out those of the decoy its authorityKeyIdentifier
+    /// names: more than one makes the issuer step ambiguous by name.
     fn issuer_names(&self, edge: usize) -> usize {
         let Some(child) = self.edges.get(edge) else {
             return 0;
@@ -174,7 +176,9 @@ impl ChainGraph {
             .iter()
             .enumerate()
             .filter(|(at, parent)| {
-                *at != edge && parent.parts.tbs.subject == child.parts.tbs.issuer
+                *at != edge
+                    && parent.parts.tbs.subject == child.parts.tbs.issuer
+                    && child.aki != AkiMode::Wrong(parent.subject)
             })
             .count()
     }
@@ -682,6 +686,9 @@ pub(super) fn sign_graph(
             AkiMode::Match | AkiMode::Absent => None,
             AkiMode::Wrong(_) => Some(AKI_MISMATCH),
         });
+        if matches!(edge.aki, AkiMode::Wrong(_)) {
+            edge.labels.push(AKI_NAMES_DECOY);
+        }
         edge.labels.extend(ambiguous.then_some(AMBIGUOUS_ISSUER));
         let signer = pool
             .signer(issuer_kind, edge.parts.issuer_index)

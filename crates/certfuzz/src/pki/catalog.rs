@@ -288,6 +288,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("pki.chain.bridge", CHAIN_GRAPH_LABEL),
     ("pki.chain.ambiguous-issuer", CHAIN_GRAPH_LABEL),
     ("pki.chain.aki-mismatch", CHAIN_GRAPH_LABEL),
+    ("pki.chain.aki-names-decoy", CHAIN_GRAPH_LABEL),
     ("pki.chain.search-limit", CHAIN_GRAPH_LABEL),
 ];
 

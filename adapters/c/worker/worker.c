@@ -317,7 +317,7 @@ static void send_handshake(void)
 	put_id_list(h->ops, CF_OP_PATH);
 	put_sig_algs(h);
 	put_id_list(h->fields, CF_FIELD_SUBJECT_ALT_NAME);
-	put_id_list(h->features, CF_FEATURE_REPORTS_CHAIN);
+	put_id_list(h->features, CF_FEATURE_AKID_ISSUER_MATCHING);
 	send_out_frame(MSG_HANDSHAKE);
 }
 

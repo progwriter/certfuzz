@@ -104,6 +104,7 @@ typedef enum cf_feature {
 	CF_FEATURE_CA_CERT_AS_ANCHOR = 18,
 	CF_FEATURE_BACKTRACKING_PATH_BUILDER = 19,
 	CF_FEATURE_REPORTS_CHAIN = 20,
+	CF_FEATURE_AKID_ISSUER_MATCHING = 21,
 } cf_feature;
 
 typedef enum cf_reject_class {

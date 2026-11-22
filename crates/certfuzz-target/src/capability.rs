@@ -272,6 +272,13 @@ pub enum Feature {
     /// An accepted path request reports the chain the target built; one that
     /// does not declare this reports none.
     ReportsChain,
+    /// The target takes as issuer candidates only the certificates whose
+    /// subject key identifier is the authorityKeyIdentifier of the
+    /// certificate it builds from (when both are present), not every
+    /// certificate of the issuer's name. Descriptive: such a target rejects
+    /// a path whose AKI names another key of the issuer's name, where a
+    /// target that matches by name alone may find the real issuer.
+    AkidIssuerMatching,
 }
 
 /// What a [`Request::Path`](crate::Request::Path) needs from a target: the

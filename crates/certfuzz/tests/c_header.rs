@@ -106,8 +106,8 @@ fn a_header_that_drifts_from_a_table_is_caught() {
     for (from, to) in [
         // A renumbered member, a renamed one, a dropped one, an extra one.
         (
-            "CF_FEATURE_REPORTS_CHAIN = 20,",
-            "CF_FEATURE_REPORTS_CHAIN = 21,",
+            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,",
+            "CF_FEATURE_AKID_ISSUER_MATCHING = 22,",
         ),
         (
             "CF_FEATURE_PEER_NAME_DNS = 2,",
@@ -115,8 +115,8 @@ fn a_header_that_drifts_from_a_table_is_caught() {
         ),
         ("\tCF_FEATURE_PURPOSE_OID = 6,\n", ""),
         (
-            "CF_FEATURE_REPORTS_CHAIN = 20,",
-            "CF_FEATURE_REPORTS_CHAIN = 20,\n\tCF_FEATURE_EXTRA = 21,",
+            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,",
+            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,\n\tCF_FEATURE_EXTRA = 22,",
         ),
     ] {
         assert!(header.contains(from), "{from:?}");

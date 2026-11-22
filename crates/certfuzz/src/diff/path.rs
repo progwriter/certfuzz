@@ -72,7 +72,9 @@ pub fn path_requirements(case: &PathCase) -> PathRequirements {
 /// anchor [`Feature::CaCertAsAnchor`], and a certificate with more than one
 /// candidate issuer (label `pki.chain.ambiguous-issuer`)
 /// [`Feature::BacktrackingPathBuilder`], since a builder that takes the
-/// first candidate may miss the valid path.
+/// first candidate may miss the valid path, and one whose
+/// authorityKeyIdentifier names a decoy (`pki.chain.aki-names-decoy`)
+/// [`Feature::AkidIssuerMatching`].
 #[must_use]
 pub fn exercised_features(case: &PathCase) -> BTreeSet<Feature> {
     let defects = case
@@ -90,18 +92,22 @@ pub fn exercised_features(case: &PathCase) -> BTreeSet<Feature> {
         .iter()
         .filter(|anchor| matches!(anchor, Anchor::Certificate(_)))
         .map(|_| Feature::CaCertAsAnchor);
-    let ambiguous = case
-        .labels
-        .iter()
-        .flatten()
-        .any(|label| label.id == AMBIGUOUS_ISSUER)
-        .then_some(Feature::BacktrackingPathBuilder);
-    defects.chain(anchors).chain(ambiguous).collect()
+    let labelled = |id: &str| case.labels.iter().flatten().any(|label| label.id == id);
+    let ambiguous = labelled(AMBIGUOUS_ISSUER).then_some(Feature::BacktrackingPathBuilder);
+    let akid = labelled(AKI_NAMES_DECOY).then_some(Feature::AkidIssuerMatching);
+    defects
+        .chain(anchors)
+        .chain(ambiguous)
+        .chain(akid)
+        .collect()
 }
 
 /// The id of the label of a certificate with more than one candidate
 /// issuer.
 const AMBIGUOUS_ISSUER: &str = "pki.chain.ambiguous-issuer";
+/// The id of the label of a certificate whose authorityKeyIdentifier names
+/// a decoy of its issuer.
+const AKI_NAMES_DECOY: &str = "pki.chain.aki-names-decoy";
 
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
@@ -244,13 +250,13 @@ mod tests {
     }
 
     #[test]
-    fn a_ca_anchor_and_an_ambiguous_issuer_exercise_their_features() {
+    fn a_ca_anchor_an_ambiguous_issuer_and_an_aki_naming_a_decoy_exercise_their_features() {
         let pool = KeyPool::new(4);
         let profile = ChainProfile::new(vec![KeyKind::Ed25519])
             .expect("kinds")
             .with_defects_max(0)
             .with_extras_max(2);
-        let mut seen = [false; 3];
+        let mut seen = [false; 4];
         for seed in 0..300 {
             let case = profile
                 .generate(&mut TestCase::random(seed, Budget::default()), &pool)
@@ -272,11 +278,24 @@ mod tests {
             if ambiguous {
                 expected.insert(Feature::BacktrackingPathBuilder);
             }
+            let names_decoy = case.graph.extras.iter().any(|e| {
+                matches!(
+                    e,
+                    crate::pki::Extra::Decoy {
+                        aki: crate::pki::AkiMode::Wrong(_),
+                        ..
+                    }
+                )
+            });
+            if names_decoy {
+                expected.insert(Feature::AkidIssuerMatching);
+            }
             assert_eq!(exercised_features(&case), expected, "seed {seed}");
             seen[0] |= ca_anchor;
             seen[1] |= ambiguous;
             seen[2] |= expected.is_empty();
+            seen[3] |= names_decoy;
         }
-        assert_eq!(seen, [true; 3]);
+        assert_eq!(seen, [true; 4]);
     }
 }
