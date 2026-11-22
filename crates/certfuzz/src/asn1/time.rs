@@ -16,61 +16,76 @@ use super::node::Node;
 
 pub(super) const MISSING_SECONDS: Label = Label {
     id: "asn1.time.missing-seconds",
-    clause: "X.690 11.7.2, 11.8.2",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#11-7-2",
+        ".duvet/specifications/itu/x690.md#11-8-2",
+    ],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const OFFSET_INSTEAD_OF_Z: Label = Label {
     id: "asn1.time.offset-instead-of-z",
-    clause: "X.690 11.7.1, 11.8.1",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#11-7-1",
+        ".duvet/specifications/itu/x690.md#11-8-1",
+    ],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const NO_ZONE: Label = Label {
     id: "asn1.time.no-zone",
-    clause: "X.690 11.7.1, 11.8.1",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#11-7-1",
+        ".duvet/specifications/itu/x690.md#11-8-1",
+    ],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const UTC_NO_ZONE: Label = Label {
     id: "asn1.time.utc-no-zone",
-    clause: "X.680 47.3",
+    clause: &[".duvet/specifications/itu/x680.md#47-3"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const LOWERCASE_Z: Label = Label {
     id: "asn1.time.lowercase-z",
-    clause: "X.680 46.3, 47.3",
+    clause: &[
+        ".duvet/specifications/itu/x680.md#46-3",
+        ".duvet/specifications/itu/x680.md#47-3",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const UTC_FRACTION: Label = Label {
     id: "asn1.time.utc-fraction",
-    clause: "X.680 47.3",
+    clause: &[".duvet/specifications/itu/x680.md#47-3"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const FRACTION_TRAILING_ZERO: Label = Label {
     id: "asn1.time.fraction-trailing-zero",
-    clause: "X.690 11.7.3",
+    clause: &[".duvet/specifications/itu/x690.md#11-7-3"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const COMMA_SEPARATOR: Label = Label {
     id: "asn1.time.comma-separator",
-    clause: "X.690 11.7.4",
+    clause: &[".duvet/specifications/itu/x690.md#11-7-4"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const HOUR_24: Label = Label {
     id: "asn1.time.hour-24",
-    clause: "X.680 46.2, 47.3",
+    clause: &[
+        ".duvet/specifications/itu/x680.md#46-2",
+        ".duvet/specifications/itu/x680.md#47-3",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const SECOND_60: Label = Label {
     id: "asn1.time.second-60",
-    clause: "X.680 47.3",
+    clause: &[".duvet/specifications/itu/x680.md#47-3"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -158,15 +173,60 @@ impl TimeDeviation {
     /// The label this deviation records on a node of the given kind.
     pub fn label(&self, kind: TimeKind) -> Label {
         match self {
+            //~ .duvet/specifications/itu/x690.md#11-7-2
+            //~ type=test
+            //% The seconds element shall always be present.
+            //~ .duvet/specifications/itu/x690.md#11-8-2
+            //~ type=test
+            //% The seconds element shall always be present.
             TimeDeviation::MissingSeconds => MISSING_SECONDS,
+            //~ .duvet/specifications/itu/x690.md#11-7-1
+            //~ type=test
+            //% The encoding shall terminate with a "Z"
+            //~ .duvet/specifications/itu/x690.md#11-8-1
+            //~ type=test
+            //% The encoding shall terminate with "Z"
             TimeDeviation::OffsetInsteadOfZ => OFFSET_INSTEAD_OF_Z,
+            //~ .duvet/specifications/itu/x680.md#47-3
+            //~ type=test
+            //% 1) the character Z; or
             TimeDeviation::NoZone if kind == TimeKind::Utc => UTC_NO_ZONE,
+            //~ .duvet/specifications/itu/x690.md#11-7-1
+            //~ type=test
+            //% The encoding shall terminate with a "Z"
+            //~ .duvet/specifications/itu/x690.md#11-8-1
+            //~ type=test
+            //% The encoding shall terminate with "Z"
             TimeDeviation::NoZone => NO_ZONE,
+            //~ .duvet/specifications/itu/x680.md#46-3
+            //~ type=test
+            //% upper-case letter Z; or
+            //~ .duvet/specifications/itu/x680.md#47-3
+            //~ type=test
+            //% 1) the character Z; or
             TimeDeviation::LowercaseZ => LOWERCASE_Z,
+            //~ .duvet/specifications/itu/x680.md#47-3
+            //~ type=test
+            //% 2) the six digits hhmmss where hh and mm are as in 1) above, and ss is seconds (00 to 59); and
             TimeDeviation::UtcFraction => UTC_FRACTION,
+            //~ .duvet/specifications/itu/x690.md#11-7-3
+            //~ type=test
+            //% The fractional-seconds elements, if present, shall omit all trailing zeros;
             TimeDeviation::TrailingFractionZero => FRACTION_TRAILING_ZERO,
+            //~ .duvet/specifications/itu/x690.md#11-7-4
+            //~ type=test
+            //% The decimal point element, if present, shall be the point option
             TimeDeviation::CommaSeparator => COMMA_SEPARATOR,
+            //~ .duvet/specifications/itu/x680.md#46-2
+            //~ type=test
+            //% a) a local time of day, including midnight at the start of a day, but excluding midnight at the end of a day, to
+            //~ .duvet/specifications/itu/x680.md#47-3
+            //~ type=test
+            //% 1) the four digits hhmm where hh is hour (00 to 23) and mm is minutes (00 to 59); or
             TimeDeviation::Hour24 => HOUR_24,
+            //~ .duvet/specifications/itu/x680.md#47-3
+            //~ type=test
+            //% 2) the six digits hhmmss where hh and mm are as in 1) above, and ss is seconds (00 to 59); and
             TimeDeviation::Second60 => SECOND_60,
         }
     }
@@ -602,11 +662,29 @@ mod tests {
 
     #[test]
     fn time_labels_cite_the_x680_clauses_they_break() {
-        assert_eq!(HOUR_24.clause, "X.680 46.2, 47.3");
-        assert_eq!(SECOND_60.clause, "X.680 47.3");
-        assert_eq!(LOWERCASE_Z.clause, "X.680 46.3, 47.3");
-        assert_eq!(UTC_FRACTION.clause, "X.680 47.3");
-        assert_eq!(UTC_NO_ZONE.clause, "X.680 47.3");
+        assert_eq!(
+            HOUR_24.clause,
+            [
+                ".duvet/specifications/itu/x680.md#46-2",
+                ".duvet/specifications/itu/x680.md#47-3"
+            ]
+        );
+        assert_eq!(SECOND_60.clause, [".duvet/specifications/itu/x680.md#47-3"]);
+        assert_eq!(
+            LOWERCASE_Z.clause,
+            [
+                ".duvet/specifications/itu/x680.md#46-3",
+                ".duvet/specifications/itu/x680.md#47-3"
+            ]
+        );
+        assert_eq!(
+            UTC_FRACTION.clause,
+            [".duvet/specifications/itu/x680.md#47-3"]
+        );
+        assert_eq!(
+            UTC_NO_ZONE.clause,
+            [".duvet/specifications/itu/x680.md#47-3"]
+        );
         assert_eq!(HOUR_24.kind, LabelKind::InvalidBer);
         assert_eq!(SECOND_60.kind, LabelKind::InvalidBer);
     }

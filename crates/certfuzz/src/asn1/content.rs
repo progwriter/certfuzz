@@ -28,7 +28,7 @@ use super::time::{
 
 pub(super) const BIT_STRING_MISSING_INITIAL_OCTET: Label = Label {
     id: "asn1.bit-string.missing-initial-octet",
-    clause: "X.690 8.6.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-6-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -36,7 +36,7 @@ pub(super) const BIT_STRING_MISSING_INITIAL_OCTET: Label = Label {
 /// unused bits although another segment follows it.
 pub(super) const BIT_STRING_UNUSED_IN_NON_FINAL: Label = Label {
     id: "asn1.bit-string.unused-in-non-final-segment",
-    clause: "X.690 8.6.4",
+    clause: &[".duvet/specifications/itu/x690.md#8-6-4"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -46,7 +46,11 @@ pub(super) const BIT_STRING_UNUSED_IN_NON_FINAL: Label = Label {
 /// BIT STRING (3) for BIT STRING.
 pub(super) const STRING_WRONG_SEGMENT_TYPE: Label = Label {
     id: "asn1.string.wrong-segment-type",
-    clause: "X.690 8.6.4.1, 8.7.3.2, 8.23.3",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#8-6-4-1",
+        ".duvet/specifications/itu/x690.md#8-7-3-2",
+        ".duvet/specifications/itu/x690.md#8-23-3",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -54,7 +58,10 @@ pub(super) const STRING_WRONG_SEGMENT_TYPE: Label = Label {
 /// more specific time label covers.
 pub(super) const TIME_MALFORMED: Label = Label {
     id: "asn1.time.malformed",
-    clause: "X.680 46.3, 47.3",
+    clause: &[
+        ".duvet/specifications/itu/x680.md#46-3",
+        ".duvet/specifications/itu/x680.md#47-3",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -90,13 +97,84 @@ pub(super) enum Form {
 /// also happens to types whose form is not fixed. The reader reports both.
 pub(super) const FORM_WRONG_FOR_TYPE: Label = Label {
     id: "asn1.form.wrong-for-type",
-    clause: "X.690 8.2.1, 8.3.1, 8.4, 8.5.1, 8.8.1, 8.9.1, 8.10.1, 8.11.1, 8.12.1, \
-             8.19.1, 8.20.1, 8.21.1, 8.22.1, 8.26.1.1, 8.26.2.1, 8.26.3.1, \
-             8.26.4.1, 8.26.5.1",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#8-2-1",
+        ".duvet/specifications/itu/x690.md#8-3-1",
+        ".duvet/specifications/itu/x690.md#8-4",
+        ".duvet/specifications/itu/x690.md#8-5-1",
+        ".duvet/specifications/itu/x690.md#8-8-1",
+        ".duvet/specifications/itu/x690.md#8-9-1",
+        ".duvet/specifications/itu/x690.md#8-10-1",
+        ".duvet/specifications/itu/x690.md#8-11-1",
+        ".duvet/specifications/itu/x690.md#8-12-1",
+        ".duvet/specifications/itu/x690.md#8-19-1",
+        ".duvet/specifications/itu/x690.md#8-20-1",
+        ".duvet/specifications/itu/x690.md#8-21-1",
+        ".duvet/specifications/itu/x690.md#8-22-1",
+        ".duvet/specifications/itu/x690.md#8-26-1-1",
+        ".duvet/specifications/itu/x690.md#8-26-2-1",
+        ".duvet/specifications/itu/x690.md#8-26-3-1",
+        ".duvet/specifications/itu/x690.md#8-26-4-1",
+        ".duvet/specifications/itu/x690.md#8-26-5-1",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 
+//~ .duvet/specifications/itu/x690.md#8-2-1
+//~ type=test
+//% The encoding of a boolean value shall be primitive. The contents octets shall consist of a single octet.
+//~ .duvet/specifications/itu/x690.md#8-3-1
+//~ type=test
+//% The encoding of an integer value shall be primitive. The contents octets shall consist of one or more octets.
+//~ .duvet/specifications/itu/x690.md#8-4
+//~ type=test
+//% The encoding of an enumerated value shall be that of the integer value with which it is associated.
+//~ .duvet/specifications/itu/x690.md#8-5-1
+//~ type=test
+//% The encoding of a real value shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-8-1
+//~ type=test
+//% The encoding of a null value shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-9-1
+//~ type=test
+//% The encoding of a sequence value shall be constructed.
+//~ .duvet/specifications/itu/x690.md#8-10-1
+//~ type=test
+//% The encoding of a sequence-of value shall be constructed.
+//~ .duvet/specifications/itu/x690.md#8-11-1
+//~ type=test
+//% The encoding of a set value shall be constructed.
+//~ .duvet/specifications/itu/x690.md#8-12-1
+//~ type=test
+//% The encoding of a set-of value shall be constructed.
+//~ .duvet/specifications/itu/x690.md#8-19-1
+//~ type=test
+//% The encoding of an object identifier value shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-20-1
+//~ type=test
+//% The encoding of a relative object identifier value shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-21-1
+//~ type=test
+//% The encoding of an OID internationalized resource identifier value shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-22-1
+//~ type=test
+//% The encoding of a relative OID internationalized resource identifier value shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-26-1-1
+//~ type=test
+//% The encoding of the TIME type shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-26-2-1
+//~ type=test
+//% The encoding of the DATE type shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-26-3-1
+//~ type=test
+//% The encoding of the TIME-OF-DAY type shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-26-4-1
+//~ type=test
+//% The encoding of the DATE-TIME type shall be primitive.
+//~ .duvet/specifications/itu/x690.md#8-26-5-1
+//~ type=test
+//% The encoding of the DURATION type shall be primitive.
 /// The form X.690 requires of the universal type `tag_number`, if it is
 /// fixed. Primitive: BOOLEAN, INTEGER, ENUMERATED, REAL, NULL, OBJECT
 /// IDENTIFIER, RELATIVE-OID, OID-IRI, RELATIVE-OID-IRI and the 8.26 time
@@ -166,6 +244,9 @@ pub(super) fn is_octet_segmented(tag_number: u32) -> bool {
         )
 }
 
+//~ .duvet/specifications/itu/x690.md#10-2
+//~ type=test
+//% For bitstring, octetstring and restricted character string types, the constructed form of encoding shall not be used.
 /// The fact for the constructed form of a universal type, if the type has
 /// one in this model (BIT STRING and the octet-segmented types).
 pub(super) fn constructed_fact(tag_number: u32) -> Option<Label> {
@@ -186,6 +267,9 @@ pub(super) fn needs_joined(tag_number: u32) -> bool {
             .is_some_and(|kind| !matches!(kind, StringKind::OctetString | StringKind::Teletex))
 }
 
+//~ .duvet/specifications/itu/x690.md#8-6-4
+//~ type=test
+//% of the value, and with the possible exception of the last, shall contain a number of bits which is a multiple of eight.
 /// Facts of one primitive segment of a constructed BIT STRING; `last` is
 /// whether no primitive segment follows it.
 pub(super) fn bit_string_segment(contents: &[u8], last: bool) -> Vec<Label> {
@@ -201,6 +285,12 @@ pub(super) fn bit_string_segment(contents: &[u8], last: bool) -> Vec<Label> {
     facts
 }
 
+//~ .duvet/specifications/itu/x690.md#11-1
+//~ type=test
+//% If the encoding represents the boolean value TRUE, its single contents octet shall have all eight bits set to one.
+//~ .duvet/specifications/itu/x690.md#8-2-1
+//~ type=test
+//% The encoding of a boolean value shall be primitive. The contents octets shall consist of a single octet.
 fn boolean(contents: &[u8]) -> Vec<Label> {
     match contents {
         [0x00 | 0xFF] => Vec::new(),
@@ -209,6 +299,13 @@ fn boolean(contents: &[u8]) -> Vec<Label> {
     }
 }
 
+//~ .duvet/specifications/itu/x690.md#8-3-1
+//~ type=test
+//% The encoding of an integer value shall be primitive. The contents octets shall consist of one or more octets.
+//~ .duvet/specifications/itu/x690.md#8-3-2
+//~ type=test
+//% If the contents octets of an integer value encoding consist of more than one octet, then the bits of the first octet and
+//% bit 8 of the second octet:
 fn integer(contents: &[u8]) -> Vec<Label> {
     match contents {
         [] => vec![INTEGER_EMPTY],
@@ -218,6 +315,16 @@ fn integer(contents: &[u8]) -> Vec<Label> {
     }
 }
 
+//~ .duvet/specifications/itu/x690.md#8-19-2
+//~ type=test
+//% encoded in the fewest possible octets, that is, the leading octet of the subidentifier shall not have the value 8016.
+//~ .duvet/specifications/itu/x690.md#8-19-2
+//~ type=test
+//% Each subidentifier is represented as a series of (one or more) octets.
+//~ .duvet/specifications/itu/x690.md#8-19-3
+//~ type=test
+//% be one less than the number of object identifier components in the object
+//% identifier value being encoded.
 fn oid(contents: &[u8]) -> Vec<Label> {
     if contents.is_empty() {
         return vec![OID_EMPTY];
@@ -236,6 +343,19 @@ fn oid(contents: &[u8]) -> Vec<Label> {
     facts
 }
 
+//~ .duvet/specifications/itu/x690.md#8-6-2
+//~ type=test
+//% The contents octets for the primitive encoding shall contain an initial octet followed by zero, one or more subsequent
+//% octets.
+//~ .duvet/specifications/itu/x690.md#8-6-2-2
+//~ type=test
+//% The number shall be in the range zero to seven.
+//~ .duvet/specifications/itu/x690.md#8-6-2-3
+//~ type=test
+//% If the bitstring is empty, there shall be no subsequent octets, and the initial octet shall be zero.
+//~ .duvet/specifications/itu/x690.md#11-2-1
+//~ type=test
+//% Each unused bit in the final octet of the encoding of a bit string value shall be set to zero.
 fn bit_string(contents: &[u8]) -> Vec<Label> {
     let Some((&unused, data)) = contents.split_first() else {
         return vec![BIT_STRING_MISSING_INITIAL_OCTET];
@@ -258,6 +378,12 @@ fn bit_string(contents: &[u8]) -> Vec<Label> {
     }
 }
 
+//~ .duvet/specifications/itu/x690.md#8-23-8
+//~ type=test
+//% For the BMPString type, the octet string shall contain the octets specified in ISO/IEC 10646, using the 2-octet BMP
+//~ .duvet/specifications/itu/x690.md#8-23-7
+//~ type=test
+//% octet canonical form (see 13.2 of ISO/IEC 10646). Signatures shall not be used.
 /// Content facts of a character string (or OCTET STRING) given as one
 /// contiguous octet string.
 fn string(kind: StringKind, contents: &[u8]) -> Vec<Label> {
@@ -297,6 +423,18 @@ fn ia5_char(octet: u8) -> bool {
     octet < 0x80
 }
 
+//~ .duvet/specifications/itu/x690.md#8-23-1
+//~ type=test
+//% The data value consists of a string of characters from the character set specified in the ASN.1 type definition.
+//~ .duvet/specifications/itu/x680.md#41
+//~ type=test
+//% VisibleString (ISO646String) 26 6 + SPACE
+//~ .duvet/specifications/itu/x680.md#41-2
+//~ type=test
+//% Table 9 lists the characters which can appear in the NumericString type and NumericString character abstract syntax.
+//~ .duvet/specifications/itu/x680.md#41-4
+//~ type=test
+//% Table 10 lists the characters which can appear in the PrintableString type and PrintableString character abstract syntax.
 /// NUL is reported separately where the repertoire excludes it, so it is
 /// not also an out-of-alphabet octet.
 fn alphabet(contents: &[u8], nul_excluded: bool, allowed: fn(u8) -> bool, facts: &mut Vec<Label>) {
@@ -309,6 +447,12 @@ fn alphabet(contents: &[u8], nul_excluded: bool, allowed: fn(u8) -> bool, facts:
     }
 }
 
+//~ .duvet/specifications/itu/x690.md#8-23-10
+//~ type=test
+//% each character shall be encoded in the smallest number of octets available for that
+//~ .duvet/specifications/itu/x690.md#8-23-10
+//~ type=test
+//% For the UTF8String type, the octet string shall contain the octets specified in ISO/IEC 10646, Annex D.
 /// Classifies the malformed sequences of a UTF8String (X.690 8.23.10): the
 /// sequence length comes from the leading octet; a sequence that is the
 /// right length with continuation octets is overlong, a surrogate or too
@@ -389,6 +533,45 @@ fn valid_offset(mut offset: &[u8], utc: bool) -> bool {
     take_digits(&mut offset, 2).is_some_and(|minutes| minutes <= 59) && offset.is_empty()
 }
 
+//~ .duvet/specifications/itu/x690.md#11-7-1
+//~ type=test
+//% The encoding shall terminate with a "Z"
+//~ .duvet/specifications/itu/x690.md#11-8-1
+//~ type=test
+//% The encoding shall terminate with "Z"
+//~ .duvet/specifications/itu/x690.md#11-7-2
+//~ type=test
+//% The seconds element shall always be present.
+//~ .duvet/specifications/itu/x690.md#11-8-2
+//~ type=test
+//% The seconds element shall always be present.
+//~ .duvet/specifications/itu/x690.md#11-7-3
+//~ type=test
+//% The fractional-seconds elements, if present, shall omit all trailing zeros;
+//~ .duvet/specifications/itu/x690.md#11-7-4
+//~ type=test
+//% The decimal point element, if present, shall be the point option
+//~ .duvet/specifications/itu/x680.md#46-2
+//~ type=test
+//% a) a local time of day, including midnight at the start of a day, but excluding midnight at the end of a day, to
+//~ .duvet/specifications/itu/x680.md#46-3
+//~ type=test
+//% upper-case letter Z; or
+//~ .duvet/specifications/itu/x680.md#46-3
+//~ type=test
+//% with the values of the VisibleString restricted to strings of characters which are either:
+//~ .duvet/specifications/itu/x680.md#47-3
+//~ type=test
+//% 1) the character Z; or
+//~ .duvet/specifications/itu/x680.md#47-3
+//~ type=test
+//% 1) the four digits hhmm where hh is hour (00 to 23) and mm is minutes (00 to 59); or
+//~ .duvet/specifications/itu/x680.md#47-3
+//~ type=test
+//% 2) the six digits hhmmss where hh and mm are as in 1) above, and ss is seconds (00 to 59); and
+//~ .duvet/specifications/itu/x680.md#47-3
+//~ type=test
+//% with the values of the VisibleString restricted to strings of characters which are the juxtaposition of:
 /// UTCTime (`utc`, X.680 47.3) or GeneralizedTime (X.680 46.3) text:
 /// date, hour, optional minutes and seconds (UTCTime always has minutes),
 /// optional fraction, zone. Anything else that no specific label covers is

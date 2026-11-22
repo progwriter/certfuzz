@@ -23,49 +23,59 @@ use super::node::Node;
 
 pub(super) const STRING_CONSTRUCTED: Label = Label {
     id: "asn1.string.constructed",
-    clause: "X.690 10.2",
+    clause: &[".duvet/specifications/itu/x690.md#10-2"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const UTF8_OVERLONG: Label = Label {
     id: "asn1.string.utf8-overlong",
-    clause: "X.690 8.23.10",
+    clause: &[".duvet/specifications/itu/x690.md#8-23-10"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const UTF8_SURROGATE: Label = Label {
     id: "asn1.string.utf8-surrogate",
-    clause: "X.690 8.23.10",
+    clause: &[".duvet/specifications/itu/x690.md#8-23-10"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const UTF8_INVALID: Label = Label {
     id: "asn1.string.utf8-invalid",
-    clause: "X.690 8.23.10",
+    clause: &[".duvet/specifications/itu/x690.md#8-23-10"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const BMP_ODD_LENGTH: Label = Label {
     id: "asn1.string.bmp-odd-length",
-    clause: "X.690 8.23.8",
+    clause: &[".duvet/specifications/itu/x690.md#8-23-8"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const UNIVERSAL_BAD_LENGTH: Label = Label {
     id: "asn1.string.universal-bad-length",
-    clause: "X.690 8.23.7",
+    clause: &[".duvet/specifications/itu/x690.md#8-23-7"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const OUTSIDE_ALPHABET: Label = Label {
     id: "asn1.string.outside-alphabet",
-    clause: "X.690 8.23.1; X.680 41 Tables 8-10",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#8-23-1",
+        ".duvet/specifications/itu/x680.md#41",
+        ".duvet/specifications/itu/x680.md#41-2",
+        ".duvet/specifications/itu/x680.md#41-4",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const EMBEDDED_NUL: Label = Label {
     id: "asn1.string.embedded-nul",
-    clause: "X.690 8.23.1; X.680 41 Tables 8-10",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#8-23-1",
+        ".duvet/specifications/itu/x680.md#41",
+        ".duvet/specifications/itu/x680.md#41-2",
+        ".duvet/specifications/itu/x680.md#41-4",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -166,13 +176,55 @@ impl StringDeviation {
     /// The label this deviation records.
     pub fn label(&self) -> Label {
         match self {
+            //~ .duvet/specifications/itu/x690.md#10-2
+            //~ type=test
+            //% For bitstring, octetstring and restricted character string types, the constructed form of encoding shall not be used.
             StringDeviation::Constructed { .. } => STRING_CONSTRUCTED,
+            //~ .duvet/specifications/itu/x690.md#8-23-10
+            //~ type=test
+            //% each character shall be encoded in the smallest number of octets available for that
             StringDeviation::Utf8Overlong => UTF8_OVERLONG,
+            //~ .duvet/specifications/itu/x690.md#8-23-10
+            //~ type=test
+            //% For the UTF8String type, the octet string shall contain the octets specified in ISO/IEC 10646, Annex D.
             StringDeviation::Utf8Surrogate => UTF8_SURROGATE,
+            //~ .duvet/specifications/itu/x690.md#8-23-10
+            //~ type=test
+            //% For the UTF8String type, the octet string shall contain the octets specified in ISO/IEC 10646, Annex D.
             StringDeviation::Utf8Invalid => UTF8_INVALID,
+            //~ .duvet/specifications/itu/x690.md#8-23-8
+            //~ type=test
+            //% For the BMPString type, the octet string shall contain the octets specified in ISO/IEC 10646, using the 2-octet BMP
             StringDeviation::BmpOddLength => BMP_ODD_LENGTH,
+            //~ .duvet/specifications/itu/x690.md#8-23-7
+            //~ type=test
+            //% octet canonical form (see 13.2 of ISO/IEC 10646). Signatures shall not be used.
             StringDeviation::UniversalBadLength => UNIVERSAL_BAD_LENGTH,
+            //~ .duvet/specifications/itu/x690.md#8-23-1
+            //~ type=test
+            //% The data value consists of a string of characters from the character set specified in the ASN.1 type definition.
+            //~ .duvet/specifications/itu/x680.md#41
+            //~ type=test
+            //% VisibleString (ISO646String) 26 6 + SPACE
+            //~ .duvet/specifications/itu/x680.md#41-2
+            //~ type=test
+            //% Table 9 lists the characters which can appear in the NumericString type and NumericString character abstract syntax.
+            //~ .duvet/specifications/itu/x680.md#41-4
+            //~ type=test
+            //% Table 10 lists the characters which can appear in the PrintableString type and PrintableString character abstract syntax.
             StringDeviation::OutsideAlphabet => OUTSIDE_ALPHABET,
+            //~ .duvet/specifications/itu/x690.md#8-23-1
+            //~ type=test
+            //% The data value consists of a string of characters from the character set specified in the ASN.1 type definition.
+            //~ .duvet/specifications/itu/x680.md#41
+            //~ type=test
+            //% VisibleString (ISO646String) 26 6 + SPACE
+            //~ .duvet/specifications/itu/x680.md#41-2
+            //~ type=test
+            //% Table 9 lists the characters which can appear in the NumericString type and NumericString character abstract syntax.
+            //~ .duvet/specifications/itu/x680.md#41-4
+            //~ type=test
+            //% Table 10 lists the characters which can appear in the PrintableString type and PrintableString character abstract syntax.
             StringDeviation::EmbeddedNul => EMBEDDED_NUL,
         }
     }

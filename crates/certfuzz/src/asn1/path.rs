@@ -166,6 +166,13 @@ fn visit(
                 emit(index, path, label);
             }
         }
+        //~ .duvet/specifications/itu/x690.md#10-3
+        //~ type=test
+        //% The encodings of the component values of a set value shall appear in an order determined by their tags
+        //~ .duvet/specifications/itu/x690.md#11-6
+        //~ type=test
+        //% shall appear in ascending order, the encodings being compared as
+        //% octet strings with the shorter components being padded at their trailing end with 0-octets.
         if node.encoding.order == Order::AsGiven && layout.der_order_differs(node, index) {
             emit(index, path, ORDER_AS_GIVEN);
         }
@@ -186,7 +193,7 @@ mod tests {
 
     const CONTENT: Label = Label {
         id: "test.content",
-        clause: "test",
+        clause: &[],
         kind: LabelKind::BerNotDer,
         visibility: Visibility::Bytes,
     };

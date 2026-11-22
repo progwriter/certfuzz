@@ -60,19 +60,26 @@ use super::tag::{Class, Tag, TagForm};
 
 const TRAILING_GARBAGE: Label = Label {
     id: "asn1.reader.trailing-garbage",
-    clause: "X.690 8.1.1.1",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-1-1"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 const UNFRAMED_CONSTRUCTED: Label = Label {
     id: "asn1.reader.unframed-constructed",
-    clause: "X.690 8.1.2.5, 8.6.3, 8.7.3",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#8-1-2-5",
+        ".duvet/specifications/itu/x690.md#8-6-3",
+        ".duvet/specifications/itu/x690.md#8-7-3",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 const UNEXPECTED_EOC: Label = Label {
     id: "asn1.reader.unexpected-eoc",
-    clause: "X.690 8.1.1.2, 8.1.5",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#8-1-1-2",
+        ".duvet/specifications/itu/x690.md#8-1-5",
+    ],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -80,19 +87,21 @@ const UNEXPECTED_EOC: Label = Label {
 // so no rule is broken and there is no clause.
 const TAG_NUMBER_OVERFLOW: Label = Label {
     id: "asn1.reader.tag-number-overflow",
-    clause: "",
+    clause: &[],
     kind: LabelKind::Unrepresentable,
     visibility: Visibility::Bytes,
 };
+/// Universal tag number 0 is reserved (X.680 Table 1; the table sits under
+/// 8.6 only in the pypdf conversion that `fetch-specs` makes).
 const UNIVERSAL_ZERO_TAG: Label = Label {
     id: "asn1.reader.universal-zero-tag",
-    clause: "X.680 Table 1",
+    clause: &[".duvet/specifications/itu/x680.md#8-6"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 const TAG_PADDING_OVERFLOW: Label = Label {
     id: "asn1.reader.tag-padding-overflow",
-    clause: "X.690 8.1.2.4.2 c)",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-2-4-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -560,6 +569,9 @@ fn fixed_form(tag: &Tag) -> Option<Form> {
 /// has no node for it; end-of-contents octets are recognised before this
 /// is asked.
 fn zero_tag_fact(tag: &Tag) -> Option<Label> {
+    //~ .duvet/specifications/itu/x680.md#8-6
+    //~ type=test
+    //% UNIVERSAL 0 Reserved for use by the encoding rules
     (tag.class == Class::Universal && tag.number == 0).then_some(UNIVERSAL_ZERO_TAG)
 }
 
@@ -662,6 +674,9 @@ impl Parser<'_> {
         self.pending.truncate(mark.pending);
         let end = self.input.len();
         let index = self
+            //~ .duvet/specifications/itu/x690.md#8-1-1-1
+            //~ type=test
+            //% The encoding of a data value shall consist of four components which shall appear in the following order:
             .alloc_raw(mark.pos, end, TRAILING_GARBAGE)
             .map_err(|fail| match fail {
                 Fail::Framing(e) | Fail::Fatal(e) => e,
@@ -714,6 +729,12 @@ impl Parser<'_> {
             .get(start..limit)
             .is_some_and(|rest| rest.starts_with(&[0, 0]))
         {
+            //~ .duvet/specifications/itu/x690.md#8-1-1-2
+            //~ type=test
+            //% The end-of-contents octets shall not be present unless the value of the length octets requires them to be present
+            //~ .duvet/specifications/itu/x690.md#8-1-5
+            //~ type=test
+            //% The end-of-contents octets shall be present if the length is encoded as specified in 8.1.3.6, otherwise they shall not be present.
             let index = self.alloc_raw(start, start + 2, UNEXPECTED_EOC)?;
             self.pending.push(index);
             *pos = start + 2;
@@ -892,6 +913,9 @@ impl Parser<'_> {
         }
         let padding_byte = u8::try_from(padding).ok();
         let overflow = if padding_byte.is_none() {
+            //~ .duvet/specifications/itu/x690.md#8-1-2-4-2
+            //~ type=test
+            //% bits 7 to 1 of the first subsequent octet shall not all be zero.
             Some(TAG_PADDING_OVERFLOW)
         } else if too_big {
             Some(TAG_NUMBER_OVERFLOW)
@@ -1079,6 +1103,15 @@ impl Parser<'_> {
         let join = needs_joined(number);
         let segments = self.segments(index, segment_number, join, inside);
         let mut facts: Vec<Label> = constructed_fact(number).into_iter().collect();
+        //~ .duvet/specifications/itu/x690.md#8-6-4-1
+        //~ type=test
+        //% In this recursive application, each segment is treated as if it were a bitstring value.
+        //~ .duvet/specifications/itu/x690.md#8-7-3-2
+        //~ type=test
+        //% In this recursive application, each segment is treated as if it were an octetstring value.
+        //~ .duvet/specifications/itu/x690.md#8-23-3
+        //~ type=test
+        //% Each character string type shall be encoded as if it had been declared:
         if segments.wrong_type {
             facts.push(STRING_WRONG_SEGMENT_TYPE);
         }
@@ -1216,6 +1249,15 @@ impl Parser<'_> {
         };
         let mut facts = node.encoding.labels(&ctx);
         node.framing_facts = facts.len();
+        //~ .duvet/specifications/itu/x690.md#8-1-2-5
+        //~ type=test
+        //% Bit 6 shall be set to zero if the encoding is primitive, and shall be set to one if the encoding is constructed.
+        //~ .duvet/specifications/itu/x690.md#8-6-3
+        //~ type=test
+        //% The contents octets for the constructed encoding shall consist of zero, one, or more nested encodings.
+        //~ .duvet/specifications/itu/x690.md#8-7-3
+        //~ type=test
+        //% The contents octets for the constructed encoding shall consist of zero, one, or more encodings.
         if matches!(outcome, Outcome::Unframed) {
             facts.push(UNFRAMED_CONSTRUCTED);
         }
@@ -2092,7 +2134,7 @@ mod tests {
     #[test]
     fn tag_number_overflow_is_unrepresentable_not_invalid() {
         assert_eq!(TAG_NUMBER_OVERFLOW.kind, LabelKind::Unrepresentable);
-        assert_eq!(TAG_NUMBER_OVERFLOW.clause, "");
+        assert!(TAG_NUMBER_OVERFLOW.clause.is_empty());
         assert_eq!(TAG_PADDING_OVERFLOW.kind, LabelKind::InvalidBer);
     }
 
@@ -2516,7 +2558,7 @@ mod tests {
     const fn violation(id: &'static str) -> Label {
         Label {
             id,
-            clause: "",
+            clause: &[],
             kind: LabelKind::InvalidBer,
             visibility: Visibility::Bytes,
         }

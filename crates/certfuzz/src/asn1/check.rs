@@ -31,11 +31,16 @@ use super::tag::Class;
 use super::time::TimeKind;
 
 /// Children of a SET are not in ascending tag order (X.690 10.3, with the
-/// canonical order of X.680 8.6). Valid BER: 8.11.2 leaves the order to the
-/// sender. `Schema`: only the schema says which SET is meant to be sorted.
+/// canonical order of X.680 8.6; Table 1 sits under 8.6 only in the pypdf
+/// conversion that `fetch-specs` makes). Valid BER: 8.11.2 leaves the order
+/// to the sender. `Schema`: only the schema says which SET is meant to be
+/// sorted.
 pub const ORDER_SET_UNSORTED: Label = Label {
     id: "asn1.order.set-unsorted",
-    clause: "X.690 10.3; X.680 8.6",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#10-3",
+        ".duvet/specifications/itu/x680.md#8-6",
+    ],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
@@ -45,7 +50,7 @@ pub const ORDER_SET_UNSORTED: Label = Label {
 /// `Schema`: only the schema says a SET is a SET OF.
 pub const ORDER_SET_OF_UNSORTED: Label = Label {
     id: "asn1.order.set-of-unsorted",
-    clause: "X.690 11.6",
+    clause: &[".duvet/specifications/itu/x690.md#11-6"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
@@ -55,7 +60,7 @@ pub const ORDER_SET_OF_UNSORTED: Label = Label {
 /// knows the DEFAULT.
 pub const DEFAULT_VALUE_PRESENT: Label = Label {
     id: "asn1.default-value-present",
-    clause: "X.690 11.5",
+    clause: &[".duvet/specifications/itu/x690.md#11-5"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
@@ -114,6 +119,10 @@ fn emitted_encodings(node: &Node) -> Vec<Vec<u8>> {
         .collect()
 }
 
+//~ .duvet/specifications/itu/x690.md#11-6
+//~ type=test
+//% shall appear in ascending order, the encodings being compared as
+//% octet strings with the shorter components being padded at their trailing end with 0-octets.
 /// Whether the elements of the SET OF `node` are in ascending order of
 /// their encodings, compared as octet strings with the shorter padded at
 /// its trailing end with zero octets (X.690 11.6). Equal encodings
@@ -132,6 +141,12 @@ pub fn check_set_of(node: &Node) -> Vec<Label> {
     }
 }
 
+//~ .duvet/specifications/itu/x690.md#10-3
+//~ type=test
+//% The encodings of the component values of a set value shall appear in an order determined by their tags
+//~ .duvet/specifications/itu/x680.md#8-6
+//~ type=test
+//% a) those elements or alternatives with universal class tags shall appear first, followed by those with
 /// Whether the components of the SET `node` are in ascending order of
 /// their tags: class (universal, application, context-specific, private),
 /// then number (X.690 10.3, X.680 8.6). Components with equal tags are in
@@ -158,6 +173,10 @@ pub fn check_set(node: &Node) -> Vec<Label> {
     }
 }
 
+//~ .duvet/specifications/itu/x690.md#11-5
+//~ type=test
+//% The encoding of a set value or sequence value shall not include an encoding for any component value which is equal to its
+//% default value.
 /// Whether `node`, a SET or SEQUENCE component, is encoded although it
 /// equals its DEFAULT (X.690 11.5). `default_encoding` is the complete
 /// encoding (identifier, length and contents) of the default value as it
@@ -356,6 +375,15 @@ fn segmented(children: &[Node], tag_number: u32) -> Vec<Label> {
         }
     }
     let mut facts = vec![constructed];
+    //~ .duvet/specifications/itu/x690.md#8-6-4-1
+    //~ type=test
+    //% In this recursive application, each segment is treated as if it were a bitstring value.
+    //~ .duvet/specifications/itu/x690.md#8-7-3-2
+    //~ type=test
+    //% In this recursive application, each segment is treated as if it were an octetstring value.
+    //~ .duvet/specifications/itu/x690.md#8-23-3
+    //~ type=test
+    //% Each character string type shall be encoded as if it had been declared:
     if wrong_type {
         facts.push(STRING_WRONG_SEGMENT_TYPE);
     }

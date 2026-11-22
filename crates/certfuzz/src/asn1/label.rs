@@ -8,8 +8,8 @@
 //! bit set emits `30 02 05 00`, valid DER on its face, or on an extent the
 //! reader cannot reproduce from the bytes, as with a lying length).
 //!
-//! Clause numbers refer to ITU-T X.690 (02/2021) and were checked against
-//! its text.
+//! Clauses are Duvet targets into ITU-T X.690 and X.680 (02/2021) and were
+//! checked against their text; see [`Label::clause`].
 
 use super::encoding::Encoding;
 use super::length::LengthForm;
@@ -56,9 +56,14 @@ pub enum Visibility {
 pub struct Label {
     /// Stable identifier, e.g. `asn1.length.non-minimal`.
     pub id: &'static str,
-    /// The violated clause, e.g. `X.690 10.1`; empty for
-    /// [`LabelKind::Unrepresentable`], where no rule is broken.
-    pub clause: &'static str,
+    /// The violated clauses as Duvet targets, e.g.
+    /// `.duvet/specifications/itu/x690.md#10-1` for X.690 10.1 (the ITU-T
+    /// texts are cited by the converted file and the clause number with `.`
+    /// replaced by `-`). Empty for [`LabelKind::Unrepresentable`], where no
+    /// rule is broken. Each target has a `type=test` annotation, quoting the
+    /// rule, somewhere under `crates/` (by convention in the code that
+    /// produces the label), which `cargo xtask duvet` checks.
+    pub clause: &'static [&'static str],
     /// Whether the result is still valid BER.
     pub kind: LabelKind,
     /// Whether the bytes alone decide the label.
@@ -78,13 +83,13 @@ pub struct FrameContext {
 
 const HIGH_FORM_LOW_NUMBER: Label = Label {
     id: "asn1.tag.high-form-low-number",
-    clause: "X.690 8.1.2.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-2-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const LEADING_0X80: Label = Label {
     id: "asn1.tag.leading-0x80",
-    clause: "X.690 8.1.2.4.2 c)",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-2-4-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -99,31 +104,31 @@ pub(super) const LEADING_0X80: Label = Label {
 /// clear.
 pub(super) const CONSTRUCTED_BIT_MISMATCH: Label = Label {
     id: "asn1.constructed-bit.mismatch",
-    clause: "X.690 8.1.2.5",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-2-5"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Schema,
 };
 const LONG_FORM_SHORT: Label = Label {
     id: "asn1.length.long-form-short",
-    clause: "X.690 10.1",
+    clause: &[".duvet/specifications/itu/x690.md#10-1"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 const NON_MINIMAL: Label = Label {
     id: "asn1.length.non-minimal",
-    clause: "X.690 10.1",
+    clause: &[".duvet/specifications/itu/x690.md#10-1"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 const RESERVED_0XFF: Label = Label {
     id: "asn1.length.reserved-0xff",
-    clause: "X.690 8.1.3.5 c)",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-3-5"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 const INDEFINITE: Label = Label {
     id: "asn1.length.indefinite",
-    clause: "X.690 10.1",
+    clause: &[".duvet/specifications/itu/x690.md#10-1"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
@@ -134,7 +139,7 @@ const INDEFINITE: Label = Label {
 /// body does not is not read back (see `Visibility::Schema` labels).
 const INDEFINITE_PRIMITIVE: Label = Label {
     id: "asn1.length.indefinite-primitive",
-    clause: "X.690 8.1.3.2 a)",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-3-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -143,7 +148,7 @@ const INDEFINITE_PRIMITIVE: Label = Label {
 /// node, and fails to frame such input or frames a different extent.
 const MISSING_EOC: Label = Label {
     id: "asn1.length.missing-eoc",
-    clause: "X.690 8.1.3.6.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-3-6-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Schema,
 };
@@ -152,17 +157,27 @@ const MISSING_EOC: Label = Label {
 /// as a mismatch.
 const DECLARED_MISMATCH: Label = Label {
     id: "asn1.length.declared-mismatch",
-    clause: "X.690 8.1.3.3",
+    clause: &[".duvet/specifications/itu/x690.md#8-1-3-3"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Schema,
 };
+//~ .duvet/specifications/itu/x690.md#10-3
+//~ type=test
+//% The encodings of the component values of a set value shall appear in an order determined by their tags
+//~ .duvet/specifications/itu/x690.md#11-6
+//~ type=test
+//% shall appear in ascending order, the encodings being compared as
+//% octet strings with the shorter components being padded at their trailing end with 0-octets.
 /// Reported by `collect_labels`, not by [`Encoding::labels`], when children
 /// are emitted in an order that differs from DER order.
 ///
 /// `Schema`: whether children were meant to be sorted is not in the bytes.
 pub(super) const ORDER_AS_GIVEN: Label = Label {
     id: "asn1.order.as-given",
-    clause: "X.690 10.3, 11.6",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#10-3",
+        ".duvet/specifications/itu/x690.md#11-6",
+    ],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Schema,
 };
@@ -181,6 +196,12 @@ impl Encoding {
     pub fn labels(&self, ctx: &FrameContext) -> Vec<Label> {
         let mut labels = Vec::new();
 
+        //~ .duvet/specifications/itu/x690.md#8-1-2-2
+        //~ type=test
+        //% For tags with a number ranging from zero to 30 (inclusive), the identifier octets shall comprise a single octet
+        //~ .duvet/specifications/itu/x690.md#8-1-2-4-2
+        //~ type=test
+        //% bits 7 to 1 of the first subsequent octet shall not all be zero.
         if let TagForm::HighForm { padding } = self.tag_form {
             if ctx.tag.number < 31 {
                 labels.push(HIGH_FORM_LOW_NUMBER);
@@ -192,12 +213,21 @@ impl Encoding {
             }
         }
 
+        //~ .duvet/specifications/itu/x690.md#8-1-2-5
+        //~ type=test
+        //% Bit 6 shall be set to zero if the encoding is primitive, and shall be set to one if the encoding is constructed.
         if self.resolved_constructed_bit(&ctx.tag) != ctx.body_constructed {
             labels.push(CONSTRUCTED_BIT_MISMATCH);
         }
 
         match self.length {
             LengthForm::Minimal => {}
+            //~ .duvet/specifications/itu/x690.md#10-1
+            //~ type=test
+            //% The definite form of length encoding shall be used, encoded in the minimum number of octets.
+            //~ .duvet/specifications/itu/x690.md#8-1-3-5
+            //~ type=test
+            //% the value 111111112 shall not be used.
             LengthForm::Long { .. } => {
                 let used = self.length_len(ctx.contents_len) - 1;
                 if ctx.contents_len < 128 {
@@ -209,6 +239,16 @@ impl Encoding {
                     labels.push(RESERVED_0XFF);
                 }
             }
+            //~ .duvet/specifications/itu/x690.md#10-1
+            //~ type=test
+            //% The definite form of length encoding shall be used, encoded in the minimum number of octets.
+            //~ .duvet/specifications/itu/x690.md#8-1-3-2
+            //~ type=test
+            //% use the definite form (see 8.1.3.3) if the encoding is primitive;
+            //~ .duvet/specifications/itu/x690.md#8-1-3-6-2
+            //~ type=test
+            //% If this form of length is used, then end-of-contents octets (see 8.1.5) shall be present in the encoding following the
+            //% contents octets.
             LengthForm::Indefinite { eoc } => {
                 // 8.1.3.2 a) keys primitive vs constructed on the bit written.
                 labels.push(if self.resolved_constructed_bit(&ctx.tag) {
@@ -220,6 +260,9 @@ impl Encoding {
                     labels.push(MISSING_EOC);
                 }
             }
+            //~ .duvet/specifications/itu/x690.md#8-1-3-3
+            //~ type=test
+            //% For the definite form, the length octets shall consist of one or more octets
             LengthForm::Declared(n) => {
                 if n != ctx.contents_len {
                     labels.push(DECLARED_MISMATCH);
@@ -410,7 +453,7 @@ mod tests {
         assert_eq!(ids(&enc, &ctx(2, false, 300)), ["asn1.length.non-minimal"]);
         let label = with_length(LengthForm::Long { octets: 127 }).labels(&ctx(2, false, 300))[1];
         assert_eq!(label.kind, LabelKind::InvalidBer);
-        assert_eq!(label.clause, "X.690 8.1.3.5 c)");
+        assert_eq!(label.clause, [".duvet/specifications/itu/x690.md#8-1-3-5"]);
     }
 
     #[test]
@@ -549,7 +592,12 @@ mod tests {
             ORDER_AS_GIVEN,
         ] {
             assert!(l.id.starts_with("asn1."));
-            assert!(l.clause.starts_with("X.690 "));
+            assert!(!l.clause.is_empty());
+            assert!(
+                l.clause
+                    .iter()
+                    .all(|t| t.starts_with(".duvet/specifications/itu/x690.md#"))
+            );
         }
     }
 }

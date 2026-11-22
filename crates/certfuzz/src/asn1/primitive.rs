@@ -28,73 +28,73 @@ use super::node::Node;
 
 pub(super) const BOOLEAN_NON_FF_TRUE: Label = Label {
     id: "asn1.boolean.non-ff-true",
-    clause: "X.690 11.1",
+    clause: &[".duvet/specifications/itu/x690.md#11-1"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const BOOLEAN_WRONG_LENGTH: Label = Label {
     id: "asn1.boolean.wrong-length",
-    clause: "X.690 8.2.1",
+    clause: &[".duvet/specifications/itu/x690.md#8-2-1"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const INTEGER_REDUNDANT_LEADING: Label = Label {
     id: "asn1.integer.redundant-leading-octet",
-    clause: "X.690 8.3.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-3-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const INTEGER_EMPTY: Label = Label {
     id: "asn1.integer.empty",
-    clause: "X.690 8.3.1",
+    clause: &[".duvet/specifications/itu/x690.md#8-3-1"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const NULL_NON_EMPTY: Label = Label {
     id: "asn1.null.non-empty",
-    clause: "X.690 8.8.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-8-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const OID_LEADING_0X80: Label = Label {
     id: "asn1.oid.leading-0x80",
-    clause: "X.690 8.19.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-19-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const OID_UNTERMINATED: Label = Label {
     id: "asn1.oid.unterminated-last",
-    clause: "X.690 8.19.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-19-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const OID_EMPTY: Label = Label {
     id: "asn1.oid.empty",
-    clause: "X.690 8.19.3",
+    clause: &[".duvet/specifications/itu/x690.md#8-19-3"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const BIT_STRING_UNUSED_TOO_LARGE: Label = Label {
     id: "asn1.bit-string.unused-over-7",
-    clause: "X.690 8.6.2.2",
+    clause: &[".duvet/specifications/itu/x690.md#8-6-2-2"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const BIT_STRING_NON_ZERO_PADDING: Label = Label {
     id: "asn1.bit-string.non-zero-padding",
-    clause: "X.690 11.2.1",
+    clause: &[".duvet/specifications/itu/x690.md#11-2-1"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
 pub(super) const BIT_STRING_UNUSED_ON_EMPTY: Label = Label {
     id: "asn1.bit-string.unused-on-empty",
-    clause: "X.690 8.6.2.3",
+    clause: &[".duvet/specifications/itu/x690.md#8-6-2-3"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
 pub(super) const BIT_STRING_CONSTRUCTED: Label = Label {
     id: "asn1.bit-string.constructed",
-    clause: "X.690 10.2",
+    clause: &[".duvet/specifications/itu/x690.md#10-2"],
     kind: LabelKind::BerNotDer,
     visibility: Visibility::Bytes,
 };
@@ -122,7 +122,13 @@ impl BooleanDeviation {
     /// The label this deviation records.
     pub fn label(&self) -> Label {
         match self {
+            //~ .duvet/specifications/itu/x690.md#11-1
+            //~ type=test
+            //% If the encoding represents the boolean value TRUE, its single contents octet shall have all eight bits set to one.
             BooleanDeviation::NonFfTrue(_) => BOOLEAN_NON_FF_TRUE,
+            //~ .duvet/specifications/itu/x690.md#8-2-1
+            //~ type=test
+            //% The encoding of a boolean value shall be primitive. The contents octets shall consist of a single octet.
             BooleanDeviation::Empty | BooleanDeviation::TwoOctets => BOOLEAN_WRONG_LENGTH,
         }
     }
@@ -145,7 +151,14 @@ impl IntegerDeviation {
     /// The label this deviation records.
     pub fn label(&self) -> Label {
         match self {
+            //~ .duvet/specifications/itu/x690.md#8-3-2
+            //~ type=test
+            //% If the contents octets of an integer value encoding consist of more than one octet, then the bits of the first octet and
+            //% bit 8 of the second octet:
             IntegerDeviation::RedundantLeadingOctet => INTEGER_REDUNDANT_LEADING,
+            //~ .duvet/specifications/itu/x690.md#8-3-1
+            //~ type=test
+            //% The encoding of an integer value shall be primitive. The contents octets shall consist of one or more octets.
             IntegerDeviation::Empty => INTEGER_EMPTY,
         }
     }
@@ -162,6 +175,9 @@ pub enum NullDeviation {
 impl NullDeviation {
     /// The label this deviation records.
     pub fn label(&self) -> Label {
+        //~ .duvet/specifications/itu/x690.md#8-8-2
+        //~ type=test
+        //% The contents octets shall not contain any octets.
         NULL_NON_EMPTY
     }
 }
@@ -191,8 +207,18 @@ impl OidDeviation {
     /// The label this deviation records.
     pub fn label(&self) -> Label {
         match self {
+            //~ .duvet/specifications/itu/x690.md#8-19-2
+            //~ type=test
+            //% encoded in the fewest possible octets, that is, the leading octet of the subidentifier shall not have the value 8016.
             OidDeviation::LeadingPadding { .. } => OID_LEADING_0X80,
+            //~ .duvet/specifications/itu/x690.md#8-19-2
+            //~ type=test
+            //% Each subidentifier is represented as a series of (one or more) octets.
             OidDeviation::UnterminatedLast => OID_UNTERMINATED,
+            //~ .duvet/specifications/itu/x690.md#8-19-3
+            //~ type=test
+            //% be one less than the number of object identifier components in the object
+            //% identifier value being encoded.
             OidDeviation::Empty => OID_EMPTY,
         }
     }
@@ -231,9 +257,21 @@ impl BitStringDeviation {
     /// The label this deviation records.
     pub fn label(&self) -> Label {
         match self {
+            //~ .duvet/specifications/itu/x690.md#8-6-2-2
+            //~ type=test
+            //% The number shall be in the range zero to seven.
             BitStringDeviation::UnusedOverSeven(_) => BIT_STRING_UNUSED_TOO_LARGE,
+            //~ .duvet/specifications/itu/x690.md#11-2-1
+            //~ type=test
+            //% Each unused bit in the final octet of the encoding of a bit string value shall be set to zero.
             BitStringDeviation::NonZeroPadding => BIT_STRING_NON_ZERO_PADDING,
+            //~ .duvet/specifications/itu/x690.md#8-6-2-3
+            //~ type=test
+            //% If the bitstring is empty, there shall be no subsequent octets, and the initial octet shall be zero.
             BitStringDeviation::UnusedOnEmpty(_) => BIT_STRING_UNUSED_ON_EMPTY,
+            //~ .duvet/specifications/itu/x690.md#10-2
+            //~ type=test
+            //% For bitstring, octetstring and restricted character string types, the constructed form of encoding shall not be used.
             BitStringDeviation::Constructed { .. } => BIT_STRING_CONSTRUCTED,
         }
     }
