@@ -57,7 +57,7 @@ use crate::asn1::{
     Body, CivilTime, EncodeLimits, Label, Node, Path, encode, octet_string, oid as oid_node,
     sequence,
 };
-use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers};
+use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers, map, weighted};
 
 /// The part of a certificate a violation is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,13 +434,26 @@ fn time_in(
         hour: narrow(field(0, 23)?)?,
         minute: narrow(field(0, 59)?)?,
         second: narrow(field(0, 59)?)?,
-        nanos: if fraction {
-            u32::try_from(field(1, 999_999_999)?).map_err(|_| ViolationError::NotApplicable)?
-        } else {
-            0
-        },
+        nanos: if fraction { fraction_nanos(tc)? } else { 0 },
     };
     Time::new(civil).map_err(|_| ViolationError::NotApplicable)
+}
+
+/// The nanoseconds of a fraction of a second of one to nine digits, the
+/// last of them not zero: one to three digits (what a stack that reads
+/// milliseconds takes) mostly, up to nine sometimes. A uniform draw would
+/// make nine digits almost certain.
+fn fraction_nanos(tc: &mut TestCase) -> Result<u32, ViolationError> {
+    let few = map(integers(1..=3), |digits| digits);
+    let many = map(integers(4..=9), |digits| digits);
+    let digits = weighted(&[(4, &few), (1, &many)]).draw(tc)?;
+    let scale = 10_u64.pow(u32::try_from(digits).map_err(|_| ViolationError::NotApplicable)?);
+    let mut value = integers(1..=scale - 1).draw(tc)?;
+    if value % 10 == 0 {
+        value += 1;
+    }
+    let nanos = value * (1_000_000_000 / scale);
+    u32::try_from(nanos).map_err(|_| ViolationError::NotApplicable)
 }
 
 /// An algorithm identifier that is not `current`.
@@ -1343,6 +1356,27 @@ mod tests {
     fn the_entries_for_ecdsa_keys_apply_to_an_ecdsa_key() {
         every_entry_applies_to(KeyKind::Ecdsa(crate::pki::Curve::P256));
         every_entry_applies_to(KeyKind::Ecdsa(crate::pki::Curve::P384));
+    }
+
+    #[test]
+    fn a_fraction_has_mostly_one_to_three_digits_and_never_a_trailing_zero() {
+        use crate::engine::Budget;
+
+        let mut digits = Vec::new();
+        for seed in 0..400 {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let nanos = fraction_nanos(&mut tc).expect("draws");
+            assert!(nanos > 0 && nanos < 1_000_000_000);
+            let text = format!("{nanos:09}");
+            let trimmed = text.trim_end_matches('0');
+            digits.push(trimmed.len());
+        }
+        let few = digits.iter().filter(|d| **d <= 3).count();
+        assert!(
+            few > 250 && few < 395,
+            "{few} of 400 have 3 digits or fewer"
+        );
+        assert!(digits.contains(&9));
     }
 
     #[test]
