@@ -203,23 +203,54 @@ pub fn basic_constraints() -> impl Generator<BasicConstraints> {
     })
 }
 
-/// keyUsage values with at least one bit set, shrinking to digitalSignature.
-/// encipherOnly and decipherOnly come only with keyAgreement, whose absence
-/// leaves their meaning undefined (RFC 5280 4.2.1.3) and which some readers
-/// reject.
-pub fn key_usages() -> impl Generator<KeyUsage> {
-    labeled(KEY_USAGE, |tc: &mut TestCase| {
-        let bits = u16::try_from(integers(1..=0x1ff).draw(tc)?).map_err(|_| Stop::Invalid)?;
-        let usage = KeyUsage::from_bits(bits);
-        if usage.contains(KeyUsage::KEY_AGREEMENT) {
-            return Ok(usage);
+/// The keyUsage bits a key of `kind` may assert: no keyEncipherment or
+/// dataEncipherment for an algorithm that cannot encrypt (RFC 5480 3, RFC
+/// 8410 5, RFC 9881 5), and keyAgreement, encipherOnly and decipherOnly
+/// only for EC keys.
+fn allowed_usage(kind: KeyKind) -> u16 {
+    let signing = (KeyUsage::DIGITAL_SIGNATURE
+        | KeyUsage::NON_REPUDIATION
+        | KeyUsage::KEY_CERT_SIGN
+        | KeyUsage::CRL_SIGN)
+        .bits();
+    let encryption = (KeyUsage::KEY_ENCIPHERMENT | KeyUsage::DATA_ENCIPHERMENT).bits();
+    let agreement =
+        (KeyUsage::KEY_AGREEMENT | KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits();
+    let name = kind.name();
+    if name.starts_with("rsa") {
+        signing | encryption
+    } else if name.starts_with("ecdsa") {
+        signing | agreement
+    } else {
+        signing
+    }
+}
+
+/// keyUsage values for a certificate of a key of `kind`, with at least one
+/// bit set, shrinking to digitalSignature. Only bits the algorithm allows
+/// are drawn, encipherOnly and decipherOnly come only with keyAgreement
+/// (their meaning is undefined without it, RFC 5280 4.2.1.3, and some
+/// readers reject it) and never both (RFC 5480 3), and an Ed25519 value
+/// has digitalSignature or nonRepudiation unless it has keyCertSign (RFC
+/// 8410 5, which asks it of end-entity certificates).
+pub fn key_usages(kind: KeyKind) -> impl Generator<KeyUsage> {
+    labeled(KEY_USAGE, move |tc: &mut TestCase| {
+        let drawn = u16::try_from(integers(1..=0x1ff).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        let mut bits = drawn & allowed_usage(kind);
+        if bits & KeyUsage::KEY_AGREEMENT.bits() == 0 {
+            bits &= !(KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits();
+        } else if bits & (KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits()
+            == (KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits()
+        {
+            bits &= !KeyUsage::DECIPHER_ONLY.bits();
         }
-        let kept = bits & !(KeyUsage::ENCIPHER_ONLY | KeyUsage::DECIPHER_ONLY).bits();
-        Ok(if kept == 0 {
-            KeyUsage::DIGITAL_SIGNATURE
-        } else {
-            KeyUsage::from_bits(kept)
-        })
+        let signs =
+            (KeyUsage::DIGITAL_SIGNATURE | KeyUsage::NON_REPUDIATION | KeyUsage::KEY_CERT_SIGN)
+                .bits();
+        if bits == 0 || (kind.name() == "ed25519" && bits & signs == 0) {
+            bits |= KeyUsage::DIGITAL_SIGNATURE.bits();
+        }
+        Ok(KeyUsage::from_bits(bits))
     })
 }
 
@@ -490,14 +521,20 @@ pub struct CertParts {
 /// nameConstraints ([`name_constraints`], for a CA only),
 /// cRLDistributionPoints ([`crl_distribution_points`]) and
 /// authorityInfoAccess ([`authority_info_access`]), drawn so that they fit
-/// together (keyCertSign
-/// comes with cA, a pathLenConstraint with keyCertSign, a CA has a subject
+/// together (keyCertSign comes with cA, a pathLenConstraint with cA and
+/// keyCertSign, so never without a keyUsage extension, a CA has a subject
 /// key identifier, a certificate that is not self-signed has an authority
 /// key identifier of its issuer's key), and a non-critical extension under
 /// a private OID with an OCTET STRING value. The subject's key is an index
 /// shrinking to key 0. The issuer's key is given, not drawn, and the
 /// issuer name is drawn but may be replaced by the caller, for example with
 /// the subject of a parent.
+///
+/// A certificate is self-signed, and may omit the authority key identifier,
+/// only when its issuer's key and name are its subject's (RFC 5280 6.1: a
+/// self-signed certificate is self-issued, with the same name). A caller
+/// that replaces the issuer name must decide again whether the extension
+/// belongs: add it unless the name equals the subject's and the keys match.
 pub fn tbs_parts(
     pool: &KeyPool,
     subject_kind: KeyKind,
@@ -507,9 +544,17 @@ pub fn tbs_parts(
         let (subject_index, subject_key) = pool.draw(tc, subject_kind)?;
         let issuer_key = pool.signer(issuer.0, issuer.1).map_err(|_| tc.reject())?;
         let serial = serials().draw(tc)?;
-        let issuer_name = names().draw(tc)?;
+        let mut issuer_name = names().draw(tc)?;
         let validity = validities().draw(tc)?;
         let subject = names().draw(tc)?;
+        let same_name = booleans().draw(tc)?;
+        let subject_spki = subject_key.subject_public_key_info();
+        let issuer_spki = issuer_key.subject_public_key_info();
+        // A key that signs itself usually names itself too, which makes the
+        // certificate self-signed (RFC 5280 6.1).
+        if same_name && issuer_spki == subject_spki {
+            issuer_name = subject.clone();
+        }
         let mut tbs = Tbs::new(
             issuer_key.signature_algorithm(),
             serial.to_node(),
@@ -519,7 +564,7 @@ pub fn tbs_parts(
             subject_key.subject_public_key_info(),
         );
         let mut basic = optional(tc, basic_constraints())?;
-        let usage = optional(tc, key_usages())?;
+        let usage = optional(tc, key_usages(subject_kind))?;
         let purposes = optional(tc, ext_key_usages())?;
         let san = optional(tc, subject_alt_names())?;
         let policies = optional(tc, certificate_policies())?;
@@ -532,23 +577,26 @@ pub fn tbs_parts(
         let opaque_value = octet_string(&bytes(0..=8).draw(tc)?);
         // keyCertSign needs cA, and a pathLenConstraint needs keyCertSign
         // when keyUsage is present (RFC 5280 4.2.1.3, 4.2.1.9).
-        if let Some(usage) = usage {
-            if usage.contains(KeyUsage::KEY_CERT_SIGN) {
+        match usage {
+            Some(usage) if usage.contains(KeyUsage::KEY_CERT_SIGN) => {
                 let path_len = basic.and_then(|b| b.path_len);
                 basic = Some(BasicConstraints::ca(path_len));
-            } else if let Some(b) = basic.as_mut() {
-                b.path_len = None;
+            }
+            _ => {
+                if let Some(b) = basic.as_mut() {
+                    b.path_len = None;
+                }
             }
         }
         // A CA certificate has a subjectKeyIdentifier, and every certificate
         // that is not self-signed has an authorityKeyIdentifier with the
-        // key identifier of its issuer's key (4.2.1.1, 4.2.1.2).
-        let subject_spki = subject_key.subject_public_key_info();
-        let issuer_spki = issuer_key.subject_public_key_info();
+        // key identifier of its issuer's key (4.2.1.1, 4.2.1.2); self-signed
+        // means the same key and the same name (6.1).
         let ski = (with_ski || basic.is_some_and(|b| b.ca))
             .then(|| SubjectKeyIdentifier::from_spki(&subject_spki))
             .flatten();
-        let aki = (with_aki || issuer_spki != subject_spki)
+        let self_signed = issuer_spki == subject_spki && issuer_name == subject;
+        let aki = (with_aki || !self_signed)
             .then(|| key_identifier(&issuer_spki).map(AuthorityKeyIdentifier::from_key_id))
             .flatten();
         let mut extensions = Vec::new();
@@ -818,24 +866,46 @@ mod tests {
     }
 
     #[test]
-    fn generated_key_usages_have_a_bit_and_round_trip() {
-        let mut bits = 0;
-        for seed in 0..SEEDS {
-            let value = key_usages().draw(&mut case(seed)).expect("draws");
-            assert_ne!(value, KeyUsage::NONE, "seed {seed}");
-            let only = KeyUsage::ENCIPHER_ONLY.bits() | KeyUsage::DECIPHER_ONLY.bits();
-            assert!(
-                value.contains(KeyUsage::KEY_AGREEMENT) || value.bits() & only == 0,
-                "seed {seed}"
+    fn generated_key_usages_suit_the_key_algorithm_and_round_trip() {
+        let both = KeyUsage::ENCIPHER_ONLY.bits() | KeyUsage::DECIPHER_ONLY.bits();
+        let encryption = (KeyUsage::KEY_ENCIPHERMENT | KeyUsage::DATA_ENCIPHERMENT).bits();
+        let (mut bits, mut allowed) = (0, 0);
+        for &kind in KeyKind::ALL {
+            allowed |= allowed_usage(kind);
+            for seed in 0..SEEDS {
+                let value = key_usages(kind).draw(&mut case(seed)).expect("draws");
+                let used = value.bits();
+                let at = format!("{kind:?} seed {seed}");
+                assert_ne!(value, KeyUsage::NONE, "{at}");
+                assert_eq!(used & !allowed_usage(kind), 0, "{at}");
+                assert!(
+                    value.contains(KeyUsage::KEY_AGREEMENT) || used & both == 0,
+                    "{at}"
+                );
+                assert_ne!(used & both, both, "{at}: encipherOnly and decipherOnly");
+                let name = format!("{kind:?}");
+                if !name.starts_with("Rsa") {
+                    assert_eq!(used & encryption, 0, "{at}");
+                }
+                if !name.starts_with("Ecdsa") {
+                    assert_eq!(used & (both | KeyUsage::KEY_AGREEMENT.bits()), 0, "{at}");
+                }
+                if name == "Ed25519" {
+                    let signs = (KeyUsage::DIGITAL_SIGNATURE
+                        | KeyUsage::NON_REPUDIATION
+                        | KeyUsage::KEY_CERT_SIGN)
+                        .bits();
+                    assert_ne!(used & signs, 0, "{at}");
+                }
+                bits |= used;
+                assert_round_trips_as_der(&value.value());
+            }
+            assert_eq!(
+                key_usages(kind).draw(&mut simplest()).expect("draws"),
+                KeyUsage::DIGITAL_SIGNATURE
             );
-            bits |= value.bits();
-            assert_round_trips_as_der(&value.value());
         }
-        assert_eq!(bits, 0x1ff, "a bit was never set");
-        assert_eq!(
-            key_usages().draw(&mut simplest()).expect("draws"),
-            KeyUsage::DIGITAL_SIGNATURE
-        );
+        assert_eq!(bits, allowed, "a bit was never set");
     }
 
     #[test]
@@ -901,6 +971,18 @@ mod tests {
             panic!("a SEQUENCE");
         };
         tbs.swap_remove(6)
+    }
+
+    /// The encoding of the field of the TBS at `index` (3 issuer, 5 subject).
+    fn name_of(der: &[u8], index: usize) -> Vec<u8> {
+        let parsed = parse(der, Limits::default()).expect("parses");
+        let Body::Constructed(parts) = parsed.to_node().expect("one root").body.clone() else {
+            panic!("a SEQUENCE");
+        };
+        let Body::Constructed(tbs) = &parts[0].body else {
+            panic!("a SEQUENCE");
+        };
+        encode(&tbs[index], &EncodeLimits::default()).expect("encodes")
     }
 
     #[test]
@@ -1072,6 +1154,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         let (mut ca_with_usage, mut ca, mut without_aki, mut with_constraints) =
             (false, false, false, false);
+        let mut self_signed_without_aki = false;
         let [basic, usage, ski, aki, constraints] = [
             oid::BASIC_CONSTRAINTS,
             oid::KEY_USAGE,
@@ -1081,9 +1164,16 @@ mod tests {
         ]
         .map(id_of);
         for seed in 0..SEEDS {
-            let (der, labels) = certificates(&pool, kind)
-                .draw(&mut case(seed))
+            let mut tc = case(seed);
+            let issuer_index = key_indices().draw(&mut tc).expect("draws");
+            let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+                .draw(&mut tc)
                 .expect("draws");
+            let (der, labels) = sign_parts(&mut tc, &pool, kind, &parts).expect("signs");
+            let issuer_spki = pool
+                .signer(kind, issuer_index)
+                .expect("a key")
+                .subject_public_key_info();
             assert!(labels.is_empty(), "seed {seed}");
             let found = extensions(&der);
             let ids: Vec<&Vec<u8>> = found.iter().map(|(id, _)| id).collect();
@@ -1098,6 +1188,28 @@ mod tests {
             if is_ca {
                 assert!(ids.contains(&&ski), "seed {seed}: a CA without a key id");
             }
+            // keyCertSign implies cA, and a pathLenConstraint implies both.
+            let cert_sign = found
+                .iter()
+                .find(|(id, _)| *id == usage)
+                .is_some_and(|(_, value)| value.get(3).is_some_and(|octet| octet & 0x04 != 0));
+            assert!(!cert_sign || is_ca, "seed {seed}: keyCertSign without cA");
+            let path_len = found
+                .iter()
+                .any(|(id, value)| *id == basic && value.len() > 5);
+            assert!(
+                !path_len || (is_ca && cert_sign),
+                "seed {seed}: pathLenConstraint without keyCertSign"
+            );
+            // Self-signed means the same key and the same name.
+            let issuer_name = name_of(&der, 3);
+            let der_of = |node: &Node| encode(node, &EncodeLimits::default()).expect("encodes");
+            let self_signed =
+                der_of(&issuer_spki) == der_of(&spki_of(&der)) && issuer_name == name_of(&der, 5);
+            if !self_signed {
+                assert!(ids.contains(&&aki), "seed {seed}: no AKI, not self-signed");
+            }
+            self_signed_without_aki |= self_signed && !ids.contains(&&aki);
             without_aki |= !ids.contains(&&aki);
             if ids.contains(&&constraints) {
                 assert!(is_ca, "seed {seed}: name constraints without a CA");
@@ -1109,6 +1221,8 @@ mod tests {
             }
             if let Some((_, value)) = found.iter().find(|(id, _)| *id == aki) {
                 assert_eq!(value.len(), 24, "seed {seed}: {value:x?}");
+                let want = key_identifier(&issuer_spki).expect("an identifier");
+                assert_eq!(&value[4..], want, "seed {seed}");
             }
         }
         // The ten typed extensions and the opaque one.
@@ -1116,6 +1230,10 @@ mod tests {
         assert!(ca_with_usage, "no CA with a key usage");
         assert!(ca, "no CA");
         assert!(without_aki, "every certificate had an AKI");
+        assert!(
+            self_signed_without_aki,
+            "no self-signed certificate lacked an AKI"
+        );
         assert!(with_constraints, "no CA had name constraints");
     }
 

@@ -63,7 +63,7 @@ pub enum KeyKind {
 
 impl KeyKind {
     /// Every kind, which the pool keeps a slot per index for.
-    const ALL: &[Self] = &[
+    pub(super) const ALL: &[Self] = &[
         #[cfg(feature = "ed25519")]
         Self::Ed25519,
         #[cfg(feature = "ec")]
@@ -98,7 +98,7 @@ impl KeyKind {
 
     /// A stable name, which keys are derived from: it changes only with the
     /// format version.
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             #[cfg(feature = "ed25519")]
             Self::Ed25519 => "ed25519",
