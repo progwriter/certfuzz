@@ -75,7 +75,20 @@ random --seed 1 --cases 1000`
 replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each example, and `--replay FILE`, which
 runs one; an unknown flag prints the usage). `--targets rust|c|all|aws-lc|openssl|boringssl,...` (default `rust`) picks the targets; `c` and `all` skip a C worker that is not built, with a note on stderr, and naming a library is an error when its worker is missing. The workers are read from `target/c/<lib>/plain/certfuzz-worker` or `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`; `--request-timeout SECS` (5) and `--memory-mib MIB` (1024, 0 for none) limit each C worker, and `--stats` prints the batches, requests and time per request of every target on stderr. After the groups it lists the panics that a replay did not reproduce (a
 batch that panicked while its requests one at a time did not, or a factory that panicked during the replay); the report
-counts those batches as returned. With `random`, a third of the cases are conforming, a third carry one violation of the
+counts those batches as returned. `--profile chain`, `br-chain` (Baseline Requirements certificates) or `bettertls`
+(the 36 BetterTLS explicit path-building cases; `--cases` is not used), each with `--kind` for every key, or a chain
+configuration such as `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256` (`chain;profile=br;...`
+for BR certificates), runs the path differential instead: every target that declares the path operation, the
+signatures and the context items a case needs gets it, the others count it as skipped (gated). It reports splits of
+accept against reject, each verdict that is not the case's expectation and each accepted chain that is not a valid
+path of the case's graph, every one classified by a model of the target's path builder (`diff::path_model`: greedy
+issuer choice, an AKI that names a decoy, keyUsage ignored, webpki's depth cap and budgets, OpenSSL's X509_STRICT,
+anchor checks, BoringSSL's policy constraints, a leaf that is an anchor); the unexplained divergences come first.
+`--stats` adds each target's accept, reject and gated counts and its findings by kind and class; `--der-out DIR` writes
+for each example a replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf,
+the intermediates, the anchors, the context, the expectation, each certificate's labels and each target's answer);
+`--replay FILE` replays a chain from its configuration and choices and a BetterTLS case from its configuration alone.
+With `random`, a third of the cases are conforming, a third carry one violation of the
 profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS before it is
 signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE); `entry=N` forces the catalog entry
 N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last deviation is a

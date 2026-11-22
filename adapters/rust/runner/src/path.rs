@@ -1,0 +1,551 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The path differential of `certfuzz-rust`: chain profiles and the
+//! BetterTLS fixtures through every target, the replay of one path case
+//! from its configuration, the text report and the export.
+//!
+//! Owns the reading of a path profile from the options, the replay of a
+//! path case (`chain;…` from its choices, `bettertls;…` from its
+//! configuration alone) and the rendering and export of a `PathReport`.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use certfuzz::diff::{
+    Explanation, PathClass, PathFinding, PathGroup, PathGroupKey, PathKind, PathReport,
+};
+use certfuzz::engine::{Budget, Choice, Tail, TestCase};
+use certfuzz::pki::{
+    BETTERTLS, CHAIN, ChainContext, ChainProfile, Expectation, KeyKind, KeyPool, PathCase,
+    PeerName, Purpose, bettertls_case_from_config, bettertls_cases,
+};
+
+use crate::{Options, Stats, Unreproduced, choices_text, cut, differential_for, read_replay};
+
+/// The profile id of the minimal chains with the default limits.
+pub const CHAIN_PROFILE: &str = CHAIN;
+/// The profile id of the Baseline Requirements chains with the default
+/// limits.
+pub const BR_CHAIN_PROFILE: &str = "br-chain";
+/// The profile id of the BetterTLS explicit path-building cases.
+pub const BETTERTLS_PROFILE: &str = BETTERTLS;
+
+/// What a path run generates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathSource {
+    /// Chains of a chain profile.
+    Profile(ChainProfile),
+    /// Every built BetterTLS case, with keys of this kind.
+    BetterTls(KeyKind),
+}
+
+/// Whether `profile` (the `--profile` value) names a path run: `chain`,
+/// `br-chain`, `bettertls` or a chain configuration (`chain;…`).
+#[must_use]
+pub fn is_path_profile(profile: &str) -> bool {
+    profile == BR_CHAIN_PROFILE
+        || profile == BETTERTLS_PROFILE
+        || profile == CHAIN_PROFILE
+        || profile.starts_with("chain;")
+}
+
+/// What the options' path profile generates: `chain` and `br-chain` with
+/// the default limits and `--kind` for every entity, `bettertls` with
+/// `--kind`, a chain configuration as it says.
+///
+/// # Errors
+///
+/// The message of the configuration error.
+pub fn path_source(options: &Options) -> Result<PathSource, String> {
+    let kinds = vec![options.kind];
+    match options.profile.as_str() {
+        CHAIN_PROFILE => ChainProfile::new(kinds).map(PathSource::Profile),
+        BR_CHAIN_PROFILE => ChainProfile::br(kinds).map(PathSource::Profile),
+        BETTERTLS_PROFILE => Ok(PathSource::BetterTls(options.kind)),
+        config => ChainProfile::from_config(config).map(PathSource::Profile),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// The path case that `profile` (a [`PathCase::profile`]), the pool and
+/// the choices make: a chain from its choices, a BetterTLS fixture from its
+/// configuration alone.
+///
+/// # Errors
+///
+/// A message when the configuration is not one or the choices do not make
+/// a case.
+pub fn replay_path_case(
+    profile: &str,
+    pool: &KeyPool,
+    choices: Vec<Choice>,
+) -> Result<PathCase, String> {
+    if profile.starts_with("bettertls;") {
+        return bettertls_case_from_config(profile, pool).map_err(|e| e.to_string());
+    }
+    let chain = ChainProfile::from_config(profile).map_err(|e| e.to_string())?;
+    let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+    chain
+        .generate(&mut tc, pool)
+        .map_err(|stop| format!("the replay does not generate a case: {stop:?}"))
+}
+
+/// Whether the replay file `text` is of a path case.
+pub(crate) fn is_path_replay(text: &str) -> bool {
+    text.lines()
+        .find_map(|line| line.strip_prefix("profile="))
+        .is_some_and(|p| p.starts_with("chain;") || p.starts_with("bettertls;"))
+}
+
+/// Runs the path differential the options describe: the cases of the path
+/// profile, or the one case of [`Options::replay`].
+///
+/// # Errors
+///
+/// A message when the profile, a handshake or the replay file is refused.
+pub fn run_path(
+    options: &Options,
+    unreproduced: &Unreproduced,
+    stats: &Stats,
+) -> Result<(Vec<String>, PathReport), String> {
+    let mut differential = differential_for(options, unreproduced, stats)?;
+    if let Some(path) = &options.replay {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (profile, pool_seed, choices) = read_replay(&text)?;
+        let case = replay_path_case(&profile, &KeyPool::new(pool_seed), choices)?;
+        let mut report = PathReport::new(&differential.names());
+        report.add(&differential.run_path_case(&case));
+        return Ok((differential.names(), report));
+    }
+    let pool = KeyPool::new(options.seed);
+    let report = match path_source(options)? {
+        PathSource::Profile(profile) => {
+            differential.run_chain_profile(&profile, &pool, options.seed, options.cases)
+        }
+        PathSource::BetterTls(kind) => {
+            let cases: Vec<PathCase> = bettertls_cases(&pool, kind)
+                .map_err(|stop| format!("the BetterTLS cases do not build: {stop:?}"))?
+                .into_iter()
+                .map(|(_, _, case)| case)
+                .collect();
+            let mut report = PathReport::new(&differential.names());
+            for result in differential.run_path_cases(&cases) {
+                report.add(&result);
+            }
+            report
+        }
+    };
+    Ok((differential.names(), report))
+}
+
+fn kind_text(kind: &PathKind) -> String {
+    match kind {
+        PathKind::Split => "split path".to_owned(),
+        PathKind::VsExpectation => "path vs expectation".to_owned(),
+        PathKind::InvalidChain => "invalid chain".to_owned(),
+        PathKind::Crash => "crash path".to_owned(),
+        PathKind::Timeout => "timeout path".to_owned(),
+        PathKind::Resource => "resource path".to_owned(),
+        PathKind::Violation(text) => format!("violation path: {text}"),
+    }
+}
+
+fn class_text(class: PathClass) -> &'static str {
+    match class {
+        PathClass::GreedyBuilder => "greedy-builder",
+        PathClass::AkidIssuerMatching => "akid-issuer-matching",
+        PathClass::KeyUsageIgnored => "keyusage-ignored",
+        PathClass::DepthCap => "depth-cap",
+        PathClass::Budget => "budget",
+        PathClass::X509Strict => "x509-strict",
+        PathClass::AnchorChecks => "anchor-checks",
+        PathClass::PolicyConstraintsAlways => "policy-constraints-always",
+        PathClass::AnchorAsLeaf => "anchor-as-leaf",
+        PathClass::SearchLimit => "search-limit",
+    }
+}
+
+/// `unexplained`, or `expected: ` and the classes.
+#[must_use]
+pub fn explanation_text(explanation: &Explanation) -> String {
+    match explanation {
+        Explanation::Unexplained => "UNEXPLAINED".to_owned(),
+        Explanation::Expected(classes) => {
+            let names: Vec<&str> = classes.iter().map(|&c| class_text(c)).collect();
+            format!("expected: {}", names.join(", "))
+        }
+    }
+}
+
+fn expected_text(expected: &Expectation) -> String {
+    match expected {
+        Expectation::Reachable(path) => format!("reachable {}", indices(path)),
+        Expectation::Unreachable(labels) => {
+            let ids: Vec<&str> = labels.iter().map(|l| l.id).collect();
+            format!("unreachable {}", ids.join(","))
+        }
+    }
+}
+
+fn indices(list: &[u32]) -> String {
+    list.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn describe_group(out: &mut String, key: &PathGroupKey, group: &PathGroup, full: bool) {
+    let _ = writeln!(
+        out,
+        "  {:>6}  {} [{}]\n          labels: {}",
+        group.count,
+        kind_text(&key.kind),
+        explanation_text(&key.explanation),
+        key.labels.join(", ")
+    );
+    for (partition, (count, example)) in &group.partitions {
+        let classes = partition.iter().map(|(_, c)| *c).max().map_or(0, |m| m + 1);
+        let _ = writeln!(out, "          {count} with");
+        for class in 0..classes {
+            let side: Vec<&str> = partition
+                .iter()
+                .filter(|(_, c)| *c == class)
+                .map(|(t, _)| t.as_str())
+                .collect();
+            let _ = writeln!(out, "            class {class}: {}", side.join(", "));
+        }
+        let replay = &example.replay;
+        let _ = writeln!(
+            out,
+            "            example: profile {} pool_seed {} choices {} expected {}",
+            replay.profile,
+            replay.pool_seed,
+            replay.choices.len(),
+            expected_text(&replay.expected)
+        );
+        if full {
+            let _ = writeln!(
+                out,
+                "            choices: {}",
+                choices_text(&replay.choices)
+            );
+        }
+        for t in &example.targets {
+            let shim = if t.adapter_reject {
+                " [made by the adapter, not the library]"
+            } else {
+                ""
+            };
+            let breaks = if t.chain_breaks.is_empty() {
+                String::new()
+            } else {
+                format!(" breaks {}", t.chain_breaks.join(","))
+            };
+            let why = t
+                .explanation
+                .as_ref()
+                .map_or(String::new(), |e| format!(" [{}]", explanation_text(e)));
+            let _ = writeln!(
+                out,
+                "              {}: {}{shim}{breaks}{why}",
+                t.target,
+                cut(&t.observed.describe(), 160)
+            );
+        }
+    }
+}
+
+/// The text report of a path run.
+#[must_use]
+pub fn render_path(options: &Options, report: &PathReport, full: bool) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "path profile {} kind {} seed {}: {} cases ({} not generated)",
+        options.profile,
+        options.kind.config_name(),
+        options.seed,
+        report.cases,
+        report.ungenerated
+    );
+    let _ = writeln!(out, "targets:");
+    for t in &report.targets {
+        let s = &t.path;
+        let _ = writeln!(
+            out,
+            "  {:<28} path   accept {} reject {} skipped {} crash {} timeout {} resource {} violation {} not run {}",
+            t.target,
+            s.accept,
+            s.reject,
+            s.skipped,
+            s.crash,
+            s.timeout,
+            s.resource,
+            s.violation,
+            s.not_run
+        );
+    }
+    let sections: [(&str, Vec<_>); 4] = [
+        ("unexplained divergences", report.unexplained().collect()),
+        (
+            "explained divergences",
+            report
+                .divergences()
+                .filter(|(k, _)| k.explanation != Explanation::Unexplained)
+                .collect(),
+        ),
+        ("crashes", report.crashes().collect()),
+        ("violations", report.violations().collect()),
+    ];
+    for (title, groups) in sections {
+        let findings: u64 = groups.iter().map(|(_, g)| g.count).sum();
+        let _ = writeln!(out, "{title}: {} groups, {findings} findings", groups.len());
+        for (key, group) in groups {
+            describe_group(&mut out, key, group, full);
+        }
+    }
+    out
+}
+
+/// Per target of a path run: what it answered and how many of its own
+/// findings (against the expectation, invalid chains, crashes,
+/// violations) there are of each kind and explanation, one line each.
+#[must_use]
+pub fn render_path_stats(report: &PathReport) -> String {
+    let mut out = String::new();
+    for t in &report.targets {
+        let mut kinds: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+        for (key, group) in &report.groups {
+            if key.kind == PathKind::Split {
+                continue;
+            }
+            for (partition, (count, _)) in &group.partitions {
+                if partition.iter().any(|(name, _)| *name == t.target) {
+                    let name = format!(
+                        "{} [{}]",
+                        kind_text(&key.kind),
+                        explanation_text(&key.explanation)
+                    );
+                    *kinds.entry(name).or_insert(0) += count;
+                }
+            }
+        }
+        let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        let _ = writeln!(
+            out,
+            "  {:<28} path accept {} reject {} gated {}; {}",
+            t.target,
+            t.path.accept,
+            t.path.reject,
+            t.path.skipped,
+            if kinds.is_empty() {
+                "no findings".to_owned()
+            } else {
+                kinds.join(", ")
+            }
+        );
+    }
+    out
+}
+
+fn context_lines(out: &mut String, context: &ChainContext) {
+    let _ = writeln!(out, "time={}", context.time);
+    let purpose = context.purpose.map_or("", |p| match p {
+        Purpose::ServerAuth => "server-auth",
+        Purpose::ClientAuth => "client-auth",
+        Purpose::Any => "any",
+    });
+    let _ = writeln!(out, "purpose={purpose}");
+    let peer = match &context.peer_name {
+        None => String::new(),
+        Some(PeerName::Dns(name)) => format!("dns:{}", String::from_utf8_lossy(name)),
+        Some(PeerName::Ip(octets)) => format!("ip:{}", hex(octets)),
+    };
+    let _ = writeln!(out, "peer_name={peer}");
+    let _ = writeln!(
+        out,
+        "max_depth={}",
+        context.max_depth.map_or(String::new(), |d| d.to_string())
+    );
+    let policy = context.policy.as_ref().map_or(String::new(), |p| {
+        let initial: Vec<String> = p.initial.iter().map(|oid| hex(oid)).collect();
+        format!(
+            "initial={} explicit={} inhibit_any={} inhibit_map={}",
+            initial.join(","),
+            p.explicit,
+            p.inhibit_any,
+            p.inhibit_map
+        )
+    });
+    let _ = writeln!(out, "policy={policy}");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The sidecar of an exported path example: one `key=value` line each for
+/// the finding, the lists, the context, the expectation, every
+/// certificate's labels and every target's answer.
+fn sidecar(key: &PathGroupKey, example: &PathFinding) -> String {
+    let replay = &example.replay;
+    let mut out = String::new();
+    let _ = writeln!(out, "finding={}", kind_text(&key.kind));
+    let _ = writeln!(out, "explanation={}", explanation_text(&key.explanation));
+    let _ = writeln!(out, "labels={}", key.labels.join(","));
+    let _ = writeln!(out, "leaf={}", replay.leaf);
+    let _ = writeln!(out, "intermediates={}", indices(&replay.intermediates));
+    let _ = writeln!(out, "anchors={}", indices(&replay.anchors));
+    context_lines(&mut out, &replay.context);
+    let _ = writeln!(out, "expected={}", expected_text(&replay.expected));
+    for (at, labels) in replay.cert_labels.iter().enumerate() {
+        let _ = writeln!(out, "cert.{at}.labels={}", labels.join(","));
+    }
+    for t in &example.targets {
+        let _ = writeln!(
+            out,
+            "target.{}={}{}{}",
+            t.target,
+            t.observed.describe(),
+            if t.chain_breaks.is_empty() {
+                String::new()
+            } else {
+                format!(" breaks {}", t.chain_breaks.join(","))
+            },
+            t.explanation
+                .as_ref()
+                .map_or(String::new(), |e| format!(" [{}]", explanation_text(e)))
+        );
+    }
+    out
+}
+
+/// Writes, for the example of every partition of every group of `report`,
+/// a replay file (`NNN.replay`, which `--replay` reads), every certificate
+/// of the pool (`NNN.K.der`, K its index) and a sidecar (`NNN.case.txt`:
+/// the finding, the leaf, intermediates and anchors, the context, the
+/// expectation, each certificate's labels and each target's answer) to
+/// `dir`, which is created. Returns how many examples were written.
+///
+/// # Errors
+///
+/// The message of the failed file operation.
+pub fn export_path(dir: &Path, report: &PathReport) -> Result<usize, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut count = 0;
+    for (key, group) in &report.groups {
+        for (_, example) in group.partitions.values() {
+            let name = format!("{count:03}");
+            let replay = &example.replay;
+            let text = format!(
+                "profile={}\npool_seed={}\nchoices={}\n",
+                replay.profile,
+                replay.pool_seed,
+                choices_text(&replay.choices)
+            );
+            let mut files = vec![
+                (format!("{name}.replay"), text.into_bytes()),
+                (
+                    format!("{name}.case.txt"),
+                    sidecar(key, example).into_bytes(),
+                ),
+            ];
+            for (at, der) in replay.certs.iter().enumerate() {
+                files.push((format!("{name}.{at}.der"), der.clone()));
+            }
+            for (file, bytes) in files {
+                let path = dir.join(file);
+                std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use certfuzz::pki::bettertls_cases;
+
+    #[test]
+    fn path_profiles_are_told_from_the_others() {
+        for profile in [
+            "chain",
+            "br-chain",
+            "bettertls",
+            "chain;depth-max=1;defects-max=0;extras-max=0;kinds=ed25519",
+        ] {
+            assert!(is_path_profile(profile), "{profile}");
+        }
+        for profile in ["rfc5280", "br-leaf", "chains", "bettertls;graph=X"] {
+            assert!(!is_path_profile(profile), "{profile}");
+        }
+    }
+
+    #[test]
+    fn a_path_profile_reads_its_kinds_and_limits() {
+        let options = |profile: &str| Options {
+            profile: profile.to_owned(),
+            kind: KeyKind::Ed25519,
+            ..Options::default()
+        };
+        let Ok(PathSource::Profile(chain)) = path_source(&options("chain")) else {
+            panic!("chain");
+        };
+        assert_eq!(
+            chain,
+            ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds")
+        );
+        let p256 = KeyKind::Ecdsa(certfuzz::pki::Curve::P256);
+        let Ok(PathSource::Profile(br)) = path_source(&Options {
+            kind: p256,
+            ..options("br-chain")
+        }) else {
+            panic!("br-chain");
+        };
+        assert_eq!(br, ChainProfile::br(vec![p256]).expect("kinds"));
+        let config = "chain;depth-max=1;defects-max=0;extras-max=3;kinds=ed25519,ecdsa-p256";
+        let Ok(PathSource::Profile(from)) = path_source(&options(config)) else {
+            panic!("config");
+        };
+        assert_eq!(from.config(), config);
+        assert_eq!(
+            path_source(&options("bettertls")),
+            Ok(PathSource::BetterTls(KeyKind::Ed25519))
+        );
+        assert!(
+            path_source(&options(
+                "chain;depth-max=99;defects-max=0;extras-max=0;kinds=ed25519"
+            ))
+            .is_err()
+        );
+        // The Baseline Requirements allow no Ed25519 key.
+        assert!(path_source(&options("br-chain")).is_err());
+    }
+
+    /// A chain is made again from its configuration and choices, a
+    /// fixture from its configuration alone, byte for byte.
+    #[test]
+    fn chains_and_fixtures_replay_from_their_configuration() {
+        let pool = KeyPool::new(7);
+        for config in [
+            "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519,ecdsa-p256",
+            "chain;profile=br;depth-max=4;defects-max=2;extras-max=2;kinds=ecdsa-p256",
+        ] {
+            let profile = ChainProfile::from_config(config).expect("a profile");
+            for seed in 0..20 {
+                let case = profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .expect("generates");
+                let again =
+                    replay_path_case(&case.profile, &pool, case.choices.clone()).expect("replays");
+                assert_eq!(again, case, "{config} seed {seed}");
+            }
+        }
+        for (_, _, case) in bettertls_cases(&pool, KeyKind::Ed25519).expect("builds") {
+            let again = replay_path_case(&case.profile, &pool, Vec::new()).expect("replays");
+            assert_eq!(again, case, "{}", case.profile);
+        }
+        assert!(replay_path_case("rfc5280;subject=ed25519", &pool, Vec::new()).is_err());
+    }
+}

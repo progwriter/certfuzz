@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `certfuzz-rust`: runs the parse and verify differential over the Rust
-//! stack adapters.
+//! `certfuzz-rust`: runs the parse and verify differential, and the path
+//! differential of chain profiles and BetterTLS cases (`path`), over the
+//! Rust stack adapters and the C workers.
 //!
 //! Owns the list of registered targets, the adapters from
 //! `certfuzz::host::InProcess` and `certfuzz::host::process::Process` to
-//! `certfuzz::diff::Host`, the command line
-//! and the text report. Wiring this into `certfuzz::cli::run` waits for that
-//! function to exist; the adapters are added to [`targets`] as they land.
+//! `certfuzz::diff::Host`, the command line and the text report of the
+//! parse and verify differential. Wiring this into `certfuzz::cli::run`
+//! waits for that function to exist; the adapters are added to
+//! [`targets`] as they land.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -25,6 +27,13 @@ use certfuzz_adapter_webpki::WebpkiTarget;
 use certfuzz_adapter_x509_cert::X509CertTarget;
 use certfuzz_adapter_x509_parser::X509ParserTarget;
 use certfuzz_target::{Handshake, Op, Outcome, Request, Target};
+
+mod path;
+
+pub use path::{
+    BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, PathSource, explanation_text, export_path,
+    is_path_profile, path_source, render_path, render_path_stats, replay_path_case, run_path,
+};
 
 /// A factory of one adapter, which the host calls again to rebuild it after
 /// a crash.
@@ -327,7 +336,10 @@ pub fn describe(handshakes: &[Handshake]) -> String {
 /// What a run does, from the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// The profile id: `rfc5280`, `br-leaf`, `br-intermediate` or `br-root`.
+    /// The profile id: `rfc5280`, `br-leaf`, `br-intermediate` or `br-root`
+    /// for the parse and verify differential; `chain`, `br-chain`,
+    /// `bettertls` or a chain configuration (`chain;…`) for the path
+    /// differential ([`is_path_profile`]).
     pub profile: String,
     /// The kind of the subject's and the issuer's keys.
     pub kind: KeyKind,
@@ -365,12 +377,14 @@ pub struct Options {
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root] \
+pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|all|aws-lc|openssl|boringssl,...] [--c-workers DIR] [--request-timeout SECS] [--memory-mib MIB] [--stats]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --memory-mib 0 sets no limit.
-KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.";
+KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
+chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
+is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits.";
 
 impl Default for Options {
     fn default() -> Self {
@@ -482,6 +496,21 @@ impl Options {
     }
 }
 
+/// Whether the options ask for the path differential: a path profile
+/// ([`is_path_profile`]), or a replay file of a path case.
+///
+/// # Errors
+///
+/// A message when the replay file cannot be read.
+pub fn wants_path(options: &Options) -> Result<bool, String> {
+    match &options.replay {
+        Some(path) => std::fs::read_to_string(path)
+            .map(|text| path::is_path_replay(&text))
+            .map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(is_path_profile(&options.profile)),
+    }
+}
+
 /// Runs the differential the options describe: the cases of the profile, or
 /// the one case of [`Options::replay`]. Returns the target names, the report
 /// and the panics that no replay reproduced (see [`render_unreproduced`]).
@@ -539,7 +568,7 @@ fn replay(
 
 /// The profile configuration, the pool seed and the choices of a replay
 /// file: the lines `profile=`, `pool_seed=` and `choices=`.
-fn read_replay(text: &str) -> Result<(String, u64, Vec<Choice>), String> {
+pub(crate) fn read_replay(text: &str) -> Result<(String, u64, Vec<Choice>), String> {
     let field = |name: &str| {
         text.lines()
             .find_map(|line| line.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
@@ -617,7 +646,7 @@ pub fn export(dir: &Path, report: &Report) -> Result<usize, String> {
     Ok(count)
 }
 
-fn choices_text(choices: &[Choice]) -> String {
+pub(crate) fn choices_text(choices: &[Choice]) -> String {
     choices
         .iter()
         .map(|c| match c {
@@ -632,7 +661,7 @@ fn choices_text(choices: &[Choice]) -> String {
         .join(",")
 }
 
-fn cut(text: &str, limit: usize) -> String {
+pub(crate) fn cut(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {
         Some((at, _)) => format!("{}...", &text[..at]),
         None => text.to_owned(),
