@@ -69,6 +69,10 @@ doc = false
 name = "process"
 required-features = ["host-subprocess"]
 
+[[test]]
+name = "process_group"
+required-features = ["host-subprocess"]
+
 # Runs the C worker that `cargo xtask build-c-adapters` builds, if it is there.
 [[test]]
 name = "c_worker"

@@ -508,3 +508,24 @@ fn an_allocation_message_of_an_earlier_request_does_not_make_a_later_abort_a_res
         outcomes[1]
     );
 }
+
+/// A helper that keeps the worker's stdout open must not turn the death of
+/// the worker into a timeout: the crash is seen and replayed alone.
+#[test]
+fn a_worker_that_dies_while_a_helper_holds_its_output_is_a_crash_not_a_timeout() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 600 & exec \"$@\"", "sh"])
+        .arg(env!("CARGO_BIN_EXE_cf-test-worker"));
+    let limits = ProcessLimits {
+        // Far longer than the test, so that only the crash can end the wait.
+        request_timeout: Duration::from_secs(30),
+        ..ProcessLimits::default()
+    };
+    let mut host = Process::spawn(cmd, limits).expect("the worker starts");
+    let started = Instant::now();
+    let outcomes = host.run(&[parse(b"abort")]);
+    assert!(started.elapsed() < Duration::from_secs(10), "{outcomes:?}");
+    assert!(crash_detail(&outcomes[0]).contains("SIGABRT"));
+    assert_eq!(host.restarts(), 1, "the replay ran on a second worker");
+    assert!(host.unreproduced().is_none());
+}

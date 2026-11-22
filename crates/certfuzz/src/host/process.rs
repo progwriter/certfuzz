@@ -51,6 +51,19 @@
 //! crash is kept in [`Process::unreproduced`], as [`InProcess`](super::InProcess)
 //! does. The remaining requests then run on the new worker.
 //!
+//! # Process groups
+//!
+//! A worker is started as the leader of its own process group, and killing or
+//! reaping it kills the group, so a wrapper script or a worker that starts
+//! helpers leaves nothing behind that holds the pipes open (which would also
+//! keep the helper threads alive). While it waits for a verdict the host also
+//! looks at the worker, so a helper that keeps the pipe open does not turn
+//! the worker's death into a timeout: once the worker has exited the group
+//! is killed, which closes the pipe. A helper that leaves the group
+//! (`setsid()`, a double fork that calls it) escapes the kill and keeps the
+//! pipe, the threads and a hung request until the deadline. Linux only;
+//! elsewhere only the worker itself is killed.
+//!
 //! # Memory
 //!
 //! With `memory_bytes`, the address-space limit (`RLIMIT_AS`) of the worker is
@@ -119,6 +132,9 @@ pub const STDERR_TAIL: usize = 1024;
 /// How long a worker gets to leave after BYE (or after it closed its output)
 /// before it is killed.
 const GRACE: Duration = Duration::from_millis(500);
+
+/// How often the host looks at the worker itself while it waits for a frame.
+const POLL: Duration = Duration::from_millis(10);
 
 /// How long to wait for the end of stderr after the worker is gone.
 const STDERR_WAIT: Duration = Duration::from_millis(500);
@@ -237,6 +253,8 @@ struct Session {
     /// How many octets of stderr have been read so far.
     stderr_total: Arc<AtomicU64>,
     reaped: bool,
+    /// The worker has been seen to exit and its group was killed.
+    leader_gone: bool,
 }
 
 /// How a worker ended.
@@ -274,21 +292,39 @@ impl Session {
         }
     }
 
-    fn event(&self, deadline: Instant) -> Result<Event, Lost> {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match self.events.recv_timeout(wait) {
-            Ok(Event::Closed(why)) => Err(Lost::Closed(why)),
-            Ok(Event::Protocol(why)) => Err(Lost::Protocol(why)),
-            Ok(event) => Ok(event),
-            Err(RecvTimeoutError::Timeout) => Err(Lost::Deadline),
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(Lost::Closed("the reader thread ended".to_owned()))
+    /// Waits for the reader's next event until `deadline`, and looks at the
+    /// worker between slices of [`POLL`]: a helper that holds the worker's
+    /// stdout open would otherwise turn the worker's death into a timeout.
+    /// Once the worker has exited its group is killed, which closes the pipe
+    /// and so ends the wait with the end of the output.
+    fn event(&mut self, deadline: Instant) -> Result<Event, Lost> {
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now()).min(POLL);
+            match self.events.recv_timeout(wait) {
+                Ok(Event::Closed(why)) => return Err(Lost::Closed(why)),
+                Ok(Event::Protocol(why)) => return Err(Lost::Protocol(why)),
+                Ok(event) => return Ok(event),
+                Err(RecvTimeoutError::Timeout) => {
+                    if !self.leader_gone
+                        && !self.reaped
+                        && self.child.try_wait().is_ok_and(|s| s.is_some())
+                    {
+                        self.leader_gone = true;
+                        kill_group(&self.child);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(Lost::Deadline);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Lost::Closed("the reader thread ended".to_owned()));
+                }
             }
         }
     }
 
     /// Waits for the preamble of the worker until `deadline`.
-    fn preamble(&self, deadline: Instant) -> Result<u16, Lost> {
+    fn preamble(&mut self, deadline: Instant) -> Result<u16, Lost> {
         match self.event(deadline)? {
             Event::Preamble(version) => Ok(version),
             _ => Err(Lost::Protocol("no preamble first".to_owned())),
@@ -296,7 +332,7 @@ impl Session {
     }
 
     /// Waits for the next message until `deadline`.
-    fn next(&self, deadline: Instant) -> Result<Incoming, Lost> {
+    fn next(&mut self, deadline: Instant) -> Result<Incoming, Lost> {
         match self.event(deadline)? {
             Event::Message(message) => Ok(message),
             _ => Err(Lost::Protocol("a second preamble".to_owned())),
@@ -305,7 +341,9 @@ impl Session {
 
     fn kill(&mut self) {
         if !self.reaped {
-            // The worker may already be gone, which is the aim.
+            // The worker may already be gone, which is the aim. The group
+            // goes first: once the leader is waited for, its pid is free.
+            kill_group(&self.child);
             let _ = self.child.kill();
             let _ = self.child.wait();
             self.reaped = true;
@@ -339,12 +377,15 @@ impl Session {
                     Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(2)),
                     _ => {
                         killed = true;
+                        kill_group(&self.child);
                         let _ = self.child.kill();
                         status = self.child.wait().ok();
                         break;
                     }
                 }
             }
+            // Whatever the worker started and left running.
+            kill_group(&self.child);
             self.reaped = true;
         }
         let (tail, total) = self.stderr.recv_timeout(STDERR_WAIT).unwrap_or_default();
@@ -621,6 +662,11 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
     let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
@@ -642,6 +688,7 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
         stderr: stderr_rx,
         stderr_total: Arc::clone(&stderr_total),
         reaped: false,
+        leader_gone: false,
     };
     if let Some(bytes) = limits.memory_bytes {
         limit_memory(&session.child, bytes)?;
@@ -723,6 +770,18 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
     validate_handshake(&handshake)?;
     Ok((session, handshake))
 }
+
+/// Kills the process group that the worker leads; with the worker's own
+/// kill after it, so that a failure here is not fatal.
+#[cfg(target_os = "linux")]
+fn kill_group(child: &Child) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    // An error is the group being gone already.
+    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_group(_child: &Child) {}
 
 #[cfg(target_os = "linux")]
 fn limit_memory(child: &Child, bytes: u64) -> Result<(), SpawnError> {
@@ -863,11 +922,25 @@ fn keep_tail(mut stderr: ChildStderr, tail: &Sender<(Vec<u8>, u64)>, total: &Ato
     let _ = tail.send((kept, total.load(Ordering::SeqCst)));
 }
 
-/// `; ended with <status>; stderr: <tail>` for a crash detail.
+/// How an exit status reads, without the "(core dumped)" that `ExitStatus`
+/// appends when the kernel set `WCOREDUMP`. The host sets `RLIMIT_CORE` to 0,
+/// and a `core_pattern` that pipes to a collector (systemd-coredump) still
+/// sets the flag then, so the suffix does not tell that a core was written
+/// and would make the same crash read differently on different hosts.
+fn status_text(status: ExitStatus) -> String {
+    let text = status.to_string();
+    match text.strip_suffix(" (core dumped)") {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    }
+}
+
+/// `; it ended with <status>; stderr: <tail>` for a crash detail (`; it had
+/// to be killed` for a worker that was killed).
 fn exit_note(exit: &Exit) -> String {
     let mut note = match (exit.killed, exit.status) {
         (true, _) => "; it had to be killed".to_owned(),
-        (false, Some(status)) => format!("; it ended with {status}"),
+        (false, Some(status)) => format!("; it ended with {}", status_text(status)),
         (false, None) => String::new(),
     };
     if !exit.stderr.is_empty() {
@@ -1068,5 +1141,22 @@ fn exchange(
                 note: Some(note),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    #[test]
+    fn a_core_dump_flag_is_not_part_of_the_reading_of_a_status() {
+        // SIGABRT, with and without the core dump bit of the wait status.
+        let plain = status_text(ExitStatus::from_raw(6));
+        let flagged = status_text(ExitStatus::from_raw(6 | 0x80));
+        assert_eq!(plain, flagged);
+        assert!(!flagged.contains("core dumped"), "{flagged}");
+        assert!(flagged.contains("SIGABRT"), "{flagged}");
     }
 }
