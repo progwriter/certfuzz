@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{layers, release};
+use crate::{duvet, layers, release};
 
 const MSRV_TOOLCHAIN: &str = "1.98";
 
@@ -15,6 +15,7 @@ enum Action {
         env: Vec<(&'static str, &'static str)>,
     },
     Layers,
+    Duvet,
     ReleaseCheck,
 }
 
@@ -124,6 +125,10 @@ fn steps(nextest: bool) -> Vec<Step> {
         name: "check-layers".to_owned(),
         action: Action::Layers,
     });
+    v.push(Step {
+        name: "duvet".to_owned(),
+        action: Action::Duvet,
+    });
     // rustup >= 1.28 honors RUSTUP_AUTO_INSTALL; `0` makes a missing toolchain
     // an error instead of a silent download.
     v.push(cargo_env(
@@ -208,6 +213,7 @@ fn execute(step: &Step, root: &Path) -> Result<(), String> {
             }
         }
         Action::Layers => layers::run(root),
+        Action::Duvet => duvet::run(root, false),
         Action::ReleaseCheck => release::run(root),
     }
 }
@@ -349,6 +355,13 @@ mod tests {
             }
         }
         assert!(names(false).iter().any(|n| n.starts_with("msrv")));
+    }
+
+    #[test]
+    fn duvet_gate_runs_before_release_check() {
+        let n = names(false);
+        let duvet = n.iter().position(|s| s == "duvet").unwrap();
+        assert!(duvet < n.len() - 1);
     }
 
     #[test]

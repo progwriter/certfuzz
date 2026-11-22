@@ -43,10 +43,20 @@ Required tools:
 - Rust 1.98, the minimum supported version, for the MSRV check:
   `rustup toolchain install 1.98 --profile minimal`
 - cargo-deny: `cargo install --locked cargo-deny`
+- Optional: [Duvet](https://github.com/awslabs/duvet) 0.4.3 (`cargo install --locked duvet`); `cargo xtask duvet` and `cargo xtask ci` skip the spec-traceability gate with a warning when it is absent.
 - Optional: cargo-nextest (`cargo install --locked cargo-nextest`); used for tests when present, otherwise `cargo test`.
 
 Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands.
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; the gate is skipped when it is absent.
+
+### Spec traceability
+
+Code cites the requirements it implements or tests with Duvet annotations (`//= <spec>#<section>`, optional
+`//= type=...`, then the quoted text on `//#` lines). `cargo xtask duvet` verifies the pinned specification texts in
+`.duvet/specifications/` (`SHA256SUMS`) and runs `duvet report --ci=true` against the committed `.duvet/snapshot.txt`;
+any difference fails. After an intended change run `cargo xtask duvet --update` and commit the new snapshot. The task
+always passes `--ci` explicitly, so the `CI` environment variable (which also makes Duvet compare the snapshot) changes
+nothing. The gate is part of `cargo xtask ci`.
 
 ## Security
 

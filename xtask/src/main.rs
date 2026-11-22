@@ -5,19 +5,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod ci;
+mod duvet;
 mod layers;
 mod release;
+mod specs;
 
 const IMPLEMENTED: &[(&str, &str)] = &[
     ("check-layers", "verify module and crate dependency rules"),
     ("release-check", "pre-release gates"),
+    ("duvet", "check the Duvet snapshot (--update rewrites it)"),
     ("ci", "run the full local CI pipeline"),
 ];
 
 const PLANNED: &[(&str, &str)] = &[
     ("build-c-adapters", "build the C adapters"),
     ("fetch-corpora", "fetch pinned test corpora"),
-    ("duvet", "extract RFC requirements"),
     ("bench", "run benchmarks"),
 ];
 
@@ -58,6 +60,14 @@ fn main() -> ExitCode {
         }
         Some("check-layers") => report(layers::run(&repo_root())),
         Some("release-check") => report(release::run(&repo_root())),
+        Some("duvet") => match args.next().as_deref() {
+            None => report(duvet::run(&repo_root(), false)),
+            Some("--update") if args.next().is_none() => report(duvet::run(&repo_root(), true)),
+            Some(_) => {
+                eprintln!("usage: cargo xtask duvet [--update]");
+                ExitCode::FAILURE
+            }
+        },
         Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");
