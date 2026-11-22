@@ -283,7 +283,8 @@ fn leaf_names() -> impl Generator<LeafNames> {
 }
 
 /// The longest validity period a subscriber certificate may have if it is
-/// signed at `signing`, in days.
+/// signed at `signing`, in days (the MUST NOT limit of 6.3.2; generated
+/// certificates stay one day under it, at the SHOULD NOT limit).
 pub fn leaf_validity_days(signing: Time) -> i64 {
     max_leaf_validity_days(signing.unix_seconds())
 }
@@ -365,8 +366,11 @@ pub fn br_parts(
             let offset = i64::try_from(integers(0..=2 * DAY.unsigned_abs() - 1).draw(tc)?)
                 .map_err(|_| Stop::Invalid)?;
             let early = booleans().draw(tc)?;
-            let longest = leaf_validity_days(signing);
-            let days = i64::try_from(integers(1..=longest.unsigned_abs() - 1).draw(tc)?)
+            // The inclusive count of days is one more than `days` (the
+            // period is counted through the last second of notAfter), and
+            // it may not exceed what 6.3.2 says SHOULD NOT be exceeded.
+            let not_recommended = leaf_validity_days(signing) - 1;
+            let days = i64::try_from(integers(1..=not_recommended.unsigned_abs() - 1).draw(tc)?)
                 .map_err(|_| Stop::Invalid)?;
             let start = signing_seconds + if early { -offset } else { offset };
             (start, start + days * DAY)
@@ -468,15 +472,13 @@ pub fn br_parts(
             let with_points = booleans().draw(tc)?;
             let with_other = booleans().draw(tc)?;
             let with_constraints = booleans().draw(tc)?;
-            let key_encipherment = booleans().draw(tc)?;
             let mut policies = vec![PolicyInformation::new(DOMAIN_VALIDATED)];
             if with_other {
                 policies.push(PolicyInformation::new(&[1, 3, 6, 1, 4, 1, 99999, 3]));
             }
-            let mut usage = KeyUsage::DIGITAL_SIGNATURE.bits();
-            if is_rsa(subject) && key_encipherment {
-                usage |= KeyUsage::KEY_ENCIPHERMENT.bits();
-            }
+            // Both bits together are NOT RECOMMENDED for RSA (7.1.2.7.11),
+            // and digitalSignature is the one the table says SHOULD be set.
+            let usage = KeyUsage::DIGITAL_SIGNATURE.bits();
             extensions.push(aki.to_extension());
             extensions.push(CertificatePolicies { policies }.to_extension());
             extensions.push(ExtKeyUsage::new(purposes).to_extension());
@@ -813,6 +815,7 @@ mod tests {
             "br.leaf.san-no-dns-or-ip" => &["br.leaf.san-other-name-type"],
             // The subject may be empty.
             "br.leaf.san-criticality" => &["pki.san.not-critical-with-empty-subject"],
+            "br.leaf.validity-too-long" => &["br.leaf.validity-not-recommended"],
             "br.leaf.name-constraints-present" => &["pki.name-constraints.in-end-entity"],
             "br.leaf.basic-constraints-invalid" => &[
                 "pki.basic-constraints.pathlen-without-ca",
@@ -1208,8 +1211,9 @@ print('OK', n)
             let longest = leaf_validity_days(signing);
             for seed in 0..20 {
                 let (b, mut tc) = leaf_at(signing, seed, &pool);
-                let period = b.not_after - b.not_before;
-                assert!(period < longest * DAY, "{signing:?} seed {seed}");
+                // The inclusive count of days: through the last second of notAfter.
+                let period = b.not_after - b.not_before + 1;
+                assert!(period <= (longest - 1) * DAY, "{signing:?} seed {seed}");
                 assert!(period >= DAY);
                 assert!((b.not_before - signing.unix_seconds()).abs() < 2 * DAY);
                 let cert = b.sign(&mut tc, &pool).expect("signs");
@@ -1222,25 +1226,63 @@ print('OK', n)
     }
 
     #[test]
-    fn a_validity_at_the_limit_is_accepted_and_a_second_more_is_not() {
+    fn a_validity_at_the_limits_is_flagged_by_the_level_it_exceeds() {
         let pool = KeyPool::new(1);
         for signing in signing_times_around_the_bands() {
             let start = signing.unix_seconds();
             // check does not know the signing time: it allows what the
             // earliest time within 48 hours of notBefore allows.
             let longest = max_leaf_validity_days(start - 2 * DAY);
-            for (extra, flagged) in [(-1, false), (0, true)] {
+            // (notAfter - notBefore relative to `longest` days, MUST NOT
+            // limit exceeded, SHOULD NOT limit exceeded)
+            let cases = [
+                (-DAY - 1, false, false),
+                (-DAY, false, true),
+                (-1, false, true),
+                (0, true, true),
+            ];
+            for (extra, too_long, not_recommended) in cases {
                 let (mut b, mut tc) = leaf_at(signing, 0, &pool);
                 b.set_validity(start, start + longest * DAY + extra)
                     .expect("times");
                 let cert = b.sign(&mut tc, &pool).expect("signs");
                 let found = ids(&check_br(BrRole::Leaf, &cert));
+                let at = format!("{signing:?} {extra}");
                 assert_eq!(
                     found.contains("br.leaf.validity-too-long"),
-                    flagged,
-                    "{signing:?} {extra}"
+                    too_long,
+                    "{at}"
+                );
+                assert_eq!(
+                    found.contains("br.leaf.validity-not-recommended"),
+                    not_recommended,
+                    "{at}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_rsa_leaf_with_digital_signature_and_key_encipherment_is_not_recommended() {
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Rsa(2048);
+        let bits = |usage: KeyUsage| usage.bits();
+        let cases = [
+            (bits(KeyUsage::DIGITAL_SIGNATURE), false),
+            (bits(KeyUsage::KEY_ENCIPHERMENT), false),
+            (
+                bits(KeyUsage::DIGITAL_SIGNATURE | KeyUsage::KEY_ENCIPHERMENT),
+                true,
+            ),
+        ];
+        for (usage, flagged) in cases {
+            let mut tc = TestCase::random(0, Budget::default());
+            let mut b = br_parts(&mut tc, &pool, BrRole::Leaf, (kind, kind), None).expect("builds");
+            set(&mut b.parts, &KeyUsage::from_bits(usage).to_extension()).expect("sets");
+            let cert = b.sign(&mut tc, &pool).expect("signs");
+            let found = ids(&check_br(BrRole::Leaf, &cert));
+            assert_eq!(found.contains("br.leaf.key-usage-not-recommended"), flagged);
+            assert!(!found.contains("br.leaf.key-usage-bits"));
         }
     }
 
@@ -1284,7 +1326,7 @@ print('OK', n)
         }
     }
 
-    use super::super::catalog::remove;
+    use super::super::catalog::{remove, set};
 
     fn rsa_modulus_of_bits(bits: usize) -> Node {
         // The leading zero octet keeps the INTEGER positive.
@@ -1474,7 +1516,11 @@ print('OK', n)
         let pool = KeyPool::new(7);
         let kind = KeyKind::Ecdsa(Curve::P256);
         let cases = [
-            (BrRole::Leaf, "br.leaf.validity-too-long", vec![]),
+            (
+                BrRole::Leaf,
+                "br.leaf.validity-too-long",
+                vec!["br.leaf.validity-not-recommended"],
+            ),
             (BrRole::Leaf, "br.eku.forbidden-purpose", vec![]),
             (BrRole::Leaf, "br.aki.missing", vec!["pki.aki.missing"]),
             (BrRole::Leaf, "br.leaf.not-before-out-of-range", vec![]),

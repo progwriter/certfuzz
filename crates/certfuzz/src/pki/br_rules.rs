@@ -782,6 +782,28 @@ pub(super) const LEAF_VALIDITY_TOO_LONG: Label = Label {
     visibility: Visibility::Schema,
 };
 
+//= .duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods
+//= type=test
+//# Subscriber Certificates issued before 2026-03-15 SHOULD NOT have a Validity Period greater than 397 days and MUST NOT have a Validity Period greater than 398 days.
+//= .duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods
+//= type=test
+//# Subscriber Certificates issued on or after 2026-03-15 and before 2027-03-15 SHOULD NOT have a Validity Period greater than 199 days and MUST NOT have a Validity Period greater than 200 days.
+//= .duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods
+//= type=test
+//# Subscriber Certificates issued on or after 2027-03-15 and before 2029-03-15 SHOULD NOT have a Validity Period greater than 99 days and MUST NOT have a Validity Period greater than 100 days.
+//= .duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods
+//= type=test
+//# Subscriber Certificates issued on or after 2029-03-15 SHOULD NOT have a Validity Period greater than 46 days and MUST NOT have a Validity Period greater than 47 days.
+/// A subscriber certificate valid for as long as the MUST NOT limit of 6.3.2 allows but longer than its SHOULD NOT limit (one day less).
+pub(super) const LEAF_VALIDITY_NOT_RECOMMENDED: Label = Label {
+    id: "br.leaf.validity-not-recommended",
+    clause: &[
+        ".duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 //= .duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name
 //= type=test
 //# For Subscriber Certificates, the Subject Alternative Name MUST be present and MUST contain at least one `dNSName` or `iPAddress` `GeneralName`. See below for further requirements about the permitted fields and their validation requirements.
@@ -908,8 +930,11 @@ pub(super) const LEAF_KEY_USAGE_BITS: Label = Label {
 
 //= .duvet/specifications/cabforum/BR.md#7-1-2-7-11-subscriber-certificate-key-usage
 //= type=test
+//# **Note**: At least one Key Usage MUST be set for RSA Public Keys. The `digitalSignature` bit is REQUIRED for use with modern protocols, such as TLS 1.3, and secure ciphersuites, while the `keyEncipherment` bit MAY be asserted to support older protocols, such as TLS 1.2, when using insecure ciphersuites. Subscribers MAY wish to ensure key separation to limit the risk from such legacy protocols, and thus a CA MAY issue a Subscriber certificate that only asserts the `keyEncipherment` bit. For most Subscribers, the `digitalSignature` bit is sufficient, while Subscribers that want to mix insecure and secure ciphersuites with the same algorithm may choose to assert both `digitalSignature` and `keyEncipherment` within the same certificate, although this is NOT RECOMMENDED. The `dataEncipherment` bit is currently permitted, although setting it is NOT RECOMMENDED, as it is a Pending Prohibition (<https://github.com/cabforum/servercert/issues/384>).
+//= .duvet/specifications/cabforum/BR.md#7-1-2-7-11-subscriber-certificate-key-usage
+//= type=test
 //# **Note**: The `keyAgreement` bit is currently permitted, although setting it is NOT RECOMMENDED, as it is a Pending Prohibition (<https://github.com/cabforum/servercert/issues/384>).
-/// A subscriber keyUsage with dataEncipherment (RSA) or keyAgreement (ECC).
+/// A subscriber keyUsage with dataEncipherment, or digitalSignature with keyEncipherment (RSA), or keyAgreement (ECC).
 pub(super) const LEAF_KEY_USAGE_NOT_RECOMMENDED: Label = Label {
     id: "br.leaf.key-usage-not-recommended",
     clause: &[".duvet/specifications/cabforum/BR.md#7-1-2-7-11-subscriber-certificate-key-usage"],
@@ -1018,6 +1043,7 @@ pub const BR_LABELS: &[(Label, BrLevel)] = &[
     (ROOT_CRL_DP_PRESENT, BrLevel::NotRecommended),
     (LEAF_NOT_BEFORE_OUT_OF_RANGE, BrLevel::Must),
     (LEAF_VALIDITY_TOO_LONG, BrLevel::Must),
+    (LEAF_VALIDITY_NOT_RECOMMENDED, BrLevel::NotRecommended),
     (LEAF_SAN_MISSING, BrLevel::Must),
     (LEAF_SAN_NO_DNS_OR_IP, BrLevel::Must),
     (LEAF_SAN_OTHER_NAME_TYPE, BrLevel::Must),
@@ -1086,7 +1112,8 @@ fn date(year: u16, month: u8, day: u8) -> i64 {
 }
 
 /// The longest validity period of a subscriber certificate issued at
-/// `issued` (Unix seconds), in days (6.3.2).
+/// `issued` (Unix seconds), in days (6.3.2: the MUST NOT limit; the SHOULD
+/// NOT limit is one day less).
 pub fn max_leaf_validity_days(issued: i64) -> i64 {
     if issued < date(2026, 3, 15) {
         398
@@ -1524,7 +1551,7 @@ fn leaf_key_usage(family: Family, exts: &[Node], out: &mut Vec<Label>) {
             if bits == 0 || bits & !permitted != 0 {
                 out.push(LEAF_KEY_USAGE_BITS);
             }
-            if has(data) {
+            if has(data) || (has(signature) && has(encipherment)) {
                 out.push(LEAF_KEY_USAGE_NOT_RECOMMENDED);
             }
         }
@@ -1739,6 +1766,9 @@ pub fn check_br(role: BrRole, cert: &Node) -> Vec<Label> {
                 let longest = max_leaf_validity_days(from - window) * DAY;
                 if secs > longest {
                     out.push(LEAF_VALIDITY_TOO_LONG);
+                }
+                if secs > longest - DAY {
+                    out.push(LEAF_VALIDITY_NOT_RECOMMENDED);
                 }
                 let short = short_lived_days(from - window).max(short_lived_days(from + window));
                 if !listed && !ocsp && secs > short * DAY {

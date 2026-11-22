@@ -665,6 +665,14 @@ static CATALOG: &[BrEntry] = &[
         let extra = seconds(integers(1..=100).draw(tc)?)?;
         b.set_validity(signing, signing + (longest + extra) * DAY)
     }),
+    entry(LEAF_VALIDITY_NOT_RECOMMENDED, LEAF, |b, tc, _| {
+        let signing = b.signing.unix_seconds();
+        let longest = max_leaf_validity_days(signing - 2 * DAY);
+        // The inclusive period is more than `longest - 1` days and at most
+        // `longest`, so only the SHOULD NOT limit is exceeded.
+        let extra = seconds(integers(0..=DAY.unsigned_abs() - 1).draw(tc)?)?;
+        b.set_validity(signing, signing + (longest - 1) * DAY + extra)
+    }),
     entry(LEAF_SAN_MISSING, LEAF, |b, _, _| {
         let mut names = leaf_of(b)?;
         names.common_name = None;
@@ -724,11 +732,13 @@ static CATALOG: &[BrEntry] = &[
         let bits = usage(b) | KeyUsage::NON_REPUDIATION.bits();
         set(&mut b.parts, &KeyUsage::from_bits(bits).to_extension())
     }),
-    entry(LEAF_KEY_USAGE_NOT_RECOMMENDED, LEAF, |b, _, _| {
-        let extra = if is_rsa(b.subject_kind) {
+    entry(LEAF_KEY_USAGE_NOT_RECOMMENDED, LEAF, |b, tc, _| {
+        let extra = if !is_rsa(b.subject_kind) {
+            KeyUsage::KEY_AGREEMENT
+        } else if booleans().draw(tc)? {
             KeyUsage::DATA_ENCIPHERMENT
         } else {
-            KeyUsage::KEY_AGREEMENT
+            KeyUsage::KEY_ENCIPHERMENT
         };
         let bits = usage(b) | extra.bits();
         set(&mut b.parts, &KeyUsage::from_bits(bits).to_extension())
