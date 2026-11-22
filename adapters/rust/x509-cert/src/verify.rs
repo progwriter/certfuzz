@@ -22,6 +22,14 @@
 //! - RSA keys go through `rsa::PublicKey::new`, which takes moduli of 1024
 //!   to 8192 bits and refuses an exponent above 2^33 - 1.
 //! - DSA keys must have a modulus of exactly 2048 bits and g and y below it.
+//!   There is no domain check beyond that: g = 1 and g = p - 1 are accepted
+//!   as parameters (FIPS 186-4 4.1 asks for 1 < g < p and g of order q, which
+//!   the `dsa` crate does not check either), so the verdict on such a key is
+//!   the crate's, not a statement about DSA.
+//! - An issuer key whose AlgorithmIdentifier is id-RSASSA-PSS (RFC 4055
+//!   section 1.2 allows it, to restrict a key to PSS) is rejected: the only
+//!   RSA key OID the adapter takes is rsaEncryption, which is what the
+//!   Baseline Requirements allow and what certfuzz generates.
 
 use certfuzz_target::{KeySizes, Reject, RejectClass, SigAlg};
 use x509_cert::Certificate;

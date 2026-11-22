@@ -54,7 +54,10 @@ Required tools:
 Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands.
 `cargo xtask adapters` runs fmt, clippy, tests and `cargo deny` (with `adapters/rust/deny.toml`) on the separate
 `adapters/rust` workspace, which the root workspace excludes, and fails if any profile of either workspace sets
-`panic = "abort"`. `ci` runs it as the `adapters` step.
+`panic = "abort"`. `ci` runs it as the `adapters` step. The adapters workspace links the bundled AWS-LC source, never a
+system one: `adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`. `cargo xtask adapters` passes that file
+to the clippy and test steps; a manual `cargo` run picks it up from `adapters/rust` or below, not from the repository
+root.
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without
 it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
 

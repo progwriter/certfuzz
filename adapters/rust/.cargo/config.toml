@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Applies to cargo run from adapters/rust or below; `cargo xtask adapters`
+# passes it explicitly.
+[env]
+# aws-lc-sys links a system AWS-LC when it finds one, unless told not to.
+# The bundled source is the version the lockfile records and the one the
+# adapters' results are attributed to.
+AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }

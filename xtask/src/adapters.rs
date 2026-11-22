@@ -15,6 +15,10 @@ use crate::Outcome;
 const MANIFEST: &str = "adapters/rust/Cargo.toml";
 const LOCKFILE: &str = "adapters/rust/Cargo.lock";
 const DENY_CONFIG: &str = "adapters/rust/deny.toml";
+/// The cargo config of the adapters workspace. Cargo finds configs from the
+/// working directory, which is the repository root here, so the steps that
+/// build pass this one explicitly.
+const CARGO_CONFIG: &str = "adapters/rust/.cargo/config.toml";
 
 /// Manifests and cargo configs that can define `[profile.*]` tables, for both
 /// workspaces. Member manifests cannot: Cargo ignores their profiles.
@@ -26,7 +30,8 @@ const PROFILE_FILES: &[&str] = &[
 ];
 
 /// The crates whose build needs a C compiler. aws-lc-sys builds with its `cc`
-/// builder by default on x86_64 Linux, so cmake is not required.
+/// builder on platforms with pregenerated bindings (x86_64 Linux among them),
+/// so cmake is not required there.
 const C_BUILD_CRATES: &[&str] = &["aws-lc-sys", "ring"];
 
 /// Profiles with `panic = "abort"`, as `profile` names. The host contains an
@@ -167,6 +172,16 @@ fn cargo_steps() -> Vec<(&'static str, Vec<String>)> {
     ]
 }
 
+/// `args` with the adapters' cargo config added for the steps that build, if
+/// the file exists. It sits right after the subcommand, before any `--`.
+fn with_cargo_config(name: &str, args: &[String], present: bool) -> Vec<String> {
+    let mut args = args.to_vec();
+    if present && matches!(name, "clippy" | "test") {
+        args.splice(1..1, ["--config".to_owned(), CARGO_CONFIG.to_owned()]);
+    }
+    args
+}
+
 /// The variables of `vars` that steer the build of aws-lc-sys, other than
 /// the one the cargo config pins (`AWS_LC_SYS_USE_SYSTEM`, which the config
 /// forces). A per-target `AWS_LC_SYS_USE_SYSTEM_<TARGET>` or another
@@ -210,6 +225,7 @@ fn run_with(root: &Path, target_dir: Option<&Path>) -> Result<Outcome, String> {
     }
     for (name, args) in cargo_steps() {
         eprintln!("\n--> adapters: {name}");
+        let args = with_cargo_config(name, &args, root.join(CARGO_CONFIG).is_file());
         let mut command = Command::new("cargo");
         command.args(&args).current_dir(root);
         if let Some(dir) = target_dir {
@@ -318,6 +334,21 @@ mod tests {
     }
 
     #[test]
+    fn building_steps_get_the_cargo_config_when_it_exists() {
+        for (name, args) in cargo_steps() {
+            let with = with_cargo_config(name, &args, true);
+            let has = with.windows(2).any(|w| w == ["--config", CARGO_CONFIG]);
+            assert_eq!(has, name == "clippy" || name == "test", "{name}");
+            if has {
+                let at = with.iter().position(|a| a == "--config").unwrap();
+                assert_eq!(at, 1, "{name}: right after the subcommand");
+                assert!(with.iter().position(|a| a == "--").is_none_or(|d| d > at));
+            }
+            assert_eq!(with_cargo_config(name, &args, false), args, "{name}");
+        }
+    }
+
+    #[test]
     fn an_aws_lc_override_in_the_environment_is_found_except_the_pinned_one() {
         let vars = |names: &[&str]| {
             names
@@ -340,6 +371,16 @@ mod tests {
                 "AWS_LC_SYS_USE_SYSTEM_X86_64_UNKNOWN_LINUX_GNU"
             ]
         );
+    }
+
+    #[test]
+    fn the_repository_pins_aws_lc_sys_to_its_bundled_source() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let text = fs::read_to_string(root.join(CARGO_CONFIG)).unwrap();
+        let doc: toml::Table = text.parse().unwrap();
+        let pin = &doc["env"]["AWS_LC_SYS_USE_SYSTEM"];
+        assert_eq!(pin["value"].as_str(), Some("0"));
+        assert_eq!(pin["force"].as_bool(), Some(true));
     }
 
     /// A throwaway repo root with a one-crate adapters workspace and the real

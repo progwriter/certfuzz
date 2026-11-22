@@ -6,7 +6,7 @@
 # grow with the adapters.
 [workspace]
 resolver = "3"
-members = ["runner", "x509-cert", "x509-parser"]
+members = ["runner", "webpki", "x509-cert", "x509-parser"]
 
 [workspace.package]
 version = "0.0.0"
