@@ -654,3 +654,13 @@ octets at most and read frames into it. Read the 5-octet header first and compar
 touching the payload. Use the bytes of a request in place; they stay valid until the next read. Build each VERDICT in a
 buffer, check it against `max_frame`, and write it with a single write. Flush standard output after BATCH_END and after
 any ERROR. After a fatal error send ERROR once and exit; do not try to resynchronise a stream.
+
+Standard error is the worker's own, and the host keeps the end of it for crash reports and reads it to tell a crash from
+running out of memory. Standard output and standard error are two pipes, so the order in which the host reads them
+says nothing of the order the worker wrote them in. To tell which request wrote what, a worker of version 2 SHOULD write
+the 10 octets `00 63 65 72 74 66 75 7a 7a 00` (NUL, `certfuzz`, NUL) to standard error immediately before it writes
+each frame (HANDSHAKE, VERDICT, BATCH_END, ERROR), after flushing whatever it or its library has buffered for standard
+output and standard error. Everything on standard error before the marker of a frame was then written before that
+frame, and the host attributes what follows the marker of a request's preceding frame to that request. The host
+removes the markers from what it reports. A worker that writes no marker by its HANDSHAKE is served without them, and
+its standard error is attributed by when the host read it, which is a guess.

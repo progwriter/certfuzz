@@ -93,6 +93,29 @@ static bool write_all(const uint8_t *p, size_t n)
 	return true;
 }
 
+/* Writes the stderr marker of the next frame (spec section 9): whatever
+ * the shim or its library wrote to stdout (which is stderr here) or stderr
+ * goes out first, so the host can tell which request wrote it. A failed
+ * write is not fatal: the host then falls back to a guess. */
+static void stderr_marker(void)
+{
+	static const uint8_t marker[10] = { 0, 'c', 'e', 'r', 't', 'f', 'u', 'z', 'z', 0 };
+	const uint8_t *p = marker;
+	size_t n = sizeof(marker);
+
+	fflush(NULL);
+	while (n > 0) {
+		ssize_t k = write(STDERR_FILENO, p, n);
+
+		if (k < 0 && errno == EINTR)
+			continue;
+		if (k <= 0)
+			return;
+		p += k;
+		n -= (size_t)k;
+	}
+}
+
 /* Reads up to n octets; fewer only at the end of the input or on an error. */
 static size_t read_full(uint8_t *p, size_t n)
 {
@@ -138,8 +161,10 @@ static void fatal(const char *msg)
 	wb_u32(&w.out, (uint32_t)n);
 	wb_u8(&w.out, MSG_ERROR);
 	wb_put(&w.out, msg, n);
-	if (!w.out.failed)
+	if (!w.out.failed) {
+		stderr_marker();
 		(void)write_all(w.out.p, w.out.len);
+	}
 	fprintf(stderr, "certfuzz-worker: %s\n", msg);
 	exit(1);
 }
@@ -158,6 +183,7 @@ static void send_out_frame(uint8_t type)
 	for (int i = 0; i < 4; i++)
 		w.out.p[i] = (uint8_t)((uint32_t)payload >> (8 * i));
 	w.out.p[4] = type;
+	stderr_marker();
 	if (!write_all(w.out.p, w.out.len))
 		exit(1);
 }
@@ -576,6 +602,7 @@ static void answer(const request *q, uint32_t index)
 		snprintf(msg, sizeof(msg), "shim bug: %s", w.sink.misuse);
 		fatal(msg);
 	}
+	stderr_marker();
 	if (!write_all(w.sink.frame.p, w.sink.frame.len))
 		exit(1);
 }

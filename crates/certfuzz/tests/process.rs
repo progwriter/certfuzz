@@ -712,6 +712,35 @@ fn a_worker_that_dies_on_every_request_is_restarted_a_bounded_number_of_times() 
     assert!(returned(&host.run(&[parse(b"accept")])[0]));
 }
 
+/// A worker of version 2 that writes no stderr markers is served with the
+/// old guess: the host gives up waiting for markers after the HANDSHAKE
+/// instead of waiting for one at every frame, and its stderr tail is whole.
+#[test]
+fn a_worker_without_stderr_markers_is_not_waited_for_at_every_frame() {
+    let mut host = Process::spawn(worker(&["--no-stderr-markers"]), limits()).expect("starts");
+    let start = Instant::now();
+    let outcomes = host.run(&vec![parse(b"accept"); 40]);
+    assert!(outcomes.iter().all(returned), "{outcomes:?}");
+    // 41 frames, so at least 20 s if each waited for its marker.
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    let outcomes = host.run(&[parse(b"big-stderr")]);
+    assert!(
+        crash_detail(&outcomes[0]).ends_with("END"),
+        "{:?}",
+        outcomes[0]
+    );
+}
+
+/// Spec section 9: the stderr markers make the attribution exact. The
+/// worker prints the message of `alloc-message` and answers at once, and
+/// aborts on `abort` right after its verdict, so the order in which the
+/// host reads the two pipes decides nothing (before the markers, this test
+/// failed under load: the message of the next request was read before the
+/// host marked the end of the previous one).
 #[test]
 fn an_allocation_message_of_an_earlier_request_does_not_make_a_later_abort_a_resource_kill() {
     let limits = ProcessLimits {

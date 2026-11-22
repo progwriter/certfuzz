@@ -90,10 +90,21 @@
 //!   (see `ALLOCATION_FAILURES`), which is what Rust, C++ and the JVM print
 //!   before they abort on a failed allocation.
 //!
-//! Only what the worker wrote to stderr since the start of the request (the
-//! last verdict, or the BATCH) counts, so a message printed for an earlier
-//! request cannot turn a later plain abort into a resource kill. Output that
-//! is still in the pipe when a request starts counts to that request.
+//! Only what the worker wrote to stderr for the request counts, so a message
+//! printed for an earlier request cannot turn a later plain abort into a
+//! resource kill, nor one printed for the request be missed. Stdout and
+//! stderr are two pipes read by two threads, so the order in which the host
+//! sees a verdict and stderr octets says nothing of the order the worker
+//! wrote them in; a worker of version 2 writes [`STDERR_MARKER`] to stderr
+//! before each frame (spec section 9), and the stderr reader records where
+//! each marker fell. A request's stderr is then what follows the marker of
+//! the worker's last frame before it (its HANDSHAKE, the previous VERDICT or
+//! BATCH_END). The markers are removed from the tail. For a worker of version
+//! 1, or one of version 2 that writes no markers (none arrives within
+//! `STDERR_WAIT` of its HANDSHAKE), the host falls back to marking the octets
+//! read when it takes the previous verdict or sends the BATCH: output still in
+//! the pipe then counts to the next request, and output of the next request
+//! read before then to the previous one.
 //!
 //! This is a heuristic: a worker that aborts without a message under the
 //! limit is a `Crash`, and one that prints such a message for another reason
@@ -134,7 +145,7 @@ use std::time::{Duration, Instant};
 
 use certfuzz_target::codec::{
     self, Batch, DecodeError, EncodeError, Hello, InvalidLimits, Limits, MIN_PROTOCOL_VERSION,
-    Message, MsgType, PROTOCOL_VERSION, ReadError,
+    Message, MsgType, PROTOCOL_VERSION, ReadError, STDERR_MARKER,
 };
 use certfuzz_target::{
     Capability, Feature, Handshake, Op, Outcome, Reject, RejectClass, Request, Response, Verdict,
@@ -272,14 +283,36 @@ struct Session {
     /// The end of the worker's stderr and how many octets it wrote in all,
     /// sent when the stream ends.
     stderr: Receiver<(Vec<u8>, u64)>,
-    /// How many octets of stderr have been read so far.
+    /// How many octets of stderr have been read so far, markers left out.
     stderr_total: Arc<AtomicU64>,
+    /// For each [`STDERR_MARKER`] the stderr reader finds, its number and
+    /// the octets of stderr before it.
+    marks: Receiver<(u64, u64)>,
+    /// How many frames the worker has sent: the number of the marker of
+    /// the next one.
+    frames_seen: u64,
+    /// Whether the worker writes markers, as far as the host knows.
+    markers: Markers,
+    /// Where the stderr of the next request starts: after the marker of
+    /// the worker's last frame.
+    request_start: u64,
     reaped: bool,
     /// The worker has been seen to exit and its group was killed.
     leader_gone: bool,
     /// The protocol version of the session: the one of the worker's preamble,
     /// known once it is read.
     version: u16,
+}
+
+/// What the host knows of a worker's stderr markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Markers {
+    /// None has been asked for yet.
+    Unknown,
+    /// The worker writes them.
+    Written,
+    /// The worker speaks version 1, or its HANDSHAKE came without one.
+    Absent,
 }
 
 /// How a worker ended.
@@ -381,10 +414,55 @@ impl Session {
     }
 
     /// How much stderr the worker has written, as far as the host has read
-    /// it: the mark of the start of a request. Output still in the pipe then
-    /// counts to the request.
-    fn stderr_mark(&self) -> u64 {
+    /// it.
+    fn stderr_read(&self) -> u64 {
         self.stderr_total.load(Ordering::SeqCst)
+    }
+
+    /// Records that the worker sent a frame: the stderr of the next request
+    /// starts after the frame's marker. The marker was written before the
+    /// frame, so it is in the pipe already and the wait is for the stderr
+    /// reader alone. Without markers, the octets read so far.
+    fn frame_received(&mut self) {
+        let number = self.frames_seen;
+        self.frames_seen += 1;
+        if self.markers == Markers::Absent {
+            self.request_start = self.stderr_read();
+            return;
+        }
+        let end = Instant::now() + STDERR_WAIT;
+        loop {
+            match self
+                .marks
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                // A marker of an earlier frame that arrived after its wait.
+                Ok((seen, _)) if seen < number => {}
+                Ok((_, offset)) => {
+                    self.markers = Markers::Written;
+                    self.request_start = offset;
+                    return;
+                }
+                Err(_) => {
+                    // A worker that wrote none by its first frame writes
+                    // none; one that did is only slow to be read.
+                    if self.markers == Markers::Unknown {
+                        self.markers = Markers::Absent;
+                    }
+                    self.request_start = self.stderr_read();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Where the stderr of the first request of a batch about to be sent
+    /// starts.
+    fn batch_start(&mut self) -> u64 {
+        if self.markers != Markers::Written {
+            self.request_start = self.stderr_read();
+        }
+        self.request_start
     }
 
     /// [`reap`](Self::reap), telling the stderr written after `mark`.
@@ -713,6 +791,7 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
     let (events_tx, events_rx) = mpsc::sync_channel::<Event>(0);
     let expecting = Arc::new(AtomicBool::new(true));
     let (stderr_tx, stderr_rx) = mpsc::channel::<(Vec<u8>, u64)>();
+    let (marks_tx, marks_rx) = mpsc::channel::<(u64, u64)>();
     let stderr_total = Arc::new(AtomicU64::new(0));
     // From here on, dropping the session kills the worker.
     let session = Session {
@@ -722,6 +801,10 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
         expecting: Arc::clone(&expecting),
         stderr: stderr_rx,
         stderr_total: Arc::clone(&stderr_total),
+        marks: marks_rx,
+        frames_seen: 0,
+        markers: Markers::Unknown,
+        request_start: 0,
         reaped: false,
         leader_gone: false,
         version: 0,
@@ -741,7 +824,7 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
         .spawn(move || read_events(stdout, wire, &events_tx, &expecting))?;
     thread::Builder::new()
         .name("certfuzz-worker-stderr".into())
-        .spawn(move || keep_tail(stderr, &stderr_tx, &stderr_total))?;
+        .spawn(move || keep_tail(stderr, &stderr_tx, &marks_tx, &stderr_total))?;
 
     let mut session = session;
     let deadline = Instant::now() + limits.request_timeout;
@@ -765,6 +848,9 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
         Err(Lost::Protocol(why)) => return Err(Violation::Protocol(why).into()),
     };
     session.version = version;
+    if version < PATH_VERSION {
+        session.markers = Markers::Absent;
+    }
     let mut hello = Vec::new();
     codec::encode_message(
         &Message::Hello(Hello {
@@ -777,7 +863,10 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
     .map_err(|e| io::Error::other(e.to_string()))?;
     session.send(hello);
     let handshake = match session.next(deadline) {
-        Ok(Incoming::Handshake(handshake)) => handshake,
+        Ok(Incoming::Handshake(handshake)) => {
+            session.frame_received();
+            handshake
+        }
         Ok(Incoming::Error(text)) => {
             return Err(SpawnError::Failed(format!(
                 "it reported an error: {text}{}",
@@ -989,24 +1078,82 @@ impl From<Message<'_>> for Incoming {
     }
 }
 
-/// Reads stderr to its end and sends the last [`STDERR_TAIL`] octets and the
-/// number of octets read in all; `total` follows the count while it reads.
-fn keep_tail(mut stderr: ChildStderr, tail: &Sender<(Vec<u8>, u64)>, total: &AtomicU64) {
+/// Reads stderr to its end, takes the [`STDERR_MARKER`]s out and sends the
+/// number and offset of each to `marks` as it finds it, then the last
+/// [`STDERR_TAIL`] octets and the number of octets read in all (markers
+/// left out); `total` follows the count while it reads.
+fn keep_tail(
+    mut stderr: ChildStderr,
+    tail: &Sender<(Vec<u8>, u64)>,
+    marks: &Sender<(u64, u64)>,
+    total: &AtomicU64,
+) {
+    let mut scan = MarkerScan::default();
     let mut kept: Vec<u8> = Vec::new();
     let mut chunk = [0; 4096];
+    let mut data = Vec::with_capacity(chunk.len());
+    let keep = |data: &[u8], kept: &mut Vec<u8>| {
+        total.fetch_add(
+            u64::try_from(data.len()).unwrap_or(u64::MAX),
+            Ordering::SeqCst,
+        );
+        kept.extend_from_slice(data);
+        if kept.len() > STDERR_TAIL {
+            kept.drain(..kept.len() - STDERR_TAIL);
+        }
+    };
     loop {
         match stderr.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                total.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::SeqCst);
-                kept.extend_from_slice(&chunk[..n]);
-                if kept.len() > STDERR_TAIL {
-                    kept.drain(..kept.len() - STDERR_TAIL);
+                for &byte in chunk.get(..n).unwrap_or_default() {
+                    if scan.push(byte, &mut data) {
+                        keep(&data, &mut kept);
+                        data.clear();
+                        let _ = marks.send((scan.found, total.load(Ordering::SeqCst)));
+                        scan.found += 1;
+                    }
                 }
+                keep(&data, &mut kept);
+                data.clear();
             }
         }
     }
+    data.extend_from_slice(STDERR_MARKER.get(..scan.matched).unwrap_or_default());
+    keep(&data, &mut kept);
     let _ = tail.send((kept, total.load(Ordering::SeqCst)));
+}
+
+/// Finds [`STDERR_MARKER`] in a stream of octets.
+#[derive(Default)]
+struct MarkerScan {
+    /// How many octets of the marker the last octets match.
+    matched: usize,
+    /// How many markers were found.
+    found: u64,
+}
+
+impl MarkerScan {
+    /// Takes the next octet; appends to `data` what is not part of a marker
+    /// and returns whether a marker ends here. The marker's only border is
+    /// its first octet (NUL, also its last), so after a mismatch the octet
+    /// may start a new match and nothing longer needs to be kept.
+    fn push(&mut self, byte: u8, data: &mut Vec<u8>) -> bool {
+        if STDERR_MARKER.get(self.matched) != Some(&byte) {
+            data.extend_from_slice(STDERR_MARKER.get(..self.matched).unwrap_or_default());
+            self.matched = 0;
+            if STDERR_MARKER.first() != Some(&byte) {
+                data.push(byte);
+                return false;
+            }
+        }
+        self.matched += 1;
+        if self.matched == STDERR_MARKER.len() {
+            self.matched = 0;
+            return true;
+        }
+        false
+    }
 }
 
 /// How an exit status reads, without the "(core dumped)" that `ExitStatus`
@@ -1135,9 +1282,10 @@ fn exchange(
             }
         }
     };
-    // Marked before the batch goes out: a worker that fails at once could
-    // otherwise print before the mark and its message would not count.
-    let mut mark = session.stderr_mark();
+    // Marked before the batch goes out: without markers, a worker that
+    // fails at once could otherwise print before the mark and its message
+    // would not count.
+    let mut mark = session.batch_start();
     session.send_request(frame);
 
     let caps = &handshake.capabilities;
@@ -1174,8 +1322,9 @@ fn exchange(
                     ))
                 } else if usize::try_from(index).is_ok_and(|i| i == at) {
                     outcomes.push(check(caps, &batch[at], verdict, requirements[at].as_ref()));
+                    session.frame_received();
                     started = Instant::now();
-                    mark = session.stderr_mark();
+                    mark = session.request_start;
                     continue;
                 } else {
                     Lost::Protocol(format!("verdict with index {index}, expected {at}"))
@@ -1226,12 +1375,15 @@ fn exchange(
     }
 
     match session.next(started + timeout) {
-        Ok(Incoming::BatchEnd) => Exchange {
-            outcomes,
-            lost: false,
-            replayable: None,
-            note: None,
-        },
+        Ok(Incoming::BatchEnd) => {
+            session.frame_received();
+            Exchange {
+                outcomes,
+                lost: false,
+                replayable: None,
+                note: None,
+            }
+        }
         Ok(Incoming::Verdict { .. }) => {
             session.kill();
             let violation = Violation::WrongVerdictCount {
@@ -1280,6 +1432,42 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
 
     use super::*;
+
+    /// Feeds `chunks` through a scan as the stderr reader does: the data
+    /// left and the offset (in data octets) of each marker.
+    fn scanned(chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
+        let mut scan = MarkerScan::default();
+        let (mut data, mut marks) = (Vec::new(), Vec::new());
+        for chunk in chunks {
+            for &byte in *chunk {
+                if scan.push(byte, &mut data) {
+                    marks.push(data.len());
+                }
+            }
+        }
+        data.extend_from_slice(&STDERR_MARKER[..scan.matched]);
+        (data, marks)
+    }
+
+    #[test]
+    fn markers_are_found_across_chunks_and_taken_out() {
+        let m = STDERR_MARKER;
+        let whole = [b"a".as_slice(), &m, b"bc", &m, &m, b"d"].concat();
+        let want = (b"abcd".to_vec(), vec![1, 3, 3]);
+        assert_eq!(scanned(&[&whole]), want);
+        // Split at every octet.
+        let bytes: Vec<&[u8]> = whole.chunks(1).collect();
+        assert_eq!(scanned(&bytes), want);
+        // NULs and prefixes of the marker that are not one stay data.
+        let near = [b"\0\0cert".as_slice(), b"\0", &m[..9], b"x", &m].concat();
+        let data = [b"\0\0cert".as_slice(), b"\0", &m[..9], b"x"].concat();
+        assert_eq!(scanned(&[&near]), (data.clone(), vec![data.len()]));
+        // A marker cut off by the end of the stream is data.
+        assert_eq!(
+            scanned(&[b"z", &m[..4]]),
+            ([b"z".as_slice(), &m[..4]].concat(), vec![])
+        );
+    }
 
     #[test]
     fn a_core_dump_flag_is_not_part_of_the_reading_of_a_status() {

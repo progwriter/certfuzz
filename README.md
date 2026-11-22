@@ -137,7 +137,8 @@ a helper that calls `setsid()` or double-forks leaves the group and escapes the 
 which carries the configured deadline; the worker is killed and replaced), reports a crash with the exit status and the
 end of stderr (`Outcome::Crash`, replayed alone on a new worker and kept in `unreproduced()` if the replay does not
 crash), limits the worker's address space on Linux with `prlimit` (`memory_bytes`; an abort whose own stderr mentions an
-allocation failure, or a SIGKILL the host did not send, is `Outcome::Resource`) and its core dumps (off unless
+allocation failure, or a SIGKILL the host did not send, is `Outcome::Resource`; a request's own stderr is what follows
+the stderr marker a worker writes before each frame, spec section 9) and its core dumps (off unless
 `core_dumps`: `RLIMIT_CORE` 0 and the last argument `--no-core-dumps`, on which the worker makes itself not dumpable,
 since a `core_pattern` that pipes to systemd-coredump ignores `RLIMIT_CORE`), and treats a broken frame, a frame
 nobody asked for, a wrong verdict index or a changed handshake as a `Violation`. A worker that cannot be restarted,

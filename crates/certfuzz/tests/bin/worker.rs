@@ -22,12 +22,14 @@
 //! `--ignore-bye`, `--contract-version N` and `--preamble-version N` (the
 //! version it announces), `--path` (it declares the path operation with
 //! Ed25519 and `ReportsChain`), `--no-core-dumps` (it makes itself not
-//! dumpable, as the host asks). The request `dumpable` is rejected with the
+//! dumpable, as the host asks), `--no-stderr-markers` (it writes no stderr
+//! marker before its frames, as a worker that ignores spec section 9). The request `dumpable` is rejected with the
 //! detail `dumpable N`, N its `PR_GET_DUMPABLE` state.
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -36,6 +38,9 @@ use certfuzz_target::{
     CONTRACT_VERSION, Capabilities, Capability, Feature, Handshake, Op, Reject, RejectClass,
     Request, Response, SigAlg, Verdict,
 };
+
+/// Whether frames are preceded by the stderr marker (`--no-stderr-markers`).
+static MARKERS: AtomicBool = AtomicBool::new(true);
 
 struct Args {
     state: Option<PathBuf>,
@@ -67,6 +72,7 @@ fn parse_args() -> Args {
             "--ignore-bye" => args.ignore_bye = true,
             "--path" => args.path = true,
             "--no-core-dumps" => args.no_core_dumps = true,
+            "--no-stderr-markers" => MARKERS.store(false, Ordering::SeqCst),
             "--fail-from-launch" => {
                 args.fail_from_launch = it.next().and_then(|v| v.parse().ok());
             }
@@ -96,6 +102,12 @@ fn launches(state: &Path) -> usize {
 fn send(out: &mut impl Write, message: &Message<'_>) {
     let mut frame = Vec::new();
     codec::encode_message(message, Limits::DEFAULT, &mut frame).expect("encodes");
+    // Spec section 9: the marker on stderr before each frame.
+    if MARKERS.load(Ordering::SeqCst) {
+        io::stderr()
+            .write_all(&codec::STDERR_MARKER)
+            .expect("writes the stderr marker");
+    }
     out.write_all(&frame).expect("writes");
     out.flush().expect("flushes");
 }
@@ -343,8 +355,6 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
             }
             b"alloc-message" => {
                 eprintln!("memory allocation of 8 bytes failed");
-                // Let the host read the line before it marks the next request.
-                sleep(Duration::from_millis(200));
                 verdict(out, i, accept_for(request));
             }
             b"dumpable" => {

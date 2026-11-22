@@ -55,6 +55,13 @@ pub fn is_supported_version(version: u16) -> bool {
     (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version)
 }
 
+/// What a worker of version 2 writes to its standard error before each
+/// frame it sends (spec section 9), so that the host can tell which request
+/// wrote what there: everything on standard error before the marker of a
+/// frame was written before that frame. The host removes the markers from
+/// what it reports.
+pub const STDERR_MARKER: [u8; 10] = *b"\0certfuzz\0";
+
 /// The length of the stream preamble: the magic and the version.
 pub const PREAMBLE_LEN: usize = 6;
 
