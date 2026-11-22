@@ -247,11 +247,6 @@ fn push_date_time(out: &mut Vec<u8>, time: &CivilTime, year_width: u32) {
     }
 }
 
-//= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.1
-//= type=implementation
-//# For the purposes of this profile, UTCTime values MUST be expressed in
-//# Greenwich Mean Time (Zulu) and MUST include seconds (i.e., times are
-//# YYMMDDHHMMSSZ), even where the number of seconds is zero.
 //~ .duvet/specifications/itu/x690.md#11-8-2
 //~ type=implementation
 //% The seconds element shall always be present.

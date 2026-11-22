@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Certificate times and validity (RFC 5280 4.1.2.5) and their violations.
+
+use super::ViolationError;
+use crate::asn1::{
+    CivilTime, Label, LabelKind, Node, Visibility, generalized_time, sequence, utc_time,
+};
+
+/// The last year RFC 5280 encodes as UTCTime.
+const LAST_UTC_YEAR: u16 = 2049;
+/// The first year UTCTime can name unambiguously: its two digits mean
+/// 1950 to 2049.
+const FIRST_YEAR: u16 = 1950;
+const LAST_YEAR: u16 = 9999;
+
+const UTC_AFTER_2049: Label = Label {
+    id: "pki.time.utc-after-2049",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const GENERALIZED_BEFORE_2050: Label = Label {
+    id: "pki.time.generalized-before-2050",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const FRACTIONAL_SECONDS: Label = Label {
+    id: "pki.time.fractional-seconds",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.2"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+/// Why a time could not be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TimeError {
+    /// The year is before 1950, which UTCTime cannot name, or after 9999.
+    #[error("year {0} is outside 1950..=9999")]
+    Year(u16),
+    /// The month is not in 1..=12.
+    #[error("month {0} is outside 1..=12")]
+    Month(u8),
+    /// The day is not a day of its month.
+    #[error("day {day} is not in month {month} of year {year}")]
+    Day {
+        /// The year, which decides February.
+        year: u16,
+        /// The month.
+        month: u8,
+        /// The day.
+        day: u8,
+    },
+    /// The hour is not in 0..=23.
+    #[error("hour {0} is outside 0..=23")]
+    Hour(u8),
+    /// The minute is not in 0..=59.
+    #[error("minute {0} is outside 0..=59")]
+    Minute(u8),
+    /// The second is not in 0..=59; a leap second has no encoding in this
+    /// profile.
+    #[error("second {0} is outside 0..=59")]
+    Second(u8),
+    /// The fraction is a second or more.
+    #[error("{0} nanoseconds are a second or more")]
+    Nanos(u32),
+}
+
+fn days_in_month(year: u16, month: u8) -> u8 {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// A time in a certificate. The year decides the type: UTCTime through
+/// 2049, GeneralizedTime from 2050.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Time {
+    civil: CivilTime,
+}
+
+impl Time {
+    /// A time at `civil` (UTC). Its fractional seconds, if any, are used
+    /// only by [`TimeViolation::FractionalSeconds`].
+    ///
+    /// # Errors
+    ///
+    /// A [`TimeError`] if a field is out of range: the year outside
+    /// 1950..=9999, a month, day (of its month, with Gregorian leap years),
+    /// hour, minute or second that does not exist, or a fraction of a second
+    /// or more. Such values are the business of the `asn1` builders, not of
+    /// a conforming time.
+    pub fn new(civil: CivilTime) -> Result<Self, TimeError> {
+        let CivilTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            nanos,
+        } = civil;
+        if !(FIRST_YEAR..=LAST_YEAR).contains(&year) {
+            return Err(TimeError::Year(year));
+        }
+        if !(1..=12).contains(&month) {
+            return Err(TimeError::Month(month));
+        }
+        if !(1..=days_in_month(year, month)).contains(&day) {
+            return Err(TimeError::Day { year, month, day });
+        }
+        if hour > 23 {
+            return Err(TimeError::Hour(hour));
+        }
+        if minute > 59 {
+            return Err(TimeError::Minute(minute));
+        }
+        if second > 59 {
+            return Err(TimeError::Second(second));
+        }
+        if nanos >= 1_000_000_000 {
+            return Err(TimeError::Nanos(nanos));
+        }
+        Ok(Self { civil })
+    }
+
+    /// The civil time.
+    pub fn civil(&self) -> &CivilTime {
+        &self.civil
+    }
+
+    fn whole_seconds(&self) -> CivilTime {
+        CivilTime {
+            nanos: 0,
+            ..self.civil
+        }
+    }
+
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5
+    //= type=implementation
+    //# CAs conforming to this profile MUST always encode certificate
+    //# validity dates through the year 2049 as UTCTime; certificate validity
+    //# dates in 2050 or later MUST be encoded as GeneralizedTime.
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.1
+    //= type=implementation
+    //# For the purposes of this profile, UTCTime values MUST be expressed in
+    //# Greenwich Mean Time (Zulu) and MUST include seconds (i.e., times are
+    //# YYMMDDHHMMSSZ), even where the number of seconds is zero.
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.2
+    //= type=implementation
+    //# For the purposes of this profile, GeneralizedTime values MUST be
+    //# expressed in Greenwich Mean Time (Zulu) and MUST include seconds
+    //# (i.e., times are YYYYMMDDHHMMSSZ), even where the number of seconds
+    //# is zero.  GeneralizedTime values MUST NOT include fractional seconds.
+    /// The UTCTime or GeneralizedTime of this time, without fractional
+    /// seconds.
+    pub fn to_node(&self) -> Node {
+        if self.civil.year <= LAST_UTC_YEAR {
+            utc_time(&self.civil)
+        } else {
+            generalized_time(&self.whole_seconds())
+        }
+    }
+
+    /// The time with a violation applied, carrying its labels.
+    ///
+    /// # Errors
+    ///
+    /// [`ViolationError::NotApplicable`] if the time does not suit the
+    /// violation (see [`TimeViolation`]).
+    pub fn to_node_with(&self, violation: TimeViolation) -> Result<Node, ViolationError> {
+        let year = self.civil.year;
+        let (mut node, labels) = match violation {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5
+            //= type=test
+            //# certificate validity
+            //# dates in 2050 or later MUST be encoded as GeneralizedTime.
+            TimeViolation::UtcAfter2049 if year > LAST_UTC_YEAR => {
+                (utc_time(&self.civil), vec![UTC_AFTER_2049])
+            }
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5
+            //= type=test
+            //# CAs conforming to this profile MUST always encode certificate
+            //# validity dates through the year 2049 as UTCTime;
+            TimeViolation::GeneralizedBefore2050 if year <= LAST_UTC_YEAR => (
+                generalized_time(&self.whole_seconds()),
+                vec![GENERALIZED_BEFORE_2050],
+            ),
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.2
+            //= type=test
+            //# GeneralizedTime values MUST NOT include fractional seconds.
+            TimeViolation::FractionalSeconds if self.civil.nanos != 0 => {
+                let mut labels = vec![FRACTIONAL_SECONDS];
+                if year <= LAST_UTC_YEAR {
+                    labels.push(GENERALIZED_BEFORE_2050);
+                }
+                (generalized_time(&self.civil), labels)
+            }
+            _ => return Err(ViolationError::NotApplicable),
+        };
+        node.content_labels.extend(labels);
+        Ok(node)
+    }
+}
+
+/// A way to break the rules of RFC 5280 4.1.2.5 on the type of a time.
+/// Every result is valid DER.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeViolation {
+    /// UTCTime for a year after 2049 (its two digits then read as a year
+    /// in 1950..=2049). Needs a year of 2050 or later.
+    UtcAfter2049,
+    /// GeneralizedTime for a year through 2049. Needs such a year.
+    GeneralizedBefore2050,
+    /// GeneralizedTime with a fraction of a second, which also breaks the
+    /// rule on years through 2049 (both labels then apply). Needs nanoseconds
+    /// that are not a whole second.
+    FractionalSeconds,
+}
+
+/// The validity of a certificate: two times, `notBefore` and `notAfter`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Validity {
+    /// The start of the validity period.
+    pub not_before: Time,
+    /// The end of the validity period.
+    pub not_after: Time,
+}
+
+impl Validity {
+    /// The `Validity` SEQUENCE.
+    pub fn to_node(&self) -> Node {
+        validity(self.not_before.to_node(), self.not_after.to_node())
+    }
+}
+
+/// A `Validity` SEQUENCE of two time nodes, such as ones with violations.
+pub fn validity(not_before: Node, not_after: Node) -> Node {
+    sequence(vec![not_before, not_after])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asn1::{
+        Body, EncodeLimits, Limits, TimeKind, collect_labels, decode_time, encode, parse,
+    };
+
+    fn at(year: u16, nanos: u32) -> Time {
+        Time::new(CivilTime {
+            year,
+            month: 6,
+            day: 15,
+            hour: 12,
+            minute: 30,
+            second: 45,
+            nanos,
+        })
+        .expect("year in range")
+    }
+
+    fn text(node: &Node) -> String {
+        match &node.body {
+            Body::Primitive(c) => String::from_utf8(c.clone()).expect("ascii"),
+            _ => unreachable!("a time is primitive"),
+        }
+    }
+
+    fn ids(node: &Node) -> Vec<&'static str> {
+        collect_labels(node).iter().map(|(_, l)| l.id).collect()
+    }
+
+    fn assert_der_valid_without_facts(node: &Node) {
+        let bytes = encode(node, &EncodeLimits::default()).expect("encodes");
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+    }
+
+    #[test]
+    fn utc_time_through_2049_and_generalized_time_from_2050() {
+        let node = at(2049, 0).to_node();
+        assert_eq!(text(&node), "490615123045Z");
+        assert_eq!(node.tag.number, 23);
+        let node = at(2050, 0).to_node();
+        assert_eq!(text(&node), "20500615123045Z");
+        assert_eq!(node.tag.number, 24);
+        assert_eq!(text(&at(1950, 0).to_node()), "500615123045Z");
+        assert_eq!(text(&at(9999, 0).to_node()), "99990615123045Z");
+        for year in [1950, 1999, 2000, 2049, 2050, 2100, 9999] {
+            let node = at(year, 0).to_node();
+            assert!(ids(&node).is_empty(), "{year}");
+            assert_der_valid_without_facts(&node);
+        }
+    }
+
+    #[test]
+    fn a_conforming_time_has_no_fractional_seconds() {
+        let node = at(2051, 500_000_000).to_node();
+        assert_eq!(text(&node), "20510615123045Z");
+        let kind = TimeKind::Generalized;
+        assert!(decode_time(text(&node).as_bytes(), kind).valid);
+    }
+
+    #[test]
+    fn years_outside_1950_to_9999_are_rejected() {
+        let civil = |year| CivilTime {
+            year,
+            month: 1,
+            day: 1,
+            ..CivilTime::default()
+        };
+        assert_eq!(Time::new(civil(1949)), Err(TimeError::Year(1949)));
+        assert_eq!(Time::new(civil(10_000)), Err(TimeError::Year(10_000)));
+        assert!(Time::new(civil(1950)).is_ok());
+    }
+
+    #[test]
+    fn fields_that_do_not_exist_are_rejected() {
+        let base = CivilTime {
+            year: 2023,
+            month: 6,
+            day: 15,
+            hour: 12,
+            minute: 30,
+            second: 45,
+            nanos: 0,
+        };
+        let with = |f: &dyn Fn(&mut CivilTime)| {
+            let mut civil = base;
+            f(&mut civil);
+            Time::new(civil)
+        };
+        assert!(Time::new(base).is_ok());
+        assert_eq!(with(&|c| c.month = 13), Err(TimeError::Month(13)));
+        assert_eq!(with(&|c| c.month = 0), Err(TimeError::Month(0)));
+        assert_eq!(
+            with(&|c| c.day = 0),
+            Err(TimeError::Day {
+                year: 2023,
+                month: 6,
+                day: 0
+            })
+        );
+        assert_eq!(
+            with(&|c| c.day = 31),
+            Err(TimeError::Day {
+                year: 2023,
+                month: 6,
+                day: 31
+            })
+        );
+        assert_eq!(with(&|c| c.hour = 24), Err(TimeError::Hour(24)));
+        assert_eq!(with(&|c| c.minute = 60), Err(TimeError::Minute(60)));
+        assert_eq!(with(&|c| c.second = 60), Err(TimeError::Second(60)));
+        assert_eq!(
+            with(&|c| c.nanos = 1_000_000_000),
+            Err(TimeError::Nanos(1_000_000_000))
+        );
+        assert!(with(&|c| c.nanos = 999_999_999).is_ok());
+        assert!(with(&|c| (c.hour, c.minute, c.second) = (23, 59, 59)).is_ok());
+    }
+
+    #[test]
+    fn the_day_is_checked_against_its_month_and_gregorian_leap_years() {
+        let on = |year, month, day| {
+            Time::new(CivilTime {
+                year,
+                month,
+                day,
+                ..CivilTime::default()
+            })
+            .is_ok()
+        };
+        assert!(!on(2023, 2, 30));
+        assert!(!on(2024, 2, 30));
+        assert!(!on(2023, 2, 29));
+        assert!(on(2024, 2, 29));
+        assert!(!on(2100, 2, 29), "2100 is not a leap year");
+        assert!(on(2000, 2, 29), "2000 is a leap year");
+        assert!(!on(2400 + 100, 2, 29));
+        assert!(on(2400, 2, 29));
+        assert!(on(2023, 1, 31) && !on(2023, 4, 31) && on(2023, 4, 30));
+        assert!(on(2023, 12, 31) && !on(2023, 11, 31));
+    }
+
+    #[test]
+    fn utc_after_2049_writes_two_digits_and_the_label() {
+        let node = at(2050, 0)
+            .to_node_with(TimeViolation::UtcAfter2049)
+            .unwrap();
+        assert_eq!(node.tag.number, 23);
+        assert_eq!(text(&node), "500615123045Z");
+        assert_eq!(ids(&node), ["pki.time.utc-after-2049"]);
+        assert_der_valid_without_facts(&node);
+        assert_eq!(
+            at(2049, 0).to_node_with(TimeViolation::UtcAfter2049),
+            Err(ViolationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn generalized_before_2050_writes_a_four_digit_year_and_the_label() {
+        let node = at(2049, 0)
+            .to_node_with(TimeViolation::GeneralizedBefore2050)
+            .unwrap();
+        assert_eq!(node.tag.number, 24);
+        assert_eq!(text(&node), "20490615123045Z");
+        assert_eq!(ids(&node), ["pki.time.generalized-before-2050"]);
+        assert_der_valid_without_facts(&node);
+        assert_eq!(
+            at(2050, 0).to_node_with(TimeViolation::GeneralizedBefore2050),
+            Err(ViolationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn fractional_seconds_are_generalized_time_with_a_fraction() {
+        let node = at(2060, 500_000_000)
+            .to_node_with(TimeViolation::FractionalSeconds)
+            .unwrap();
+        assert_eq!(text(&node), "20600615123045.5Z");
+        assert_eq!(ids(&node), ["pki.time.fractional-seconds"]);
+        assert_der_valid_without_facts(&node);
+        let early = at(2030, 120_000_000)
+            .to_node_with(TimeViolation::FractionalSeconds)
+            .unwrap();
+        assert_eq!(text(&early), "20300615123045.12Z");
+        assert_eq!(
+            ids(&early),
+            [
+                "pki.time.fractional-seconds",
+                "pki.time.generalized-before-2050"
+            ]
+        );
+        assert_eq!(
+            at(2060, 0).to_node_with(TimeViolation::FractionalSeconds),
+            Err(ViolationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn validity_is_a_sequence_of_two_times() {
+        let v = Validity {
+            not_before: at(2049, 0),
+            not_after: at(2051, 0),
+        };
+        let node = v.to_node();
+        let Body::Constructed(children) = &node.body else {
+            panic!("a SEQUENCE");
+        };
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].tag.number, 23);
+        assert_eq!(children[1].tag.number, 24);
+        assert_der_valid_without_facts(&node);
+    }
+
+    #[test]
+    fn labels_are_schema_der_with_rfc_5280_targets() {
+        for label in [UTC_AFTER_2049, GENERALIZED_BEFORE_2050, FRACTIONAL_SECONDS] {
+            assert_eq!(label.kind, LabelKind::ValidDer);
+            assert_eq!(label.visibility, Visibility::Schema);
+            assert!(
+                label.clause[0]
+                    .starts_with("https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5")
+            );
+        }
+    }
+}
