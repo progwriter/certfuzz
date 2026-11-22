@@ -98,7 +98,9 @@
 //!   [`EdgeDefect`]s change one edge each, most of them to break a step of
 //!   RFC 5280 section 6 (a purpose or a peer name the leaf lacks is the
 //!   application's rule, labelled on the case), and the expectation then
-//!   names the labels that stop every path.
+//!   names the labels that stop every path. [`trust_graph_case`] builds the
+//!   fixed [`TrustGraph`]s of the BetterTLS path-building suite (LINEAR,
+//!   TWO_ROOTS, FIGURE_SEVEN) as chain cases.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -115,6 +117,7 @@ mod chain;
 mod chain_context;
 mod chain_defect;
 mod chain_extra;
+mod chain_fixture;
 mod chain_reach;
 mod crl_dp;
 #[cfg(feature = "dsa")]
@@ -173,6 +176,7 @@ pub use chain::{
 pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
 pub use chain_defect::EdgeDefect;
 pub use chain_extra::{DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra};
+pub use chain_fixture::{TrustGraph, trust_graph_case};
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
