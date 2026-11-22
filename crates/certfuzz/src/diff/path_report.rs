@@ -110,7 +110,8 @@ pub struct PathTargetReport {
 
 /// The identity of a group of path findings: the explanation, the kind and
 /// the labels of the case, in that order, so that the unexplained groups
-/// come first. Like [`GroupKey`](super::GroupKey) it does not name the
+/// come first and the flagged ones (feature-only, model undetermined)
+/// next. Like [`GroupKey`](super::GroupKey) it does not name the
 /// targets.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PathGroupKey {
@@ -328,5 +329,14 @@ impl PathReport {
     pub fn unexplained(&self) -> impl Iterator<Item = (&PathGroupKey, &PathGroup)> {
         self.divergences()
             .filter(|(key, _)| key.explanation == Explanation::Unexplained)
+    }
+
+    /// The groups of divergences that are explained but flagged: by a
+    /// target's features alone, or by a model that cannot tell
+    /// ([`Explanation::is_flagged`]). They sort right after the
+    /// unexplained ones.
+    pub fn flagged(&self) -> impl Iterator<Item = (&PathGroupKey, &PathGroup)> {
+        self.divergences()
+            .filter(|(key, _)| key.explanation.is_flagged())
     }
 }

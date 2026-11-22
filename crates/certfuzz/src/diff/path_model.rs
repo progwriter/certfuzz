@@ -14,9 +14,13 @@
 //! match, policy constraints always applied). It must not contain request
 //! building, target calls or report counting.
 //!
-//! The model of a target is chosen by its handshake name and refined by
-//! its declaration; a target without a model is explained by its declared
-//! features and the case's labels alone. A class explains a verdict only
+//! The model of a target is chosen by its handshake name (the target's
+//! identity: `rustls-webpki`, `aws-lc`, `openssl`, `boringssl`) and refined
+//! by its declaration; a target of another name has no model and is
+//! explained by its declared features and the case's labels alone, which
+//! the explanation says ([`Explanation::FeatureOnly`]). Where a model
+//! cannot tell the verdict (several matching anchors, a leaf that is an
+//! anchor), the class is [`PathClass::ModelUndetermined`] with the reason. A class explains a verdict only
 //! when the model predicts that verdict and the class is the reason it
 //! differs from the expectation: a verdict the model does not predict is
 //! unexplained even if the case's labels suggest a class.
@@ -30,6 +34,10 @@ use certfuzz_target::{Feature, Handshake};
 /// without a bug: a documented behaviour of its path builder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PathClass {
+    /// The target's model cannot tell its verdict, for the reason given:
+    /// explained, but flagged (first among the classes, so that such
+    /// groups follow the unexplained ones).
+    ModelUndetermined(Undetermined),
     /// A builder that takes one issuer among the candidates of the same
     /// name and does not try the others missed the valid path
     /// (`pki.chain.ambiguous-issuer`; the target does not declare
@@ -64,10 +72,23 @@ pub enum PathClass {
     /// policy common to the certificates below the anchor.
     PolicyConstraintsAlways,
     /// The leaf is a trust anchor: BoringSSL trusts it at once, AWS-LC and
-    /// OpenSSL build and check above it first.
+    /// OpenSSL build and check above it first. Given only to a target
+    /// without a model; the models say
+    /// `ModelUndetermined(Undetermined::LeafIsAnchor)`.
     AnchorAsLeaf,
     /// The reachability search gave up, so the expectation is not known.
     SearchLimit,
+}
+
+/// Why a model cannot tell a target's verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Undetermined {
+    /// Several trust anchors match a step and the picks disagree: the
+    /// order of the library's trust store, not of the request, decides.
+    SeveralAnchors,
+    /// The leaf is an anchor, and the library builds and checks above it
+    /// before it trusts it (AWS-LC, OpenSSL; findings P1).
+    LeafIsAnchor,
 }
 
 /// Whether a divergence has an expected cause.
@@ -75,28 +96,67 @@ pub enum PathClass {
 pub enum Explanation {
     /// No class explains it: a finding to look at.
     Unexplained,
+    /// The target has no model (`TargetModel` knows targets by handshake
+    /// name only), so these classes come from its declared features and
+    /// the case's labels alone, not from a prediction of its verdict:
+    /// flagged.
+    FeatureOnly(Vec<PathClass>),
     /// These classes explain it, sorted, without repeats.
     Expected(Vec<PathClass>),
 }
 
 impl Explanation {
-    fn of(mut classes: Vec<PathClass>) -> Self {
+    fn of(classes: Vec<PathClass>) -> Self {
+        Self::Expected(classes).normalized()
+    }
+
+    fn normalized(self) -> Self {
+        let (feature_only, mut classes) = match self {
+            Self::Unexplained => return self,
+            Self::FeatureOnly(c) => (true, c),
+            Self::Expected(c) => (false, c),
+        };
         if classes.is_empty() {
             return Self::Unexplained;
         }
         classes.sort_unstable();
         classes.dedup();
-        Self::Expected(classes)
+        if feature_only {
+            Self::FeatureOnly(classes)
+        } else {
+            Self::Expected(classes)
+        }
     }
 
-    /// Both explained, with the classes of both; else unexplained.
+    /// Both explained, with the classes of both (feature-only if either
+    /// is); else unexplained.
     pub(super) fn and(self, other: Self) -> Self {
         match (self, other) {
             (Self::Expected(mut a), Self::Expected(b)) => {
                 a.extend(b);
-                Self::of(a)
+                Self::Expected(a).normalized()
+            }
+            (
+                Self::FeatureOnly(mut a) | Self::Expected(mut a),
+                Self::FeatureOnly(b) | Self::Expected(b),
+            ) => {
+                a.extend(b);
+                Self::FeatureOnly(a).normalized()
             }
             _ => Self::Unexplained,
+        }
+    }
+
+    /// Explained, but not by a model's prediction: feature-only, or by a
+    /// model that cannot tell ([`PathClass::ModelUndetermined`]).
+    #[must_use]
+    pub fn is_flagged(&self) -> bool {
+        match self {
+            Self::Unexplained => false,
+            Self::FeatureOnly(_) => true,
+            Self::Expected(classes) => classes
+                .iter()
+                .any(|c| matches!(c, PathClass::ModelUndetermined(_))),
         }
     }
 }
@@ -328,7 +388,7 @@ impl TargetModel {
             if !self.trusts_leaf_anchor {
                 return Prediction {
                     accept: None,
-                    causes: vec![PathClass::AnchorAsLeaf],
+                    causes: vec![PathClass::ModelUndetermined(Undetermined::LeafIsAnchor)],
                 };
             }
             vec![(vec![graph.leaf], true)]
@@ -345,7 +405,7 @@ impl TargetModel {
         if outcomes.iter().any(|(ok, _)| *ok != accept) {
             return Prediction {
                 accept: None,
-                causes: vec![PathClass::GreedyBuilder],
+                causes: vec![PathClass::ModelUndetermined(Undetermined::SeveralAnchors)],
             };
         }
         let causes = if accept == expected {
@@ -592,7 +652,7 @@ impl TargetModel {
                 classes.push(PathClass::AnchorAsLeaf);
             }
         }
-        Explanation::of(classes)
+        Explanation::FeatureOnly(classes).normalized()
     }
 }
 
@@ -889,7 +949,12 @@ mod tests {
         // case's labels.
         let other = TargetModel::of(&handshake("other", "", &[]));
         assert_eq!(other.predicts_accept(&case), None);
-        assert_eq!(other.explain_verdict(&case, false, "x"), greedy);
+        assert_eq!(
+            other.explain_verdict(&case, false, "x"),
+            Explanation::FeatureOnly(vec![PathClass::GreedyBuilder])
+        );
+        assert!(other.explain_verdict(&case, false, "x").is_flagged());
+        assert!(!greedy.is_flagged());
         let plain = find(2, 0, 0, reachable);
         assert_eq!(
             other.explain_verdict(&plain, false, "x"),
@@ -1167,13 +1232,53 @@ mod tests {
         assert_eq!(openssl().predicts_accept(&case), None);
         assert_eq!(
             openssl().explain_verdict(&case, false, "x"),
-            expected(&[PathClass::AnchorAsLeaf])
+            expected(&[PathClass::ModelUndetermined(Undetermined::LeafIsAnchor)])
         );
         assert_eq!(boringssl().predicts_accept(&case), Some(true));
         assert_eq!(
             boringssl().explain_verdict(&case, false, "x"),
             Explanation::Unexplained
         );
+    }
+
+    /// Two anchors of the same name match the step above a CA whose AKI is
+    /// absent; through one the path is valid, through the other the
+    /// signature is not: the store's order decides, and the model says so.
+    #[test]
+    fn two_matching_anchors_whose_picks_disagree_leave_the_model_undetermined() {
+        let mut case = find(
+            2,
+            0,
+            0,
+            |c| matches!(&c.expected, Expectation::Reachable(p) if p.len() == 3),
+        );
+        let graph = &mut case.graph;
+        let root = graph.anchors[0].edge();
+        let ca = (0..graph.edges.len())
+            .find(|&e| e != root && graph.edges[e].issuer == graph.edges[root].subject)
+            .expect("the CA under the root");
+        graph.edges[ca].aki = AkiMode::Absent;
+        let namesake = graph.entities.len();
+        graph.entities.push(crate::pki::Entity {
+            key: (KeyKind::Ed25519, 20),
+            ..graph.entities[graph.edges[root].subject].clone()
+        });
+        let mut other = graph.edges[root].clone();
+        (other.issuer, other.subject) = (namesake, namesake);
+        graph.edges.push(other);
+        graph
+            .anchors
+            .push(Anchor::SelfSigned(graph.edges.len() - 1));
+        graph.pool.push(graph.edges.len() - 1);
+        case.anchors
+            .push(u32::try_from(graph.pool.len() - 1).expect("an index"));
+        let undetermined = expected(&[PathClass::ModelUndetermined(Undetermined::SeveralAnchors)]);
+        for model in [aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&case), None);
+            assert_eq!(model.explain_verdict(&case, false, "x"), undetermined);
+        }
+        assert!(undetermined.is_flagged());
+        assert_eq!(webpki().predicts_accept(&case), Some(true));
     }
 
     #[test]
@@ -1200,6 +1305,19 @@ mod tests {
         assert_eq!(
             a.clone().and(Explanation::Unexplained),
             Explanation::Unexplained
+        );
+        assert_eq!(
+            a.clone()
+                .and(Explanation::FeatureOnly(vec![PathClass::GreedyBuilder])),
+            Explanation::FeatureOnly(vec![PathClass::GreedyBuilder, PathClass::X509Strict])
+        );
+        assert!(
+            Explanation::FeatureOnly(vec![PathClass::GreedyBuilder])
+                < expected(&[PathClass::ModelUndetermined(Undetermined::SeveralAnchors)])
+        );
+        assert!(
+            expected(&[PathClass::ModelUndetermined(Undetermined::LeafIsAnchor)])
+                < expected(&[PathClass::GreedyBuilder])
         );
         assert_eq!(Explanation::Unexplained.and(a), Explanation::Unexplained);
         assert!(Explanation::Unexplained < expected(&[PathClass::GreedyBuilder]));

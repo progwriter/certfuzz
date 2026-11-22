@@ -146,6 +146,8 @@ fn check(name: &str, report: &PathReport, model: &Model) {
             })
         })
         .collect();
+    let flagged: u64 = report.flagged().map(|(_, g)| g.count).sum();
+    eprintln!("  {flagged} flagged findings (feature-only or model undetermined)");
     assert!(unexplained.is_empty(), "{name}: {unexplained:#?}");
     assert!(model.wrong.is_empty(), "{name}: {:#?}", model.wrong);
 }
@@ -298,6 +300,7 @@ fn the_runner_runs_a_chain_profile() {
         stdout.contains("unexplained divergences: 0 groups"),
         "{stdout}"
     );
+    assert!(stdout.contains("flagged divergences"), "{stdout}");
     assert!(
         stderr.contains("rustls-webpki") && stderr.contains("gated"),
         "{stderr}"

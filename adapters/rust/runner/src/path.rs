@@ -12,6 +12,7 @@ use std::path::Path;
 
 use certfuzz::diff::{
     Explanation, PathClass, PathFinding, PathGroup, PathGroupKey, PathKind, PathReport,
+    Undetermined,
 };
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::pki::{
@@ -161,10 +162,17 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::PolicyConstraintsAlways => "policy-constraints-always",
         PathClass::AnchorAsLeaf => "anchor-as-leaf",
         PathClass::SearchLimit => "search-limit",
+        PathClass::ModelUndetermined(Undetermined::SeveralAnchors) => {
+            "model-undetermined (several matching anchors)"
+        }
+        PathClass::ModelUndetermined(Undetermined::LeafIsAnchor) => {
+            "model-undetermined (the leaf is an anchor)"
+        }
     }
 }
 
-/// `unexplained`, or `expected: ` and the classes.
+/// `UNEXPLAINED`, `expected: ` and the classes, or `feature-only (…): `
+/// and the classes.
 #[must_use]
 pub fn explanation_text(explanation: &Explanation) -> String {
     match explanation {
@@ -172,6 +180,13 @@ pub fn explanation_text(explanation: &Explanation) -> String {
         Explanation::Expected(classes) => {
             let names: Vec<&str> = classes.iter().map(|&c| class_text(c)).collect();
             format!("expected: {}", names.join(", "))
+        }
+        Explanation::FeatureOnly(classes) => {
+            let names: Vec<&str> = classes.iter().map(|&c| class_text(c)).collect();
+            format!(
+                "feature-only (no model of the target): {}",
+                names.join(", ")
+            )
         }
     }
 }
@@ -284,13 +299,19 @@ pub fn render_path(options: &Options, report: &PathReport, full: bool) -> String
             s.not_run
         );
     }
-    let sections: [(&str, Vec<_>); 4] = [
+    let sections: [(&str, Vec<_>); 5] = [
         ("unexplained divergences", report.unexplained().collect()),
+        (
+            "flagged divergences (feature-only or model undetermined)",
+            report.flagged().collect(),
+        ),
         (
             "explained divergences",
             report
                 .divergences()
-                .filter(|(k, _)| k.explanation != Explanation::Unexplained)
+                .filter(|(k, _)| {
+                    k.explanation != Explanation::Unexplained && !k.explanation.is_flagged()
+                })
                 .collect(),
         ),
         ("crashes", report.crashes().collect()),

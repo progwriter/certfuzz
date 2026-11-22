@@ -42,6 +42,10 @@
 //! ignored, webpki's depth cap or budgets, OpenSSL's X509_STRICT, anchor
 //! checks, BoringSSL's policy constraints, a leaf that is an anchor). The
 //! [`Explanation::Unexplained`] groups come first: they are the findings.
+//! Next come the flagged ones: a target without a model (models are known
+//! by handshake name) is explained from its features and the case's labels
+//! alone ([`Explanation::FeatureOnly`]), and a model that cannot tell the
+//! verdict says why ([`PathClass::ModelUndetermined`]).
 //!
 //! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
 //! own policy, not the stack's, and its name says so.
@@ -65,7 +69,7 @@ mod signing;
 
 pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
 pub use path::{exercised_features, path_context, path_requirements};
-pub use path_model::{Explanation, PathClass, TargetModel};
+pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};
 pub use path_report::{
     PathCaseResult, PathFinding, PathGroup, PathGroupKey, PathKind, PathReplay, PathReport,
     PathTargetReport, PathTargetResult, PathTargetStats,
