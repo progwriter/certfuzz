@@ -116,6 +116,12 @@ fn steps(nextest: bool) -> Vec<Step> {
         ),
     ];
     v.extend(test_steps(nextest));
+    // The digests of generated certificates must not depend on the features
+    // the crate is built with; the tests above build it with all of them.
+    v.push(cargo(
+        "parity (default features)",
+        &["test", "-p", "certfuzz", "--test", "parity"],
+    ));
     v.push(cargo_env(
         "doc",
         &["doc", "--workspace", "--no-deps"],
@@ -294,6 +300,21 @@ mod tests {
 
     fn names(nextest: bool) -> Vec<String> {
         steps(nextest).into_iter().map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn parity_runs_without_all_features() {
+        let plan = steps(false);
+        let step = plan
+            .iter()
+            .find(|s| s.name == "parity (default features)")
+            .expect("a parity step");
+        let Action::Cargo { args, .. } = &step.action else {
+            panic!("a cargo step");
+        };
+        assert!(!args.iter().any(|a| a == "--all-features"));
+        assert!(args.iter().any(|a| a == "--locked"));
+        assert!(args.iter().any(|a| a == "parity"));
     }
 
     #[test]
