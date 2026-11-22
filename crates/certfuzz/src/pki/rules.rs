@@ -226,6 +226,7 @@ mod tests {
     use super::*;
     use crate::asn1::{Limits, parse};
     use crate::engine::{Budget, Generator, TestCase};
+    use crate::pki::Extension;
     use crate::pki::catalog;
     use crate::pki::generate::{CertParts, sign_parts_node, tbs_parts};
     use crate::pki::keys::{KeyKind, KeyPool, key_indices};
@@ -316,6 +317,204 @@ mod tests {
         parts.tbs.issuer = crate::pki::Name::default().to_node();
         let (certificate, _) = sign_parts_node(&mut tc, &pool, KIND, &parts).expect("signs");
         assert!(ids(&check_certificate(&certificate)).contains("pki.aki.missing"));
+    }
+
+    /// A self-issued certificate with `extensions`, as the reader would
+    /// see it: encoded, then parsed.
+    fn self_issued(pool: &KeyPool, extensions: Vec<Node>) -> Node {
+        use crate::asn1::integer_u64;
+        use crate::pki::{Attribute, Name, Rdn, Signer, Tbs, Time, Validity, assemble, oid};
+        let signer = pool.signer(KIND, 0).expect("a key");
+        let name = Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, "ca"))]).to_node();
+        let time = |year| {
+            Time::new(crate::asn1::CivilTime {
+                year,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                nanos: 0,
+            })
+            .expect("a time")
+        };
+        let validity = Validity {
+            not_before: time(2020),
+            not_after: time(2030),
+        };
+        let mut tbs = Tbs::new(
+            signer.signature_algorithm(),
+            integer_u64(1),
+            name.clone(),
+            validity.to_node(),
+            name,
+            signer.subject_public_key_info(),
+        );
+        tbs.extensions = extensions;
+        let index = tbs.signature_index();
+        let certificate = assemble(tbs.to_node(), index, signer).expect("signs");
+        read_back(&certificate)
+    }
+
+    fn ca_extensions(pool: &KeyPool) -> Vec<Extension> {
+        use crate::pki::{BasicConstraints, KeyUsage, Signer, SubjectKeyIdentifier, oid};
+        let signer = pool.signer(KIND, 0).expect("a key");
+        let ski = SubjectKeyIdentifier::from_spki(&signer.subject_public_key_info());
+        let usage = KeyUsage::KEY_CERT_SIGN;
+        let mut extensions = vec![
+            BasicConstraints::ca(Some(0)).to_extension(),
+            usage.to_extension(),
+        ];
+        extensions.extend(ski.map(|ski| ski.to_extension()));
+        assert_eq!(extensions[0].oid, oid::BASIC_CONSTRAINTS);
+        extensions
+    }
+
+    fn nodes(extensions: &[Extension]) -> Vec<Node> {
+        extensions
+            .iter()
+            .map(|e| e.to_node().expect("encodes"))
+            .collect()
+    }
+
+    #[test]
+    fn a_conforming_ca_with_every_extension_in_its_usual_form_has_no_label() {
+        let pool = KeyPool::new(1);
+        let list = ca_extensions(&pool);
+        let cert = self_issued(&pool, nodes(&list));
+        assert!(check_certificate(&cert).is_empty());
+    }
+
+    #[test]
+    fn a_ber_true_for_critical_is_critical() {
+        // `01 01 01` is TRUE in BER; only `ff` was taken for it.
+        let pool = KeyPool::new(1);
+        let list = ca_extensions(&pool);
+        let mut extensions = nodes(&list);
+        let Body::Constructed(parts) = &mut extensions[0].body else {
+            panic!("a SEQUENCE");
+        };
+        parts[1].body = Body::Primitive(vec![0x01]);
+        let cert = self_issued(&pool, extensions);
+        assert!(
+            check_certificate(&cert).is_empty(),
+            "{:?}",
+            ids(&check_certificate(&cert))
+        );
+    }
+
+    #[test]
+    fn a_constructed_key_usage_is_read_through_its_segments() {
+        use crate::pki::oid;
+        // keyCertSign (bit 5) in the first segment, a second segment with
+        // seven unused bits, as `23 80 ... 00 00`.
+        let pool = KeyPool::new(1);
+        let mut list = ca_extensions(&pool);
+        let value = vec![
+            0x23, 0x80, 0x03, 0x02, 0x00, 0x04, 0x03, 0x02, 0x07, 0x00, 0x00, 0x00,
+        ];
+        list[1] = Extension::raw(oid::KEY_USAGE, true, value);
+        let cert = self_issued(&pool, nodes(&list));
+        assert!(
+            check_certificate(&cert).is_empty(),
+            "{:?}",
+            ids(&check_certificate(&cert))
+        );
+    }
+
+    #[test]
+    fn a_constructed_extn_value_is_read_through_its_segments() {
+        use crate::asn1::{Class, Tag, octet_string};
+        use crate::pki::{BasicConstraints, oid};
+        let pool = KeyPool::new(1);
+        let list = ca_extensions(&pool);
+        let mut extensions = nodes(&list);
+        let value = encode(
+            &BasicConstraints::ca(Some(0)).value(),
+            &EncodeLimits::default(),
+        )
+        .expect("encodes");
+        let (first, second) = value.split_at(2);
+        let constructed = Node::new(
+            Tag {
+                class: Class::Universal,
+                constructed: true,
+                number: 4,
+            },
+            Body::Constructed(vec![octet_string(first), octet_string(second)]),
+        );
+        let extension = crate::asn1::sequence(vec![
+            crate::asn1::oid(oid::BASIC_CONSTRAINTS),
+            crate::asn1::boolean(true),
+            constructed,
+        ]);
+        extensions[0] = extension;
+        let cert = self_issued(&pool, extensions);
+        assert!(
+            check_certificate(&cert).is_empty(),
+            "{:?}",
+            ids(&check_certificate(&cert))
+        );
+    }
+
+    #[test]
+    fn the_unused_bits_of_a_key_usage_are_not_bits() {
+        use crate::pki::oid;
+        // `03 02 07 84` has digitalSignature only: the bit `04` of the
+        // octet is one of the seven unused bits, not keyCertSign.
+        let pool = KeyPool::new(1);
+        let list = ca_extensions(&pool);
+        let mut extensions = nodes(&list);
+        extensions.remove(0);
+        extensions[0] = Extension::raw(oid::KEY_USAGE, true, vec![0x03, 0x02, 0x07, 0x84])
+            .to_node()
+            .expect("encodes");
+        let cert = self_issued(&pool, extensions);
+        assert!(
+            check_certificate(&cert).is_empty(),
+            "{:?}",
+            ids(&check_certificate(&cert))
+        );
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_decoded_decides_no_rule() {
+        use crate::pki::oid;
+        let pool = KeyPool::new(1);
+        // A keyUsage with keyCertSign and a basicConstraints that is not a
+        // SEQUENCE: whether the certificate is a CA is not known.
+        let mut list = ca_extensions(&pool);
+        list[0] = Extension::raw(oid::BASIC_CONSTRAINTS, true, vec![0x02, 0x01, 0x01]);
+        let cert = self_issued(&pool, nodes(&list));
+        assert!(
+            check_certificate(&cert).is_empty(),
+            "{:?}",
+            ids(&check_certificate(&cert))
+        );
+        // A path length and a keyUsage that is not a BIT STRING.
+        let mut list = ca_extensions(&pool);
+        list[1] = Extension::raw(oid::KEY_USAGE, true, vec![0x04, 0x01, 0x00]);
+        let cert = self_issued(&pool, nodes(&list));
+        assert!(
+            check_certificate(&cert).is_empty(),
+            "{:?}",
+            ids(&check_certificate(&cert))
+        );
+        // A nameConstraints in a certificate whose basicConstraints cannot
+        // be decoded.
+        let mut list = ca_extensions(&pool);
+        list[0] = Extension::raw(oid::BASIC_CONSTRAINTS, true, vec![0x02, 0x01, 0x01]);
+        list.push(Extension::raw(
+            oid::NAME_CONSTRAINTS,
+            true,
+            vec![0x30, 0x00],
+        ));
+        let cert = self_issued(&pool, nodes(&list));
+        assert!(
+            check_certificate(&cert).is_empty(),
+            "{:?}",
+            ids(&check_certificate(&cert))
+        );
     }
 
     #[test]

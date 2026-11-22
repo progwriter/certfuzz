@@ -18,7 +18,7 @@ use super::algorithm::{
 use super::alt_name::context;
 use super::oid::{self, Arcs};
 use super::tbs_view::{
-    basic_constraints, extension_list, find_extension, is_v3, key_usage_bits, value_root,
+    Decoded, basic_constraints, extension_list, find_extension, is_v3, key_usage, value_root,
 };
 use super::{KeyUsage, Time};
 use crate::asn1::{
@@ -1508,7 +1508,9 @@ fn leaf_key_usage(family: Family, exts: &[Node], out: &mut Vec<Label>) {
     if !critical {
         out.push(LEAF_KEY_USAGE_NOT_CRITICAL);
     }
-    let bits = key_usage_bits(exts).unwrap_or(0);
+    let Decoded::Value(bits) = key_usage(exts) else {
+        return;
+    };
     let has = |usage: KeyUsage| bits & usage.bits() != 0;
     let (signature, encipherment, data, agreement) = (
         KeyUsage::DIGITAL_SIGNATURE,
@@ -1547,7 +1549,9 @@ fn ca_key_usage(exts: &[Node], out: &mut Vec<Label>) {
     if !critical {
         out.push(CA_KEY_USAGE_NOT_CRITICAL);
     }
-    let bits = key_usage_bits(exts).unwrap_or(0);
+    let Decoded::Value(bits) = key_usage(exts) else {
+        return;
+    };
     let required = (KeyUsage::KEY_CERT_SIGN | KeyUsage::CRL_SIGN).bits();
     let permitted = required | KeyUsage::DIGITAL_SIGNATURE.bits();
     if bits & required != required || bits & !permitted != 0 {
@@ -1750,7 +1754,7 @@ pub fn check_br(role: BrRole, cert: &Node) -> Vec<Label> {
                 out.push(LEAF_SKI_PRESENT);
             }
             if ext(oid::BASIC_CONSTRAINTS).is_some_and(|(e, critical)| {
-                !critical || basic_constraints(e).is_none_or(|(ca, length)| ca || length)
+                !critical || basic_constraints(e).is_some_and(|(ca, length)| ca || length)
             }) {
                 out.push(LEAF_BASIC_CONSTRAINTS_INVALID);
             }
@@ -1779,17 +1783,16 @@ pub fn check_br(role: BrRole, cert: &Node) -> Vec<Label> {
 
 fn ca_labels(role: BrRole, subject: &Node, exts: &[Node], out: &mut Vec<Label>) {
     match find_extension(exts, oid::BASIC_CONSTRAINTS) {
-        Some((extension, critical)) => match basic_constraints(extension) {
-            Some((ca, length)) => {
-                if !critical || !ca {
-                    out.push(CA_BASIC_CONSTRAINTS_INVALID);
-                }
-                if role == BrRole::Root && length {
-                    out.push(ROOT_PATH_LEN_PRESENT);
-                }
+        Some((extension, critical)) => {
+            // A value that cannot be decoded decides nothing about cA.
+            let value = basic_constraints(extension);
+            if !critical || value.is_some_and(|(ca, _)| !ca) {
+                out.push(CA_BASIC_CONSTRAINTS_INVALID);
             }
-            None => out.push(CA_BASIC_CONSTRAINTS_INVALID),
-        },
+            if role == BrRole::Root && value.is_some_and(|(_, length)| length) {
+                out.push(ROOT_PATH_LEN_PRESENT);
+            }
+        }
         None => out.push(CA_BASIC_CONSTRAINTS_INVALID),
     }
     ca_key_usage(exts, out);

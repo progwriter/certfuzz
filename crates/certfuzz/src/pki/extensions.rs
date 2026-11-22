@@ -18,7 +18,7 @@ use std::ops::BitOr;
 
 use super::certificate::Extension;
 use super::tbs_view::{
-    basic_constraints, ca_asserted, extension_flags, extensions_mut, key_usage_bits,
+    Decoded, basic_constraints, ca_asserted, extension_flags, extensions_mut, key_usage,
 };
 use super::{ViolationError, oid};
 use crate::asn1::{
@@ -190,6 +190,16 @@ pub fn label_ca_not_critical(tbs: &mut Node) -> Result<(), ViolationError> {
     Ok(())
 }
 
+/// Whether the keyUsage among `extensions` asserts keyCertSign (`false`
+/// without a keyUsage), `None` if its value cannot be decoded.
+fn cert_sign_asserted(extensions: &[Node]) -> Option<bool> {
+    match key_usage(extensions) {
+        Decoded::Absent => Some(false),
+        Decoded::Unreadable => None,
+        Decoded::Value(bits) => Some(KeyUsage::from_bits(bits).contains(KeyUsage::KEY_CERT_SIGN)),
+    }
+}
+
 /// Labels the keyUsage of the built TBSCertificate `tbs`
 /// `pki.key-usage.cert-sign-without-ca`: it asserts keyCertSign and the
 /// certificate has no basicConstraints that asserts `cA`.
@@ -200,9 +210,10 @@ pub fn label_ca_not_critical(tbs: &mut Node) -> Result<(), ViolationError> {
 /// keyCertSign, or has a basicConstraints that asserts `cA`.
 pub fn label_cert_sign_without_ca(tbs: &mut Node) -> Result<(), ViolationError> {
     let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
-    let cert_sign = key_usage_bits(extensions)
-        .is_some_and(|bits| KeyUsage::from_bits(bits).contains(KeyUsage::KEY_CERT_SIGN));
-    if !cert_sign || ca_asserted(extensions) {
+    // A value that cannot be decoded decides nothing.
+    let cert_sign = cert_sign_asserted(extensions).ok_or(ViolationError::NotApplicable)?;
+    let ca = ca_asserted(extensions).ok_or(ViolationError::NotApplicable)?;
+    if !cert_sign || ca {
         return Err(ViolationError::NotApplicable);
     }
     let usage = extensions
@@ -226,9 +237,7 @@ pub fn label_cert_sign_without_ca(tbs: &mut Node) -> Result<(), ViolationError> 
 /// or keyUsage asserts keyCertSign.
 pub fn label_pathlen_without_key_cert_sign(tbs: &mut Node) -> Result<(), ViolationError> {
     let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
-    let cert_sign = key_usage_bits(extensions)
-        .is_some_and(|bits| KeyUsage::from_bits(bits).contains(KeyUsage::KEY_CERT_SIGN));
-    if cert_sign {
+    if cert_sign_asserted(extensions).is_none_or(|asserted| asserted) {
         return Err(ViolationError::NotApplicable);
     }
     let extension = extensions

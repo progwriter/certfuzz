@@ -223,7 +223,9 @@ pub fn label_aki_without_key_id(tbs: &mut Node) -> Result<(), ViolationError> {
 /// has a subjectKeyIdentifier.
 pub fn label_missing_ski_in_ca(tbs: &mut Node) -> Result<(), ViolationError> {
     let list = extension_list(tbs).ok_or(ViolationError::NotApplicable)?;
-    if !ca_asserted(list) || find_extension(list, oid::SUBJECT_KEY_IDENTIFIER).is_some() {
+    if ca_asserted(list) != Some(true)
+        || find_extension(list, oid::SUBJECT_KEY_IDENTIFIER).is_some()
+    {
         return Err(ViolationError::NotApplicable);
     }
     tbs.content_labels.push(SKI_MISSING_IN_CA);

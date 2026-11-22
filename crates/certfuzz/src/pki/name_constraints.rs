@@ -280,7 +280,8 @@ pub fn label_name_constraints_in_end_entity(tbs: &mut Node) -> Result<(), Violat
     //# certificate, indicates a name space within which all subject names in
     //# subsequent certificates in a certification path MUST be located.
     let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
-    if ca_asserted(extensions) {
+    // A basicConstraints that cannot be decoded decides nothing.
+    if ca_asserted(extensions).is_none_or(|ca| ca) {
         return Err(ViolationError::NotApplicable);
     }
     let constraints = extensions

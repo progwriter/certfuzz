@@ -36,7 +36,7 @@ use super::policies::{CertificatePolicies, PolicyInformation, PolicyQualifier, U
 use super::serial::{Serial, SerialViolation};
 #[cfg(any(feature = "ed25519", feature = "rsa"))]
 use super::signer::Signer;
-use super::tbs_view::{find_extension, key_usage_bits};
+use super::tbs_view::{Decoded, find_extension, key_usage};
 use super::{ViolationError, algorithm};
 use crate::asn1::{Body, Label, Node, integer_bytes};
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers};
@@ -118,7 +118,10 @@ fn seconds(value: u64) -> Result<i64, ViolationError> {
 }
 
 fn usage(b: &BrParts) -> u16 {
-    key_usage_bits(&b.parts.tbs.extensions).unwrap_or(0)
+    match key_usage(&b.parts.tbs.extensions) {
+        Decoded::Value(bits) => bits,
+        _ => 0,
+    }
 }
 
 /// The criticality of the extension `arcs` of the parts.

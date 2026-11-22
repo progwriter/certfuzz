@@ -5,11 +5,15 @@
 //!
 //! Owns the positions of the TBSCertificate fields and the decoding of the
 //! few extension values those rules need (cA, a path length, the keyUsage
-//! bits). Must not contain labels or builders.
+//! bits). The decoding reads what BER allows too (a BOOLEAN that is any
+//! non-zero octet, a constructed OCTET STRING or BIT STRING, a BIT STRING
+//! with unused bits), and a value that cannot be decoded is [`Decoded::Unreadable`],
+//! not absent: a rule that needs it is skipped. Must not contain labels or
+//! builders.
 
 use super::alt_name::context;
 use super::oid;
-use crate::asn1::{Body, Class, Limits, Node, oid as oid_node, parse};
+use crate::asn1::{Body, Class, Limits, Node, StringKind, UniversalKind, oid as oid_node, parse};
 
 /// The index of the subject and the `[3]` extensions wrapper among the
 /// children of the TBSCertificate SEQUENCE `tbs`; the wrapper only if there
@@ -88,10 +92,12 @@ pub(super) fn extension_flags(extension: &Node, arcs: &[u64]) -> Option<bool> {
     if want != have {
         return None;
     }
-    let critical = matches!(
-        parts.get(1).map(|p| &p.body),
-        Some(Body::Primitive(flag)) if flag == &[0xff] && parts.len() == 3
-    );
+    // BER: any non-zero octet is TRUE.
+    let critical = parts.len() == 3
+        && matches!(
+            parts.get(1).map(|p| &p.body),
+            Some(Body::Primitive(flag)) if flag.iter().any(|&b| b != 0)
+        );
     Some(critical)
 }
 
@@ -102,15 +108,37 @@ pub(super) fn find_extension<'a>(extensions: &'a [Node], arcs: &[u64]) -> Option
         .find_map(|e| extension_flags(e, arcs).map(|critical| (e, critical)))
 }
 
-/// The tree of the DER in the `extnValue` of `extension`.
-pub(super) fn value_root(extension: &Node) -> Option<Node> {
+/// What a reader makes of a value that may be absent or not decodable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Decoded<T> {
+    /// The extension is not there.
+    Absent,
+    /// The extension is there but its value cannot be decoded, so no rule
+    /// that needs it can be decided.
+    Unreadable,
+    /// The value.
+    Value(T),
+}
+
+/// The octets of the extnValue of `extension`, joined if its OCTET STRING
+/// is constructed (BER).
+fn extn_value(extension: &Node) -> Option<Vec<u8>> {
     let Body::Constructed(parts) = &extension.body else {
         return None;
     };
-    let Body::Primitive(contents) = &parts.last()?.body else {
+    let value = parts.last()?;
+    if value.tag.class != Class::Universal || value.tag.number != 4 {
         return None;
-    };
-    parse(contents, Limits::default()).ok()?.to_node()
+    }
+    let segments = value.segments(UniversalKind::String(StringKind::OctetString));
+    Some(segments.flatten().copied().collect())
+}
+
+/// The tree of the DER in the `extnValue` of `extension`.
+pub(super) fn value_root(extension: &Node) -> Option<Node> {
+    parse(&extn_value(extension)?, Limits::default())
+        .ok()?
+        .to_node()
 }
 
 fn is_universal(node: &Node, number: u32) -> bool {
@@ -134,35 +162,67 @@ pub(super) fn basic_constraints(extension: &Node) -> Option<(bool, bool)> {
     Some((ca, path_len))
 }
 
-/// Whether the basicConstraints extension among `extensions` asserts `cA`.
-pub(super) fn ca_asserted(extensions: &[Node]) -> bool {
-    find_extension(extensions, oid::BASIC_CONSTRAINTS)
-        .and_then(|(e, _)| basic_constraints(e))
-        .is_some_and(|(ca, _)| ca)
+/// Whether the basicConstraints extension among `extensions` asserts `cA`:
+/// `Some(false)` without the extension, `None` if its value cannot be
+/// decoded.
+pub(super) fn ca_asserted(extensions: &[Node]) -> Option<bool> {
+    match find_extension(extensions, oid::BASIC_CONSTRAINTS) {
+        None => Some(false),
+        Some((extension, _)) => basic_constraints(extension).map(|(ca, _)| ca),
+    }
 }
 
 /// The bits of the keyUsage extension among `extensions`, bit `n` of the
-/// named bit list being bit `n`, as [`KeyUsage::bits`] numbers them; `None`
-/// if there is no keyUsage or it is not a BIT STRING.
+/// named bit list being bit `n`, as [`KeyUsage::bits`] numbers them. A bit
+/// beyond the length of the BIT STRING (its unused bits are not part of
+/// the value) is clear. The BIT STRING may be constructed.
 ///
 /// [`KeyUsage::bits`]: super::KeyUsage::bits
-pub(super) fn key_usage_bits(extensions: &[Node]) -> Option<u16> {
-    let (extension, _) = find_extension(extensions, oid::KEY_USAGE)?;
-    let root = value_root(extension)?;
-    if !is_universal(&root, 3) {
-        return None;
-    }
-    let Body::Primitive(contents) = &root.body else {
-        return None;
+pub(super) fn key_usage(extensions: &[Node]) -> Decoded<u16> {
+    let Some((extension, _)) = find_extension(extensions, oid::KEY_USAGE) else {
+        return Decoded::Absent;
     };
+    let Some(root) = value_root(extension) else {
+        return Decoded::Unreadable;
+    };
+    let Some((octets, unused)) = bit_string_octets(&root) else {
+        return Decoded::Unreadable;
+    };
+    let length = octets.len() * 8 - usize::from(unused);
     let mut bits = 0u16;
     for n in 0u8..16 {
-        let octet = contents.get(1 + usize::from(n / 8)).copied().unwrap_or(0);
-        if octet & (0x80 >> (n % 8)) != 0 {
+        let octet = octets.get(usize::from(n / 8)).copied().unwrap_or(0);
+        if usize::from(n) < length && octet & (0x80 >> (n % 8)) != 0 {
             bits |= 1 << n;
         }
     }
-    Some(bits)
+    Decoded::Value(bits)
+}
+
+/// The octets of a BIT STRING node, joined if it is constructed, and the
+/// number of unused bits of the last; `None` if it is not a BIT STRING or
+/// its segments are not well formed (an unused-bits octet of 8 or more, one
+/// before the last segment, or one on an empty segment).
+fn bit_string_octets(node: &Node) -> Option<(Vec<u8>, u8)> {
+    if node.tag.class != Class::Universal || node.tag.number != 3 {
+        return None;
+    }
+    let mut segments = node.segments(UniversalKind::BitString).peekable();
+    let mut octets = Vec::new();
+    let mut unused = 0;
+    while let Some(segment) = segments.next() {
+        let (&count, rest) = segment.split_first()?;
+        if count > 7 || (rest.is_empty() && count != 0) || (unused != 0 && !rest.is_empty()) {
+            return None;
+        }
+        // Only the last segment may have unused bits.
+        if segments.peek().is_some() && count != 0 {
+            return None;
+        }
+        unused = count;
+        octets.extend_from_slice(rest);
+    }
+    Some((octets, unused))
 }
 
 /// Whether the version of the built TBSCertificate `tbs` is v3: a `[0]`
