@@ -57,7 +57,9 @@ pub struct Validity {
 pub struct Extension {
     /// The OID content octets, without tag and length.
     pub oid: Vec<u8>,
-    /// The critical flag, `false` when absent from the encoding.
+    /// The critical flag, `false` when absent from the encoding. An explicit
+    /// DEFAULT FALSE (`01 01 00`) is not told apart from an absent flag; the
+    /// accept/reject differential still sees it.
     pub critical: bool,
     /// The contents of the extnValue OCTET STRING, without its tag and
     /// length.
@@ -67,7 +69,9 @@ pub struct Extension {
 /// The decoded basicConstraints extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BasicConstraints {
-    /// The cA flag, `false` when absent from the encoding.
+    /// The cA flag, `false` when absent from the encoding. An explicit
+    /// DEFAULT FALSE is not told apart from an absent flag; the accept/reject
+    /// differential still sees it.
     pub ca: bool,
     /// The INTEGER content octets of pathLenConstraint, if present. Octets
     /// rather than a number: a deviation can encode a negative or oversized
@@ -85,7 +89,8 @@ pub struct GeneralName {
     pub tag: u8,
     /// The content octets of the name, without tag and length. For a
     /// constructed choice such as `[4]` directoryName this is the inner
-    /// TLV(s).
+    /// TLV(s). It carries no provenance: an adapter that rebuilds names must
+    /// slice the raw bytes or not declare subjectAltName.
     pub value: Vec<u8>,
 }
 

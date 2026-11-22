@@ -8,7 +8,7 @@
 //! capability declarations, which it only refers to, and no checking logic:
 //! the host decides when an answer is a violation.
 
-use crate::{Capability, Field, FieldView};
+use crate::{Capability, Field, FieldView, InvalidCapabilities};
 
 /// The result of an accepted request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +87,9 @@ pub enum Violation {
     /// A field was reported although undeclared, or declared and missing.
     #[error("field {0:?} does not match the declaration")]
     FieldViewMismatch(Field),
+    /// The handshake declares an inconsistent [`Capabilities`](crate::Capabilities).
+    #[error("invalid declaration: {0}")]
+    InvalidCapabilities(#[from] InvalidCapabilities),
     /// The handshake names another contract version.
     #[error("contract version {got}, expected {expected}")]
     HandshakeVersion {
@@ -132,6 +135,11 @@ mod tests {
             Violation::FieldViewMismatch(Field::Serial)
                 .to_string()
                 .contains("Serial")
+        );
+        let invalid = InvalidCapabilities::ParseAlgorithm(crate::SigAlg::Ed25519);
+        assert_eq!(
+            Violation::from(invalid),
+            Violation::InvalidCapabilities(invalid)
         );
         assert_ne!(
             Outcome::Violation(Violation::WrongResponseKind),

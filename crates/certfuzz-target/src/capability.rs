@@ -85,6 +85,24 @@ impl SigAlg {
         SigAlg::DsaSha256,
     ];
 
+    /// Whether the key size gates this algorithm: RSA and DSA keys come in
+    /// sizes, the others have the one the algorithm fixes.
+    #[must_use]
+    pub fn has_key_sizes(self) -> bool {
+        matches!(
+            self,
+            SigAlg::RsaPkcs1Sha1
+                | SigAlg::RsaPkcs1Sha256
+                | SigAlg::RsaPkcs1Sha384
+                | SigAlg::RsaPkcs1Sha512
+                | SigAlg::RsaPssSha1
+                | SigAlg::RsaPssSha256
+                | SigAlg::RsaPssSha384
+                | SigAlg::RsaPssSha512
+                | SigAlg::DsaSha256
+        )
+    }
+
     /// The stable name used in reports and replay records.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -196,6 +214,13 @@ pub enum InvalidCapabilities {
     /// `sig_algs` has an entry for parsing, which algorithms do not gate.
     #[error("sig_algs declares {0:?} for parse, which is not gated by algorithm")]
     ParseAlgorithm(SigAlg),
+    /// `sig_algs` gives key sizes for an algorithm whose size the algorithm
+    /// fixes (ECDSA, Ed25519, ML-DSA), which are declared with `None`.
+    #[error("sig_algs declares key sizes for {0:?}, whose key size is fixed")]
+    FixedKeySize(SigAlg),
+    /// `sig_algs` has a range whose minimum exceeds its maximum.
+    #[error("sig_algs declares an empty key size range for {0:?}")]
+    EmptyKeySizes(SigAlg),
 }
 
 /// The operations, algorithms, fields and features a target declares.
@@ -234,7 +259,7 @@ impl Capabilities {
             Op::Verify => match self.sig_algs.get(&(op, sig_alg)) {
                 None => false,
                 Some(None) => true,
-                Some(Some(sizes)) => sizes.contains(key_bits),
+                Some(Some(sizes)) => !sig_alg.has_key_sizes() || sizes.contains(key_bits),
             },
         }
     }
@@ -246,14 +271,23 @@ impl Capabilities {
     ///
     /// Returns the first inconsistency found: an algorithm entry of an
     /// operation that is not declared, or an entry for [`Op::Parse`], which
-    /// the algorithm does not gate.
+    /// the algorithm does not gate, key sizes for an algorithm of a fixed key
+    /// size, or a range with `min_bits > max_bits`.
     pub fn validate(&self) -> Result<(), InvalidCapabilities> {
-        for &(op, sig_alg) in self.sig_algs.keys() {
+        for (&(op, sig_alg), sizes) in &self.sig_algs {
             if op == Op::Parse {
                 return Err(InvalidCapabilities::ParseAlgorithm(sig_alg));
             }
             if !self.ops.contains(&op) {
                 return Err(InvalidCapabilities::UndeclaredOp(op, sig_alg));
+            }
+            if let Some(sizes) = sizes {
+                if !sig_alg.has_key_sizes() {
+                    return Err(InvalidCapabilities::FixedKeySize(sig_alg));
+                }
+                if sizes.min_bits > sizes.max_bits {
+                    return Err(InvalidCapabilities::EmptyKeySizes(sig_alg));
+                }
             }
         }
         Ok(())
@@ -375,6 +409,52 @@ mod tests {
             c.validate(),
             Err(InvalidCapabilities::ParseAlgorithm(SigAlg::Ed25519))
         );
+    }
+
+    #[test]
+    fn validate_rejects_sizes_for_fixed_size_algorithms_and_empty_ranges() {
+        let sizes = Some(KeySizes {
+            min_bits: 1,
+            max_bits: 2,
+        });
+        let mut c = caps();
+        c.sig_algs
+            .insert((Op::Verify, SigAlg::EcdsaP256Sha256), sizes);
+        assert_eq!(
+            c.validate(),
+            Err(InvalidCapabilities::FixedKeySize(SigAlg::EcdsaP256Sha256))
+        );
+        let mut c = caps();
+        let empty = Some(KeySizes {
+            min_bits: 4096,
+            max_bits: 2048,
+        });
+        c.sig_algs.insert((Op::Verify, SigAlg::RsaPssSha256), empty);
+        assert_eq!(
+            c.validate(),
+            Err(InvalidCapabilities::EmptyKeySizes(SigAlg::RsaPssSha256))
+        );
+    }
+
+    #[test]
+    fn supports_ignores_the_key_size_of_fixed_size_algorithms() {
+        let mut c = caps();
+        c.sig_algs.insert(
+            (Op::Verify, SigAlg::EcdsaP384Sha384),
+            Some(KeySizes {
+                min_bits: 1,
+                max_bits: 2,
+            }),
+        );
+        assert!(c.supports(Op::Verify, SigAlg::EcdsaP384Sha384, 384));
+    }
+
+    #[test]
+    fn only_rsa_and_dsa_have_key_sizes() {
+        for alg in SigAlg::ALL {
+            let sized = alg.as_str().starts_with("rsa") || alg.as_str().starts_with("dsa");
+            assert_eq!(alg.has_key_sizes(), sized, "{alg:?}");
+        }
     }
 
     #[test]
