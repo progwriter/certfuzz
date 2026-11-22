@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `GeneralName`s and the subjectAltName extension (RFC 5280 4.2.1.6), and
+//! the labels of the certificate-level rules about it.
+//!
+//! The labels that follow from a name or from the list (an IP address of
+//! the wrong length, a dNSName outside IA5String, an empty list) are added
+//! by the builders. The criticality of the extension depends on the
+//! subject, so [`label_noncritical_san`] checks a built TBSCertificate.
+
+use super::certificate::Extension;
+use super::name::Name;
+use super::{ViolationError, oid};
+use crate::asn1::{
+    Body, Class, Label, LabelKind, Node, Tag, Visibility, explicit, ia5, implicit, octet_string,
+    oid as oid_node, sequence,
+};
+
+const EMPTY: Label = Label {
+    id: "pki.san.empty",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const NOT_CRITICAL_WITH_EMPTY_SUBJECT: Label = Label {
+    id: "pki.san.not-critical-with-empty-subject",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const IP_BAD_LENGTH: Label = Label {
+    id: "pki.san.ip-bad-length",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+const DNS_NOT_IA5: Label = Label {
+    id: "pki.san.dns-not-ia5",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+pub(super) fn context(number: u32, constructed: bool) -> Tag {
+    Tag {
+        class: Class::ContextSpecific,
+        constructed,
+        number,
+    }
+}
+
+/// A `GeneralName`. The text variants hold octets, so that a value outside
+/// IA5String can be built; only [`GeneralName::Dns`] labels it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeneralName {
+    /// `otherName [0]`: the `type-id` and the `value`, which goes inside
+    /// `[0] EXPLICIT` as given.
+    Other {
+        /// The `type-id` arcs.
+        type_id: Vec<u64>,
+        /// The `value`.
+        value: Node,
+    },
+    /// `rfc822Name [1]`.
+    Rfc822(Vec<u8>),
+    /// `dNSName [2]`; an octet of 0x80 or more is labeled
+    /// `pki.san.dns-not-ia5`.
+    Dns(Vec<u8>),
+    /// `directoryName [4]`, explicitly tagged as a CHOICE must be.
+    Directory(Name),
+    /// `uniformResourceIdentifier [6]`.
+    Uri(Vec<u8>),
+    /// `iPAddress [7]`: four or sixteen octets, else labeled
+    /// `pki.san.ip-bad-length`.
+    Ip(Vec<u8>),
+}
+
+impl GeneralName {
+    /// A dNSName.
+    pub fn dns(name: &str) -> Self {
+        Self::Dns(name.as_bytes().to_vec())
+    }
+
+    /// An rfc822Name.
+    pub fn rfc822(mailbox: &str) -> Self {
+        Self::Rfc822(mailbox.as_bytes().to_vec())
+    }
+
+    /// A uniformResourceIdentifier.
+    pub fn uri(uri: &str) -> Self {
+        Self::Uri(uri.as_bytes().to_vec())
+    }
+
+    /// The `GeneralName`.
+    pub fn to_node(&self) -> Node {
+        match self {
+            Self::Other { type_id, value } => implicit(
+                context(0, true),
+                sequence(vec![
+                    oid_node(type_id),
+                    explicit(context(0, true), value.clone()),
+                ]),
+            ),
+            Self::Rfc822(octets) => implicit(context(1, false), ia5(octets)),
+            Self::Dns(octets) => {
+                //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+                //= type=implementation
+                //# When the subjectAltName extension contains a domain name system
+                //# label, the domain name MUST be stored in the dNSName (an IA5String).
+                let mut node = implicit(context(2, false), ia5(octets));
+                if !octets.is_ascii() {
+                    node.content_labels.push(DNS_NOT_IA5);
+                }
+                node
+            }
+            Self::Directory(name) => explicit(context(4, true), name.to_node()),
+            Self::Uri(octets) => implicit(context(6, false), ia5(octets)),
+            Self::Ip(octets) => {
+                //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+                //= type=implementation
+                //# exactly four octets.  For IP version 6, as specified in
+                //# [RFC2460], the octet string MUST contain exactly sixteen octets.
+                let mut node = implicit(context(7, false), octet_string(octets));
+                if !matches!(octets.len(), 4 | 16) {
+                    node.content_labels.push(IP_BAD_LENGTH);
+                }
+                node
+            }
+        }
+    }
+}
+
+/// The value of a subjectAltName extension: `GeneralNames`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubjectAltName {
+    /// The names in order; none is labeled `pki.san.empty`.
+    pub names: Vec<GeneralName>,
+}
+
+impl SubjectAltName {
+    /// The `GeneralNames` SEQUENCE.
+    pub fn value(&self) -> Node {
+        let mut node = sequence(self.names.iter().map(GeneralName::to_node).collect());
+        if self.names.is_empty() {
+            node.content_labels.push(EMPTY);
+        }
+        node
+    }
+
+    /// The extension: critical exactly when the certificate's subject is
+    /// empty, as RFC 5280 requires, and not critical otherwise, as it
+    /// recommends.
+    pub fn to_extension(&self, subject_is_empty: bool) -> Extension {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=implementation
+        //# If the subject field
+        //# contains an empty sequence, then the issuing CA MUST include a
+        //# subjectAltName extension that is marked as critical.
+        Extension::new(oid::SUBJECT_ALT_NAME, subject_is_empty, self.value())
+    }
+}
+
+/// The index of the subject and the extension SEQUENCEs of a built
+/// TBSCertificate.
+fn subject_and_extensions(tbs: &Node) -> Option<(usize, usize)> {
+    let Body::Constructed(children) = &tbs.body else {
+        return None;
+    };
+    let versioned = children.first().is_some_and(|c| c.tag == context(0, true));
+    let subject = usize::from(versioned) + 4;
+    let wrapper = children.iter().rposition(|c| c.tag == context(3, true))?;
+    Some((subject, wrapper))
+}
+
+/// Whether `extension` has the extnID `arcs`, and its `critical` flag.
+pub(super) fn extension_flags(extension: &Node, arcs: &[u64]) -> Option<bool> {
+    let Body::Constructed(parts) = &extension.body else {
+        return None;
+    };
+    let want = oid_node(arcs);
+    let (Body::Primitive(want), Body::Primitive(have)) = (&want.body, &parts.first()?.body) else {
+        return None;
+    };
+    if want != have {
+        return None;
+    }
+    let critical = matches!(
+        parts.get(1).map(|p| &p.body),
+        Some(Body::Primitive(flag)) if flag == &[0xff] && parts.len() == 3
+    );
+    Some(critical)
+}
+
+/// The mutable extension SEQUENCEs of a built TBSCertificate.
+pub(super) fn extensions_mut(tbs: &mut Node) -> Option<&mut Vec<Node>> {
+    let (_, wrapper) = subject_and_extensions(tbs)?;
+    let Body::Constructed(children) = &mut tbs.body else {
+        return None;
+    };
+    let Body::Constructed(list) = &mut children.get_mut(wrapper)?.body else {
+        return None;
+    };
+    let Body::Constructed(extensions) = &mut list.first_mut()?.body else {
+        return None;
+    };
+    Some(extensions)
+}
+
+/// Labels the subjectAltName of the built TBSCertificate `tbs`
+/// `pki.san.not-critical-with-empty-subject`, if it is not critical and the
+/// subject is the empty sequence.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` is not a TBSCertificate with
+/// extensions, has no subjectAltName, the extension is critical or the
+/// subject is not empty.
+pub fn label_noncritical_san(tbs: &mut Node) -> Result<(), ViolationError> {
+    let (subject, _) = subject_and_extensions(tbs).ok_or(ViolationError::NotApplicable)?;
+    let empty = matches!(
+        &tbs.body,
+        Body::Constructed(children)
+            if matches!(
+                children.get(subject).map(|s| &s.body),
+                Some(Body::Constructed(rdns)) if rdns.is_empty()
+            )
+    );
+    if !empty {
+        return Err(ViolationError::NotApplicable);
+    }
+    let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
+    let san = extensions
+        .iter_mut()
+        .find(|e| extension_flags(e, oid::SUBJECT_ALT_NAME) == Some(false))
+        .ok_or(ViolationError::NotApplicable)?;
+    san.content_labels.push(NOT_CRITICAL_WITH_EMPTY_SUBJECT);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asn1::{EncodeLimits, Limits, collect_labels, encode, integer_u64, parse, utf8};
+    use crate::pki::{Attribute, Rdn, Tbs};
+
+    fn der(node: &Node) -> Vec<u8> {
+        encode(node, &EncodeLimits::default()).expect("encodes")
+    }
+
+    fn ids(node: &Node) -> Vec<&'static str> {
+        collect_labels(node).iter().map(|(_, l)| l.id).collect()
+    }
+
+    fn facts(node: &Node) -> usize {
+        let bytes = der(node);
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        parsed.nodes().iter().map(|n| n.facts.len()).sum()
+    }
+
+    fn assert_der_round_trip(node: &Node) {
+        assert!(collect_labels(node).is_empty());
+        let bytes = der(node);
+        let parsed = parse(&bytes, Limits::default()).expect("parses");
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+        assert_eq!(der(&parsed.to_node().expect("one root")), bytes);
+    }
+
+    #[test]
+    fn general_names_golden_encodings() {
+        let common_name = Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, "a"))]);
+        let cases: [(GeneralName, &[u8]); 7] = [
+            (
+                GeneralName::dns("a.example"),
+                &[
+                    0x82, 0x09, b'a', b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e',
+                ],
+            ),
+            (GeneralName::rfc822("a@b"), &[0x81, 0x03, b'a', b'@', b'b']),
+            (GeneralName::uri("x:y"), &[0x86, 0x03, b'x', b':', b'y']),
+            (
+                GeneralName::Ip(vec![192, 0, 2, 1]),
+                &[0x87, 0x04, 192, 0, 2, 1],
+            ),
+            (
+                GeneralName::Ip(vec![
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ]),
+                &[
+                    0x87, 0x10, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                ],
+            ),
+            // directoryName is a CHOICE, so [4] is explicit: A4, then the
+            // Name SEQUENCE with one RDN SET with CN=a as a UTF8String.
+            (
+                GeneralName::Directory(common_name),
+                &[
+                    0xa4, 0x0e, 0x30, 0x0c, 0x31, 0x0a, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03,
+                    0x0c, 0x01, b'a',
+                ],
+            ),
+            // otherName is [0] IMPLICIT SEQUENCE { type-id, [0] EXPLICIT
+            // value }.
+            (
+                GeneralName::Other {
+                    type_id: vec![1, 3, 6, 1, 4, 1, 99999, 2],
+                    value: utf8("u"),
+                },
+                &[
+                    0xa0, 0x10, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x02,
+                    0xa0, 0x03, 0x0c, 0x01, b'u',
+                ],
+            ),
+        ];
+        for (name, want) in cases {
+            let node = name.to_node();
+            assert_eq!(der(&node), want, "{name:?}");
+            assert_der_round_trip(&node);
+        }
+    }
+
+    #[test]
+    fn subject_alt_name_golden_extension() {
+        let san = SubjectAltName {
+            names: vec![GeneralName::dns("a.example")],
+        };
+        // Not critical with a subject, critical without one.
+        assert_eq!(
+            der(&san.to_extension(false).to_node().expect("encodes")),
+            [
+                0x30, 0x14, 0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x0d, 0x30, 0x0b, 0x82, 0x09, b'a',
+                b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e'
+            ]
+        );
+        assert!(san.to_extension(true).critical);
+        assert!(!san.to_extension(false).critical);
+    }
+
+    #[test]
+    fn an_empty_list_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# If the subjectAltName extension is present, the sequence MUST contain
+        //# at least one entry.
+        let node = SubjectAltName { names: Vec::new() }.value();
+        assert_eq!(ids(&node), ["pki.san.empty"]);
+        assert_eq!(der(&node), [0x30, 0x00]);
+        assert_eq!(facts(&node), 0);
+    }
+
+    #[test]
+    fn an_ip_address_of_the_wrong_length_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# exactly four octets.  For IP version 6, as specified in
+        //# [RFC2460], the octet string MUST contain exactly sixteen octets.
+        for length in [0usize, 1, 3, 5, 8, 15, 17, 32] {
+            let name = GeneralName::Ip(vec![1; length]);
+            assert_eq!(
+                ids(&name.to_node()),
+                ["pki.san.ip-bad-length"],
+                "{length} octets"
+            );
+            assert_eq!(facts(&name.to_node()), 0);
+        }
+        for length in [4usize, 16] {
+            assert!(ids(&GeneralName::Ip(vec![1; length]).to_node()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dns_name_outside_ia5_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# When the subjectAltName extension contains a domain name system
+        //# label, the domain name MUST be stored in the dNSName (an IA5String).
+        let name = GeneralName::dns("b\u{fc}cher.example");
+        assert_eq!(ids(&name.to_node()), ["pki.san.dns-not-ia5"]);
+        assert_eq!(facts(&name.to_node()), 0);
+        assert!(ids(&GeneralName::dns("\u{7f}").to_node()).is_empty());
+    }
+
+    fn tbs(subject: Name, san_critical: bool) -> Node {
+        let mut tbs = Tbs::new(
+            sequence(vec![oid_node(&[1, 3, 101, 112])]),
+            integer_u64(7),
+            sequence(Vec::new()),
+            sequence(Vec::new()),
+            subject.to_node(),
+            sequence(Vec::new()),
+        );
+        let san = SubjectAltName {
+            names: vec![GeneralName::dns("a")],
+        };
+        tbs.extensions.push(
+            Extension::new(oid::SUBJECT_ALT_NAME, san_critical, san.value())
+                .to_node()
+                .expect("encodes"),
+        );
+        tbs.to_node()
+    }
+
+    #[test]
+    fn a_non_critical_san_with_an_empty_subject_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# If the subject field
+        //# contains an empty sequence, then the issuing CA MUST include a
+        //# subjectAltName extension that is marked as critical.
+        let mut node = tbs(Name(Vec::new()), false);
+        label_noncritical_san(&mut node).expect("applies");
+        assert_eq!(ids(&node), ["pki.san.not-critical-with-empty-subject"]);
+        assert_eq!(facts(&node), 0);
+    }
+
+    #[test]
+    fn the_criticality_label_needs_an_empty_subject_and_a_non_critical_san() {
+        let named = Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, "a"))]);
+        for (subject, critical) in [
+            (Name(Vec::new()), true),
+            (named.clone(), false),
+            (named, true),
+        ] {
+            let mut node = tbs(subject, critical);
+            assert_eq!(
+                label_noncritical_san(&mut node),
+                Err(ViolationError::NotApplicable)
+            );
+            assert!(ids(&node).is_empty());
+        }
+    }
+}

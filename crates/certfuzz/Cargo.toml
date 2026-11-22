@@ -43,7 +43,7 @@ ml-dsa = ["dep:ml-dsa"]
 # DSA keys and signatures on 2048-bit p and 256-bit q (FIPS 186-4, RFC 3279
 # 2.2.2 and 2.3.2, RFC 5758 3.1) with SHA-256 and RFC 6979, on the RustCrypto
 # dsa crate. Off by default.
-dsa = ["dep:dsa", "dep:sha2"]
+dsa = ["dep:dsa"]
 
 [[bin]]
 name = "certfuzz"
@@ -61,11 +61,12 @@ rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], opt
 sha1 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
 ml-dsa = { version = "0.1", default-features = false, features = ["rand_core"], optional = true }
 dsa = { version = "0.7", default-features = false, features = ["hazmat"], optional = true }
-sha2 = { version = "0.11", default-features = false, optional = true }
+# Not optional: the key identifiers of every certificate hash the public key
+# (RFC 5280 4.2.1.2). SHA-256, which `dsa` and `rsa` already pull in.
+sha2 = { version = "0.11", default-features = false }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
-sha2 = { version = "0.11", default-features = false }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

@@ -3,9 +3,11 @@
 //! certificates: conforming values only; violations are applied to them
 //! afterwards.
 
+use super::alt_name::{GeneralName, SubjectAltName};
 use super::certificate::{Extension, Tbs, assemble};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
-use super::keys::{KeyKind, KeyPool};
+use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
+use super::keys::{KeyKind, KeyPool, key_indices};
 use super::name::{Attribute, Name, Rdn, StringType, preferred_string_type};
 use super::oid::{self, Arcs};
 use super::serial::Serial;
@@ -25,6 +27,11 @@ const SERIAL: SpanLabel = SpanLabel::from_name("pki.serial");
 const BASIC_CONSTRAINTS: SpanLabel = SpanLabel::from_name("pki.basic-constraints");
 const KEY_USAGE: SpanLabel = SpanLabel::from_name("pki.key-usage");
 const EXT_KEY_USAGE: SpanLabel = SpanLabel::from_name("pki.ext-key-usage");
+const GENERAL_NAME: SpanLabel = SpanLabel::from_name("pki.general-name");
+const SUBJECT_ALT_NAME: SpanLabel = SpanLabel::from_name("pki.subject-alt-name");
+const AUTHORITY_KEY_IDENTIFIER: SpanLabel = SpanLabel::from_name("pki.authority-key-identifier");
+const SUBJECT_KEY_IDENTIFIER: SpanLabel = SpanLabel::from_name("pki.subject-key-identifier");
+const TBS: SpanLabel = SpanLabel::from_name("pki.tbs");
 const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 
 /// The OID of the extension that generated certificates may carry: under
@@ -158,6 +165,9 @@ pub fn serials() -> impl Generator<Serial> {
     })
 }
 
+/// The type of an `otherName`, under a private arc.
+const OTHER_NAME_TYPE: Arcs = &[1, 3, 6, 1, 4, 1, 99999, 2];
+
 /// The key purposes extKeyUsage values are drawn from.
 const PURPOSES: &[Arcs] = &[
     oid::KP_SERVER_AUTH,
@@ -223,34 +233,126 @@ pub fn ext_key_usages() -> impl Generator<ExtKeyUsage> {
     })
 }
 
+fn host_name() -> impl Generator<String> {
+    crate::engine::map(
+        vec(1..=3, text(1..=8, b"abcdefghijklmnopqrstuvwxyz0123456789")),
+        |labels| labels.join("."),
+    )
+}
+
+/// GeneralNames of the six kinds the profile uses: dNSName, rfc822Name,
+/// uniformResourceIdentifier, iPAddress of four or sixteen octets,
+/// directoryName and an otherName with a UTF8String value; shrinks to the
+/// dNSName `a`.
+pub fn general_names() -> impl Generator<GeneralName> {
+    labeled(GENERAL_NAME, |tc: &mut TestCase| {
+        let kind = integers(0..=5).draw(tc)?;
+        let host = host_name().draw(tc)?;
+        let local = text(1..=8, ALPHABET).draw(tc)?;
+        let octets = bytes(16..=16).draw(tc)?;
+        let name = names().draw(tc)?;
+        let ipv6 = booleans().draw(tc)?;
+        Ok(match kind {
+            0 => GeneralName::dns(&host),
+            1 => GeneralName::rfc822(&format!("{local}@{host}")),
+            2 => GeneralName::uri(&format!("https://{host}/{local}")),
+            3 => GeneralName::Ip(
+                octets
+                    .get(..if ipv6 { 16 } else { 4 })
+                    .unwrap_or_default()
+                    .to_vec(),
+            ),
+            4 => GeneralName::Directory(name),
+            _ => GeneralName::Other {
+                type_id: OTHER_NAME_TYPE.to_vec(),
+                value: crate::asn1::utf8(&local),
+            },
+        })
+    })
+}
+
+/// subjectAltName values of one to three GeneralNames.
+pub fn subject_alt_names() -> impl Generator<SubjectAltName> {
+    labeled(SUBJECT_ALT_NAME, |tc: &mut TestCase| {
+        Ok(SubjectAltName {
+            names: vec(1..=3, general_names()).draw(tc)?,
+        })
+    })
+}
+
+/// authorityKeyIdentifier values: a 20-octet `keyIdentifier` and, sometimes,
+/// the issuer name and serial number together.
+pub fn authority_key_identifiers() -> impl Generator<AuthorityKeyIdentifier> {
+    labeled(AUTHORITY_KEY_IDENTIFIER, |tc: &mut TestCase| {
+        let key_id = bytes(20..=20).draw(tc)?;
+        let with_issuer = booleans().draw(tc)?;
+        let issuer = names().draw(tc)?;
+        let serial = serials().draw(tc)?;
+        Ok(AuthorityKeyIdentifier {
+            key_id: Some(key_id),
+            issuer: with_issuer.then(|| vec![GeneralName::Directory(issuer)]),
+            serial: with_issuer.then_some(serial),
+        })
+    })
+}
+
+/// subjectKeyIdentifier values of 20 arbitrary octets.
+pub fn subject_key_identifiers() -> impl Generator<SubjectKeyIdentifier> {
+    labeled(SUBJECT_KEY_IDENTIFIER, |tc: &mut TestCase| {
+        Ok(SubjectKeyIdentifier(bytes(20..=20).draw(tc)?))
+    })
+}
+
 fn optional<T>(tc: &mut TestCase, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
     let present = booleans().draw(tc)?;
     let value = generator.draw(tc)?;
     Ok(present.then_some(value))
 }
 
-/// Minimal conforming v3 certificates, as DER and the labels of the tree
-/// (none, while only conforming parts are generated): a random serial
-/// number, issuer, validity and subject, the subject's key from the pool and
-/// the signature of another key of the same kind, and a random set of
-/// extensions, each at most once: basicConstraints ([`basic_constraints`]),
-/// keyUsage ([`key_usages`]) and extKeyUsage ([`ext_key_usages`]), drawn so
-/// that they fit together (keyCertSign comes with cA, a pathLenConstraint
-/// with keyCertSign), and a non-critical extension under a private OID with
-/// an OCTET STRING value. Which keys it uses is an index each, shrinking to
-/// key 0.
-pub fn certificates(pool: &KeyPool, kind: KeyKind) -> impl Generator<(Vec<u8>, Vec<Label>)> + '_ {
-    labeled(CERTIFICATE, move |tc: &mut TestCase| {
-        let (_, issuer_key) = pool.draw(tc, kind)?;
-        let (_, subject_key) = pool.draw(tc, kind)?;
+/// A certificate before it is signed: the TBSCertificate and which keys of
+/// the pool it was made for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertParts {
+    /// The TBSCertificate, whose `signature` field is the algorithm of the
+    /// issuer's key.
+    pub tbs: Tbs,
+    /// The pool index of the subject's key, whose public key is in the TBS.
+    pub subject_index: u8,
+    /// The pool index of the issuer's key, which [`sign_parts`] signs with.
+    pub issuer_index: u8,
+}
+
+/// The parts of a conforming v3 certificate: a random serial number,
+/// issuer, validity and subject, the subject's key of `subject_kind` from
+/// the pool, the signature algorithm of the `issuer` key, whose kind may
+/// differ from the subject's, and a random set of extensions, each at most
+/// once: basicConstraints ([`basic_constraints`]), keyUsage
+/// ([`key_usages`]), extKeyUsage ([`ext_key_usages`]), subjectAltName
+/// ([`subject_alt_names`]), subjectKeyIdentifier and
+/// authorityKeyIdentifier, drawn so that they fit together (keyCertSign
+/// comes with cA, a pathLenConstraint with keyCertSign, a CA has a subject
+/// key identifier, a certificate that is not self-signed has an authority
+/// key identifier of its issuer's key), and a non-critical extension under
+/// a private OID with an OCTET STRING value. The subject's key is an index
+/// shrinking to key 0. The issuer's key is given, not drawn, and the
+/// issuer name is drawn but may be replaced by the caller, for example with
+/// the subject of a parent.
+pub fn tbs_parts(
+    pool: &KeyPool,
+    subject_kind: KeyKind,
+    issuer: (KeyKind, u8),
+) -> impl Generator<CertParts> + '_ {
+    labeled(TBS, move |tc: &mut TestCase| {
+        let (subject_index, subject_key) = pool.draw(tc, subject_kind)?;
+        let issuer_key = pool.signer(issuer.0, issuer.1).map_err(|_| tc.reject())?;
         let serial = serials().draw(tc)?;
-        let issuer = names().draw(tc)?;
+        let issuer_name = names().draw(tc)?;
         let validity = validities().draw(tc)?;
         let subject = names().draw(tc)?;
         let mut tbs = Tbs::new(
             issuer_key.signature_algorithm(),
             serial.to_node(),
-            issuer.to_node(),
+            issuer_name.to_node(),
             validity.to_node(),
             subject.to_node(),
             subject_key.subject_public_key_info(),
@@ -258,6 +360,9 @@ pub fn certificates(pool: &KeyPool, kind: KeyKind) -> impl Generator<(Vec<u8>, V
         let mut basic = optional(tc, basic_constraints())?;
         let usage = optional(tc, key_usages())?;
         let purposes = optional(tc, ext_key_usages())?;
+        let san = optional(tc, subject_alt_names())?;
+        let with_ski = booleans().draw(tc)?;
+        let with_aki = booleans().draw(tc)?;
         let opaque = booleans().draw(tc)?;
         let opaque_value = octet_string(&bytes(0..=8).draw(tc)?);
         // keyCertSign needs cA, and a pathLenConstraint needs keyCertSign
@@ -270,26 +375,77 @@ pub fn certificates(pool: &KeyPool, kind: KeyKind) -> impl Generator<(Vec<u8>, V
                 b.path_len = None;
             }
         }
+        // A CA certificate has a subjectKeyIdentifier, and every certificate
+        // that is not self-signed has an authorityKeyIdentifier with the
+        // key identifier of its issuer's key (4.2.1.1, 4.2.1.2).
+        let subject_spki = subject_key.subject_public_key_info();
+        let issuer_spki = issuer_key.subject_public_key_info();
+        let ski = (with_ski || basic.is_some_and(|b| b.ca))
+            .then(|| SubjectKeyIdentifier::from_spki(&subject_spki))
+            .flatten();
+        let aki = (with_aki || issuer_spki != subject_spki)
+            .then(|| key_identifier(&issuer_spki).map(AuthorityKeyIdentifier::from_key_id))
+            .flatten();
         let mut extensions = Vec::new();
         extensions.extend(basic.map(|v| v.to_extension()));
         extensions.extend(usage.map(KeyUsage::to_extension));
         extensions.extend(purposes.map(|v| v.to_extension()));
+        extensions.extend(san.map(|v| v.to_extension(subject.0.is_empty())));
+        extensions.extend(ski.map(|v| v.to_extension()));
+        extensions.extend(aki.map(|v| v.to_extension()));
         if opaque {
             extensions.push(Extension::new(OPAQUE_EXTENSION, false, opaque_value));
         }
         for extension in extensions {
             tbs.extensions
-                .push(extension.to_node().map_err(|_| Stop::Invalid)?);
+                .push(extension.to_node().map_err(|_| tc.reject())?);
         }
-        let signature_index = tbs.signature_index();
-        let certificate =
-            assemble(tbs.to_node(), signature_index, issuer_key).map_err(|_| tc.reject())?;
-        let der = encode(&certificate, &EncodeLimits::default()).map_err(|_| Stop::Invalid)?;
-        let labels = collect_labels(&certificate)
-            .into_iter()
-            .map(|(_, label)| label)
-            .collect();
-        Ok((der, labels))
+        Ok(CertParts {
+            tbs,
+            subject_index,
+            issuer_index: issuer.1,
+        })
+    })
+}
+
+/// Signs `parts` last with the key of `issuer_kind` at `parts.issuer_index`
+/// and returns the certificate as DER and the labels of its tree.
+///
+/// # Errors
+///
+/// [`Stop`] if the case ends, or is rejected because the key does not exist
+/// or cannot sign, or the certificate cannot be encoded.
+pub fn sign_parts(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    issuer_kind: KeyKind,
+    parts: &CertParts,
+) -> Result<(Vec<u8>, Vec<Label>), Stop> {
+    let issuer_key = pool
+        .signer(issuer_kind, parts.issuer_index)
+        .map_err(|_| tc.reject())?;
+    let tbs = parts.tbs.to_node();
+    let certificate =
+        assemble(tbs, parts.tbs.signature_index(), issuer_key).map_err(|_| tc.reject())?;
+    let der = encode(&certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
+    let labels = collect_labels(&certificate)
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect();
+    Ok((der, labels))
+}
+
+/// Minimal conforming v3 certificates, as DER and the labels of the tree
+/// (none, while only conforming parts are generated): [`tbs_parts`] of one
+/// key kind, signed by [`sign_parts`]. The subject's key and the issuer's
+/// key are an index each, drawn independently from the same pool, so they
+/// may be the same key, as in a self-signed certificate; both shrink to key
+/// 0.
+pub fn certificates(pool: &KeyPool, kind: KeyKind) -> impl Generator<(Vec<u8>, Vec<Label>)> + '_ {
+    labeled(CERTIFICATE, move |tc: &mut TestCase| {
+        let issuer_index = key_indices().draw(tc)?;
+        let parts = tbs_parts(pool, kind, (kind, issuer_index)).draw(tc)?;
+        sign_parts(tc, pool, kind, &parts)
     })
 }
 
@@ -525,8 +681,9 @@ mod tests {
         );
     }
 
-    /// The extnIDs of the extensions of a certificate, in order.
-    fn extension_ids(der: &[u8]) -> Vec<Vec<u8>> {
+    /// The extnID and the contents of the extnValue of each extension of a
+    /// certificate, in order.
+    fn extensions(der: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
         let parsed = parse(der, Limits::default()).expect("parses");
         let root = parsed.node(parsed.roots()[0]).expect("a root");
         let tbs = parsed.node(parsed.children(root)[0]).expect("the TBS");
@@ -540,10 +697,138 @@ mod tests {
             .iter()
             .map(|&e| {
                 let extension = parsed.node(e).expect("an extension");
-                let id = parsed.node(parsed.children(extension)[0]).expect("extnID");
-                parsed.bytes(&id.contents).to_vec()
+                let parts = parsed.children(extension);
+                let id = parsed.node(parts[0]).expect("extnID");
+                let value = parsed.node(parts[parts.len() - 1]).expect("extnValue");
+                (
+                    parsed.bytes(&id.contents).to_vec(),
+                    parsed.bytes(&value.contents).to_vec(),
+                )
             })
             .collect()
+    }
+
+    fn id_of(arcs: &[u64]) -> Vec<u8> {
+        let node = crate::asn1::oid(arcs);
+        let Body::Primitive(contents) = &node.body else {
+            panic!("an OID is primitive");
+        };
+        contents.clone()
+    }
+
+    /// The SubjectPublicKeyInfo of a certificate.
+    fn spki_of(der: &[u8]) -> Node {
+        let parsed = parse(der, Limits::default()).expect("parses");
+        let Body::Constructed(parts) = parsed.to_node().expect("one root").body.clone() else {
+            panic!("a SEQUENCE");
+        };
+        let Body::Constructed(mut tbs) = parts[0].body.clone() else {
+            panic!("a SEQUENCE");
+        };
+        tbs.swap_remove(6)
+    }
+
+    #[test]
+    fn generated_general_names_cover_every_kind_and_round_trip() {
+        let mut tags = std::collections::BTreeSet::new();
+        let mut lengths = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS {
+            let name = general_names().draw(&mut case(seed)).expect("draws");
+            let node = name.to_node();
+            tags.insert(node.tag.number);
+            if let GeneralName::Ip(octets) = &name {
+                lengths.insert(octets.len());
+            }
+            assert_round_trips_as_der(&node);
+        }
+        assert_eq!(
+            tags,
+            [0, 1, 2, 4, 6, 7].into(),
+            "a GeneralName kind never came up"
+        );
+        assert_eq!(lengths, [4, 16].into());
+        assert_eq!(
+            general_names().draw(&mut simplest()).expect("draws"),
+            GeneralName::dns("a")
+        );
+    }
+
+    #[test]
+    fn generated_subject_alt_names_are_not_empty_and_round_trip() {
+        for seed in 0..SEEDS {
+            let value = subject_alt_names().draw(&mut case(seed)).expect("draws");
+            assert!((1..=3).contains(&value.names.len()), "seed {seed}");
+            assert_round_trips_as_der(&value.value());
+            assert_round_trips_as_der(&value.to_extension(false).to_node().expect("encodes"));
+        }
+    }
+
+    #[test]
+    fn generated_key_identifiers_round_trip() {
+        let mut issuer = false;
+        for seed in 0..SEEDS {
+            let aki = authority_key_identifiers()
+                .draw(&mut case(seed))
+                .expect("draws");
+            assert_eq!(aki.issuer.is_some(), aki.serial.is_some(), "seed {seed}");
+            issuer |= aki.issuer.is_some();
+            assert_round_trips_as_der(&aki.value());
+            let ski = subject_key_identifiers()
+                .draw(&mut case(seed))
+                .expect("draws");
+            assert_eq!(ski.0.len(), 20);
+            assert_round_trips_as_der(&ski.to_extension().to_node().expect("encodes"));
+        }
+        assert!(issuer);
+    }
+
+    #[test]
+    fn certificates_draw_each_extension_at_most_once_and_they_fit_together() {
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut ca_with_usage, mut ca, mut without_aki) = (false, false, false);
+        let [basic, usage, ski, aki] = [
+            oid::BASIC_CONSTRAINTS,
+            oid::KEY_USAGE,
+            oid::SUBJECT_KEY_IDENTIFIER,
+            oid::AUTHORITY_KEY_IDENTIFIER,
+        ]
+        .map(id_of);
+        for seed in 0..SEEDS {
+            let (der, labels) = certificates(&pool, kind)
+                .draw(&mut case(seed))
+                .expect("draws");
+            assert!(labels.is_empty(), "seed {seed}");
+            let found = extensions(&der);
+            let ids: Vec<&Vec<u8>> = found.iter().map(|(id, _)| id).collect();
+            let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+            assert_eq!(unique.len(), ids.len(), "seed {seed}: {ids:x?}");
+            seen.extend(ids.iter().map(|id| (*id).clone()));
+            ca_with_usage |= ids.contains(&&basic) && ids.contains(&&usage);
+            let is_ca = found
+                .iter()
+                .any(|(id, value)| *id == basic && value.get(2..5) == Some(&[1, 1, 0xff][..]));
+            ca |= is_ca;
+            if is_ca {
+                assert!(ids.contains(&&ski), "seed {seed}: a CA without a key id");
+            }
+            without_aki |= !ids.contains(&&aki);
+            if let Some((_, value)) = found.iter().find(|(id, _)| *id == ski) {
+                let want = key_identifier(&spki_of(&der)).expect("an identifier");
+                assert_eq!(&value[2..], want, "seed {seed}");
+            }
+            if let Some((_, value)) = found.iter().find(|(id, _)| *id == aki) {
+                assert_eq!(value.len(), 24, "seed {seed}: {value:x?}");
+            }
+        }
+        // The six typed extensions and the opaque one.
+        assert_eq!(seen.len(), 7, "{seen:x?}");
+        assert!(ca_with_usage, "no CA with a key usage");
+        assert!(ca, "no CA");
+        assert!(without_aki, "every certificate had an AKI");
     }
 
     fn kinds() -> Vec<KeyKind> {
@@ -582,37 +867,77 @@ mod tests {
                 extensions[tbs_children - 7] += 1;
             }
         }
-        assert!(extensions.iter().all(|&n| n > 0), "{extensions:?}");
+        // Every certificate that is not self-signed has an extension.
+        assert!(extensions[1] > 0, "{extensions:?}");
     }
 
     #[test]
-    fn certificates_draw_each_extension_at_most_once_and_they_fit_together() {
+    fn the_parts_and_their_signature_make_the_same_certificate_as_certificates() {
+        let pool = KeyPool::new(1);
+        for kind in kinds() {
+            for seed in 0..8 {
+                let whole = certificates(&pool, kind)
+                    .draw(&mut case(seed))
+                    .expect("draws");
+                let mut tc = case(seed);
+                let issuer_index = key_indices().draw(&mut tc).expect("draws");
+                let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+                    .draw(&mut tc)
+                    .expect("draws");
+                assert_eq!(parts.issuer_index, issuer_index);
+                let signer = pool.signer(kind, issuer_index).expect("a key");
+                assert_eq!(parts.tbs.signature, signer.signature_algorithm());
+                let subject = pool.signer(kind, parts.subject_index).expect("a key");
+                assert_eq!(parts.tbs.spki, subject.subject_public_key_info());
+                assert_eq!(sign_parts(&mut tc, &pool, kind, &parts), Ok(whole));
+            }
+        }
+    }
+
+    #[cfg(all(feature = "ed25519", feature = "ec"))]
+    #[test]
+    fn the_issuer_may_be_of_another_kind_than_the_subject() {
+        use crate::pki::{Curve, SignatureAlgorithm, signature_algorithm};
+        let pool = KeyPool::new(1);
+        let subject_kind = KeyKind::Ed25519;
+        let issuer_kind = KeyKind::Ecdsa(Curve::P256);
+        let mut tc = case(3);
+        let parts = tbs_parts(&pool, subject_kind, (issuer_kind, 2))
+            .draw(&mut tc)
+            .expect("draws");
+        assert_eq!(parts.issuer_index, 2);
+        assert_eq!(
+            parts.tbs.signature,
+            signature_algorithm(SignatureAlgorithm::Ecdsa(Curve::P256))
+        );
+        let subject = pool
+            .signer(subject_kind, parts.subject_index)
+            .expect("a key");
+        assert_eq!(parts.tbs.spki, subject.subject_public_key_info());
+        let (der, labels) = sign_parts(&mut tc, &pool, issuer_kind, &parts).expect("signs");
+        assert!(labels.is_empty());
+        let parsed = parse(&der, Limits::default()).expect("parses");
+        assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+    }
+
+    #[test]
+    fn a_missing_issuer_key_rejects_the_case() {
         let pool = KeyPool::new(1);
         let Some(&kind) = kinds().first() else {
             return;
         };
-        let (mut seen, mut ca_with_usage) = (std::collections::BTreeSet::new(), false);
-        for seed in 0..SEEDS {
-            let (der, labels) = certificates(&pool, kind)
-                .draw(&mut case(seed))
-                .expect("draws");
-            assert!(labels.is_empty(), "seed {seed}");
-            let ids = extension_ids(&der);
-            let unique: std::collections::BTreeSet<_> = ids.iter().collect();
-            assert_eq!(unique.len(), ids.len(), "seed {seed}: {ids:x?}");
-            seen.extend(ids.iter().cloned());
-            let has = |arcs: &[u64]| {
-                let node = crate::asn1::oid(arcs);
-                let Body::Primitive(contents) = &node.body else {
-                    panic!("an OID is primitive");
-                };
-                ids.contains(contents)
-            };
-            ca_with_usage |= has(oid::BASIC_CONSTRAINTS) && has(oid::KEY_USAGE);
-        }
-        // The three typed extensions and the opaque one.
-        assert_eq!(seen.len(), 4, "{seen:x?}");
-        assert!(ca_with_usage);
+        let mut tc = case(1);
+        let parts = tbs_parts(&pool, kind, (kind, crate::pki::KEYS_PER_KIND));
+        assert_eq!(parts.draw(&mut tc).map(|_| ()), Err(Stop::Invalid));
+        let mut tc = case(1);
+        let good = tbs_parts(&pool, kind, (kind, 0))
+            .draw(&mut tc)
+            .expect("draws");
+        let bad = CertParts {
+            issuer_index: crate::pki::KEYS_PER_KIND,
+            ..good
+        };
+        assert_eq!(sign_parts(&mut tc, &pool, kind, &bad), Err(Stop::Invalid));
     }
 
     #[test]

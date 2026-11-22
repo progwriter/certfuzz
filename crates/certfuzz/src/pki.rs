@@ -20,7 +20,8 @@
 //!   [`LabelKind::ValidDer`]: the bytes are valid DER, a rule of the profile
 //!   is broken;
 //! - engine generators for them ([`generate`]), and for minimal conforming
-//!   v3 certificates ([`generate::certificates`]);
+//!   v3 certificates ([`generate::certificates`], built from
+//!   [`generate::tbs_parts`] and [`generate::sign_parts`]);
 //! - [`SeedRng`], a `rand_core` 0.10 source over a 32-byte seed from a
 //!   case, on the engine's pinned PRNG, for key material and signatures;
 //! - the [`Signer`] trait with its [`KeySigner`] enum, and the [`KeyPool`]
@@ -37,6 +38,11 @@
 //!   labeled violations (`pki.basic-constraints.*`, `pki.key-usage.*`,
 //!   `pki.ext-key-usage.empty`): [`BasicConstraints`], [`KeyUsage`] and
 //!   [`ExtKeyUsage`], and engine generators for them;
+//! - subjectAltName ([`SubjectAltName`] of [`GeneralName`]s,
+//!   `pki.san.*`), authorityKeyIdentifier and subjectKeyIdentifier
+//!   (`pki.aki.*`, `pki.ski.critical`; identifiers are SHA-256 truncated to
+//!   160 bits, [`key_identifier`]), and the certificate-level labels
+//!   [`label_noncritical_san`] and [`label_missing_aki`];
 //! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
 //!   replace, and [`Extension`], with the labels that follow from the fields
 //!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`);
@@ -50,6 +56,7 @@
 //! `engine`.
 
 mod algorithm;
+mod alt_name;
 mod certificate;
 #[cfg(feature = "dsa")]
 mod dsa;
@@ -59,6 +66,7 @@ mod ecdsa;
 mod ed25519;
 mod extensions;
 pub mod generate;
+mod key_id;
 mod keys;
 #[cfg(feature = "ml-dsa")]
 mod ml_dsa;
@@ -75,6 +83,7 @@ pub use algorithm::{
     Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
     signature_algorithm,
 };
+pub use alt_name::{GeneralName, SubjectAltName, label_noncritical_san};
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
 };
@@ -86,6 +95,10 @@ pub use ecdsa::{EcdsaSignature, EcdsaSigner};
 pub use ed25519::Ed25519Signer;
 pub use extensions::{
     BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
+};
+pub use key_id::{
+    AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
+    SubjectKeyIdentifierViolation, key_identifier, label_missing_aki,
 };
 pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 #[cfg(feature = "ml-dsa")]
