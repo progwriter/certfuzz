@@ -94,6 +94,13 @@ deny = [
     { crate = "x509-tsp" },
     { crate = "crmf" },
     { crate = "cmpv2" },
+
+    # certfuzz is deterministic: everything a case contains is a function of
+    # its seed (AGENTS.md 4.1), so nothing may reach for OS randomness. The
+    # curve crates are built without their `std` feature, which keeps
+    # getrandom out; banning it fails the build if a dependency or feature
+    # brings it back, whichever API would then call it.
+    { crate = "getrandom" },
 ]
 
 [sources]
