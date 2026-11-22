@@ -7,8 +7,9 @@
 //! and triage weights.
 //!
 //! Implemented so far: the parse and verify differential
-//! ([`Differential`]). It asks every target of a case, skipping the targets
-//! that did not declare what the case needs, and reports
+//! ([`Differential`]) and the path differential (below). The first asks
+//! every target of a case, skipping the targets that did not declare what
+//! the case needs, and reports
 //!
 //! - a split of accept against reject for an operation,
 //! - a mismatch of a field between targets that both accepted the parse and
@@ -27,6 +28,14 @@
 //! library ([`TargetReport::adapter_reject`]).
 //! A real grouping (M9) is needed before the counts mean one cause each.
 //!
+//! The path differential ([`Differential::run_path_cases`],
+//! [`Differential::run_chain_profile`]) runs chain cases (`pki::PathCase`)
+//! through every target that declares the path operation and what the case
+//! needs, and reports a split of accept against reject, each verdict that
+//! is not the case's expectation, and each accepted chain that is not a
+//! valid path of the case's graph, in a [`PathReport`] grouped by
+//! [`PathGroupKey`].
+//!
 //! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
 //! own policy, not the stack's, and its name says so.
 //!
@@ -41,11 +50,17 @@
 mod differential;
 mod normalize;
 mod path;
+mod path_diff;
+mod path_report;
 mod report;
 mod signing;
 
 pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
 pub use path::{exercised_features, path_context, path_requirements};
+pub use path_report::{
+    PathCaseResult, PathFinding, PathGroup, PathGroupKey, PathKind, PathReplay, PathReport,
+    PathTargetReport, PathTargetResult, PathTargetStats,
+};
 pub use report::{
     ADAPTER_DETAIL_PREFIX, Finding, Group, GroupKey, Kind, OpStats, Partition, Replay, Report,
     TargetReport, TargetStats,

@@ -195,7 +195,7 @@ pub struct OpStats {
 }
 
 impl OpStats {
-    fn count(&mut self, observed: &Observed) {
+    pub(super) fn count(&mut self, observed: &Observed) {
         match observed {
             Observed::Skipped(_) => self.skipped += 1,
             Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => self.accept += 1,
@@ -316,7 +316,8 @@ impl Report {
 }
 
 impl Observed {
-    /// A short description for a report: `accept`, `reject Class: detail`,
+    /// A short description for a report: `accept` (with the chain of a
+    /// path), `reject Class: detail`,
     /// `skipped`, `crash: detail`, `timeout: seconds`, `resource: detail`,
     /// `violation: text` or `not run: reason`.
     #[must_use]
@@ -329,9 +330,12 @@ impl Observed {
             Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Verified))) => {
                 "accept (verified)".to_owned()
             }
-            Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Path { .. }))) => {
+            Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Path { chain: None }))) => {
                 "accept (path)".to_owned()
             }
+            Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Path {
+                chain: Some(chain),
+            }))) => format!("accept (path {chain:?})"),
             Observed::Ran(Outcome::Returned(Verdict::Reject(r))) => {
                 format!("reject {:?}: {}", r.class, r.detail)
             }

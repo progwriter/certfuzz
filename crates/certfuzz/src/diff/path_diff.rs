@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The path differential.
+//!
+//! Owns building the path request of a [`PathCase`], gating it per target by
+//! its [`PathRequirements`], checking each accepted chain against the
+//! case's graph, and deciding which answers disagree: with each other (a
+//! split of accept against reject) and with the case's [`Expectation`]. It
+//! must not contain transports or report counting.
+//!
+//! The expectation holds one path found by a depth-first search, and a
+//! case can have several, so an accepted chain is not compared with it: it
+//! must be a valid path of the graph (`ChainGraph::check_path`: issued in
+//! order by name and key, every rule of the search kept), and one that is
+//! not is a finding of its own ([`PathKind::InvalidChain`]). The host has
+//! already checked that it starts at the leaf, ends at an anchor and passes
+//! only offered intermediates.
+
+use super::differential::{Differential, Host, Observed, violation_name};
+use super::path::{path_context, path_requirements};
+use super::path_report::{
+    PathCaseResult, PathFinding, PathKind, PathReport, PathTargetReport, PathTargetResult,
+};
+use super::report::is_adapter_reject;
+use crate::engine::{Budget, TestCase};
+use crate::pki::{ChainProfile, Expectation, KeyPool, PathCase};
+use certfuzz_target::{
+    Capabilities, Capability, Op, Outcome, PathContext, PathRequirements, Request, Requirement,
+    Response, Verdict, Violation,
+};
+
+const BATCH: u64 = 32;
+
+/// The id of the label the reachability search gives up with: the case's
+/// expectation is not known.
+const SEARCH_LIMIT: &str = "pki.chain.search-limit";
+
+impl<H: Host> Differential<H> {
+    /// Generates `count` chains of `profile`, the first of seed
+    /// `first_seed` and the others of the seeds after it, with keys of
+    /// `pool`, and runs them through every target that declares
+    /// [`Op::Path`]. A case the profile does not produce is counted in
+    /// [`PathReport::ungenerated`].
+    pub fn run_chain_profile(
+        &mut self,
+        profile: &ChainProfile,
+        pool: &KeyPool,
+        first_seed: u64,
+        count: u64,
+    ) -> PathReport {
+        let mut report = PathReport::new(&self.names());
+        let mut next = 0;
+        while next < count {
+            let upto = (next + BATCH).min(count);
+            let mut cases = Vec::new();
+            for i in next..upto {
+                let mut tc = TestCase::random(first_seed.wrapping_add(i), Budget::default());
+                match profile.generate(&mut tc, pool) {
+                    Ok(case) => cases.push(case),
+                    Err(_) => report.ungenerated += 1,
+                }
+            }
+            for result in self.run_path_cases(&cases) {
+                report.add(&result);
+            }
+            next = upto;
+        }
+        report
+    }
+
+    /// Runs one path case.
+    pub fn run_path_case(&mut self, case: &PathCase) -> PathCaseResult {
+        self.run_path_cases(std::slice::from_ref(case))
+            .pop()
+            .expect("one result per case")
+    }
+
+    /// Runs `cases`, one batch per target. A target is sent a case only if
+    /// it declares [`Op::Path`], the algorithm and key size of every
+    /// signature the case needs checked and every feature its context needs
+    /// ([`path_requirements`]); otherwise its result is
+    /// [`Observed::Skipped`] with what was missing.
+    pub fn run_path_cases(&mut self, cases: &[PathCase]) -> Vec<PathCaseResult> {
+        let contexts: Vec<PathContext> = cases.iter().map(|c| path_context(&c.context)).collect();
+        let needs: Vec<PathRequirements> = cases.iter().map(path_requirements).collect();
+        let pools: Vec<Vec<&[u8]>> = cases
+            .iter()
+            .map(|c| c.certs.iter().map(Vec::as_slice).collect())
+            .collect();
+        let mut per_target = Vec::new();
+        for host in self.hosts_mut() {
+            per_target.push(run_host(host, cases, &pools, &contexts, &needs));
+        }
+        let names = self.names();
+        let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
+        cases
+            .iter()
+            .map(|case| {
+                let targets: Vec<PathTargetResult> = per_target
+                    .iter_mut()
+                    .zip(&names)
+                    .map(|(results, name)| PathTargetResult {
+                        target: name.clone(),
+                        observed: results.next().expect("one result per case and target"),
+                    })
+                    .collect();
+                let findings = analyze(case, &targets);
+                PathCaseResult { targets, findings }
+            })
+            .collect()
+    }
+}
+
+fn run_host<H: Host>(
+    host: &mut H,
+    cases: &[PathCase],
+    pools: &[Vec<&[u8]>],
+    contexts: &[PathContext],
+    needs: &[PathRequirements],
+) -> Vec<Observed> {
+    let caps = host.handshake().capabilities.clone();
+    let mut results: Vec<Option<Observed>> = vec![None; cases.len()];
+    let mut batch = Vec::new();
+    let mut requirements = Vec::new();
+    let mut slots = Vec::new();
+    let each = cases.iter().zip(pools).zip(contexts).zip(needs);
+    for (i, (((case, pool), context), need)) in each.enumerate() {
+        if !caps.supports_path(need) {
+            if let Some(result) = results.get_mut(i) {
+                *result = Some(Observed::Skipped(missing(&caps, need)));
+            }
+            continue;
+        }
+        batch.push(Request::Path {
+            certs: pool,
+            leaf: case.leaf,
+            intermediates: &case.intermediates,
+            anchors: &case.anchors,
+            context,
+        });
+        requirements.push(Some(Requirement::Path(need.clone())));
+        slots.push(i);
+    }
+    let mut outcomes = if batch.is_empty() {
+        Vec::new()
+    } else {
+        host.run_gated(&batch, &requirements)
+    };
+    if outcomes.len() != slots.len() {
+        let violation = Violation::WrongVerdictCount {
+            expected: slots.len(),
+            got: outcomes.len(),
+        };
+        outcomes = slots
+            .iter()
+            .map(|_| Outcome::Violation(violation.clone()))
+            .collect();
+    }
+    for (i, outcome) in slots.into_iter().zip(outcomes) {
+        if let Some(result) = results.get_mut(i) {
+            *result = Some(Observed::Ran(outcome));
+        }
+    }
+    results
+        .into_iter()
+        .map(|r| r.expect("every case is skipped or run"))
+        .collect()
+}
+
+/// What a path request needed that the target did not declare: the
+/// operation, else the first signature it cannot check, else the first
+/// missing feature.
+fn missing(caps: &Capabilities, needs: &PathRequirements) -> Capability {
+    let mut capability = Capability {
+        op: Op::Path,
+        sig_alg: None,
+        key_bits: None,
+        feature: None,
+    };
+    if !caps.ops.contains(&Op::Path) {
+        return capability;
+    }
+    if let Some(&(alg, bits)) = needs
+        .edges
+        .iter()
+        .find(|&&(alg, bits)| !caps.supports(Op::Path, alg, bits))
+    {
+        let declared = caps.sig_algs.contains_key(&(Op::Path, alg));
+        capability.sig_alg = (!declared).then_some(alg);
+        capability.key_bits = (declared && alg.has_key_sizes()).then_some(bits);
+        return capability;
+    }
+    capability.feature = needs.features.iter().copied().find(|&f| !caps.has(f));
+    capability
+}
+
+/// Whether `case` has a valid path, or `None` when the search gave up and
+/// it is not known.
+pub(super) fn expected_reachable(case: &PathCase) -> Option<bool> {
+    match &case.expected {
+        Expectation::Reachable(_) => Some(true),
+        Expectation::Unreachable(labels) if labels.iter().any(|l| l.id == SEARCH_LIMIT) => None,
+        Expectation::Unreachable(_) => Some(false),
+    }
+}
+
+/// The ids of the rules the chain `chain` (indices into the pool) breaks as
+/// a path of the graph of `case`, or `None` when it is a valid path.
+pub(super) fn chain_breaks(case: &PathCase, chain: &[u32]) -> Option<Vec<&'static str>> {
+    let edges: Option<Vec<usize>> = chain
+        .iter()
+        .map(|&at| {
+            usize::try_from(at)
+                .ok()
+                .and_then(|at| case.graph.pool.get(at))
+                .copied()
+        })
+        .collect();
+    let Some(edges) = edges else {
+        return Some(vec!["pki.chain.wrong-issuer-name"]);
+    };
+    case.graph
+        .check_path(&edges, &case.context)
+        .err()
+        .map(|labels| labels.iter().map(|l| l.id).collect())
+}
+
+fn report(target: &PathTargetResult) -> PathTargetReport {
+    PathTargetReport {
+        target: target.target.clone(),
+        observed: target.observed.clone(),
+        adapter_reject: is_adapter_reject(&target.observed),
+        chain_breaks: Vec::new(),
+    }
+}
+
+/// Every finding of one case: the crashes and violations, the split of
+/// accept against reject, each verdict against the expectation, then each
+/// accepted chain that is not a valid path.
+fn analyze(case: &PathCase, targets: &[PathTargetResult]) -> Vec<PathFinding> {
+    let mut findings = Vec::new();
+    let one = |kind: PathKind, report: PathTargetReport| {
+        PathFinding::new(case, kind, vec![report], vec![0])
+    };
+    let (mut accepting, mut rejecting) = (Vec::new(), Vec::new());
+    for target in targets {
+        let kind = match &target.observed {
+            Observed::Ran(Outcome::Crash { .. }) => PathKind::Crash,
+            Observed::Ran(Outcome::Timeout { .. }) => PathKind::Timeout,
+            Observed::Ran(Outcome::Resource { .. }) => PathKind::Resource,
+            Observed::Ran(Outcome::Violation(v)) => PathKind::Violation(violation_name(v)),
+            Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => {
+                accepting.push(target);
+                continue;
+            }
+            Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => {
+                rejecting.push(target);
+                continue;
+            }
+            Observed::Ran(Outcome::Returned(Verdict::Unsupported(_)) | Outcome::NotRun { .. })
+            | Observed::Skipped(_) => continue,
+        };
+        findings.push(one(kind, report(target)));
+    }
+    if !accepting.is_empty() && !rejecting.is_empty() {
+        let reports = accepting
+            .iter()
+            .chain(&rejecting)
+            .map(|t| report(t))
+            .collect();
+        let classes = accepting
+            .iter()
+            .map(|_| 0)
+            .chain(rejecting.iter().map(|_| 1))
+            .collect();
+        findings.push(PathFinding::new(case, PathKind::Split, reports, classes));
+    }
+    if let Some(reachable) = expected_reachable(case) {
+        let against = if reachable { &rejecting } else { &accepting };
+        for target in against {
+            findings.push(one(PathKind::VsExpectation, report(target)));
+        }
+    }
+    for target in &accepting {
+        let Observed::Ran(Outcome::Returned(Verdict::Accept(Response::Path {
+            chain: Some(chain),
+        }))) = &target.observed
+        else {
+            continue;
+        };
+        if let Some(breaks) = chain_breaks(case, chain) {
+            let mut report = report(target);
+            report.chain_breaks = breaks;
+            findings.push(one(PathKind::InvalidChain, report));
+        }
+    }
+    findings
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use super::*;
+    use crate::pki::KeyKind;
+    use certfuzz_target::{Feature, Handshake, Reject, RejectClass, SigAlg};
+
+    /// A target that answers every path request with `answer(request)`.
+    struct Mock {
+        handshake: Handshake,
+        answer: Box<dyn FnMut(&Request<'_>) -> Outcome>,
+        sent: usize,
+    }
+
+    impl Host for Mock {
+        fn handshake(&self) -> &Handshake {
+            &self.handshake
+        }
+
+        fn run_gated(
+            &mut self,
+            batch: &[Request<'_>],
+            requirements: &[Option<Requirement>],
+        ) -> Vec<Outcome> {
+            assert_eq!(batch.len(), requirements.len());
+            self.sent += batch.len();
+            batch.iter().map(|r| (self.answer)(r)).collect()
+        }
+    }
+
+    fn caps(features: &[Feature]) -> Capabilities {
+        let mut caps = Capabilities::default();
+        caps.ops.insert(Op::Path);
+        caps.sig_algs.insert((Op::Path, SigAlg::Ed25519), None);
+        caps.features.extend(features.iter().copied());
+        caps
+    }
+
+    fn mock(
+        name: &str,
+        features: &[Feature],
+        answer: impl FnMut(&Request<'_>) -> Outcome + 'static,
+    ) -> Mock {
+        Mock {
+            handshake: Handshake {
+                contract_version: certfuzz_target::CONTRACT_VERSION,
+                name: name.to_owned(),
+                version: "1".to_owned(),
+                build: String::new(),
+                capabilities: caps(features),
+            },
+            answer: Box::new(answer),
+            sent: 0,
+        }
+    }
+
+    fn accept(chain: Vec<u32>) -> Outcome {
+        Outcome::Returned(Verdict::Accept(Response::Path { chain: Some(chain) }))
+    }
+
+    fn reject() -> Outcome {
+        Outcome::Returned(Verdict::Reject(Reject {
+            class: RejectClass::Path,
+            detail: "no".to_owned(),
+        }))
+    }
+
+    /// The first generated chain of `profile` whose expectation and context
+    /// `keep` keeps.
+    fn case_where(keep: impl Fn(&PathCase) -> bool) -> PathCase {
+        let pool = KeyPool::new(41);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
+        (0..2000)
+            .map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .expect("generates")
+            })
+            .find(|case| keep(case))
+            .expect("a case")
+    }
+
+    fn plain(case: &PathCase) -> bool {
+        path_requirements(case).features.is_empty()
+    }
+
+    fn expected_path(case: &PathCase) -> Vec<u32> {
+        match &case.expected {
+            Expectation::Reachable(path) => path.clone(),
+            Expectation::Unreachable(_) => panic!("unreachable"),
+        }
+    }
+
+    fn kinds(result: &PathCaseResult) -> Vec<PathKind> {
+        result.findings.iter().map(|f| f.kind.clone()).collect()
+    }
+
+    #[test]
+    fn agreement_with_the_expectation_is_no_finding() {
+        let case = case_where(|c| plain(c) && matches!(c.expected, Expectation::Reachable(_)));
+        let path = expected_path(&case);
+        let answer = move |_: &Request<'_>| accept(path.clone());
+        let mut differential =
+            Differential::new(vec![mock("a", &[], answer.clone()), mock("b", &[], answer)]);
+        let result = differential.run_path_case(&case);
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
+    }
+
+    #[test]
+    fn a_split_is_a_finding_and_the_rejection_is_against_the_expectation() {
+        let case = case_where(|c| plain(c) && matches!(c.expected, Expectation::Reachable(_)));
+        let path = expected_path(&case);
+        let mut differential = Differential::new(vec![
+            mock("b", &[], move |_| accept(path.clone())),
+            mock("a", &[], |_| reject()),
+        ]);
+        let result = differential.run_path_case(&case);
+        assert_eq!(kinds(&result), [PathKind::Split, PathKind::VsExpectation]);
+        let split = &result.findings[0];
+        assert_eq!(
+            split.partition(),
+            [("a".to_owned(), 1), ("b".to_owned(), 0)]
+        );
+        assert_eq!(result.findings[1].targets[0].target, "a");
+        assert_eq!(split.replay.certs, case.certs);
+        assert_eq!(split.replay.profile, case.profile);
+    }
+
+    #[test]
+    fn accepting_an_unreachable_case_is_against_the_expectation() {
+        let case = case_where(|c| plain(c) && matches!(c.expected, Expectation::Unreachable(_)));
+        let leaf = case.leaf;
+        let anchor = case.anchors[0];
+        let mut differential =
+            Differential::new(vec![mock("a", &[], move |_| accept(vec![leaf, anchor]))]);
+        let result = differential.run_path_case(&case);
+        assert!(
+            kinds(&result).contains(&PathKind::VsExpectation),
+            "{:?}",
+            kinds(&result)
+        );
+    }
+
+    #[test]
+    fn a_chain_that_is_not_a_valid_path_is_a_finding_of_its_own() {
+        let case = case_where(|c| {
+            plain(c) && matches!(&c.expected, Expectation::Reachable(p) if p.len() >= 3)
+        });
+        let path = expected_path(&case);
+        // The leaf straight to the anchor skips its issuer.
+        let short = vec![path[0], path[path.len() - 1]];
+        let mut differential =
+            Differential::new(vec![mock("a", &[], move |_| accept(short.clone()))]);
+        let result = differential.run_path_case(&case);
+        assert_eq!(kinds(&result), [PathKind::InvalidChain]);
+        let breaks = &result.findings[0].targets[0].chain_breaks;
+        assert!(
+            breaks.contains(&"pki.chain.wrong-issuer-name"),
+            "{breaks:?}"
+        );
+        // A chain the target does not report is not checked.
+        let mut differential = Differential::new(vec![mock("a", &[], |_| {
+            Outcome::Returned(Verdict::Accept(Response::Path { chain: None }))
+        })]);
+        assert!(differential.run_path_case(&case).findings.is_empty());
+    }
+
+    #[test]
+    fn a_target_that_lacks_a_context_feature_or_the_algorithm_is_skipped() {
+        let case = case_where(|c| c.context.purpose.is_some());
+        let mut differential = Differential::new(vec![
+            mock("a", &[], |_| panic!("not sent")),
+            mock(
+                "b",
+                &[
+                    Feature::PurposeCheck,
+                    Feature::PeerNameDns,
+                    Feature::PeerNameIp,
+                    Feature::MaxDepth,
+                    Feature::PolicyCheck,
+                ],
+                |_| reject(),
+            ),
+        ]);
+        let result = differential.run_path_case(&case);
+        let Observed::Skipped(missing) = &result.targets[0].observed else {
+            panic!("{:?}", result.targets[0]);
+        };
+        assert_eq!(missing.op, Op::Path);
+        assert!(missing.feature.is_some(), "{missing:?}");
+        assert!(matches!(result.targets[1].observed, Observed::Ran(_)));
+        // No Ed25519 for path: skipped for the algorithm.
+        let mut target = mock("c", &[], |_| panic!("not sent"));
+        target.handshake.capabilities.sig_algs.clear();
+        let case = case_where(plain);
+        let mut differential = Differential::new(vec![target]);
+        let result = differential.run_path_case(&case);
+        assert_eq!(
+            result.targets[0].observed,
+            Observed::Skipped(Capability {
+                op: Op::Path,
+                sig_alg: Some(SigAlg::Ed25519),
+                key_bits: None,
+                feature: None,
+            })
+        );
+        assert!(result.findings.is_empty());
+    }
+
+    #[test]
+    fn crashes_and_violations_are_findings_and_take_no_side() {
+        let case = case_where(|c| plain(c) && matches!(c.expected, Expectation::Reachable(_)));
+        let path = expected_path(&case);
+        let mut differential = Differential::new(vec![
+            mock("a", &[], |_| Outcome::Crash {
+                detail: "boom".to_owned(),
+            }),
+            mock("b", &[], |_| {
+                Outcome::Violation(Violation::WrongResponseKind)
+            }),
+            mock("c", &[], move |_| accept(path.clone())),
+        ]);
+        let result = differential.run_path_case(&case);
+        assert_eq!(
+            kinds(&result),
+            [
+                PathKind::Crash,
+                PathKind::Violation("response kind does not match the request".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_host_that_returns_too_few_outcomes_violates_for_every_case() {
+        let pool = KeyPool::new(41);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
+        let cases: Vec<PathCase> = (0..200)
+            .map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .expect("generates")
+            })
+            .filter(plain)
+            .take(3)
+            .collect();
+        struct Short(Handshake);
+        impl Host for Short {
+            fn handshake(&self) -> &Handshake {
+                &self.0
+            }
+            fn run_gated(&mut self, _: &[Request<'_>], _: &[Option<Requirement>]) -> Vec<Outcome> {
+                vec![reject()]
+            }
+        }
+        let handshake = mock("a", &[], |_| reject()).handshake;
+        let mut differential = Differential::new(vec![Short(handshake)]);
+        for result in differential.run_path_cases(&cases) {
+            assert!(matches!(
+                result.targets[0].observed,
+                Observed::Ran(Outcome::Violation(Violation::WrongVerdictCount {
+                    expected: 3,
+                    got: 1
+                }))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_profile_run_counts_every_target_and_groups_by_kind_and_labels() {
+        let pool = KeyPool::new(41);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
+        let mut differential = Differential::new(vec![
+            mock(
+                "a",
+                &[
+                    Feature::PurposeCheck,
+                    Feature::PeerNameDns,
+                    Feature::PeerNameIp,
+                    Feature::MaxDepth,
+                    Feature::PolicyCheck,
+                ],
+                |_| reject(),
+            ),
+            mock("b", &[], |_| reject()),
+        ]);
+        let report = differential.run_chain_profile(&profile, &pool, 0, 40);
+        assert_eq!(report.cases + report.ungenerated, 40);
+        let a = report.targets[0].path;
+        let b = report.targets[1].path;
+        assert_eq!(a.reject, report.cases);
+        assert_eq!(b.reject + b.skipped, report.cases);
+        assert!(b.skipped > 0);
+        let against: u64 = report
+            .divergences()
+            .filter(|(k, _)| k.kind == PathKind::VsExpectation)
+            .map(|(_, g)| g.count)
+            .sum();
+        assert!(against > 0);
+        assert!(
+            report
+                .groups
+                .keys()
+                .all(|k| k.labels.windows(2).all(|w| w[0] < w[1]))
+        );
+    }
+}

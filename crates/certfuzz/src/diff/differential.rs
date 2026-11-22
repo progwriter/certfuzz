@@ -108,6 +108,11 @@ impl<H: Host> Differential<H> {
         }
     }
 
+    /// The hosts, in order, for the path differential.
+    pub(super) fn hosts_mut(&mut self) -> &mut [H] {
+        &mut self.hosts
+    }
+
     /// The handshake names of the targets, in order.
     #[must_use]
     pub fn names(&self) -> Vec<String> {
@@ -314,7 +319,7 @@ fn missing(caps: &certfuzz_target::Capabilities, alg: SigAlg, bits: u32) -> Capa
 
 /// The kind of a violation without the numbers of the batch it was found
 /// in, so that the same breach has the same key whatever the batch size.
-fn violation_name(violation: &Violation) -> String {
+pub(super) fn violation_name(violation: &Violation) -> String {
     match violation {
         Violation::UnsupportedButDeclared => "unsupported answer to a declared request",
         Violation::WrongVerdictCount { .. } => "wrong number of verdicts",
@@ -348,7 +353,8 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
             .filter_map(|(i, t)| match op {
                 Op::Parse => Some((i, &t.parse)),
                 Op::Verify => t.verify.as_ref().map(|v| (i, v)),
-                // Paths are not compared yet: no case carries one.
+                // A `Case` has no path request; `PathCase`s go through the
+                // path differential.
                 Op::Path => None,
             })
             .collect();
