@@ -6,6 +6,8 @@
 use super::algorithm::Curve;
 #[cfg(feature = "ml-dsa")]
 use super::algorithm::Level;
+#[cfg(feature = "dsa")]
+use super::dsa::DsaSigner;
 #[cfg(feature = "ec")]
 use super::ecdsa::EcdsaSigner;
 #[cfg(feature = "ed25519")]
@@ -53,6 +55,10 @@ pub enum KeyKind {
     /// ML-DSA of a parameter set.
     #[cfg(feature = "ml-dsa")]
     MlDsa(Level),
+    /// DSA on the 2048/256 domain parameters of RFC 6979 appendix A.2.2,
+    /// with SHA-256.
+    #[cfg(feature = "dsa")]
+    Dsa,
 }
 
 impl KeyKind {
@@ -86,6 +92,8 @@ impl KeyKind {
         Self::MlDsa(Level::L65),
         #[cfg(feature = "ml-dsa")]
         Self::MlDsa(Level::L87),
+        #[cfg(feature = "dsa")]
+        Self::Dsa,
     ];
 
     /// A stable name, which keys are derived from: it changes only with the
@@ -124,6 +132,8 @@ impl KeyKind {
             Self::MlDsa(Level::L65) => "ml-dsa-65",
             #[cfg(feature = "ml-dsa")]
             Self::MlDsa(Level::L87) => "ml-dsa-87",
+            #[cfg(feature = "dsa")]
+            Self::Dsa => "dsa-2048-256",
         }
     }
 }
@@ -172,7 +182,8 @@ fn key_seed(pool_seed: u64, kind: KeyKind, index: u8) -> [u8; 32] {
         feature = "ed25519",
         feature = "ec",
         feature = "rsa",
-        feature = "ml-dsa"
+        feature = "ml-dsa",
+        feature = "dsa"
     )),
     expect(unused_variables, reason = "without a family there is no key to make")
 )]
@@ -188,6 +199,11 @@ fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
         KeyKind::RsaExponent3(bits) => KeySigner::Rsa(Box::new(rsa_key(bits, 3, rng))),
         #[cfg(feature = "ml-dsa")]
         KeyKind::MlDsa(level) => KeySigner::MlDsa(MlDsaSigner::generate(level, rng)),
+        #[cfg(feature = "dsa")]
+        KeyKind::Dsa => KeySigner::Dsa(Box::new(
+            DsaSigner::generate(rng)
+                .expect("the standard parameters are valid and SeedRng does not fail"),
+        )),
     }
 }
 

@@ -1,3 +1,19 @@
+SPECIFICATION: https://www.rfc-editor.org/rfc/rfc3279
+  SECTION: [DSA Signature Algorithm](#section-2.2.2)
+    TEXT[implementation,test]:       Dss-Sig-Value  ::=  SEQUENCE  {
+    TEXT[implementation,test]:               r       INTEGER,
+    TEXT[implementation,test]:               s       INTEGER  }
+
+  SECTION: [DSA Signature Keys](#section-2.3.2)
+    TEXT[implementation,test]:       Dss-Parms  ::=  SEQUENCE  {
+    TEXT[implementation,test]:           p             INTEGER,
+    TEXT[implementation,test]:           q             INTEGER,
+    TEXT[implementation,test]:           g             INTEGER  }
+    TEXT[implementation,test]:    The DSA public key MUST be ASN.1 DER encoded as an INTEGER; this
+    TEXT[implementation,test]:    encoding shall be used as the contents (i.e., the value) of the
+    TEXT[implementation,test]:    subjectPublicKey component (a BIT STRING) of the SubjectPublicKeyInfo
+    TEXT[implementation,test]:    data element.
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
   SECTION: [Serial Number](#section-4.1.2.2)
     TEXT[test]:    The serial number MUST be a positive integer assigned by the CA to
@@ -38,6 +54,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
     TEXT[implementation,test]:    Implementations of Elliptic Curve Cryptography according to this
     TEXT[implementation,test]:    document MUST support the uncompressed form and MAY support the
     TEXT[implementation,test]:    compressed form of the ECC public key.
+
+SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5758
+  SECTION: [DSA Signature Algorithm](#section-3.1)
+    TEXT[implementation,test]:    When the id-dsa-with-sha224 or id-dsa-with-sha256 algorithm
+    TEXT[implementation,test]:    identifier appears in the algorithm field as an AlgorithmIdentifier,
+    TEXT[implementation,test]:    the encoding SHALL omit the parameters field.  That is, the
+    TEXT[implementation,test]:    AlgorithmIdentifier SHALL be a SEQUENCE of one component, the OID id-
+    TEXT[implementation,test]:    dsa-with-sha224 or id-dsa-with-sha256.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
   SECTION: [Signature Generation Operation](#section-8.1.1)

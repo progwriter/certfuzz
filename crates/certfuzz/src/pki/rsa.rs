@@ -15,7 +15,7 @@
 
 use super::algorithm::{Hash, PublicKeyAlgorithm, SignatureAlgorithm};
 use super::rng::SeedRng;
-use super::signer::{SignError, Signer, unsigned};
+use super::signer::{SignError, Signer, magnitude, unsigned};
 use super::{public_key_algorithm, signature_algorithm};
 use crate::asn1::{EncodeLimits, Node, bit_string, encode, sequence};
 use ::rsa::sha2::digest::FixedOutputReset;
@@ -72,13 +72,6 @@ pub struct RsaSigner {
 
 fn failed(error: impl std::fmt::Display) -> SignError {
     SignError::Failed(error.to_string())
-}
-
-/// `octets` without the leading zeros that the fixed width of the integers
-/// of `rsa` adds.
-fn magnitude(octets: &[u8]) -> Vec<u8> {
-    let zeros = octets.iter().take_while(|&&b| b == 0).count();
-    octets.get(zeros..).unwrap_or_default().to_vec()
 }
 
 fn integer(octets: &[u8]) -> Result<BoxedUint, SignError> {

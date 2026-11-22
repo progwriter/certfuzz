@@ -48,11 +48,19 @@ pub trait Signer {
 }
 
 /// The INTEGER of a non-negative big-endian magnitude, minimal.
-#[cfg(any(feature = "ec", feature = "rsa"))]
+#[cfg(any(feature = "ec", feature = "rsa", feature = "dsa"))]
 pub(super) fn unsigned(magnitude: &[u8]) -> Node {
     let mut twos_complement = vec![0];
     twos_complement.extend_from_slice(magnitude);
     crate::asn1::integer_bytes(&twos_complement)
+}
+
+/// `octets` without the leading zeros of a fixed-width integer, which is the
+/// magnitude [`unsigned`] takes.
+#[cfg(any(feature = "rsa", feature = "dsa"))]
+pub(super) fn magnitude(octets: &[u8]) -> Vec<u8> {
+    let zeros = octets.iter().take_while(|&&b| b == 0).count();
+    octets.get(zeros..).unwrap_or_default().to_vec()
 }
 
 /// The built-in keys, one variant per enabled family. The keys are boxed:
@@ -75,6 +83,9 @@ pub enum KeySigner {
     /// An ML-DSA key.
     #[cfg(feature = "ml-dsa")]
     MlDsa(super::ml_dsa::MlDsaSigner),
+    /// A DSA key.
+    #[cfg(feature = "dsa")]
+    Dsa(Box<super::dsa::DsaSigner>),
 }
 
 impl KeySigner {
@@ -88,11 +99,14 @@ impl KeySigner {
             Self::Rsa(key) => key.as_ref(),
             #[cfg(feature = "ml-dsa")]
             Self::MlDsa(key) => key,
+            #[cfg(feature = "dsa")]
+            Self::Dsa(key) => key.as_ref(),
             #[cfg(not(any(
                 feature = "ed25519",
                 feature = "ec",
                 feature = "rsa",
-                feature = "ml-dsa"
+                feature = "ml-dsa",
+                feature = "dsa"
             )))]
             _ => match *self {},
         }

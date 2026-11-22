@@ -81,6 +81,7 @@ name = "certfuzz"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "dsa",
  "ed25519-dalek",
  "ml-dsa",
  "p256",
@@ -314,6 +315,23 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
+]
+
+[[package]]
+name = "dsa"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c8573b60d07b5b5cecadc1f978c9b71d5504151e703cbb0439ee4ad301338f3"
+dependencies = [
+ "crypto-bigint",
+ "crypto-common",
+ "crypto-primes",
+ "der",
+ "digest",
+ "rfc6979",
+ "sha2",
+ "signature",
  "zeroize",
 ]
 

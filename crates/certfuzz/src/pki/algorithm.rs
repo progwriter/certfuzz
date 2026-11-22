@@ -2,7 +2,7 @@
 //! `AlgorithmIdentifier` builders for the SubjectPublicKeyInfo and signature
 //! algorithms the CA/Browser Forum Baseline Requirements permit (7.1.3),
 //! encoded byte for byte as they prescribe, and Ed25519 (RFC 8410) and ML-DSA
-//! (RFC 9881).
+//! (RFC 9881), and DSA with SHA-256 (RFC 5758).
 
 use super::oid::{self, Arcs};
 use crate::asn1::{Class, Node, Tag, explicit, integer_u64, null, oid as oid_node, sequence};
@@ -112,6 +112,11 @@ pub enum SignatureAlgorithm {
     /// ML-DSA (RFC 9881) with the empty context string, which the
     /// Baseline Requirements do not list.
     MlDsa(Level),
+    /// DSA with SHA-256 (RFC 5758 section 3.1), which the Baseline
+    /// Requirements do not list. The `AlgorithmIdentifier` of a DSA public
+    /// key carries the domain parameters of the key, so it is built with the
+    /// key (`DsaSigner`), not by [`public_key_algorithm`].
+    Dsa,
 }
 
 fn context(number: u32) -> Tag {
@@ -173,6 +178,17 @@ fn ed25519() -> Node {
 //# ml-dsa-*, where * is 44, 65, or 87 -- see Section 2.
 fn ml_dsa(level: Level) -> Node {
     sequence(vec![oid_node(level.arcs())])
+}
+
+//= https://www.rfc-editor.org/rfc/rfc5758#section-3.1
+//= type=implementation
+//# When the id-dsa-with-sha224 or id-dsa-with-sha256 algorithm
+//# identifier appears in the algorithm field as an AlgorithmIdentifier,
+//# the encoding SHALL omit the parameters field.  That is, the
+//# AlgorithmIdentifier SHALL be a SEQUENCE of one component, the OID id-
+//# dsa-with-sha224 or id-dsa-with-sha256.
+fn dsa_sha256() -> Node {
+    sequence(vec![oid_node(oid::DSA_WITH_SHA256)])
 }
 
 /// The `AlgorithmIdentifier` of a SubjectPublicKeyInfo (BR 7.1.3.1; RFC 8410
@@ -246,7 +262,8 @@ fn ecdsa(curve: Curve) -> Node {
 //# for public keys.  When used to identify signature algorithms, the
 //# parameters MUST be absent.
 /// The signature `AlgorithmIdentifier` of a certificate (BR 7.1.3.2; RFC
-/// 8410 sections 3 and 6 for Ed25519; RFC 9881 section 3 for ML-DSA): both the `signature` field of the
+/// 8410 sections 3 and 6 for Ed25519; RFC 9881 section 3 for ML-DSA; RFC
+/// 5758 section 3.1 for DSA): both the `signature` field of the
 /// TBSCertificate and `signatureAlgorithm`.
 pub fn signature_algorithm(algorithm: SignatureAlgorithm) -> Node {
     match algorithm {
@@ -255,6 +272,7 @@ pub fn signature_algorithm(algorithm: SignatureAlgorithm) -> Node {
         SignatureAlgorithm::Ecdsa(curve) => ecdsa(curve),
         SignatureAlgorithm::Ed25519 => ed25519(),
         SignatureAlgorithm::MlDsa(level) => ml_dsa(level),
+        SignatureAlgorithm::Dsa => dsa_sha256(),
     }
 }
 
@@ -458,10 +476,26 @@ mod tests {
     }
 
     #[test]
+    fn dsa_with_sha256_is_the_oid_alone() {
+        //= https://www.rfc-editor.org/rfc/rfc5758#section-3.1
+        //= type=test
+        //# When the id-dsa-with-sha224 or id-dsa-with-sha256 algorithm
+        //# identifier appears in the algorithm field as an AlgorithmIdentifier,
+        //# the encoding SHALL omit the parameters field.  That is, the
+        //# AlgorithmIdentifier SHALL be a SEQUENCE of one component, the OID id-
+        //# dsa-with-sha224 or id-dsa-with-sha256.
+        assert_eq!(
+            der(&signature_algorithm(SignatureAlgorithm::Dsa)),
+            hex("300b0609608648016503040302")
+        );
+    }
+
+    #[test]
     fn every_identifier_parses_back_without_facts() {
         let mut nodes = vec![
             public_key_algorithm(PublicKeyAlgorithm::Rsa),
             public_key_algorithm(PublicKeyAlgorithm::Ed25519),
+            signature_algorithm(SignatureAlgorithm::Dsa),
             signature_algorithm(SignatureAlgorithm::Ed25519),
         ];
         for level in [Level::L44, Level::L65, Level::L87] {

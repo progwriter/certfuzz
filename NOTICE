@@ -42,3 +42,19 @@ modification, as section 3.c.i of the IETF Trust Legal Provisions
 (TLP 5.0) allows
 (https://trustee.ietf.org/license-info)
 (`.duvet/specifications/www.rfc-editor.org/rfc/rfc9881.txt`).
+
+This repository includes the text of RFC 3279, copyright The Internet Society
+(2002). RFC 3279 was published before BCP 78 (RFC 3978) existed, under the
+Full Copyright Statement of its section 8, which allows it to be copied and
+furnished to others in whole or in part without restriction of any kind,
+provided that the copyright notice and that paragraph are included, and
+forbids modifying it; it is reproduced in full and unmodified, so both are
+included, and the permissions are perpetual
+(`.duvet/specifications/www.rfc-editor.org/rfc/rfc3279.txt`).
+
+This repository includes the text of RFC 5758, copyright IETF Trust and the
+persons identified as the document authors, reproduced in full and without
+modification, as section 3.c.i of the IETF Trust Legal Provisions
+(TLP 5.0) allows
+(https://trustee.ietf.org/license-info)
+(`.duvet/specifications/www.rfc-editor.org/rfc/rfc5758.txt`).

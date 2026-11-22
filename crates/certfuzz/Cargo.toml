@@ -40,6 +40,10 @@ weak-crypto = ["rsa", "rsa/hazmat", "dep:sha1"]
 # ML-DSA-44, -65 and -87 keys and signatures (FIPS 204, RFC 9881) on the
 # RustCrypto ml-dsa crate. Off by default.
 ml-dsa = ["dep:ml-dsa"]
+# DSA keys and signatures on 2048-bit p and 256-bit q (FIPS 186-4, RFC 3279
+# 2.2.2 and 2.3.2, RFC 5758 3.1) with SHA-256 and RFC 6979, on the RustCrypto
+# dsa crate. Off by default.
+dsa = ["dep:dsa", "dep:sha2"]
 
 [[bin]]
 name = "certfuzz"
@@ -56,6 +60,8 @@ p521 = { version = "0.14", default-features = false, features = ["ecdsa", "preco
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"], optional = true }
 sha1 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
 ml-dsa = { version = "0.1", default-features = false, features = ["rand_core"], optional = true }
+dsa = { version = "0.7", default-features = false, features = ["hazmat"], optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]

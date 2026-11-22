@@ -50,6 +50,10 @@ pub const ECDSA_WITH_SHA384: Arcs = &[1, 2, 840, 10_045, 4, 3, 3];
 pub const ECDSA_WITH_SHA512: Arcs = &[1, 2, 840, 10_045, 4, 3, 4];
 /// id-Ed25519 (RFC 8410 section 3).
 pub const ED25519: Arcs = &[1, 3, 101, 112];
+/// id-dsa (RFC 3279 section 2.3.2).
+pub const DSA: Arcs = &[1, 2, 840, 10_040, 4, 1];
+/// id-dsa-with-sha256 (RFC 5758 section 3.1).
+pub const DSA_WITH_SHA256: Arcs = &[2, 16, 840, 1, 101, 3, 4, 3, 2];
 /// id-ml-dsa-44 (RFC 9881 section 2).
 pub const ML_DSA_44: Arcs = &[2, 16, 840, 1, 101, 3, 4, 3, 17];
 /// id-ml-dsa-65 (RFC 9881 section 2).
@@ -156,6 +160,8 @@ mod tests {
         ("ECDSA_WITH_SHA384", ECDSA_WITH_SHA384),
         ("ECDSA_WITH_SHA512", ECDSA_WITH_SHA512),
         ("ED25519", ED25519),
+        ("DSA", DSA),
+        ("DSA_WITH_SHA256", DSA_WITH_SHA256),
         ("ML_DSA_44", ML_DSA_44),
         ("ML_DSA_65", ML_DSA_65),
         ("ML_DSA_87", ML_DSA_87),

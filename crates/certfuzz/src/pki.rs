@@ -29,12 +29,16 @@
 //!   `ec`, which also gives the signature value as two integers; RSA
 //!   (RFC 8017, `RsaSigner`) behind `rsa`: PKCS#1 v1.5 and PSS signatures
 //!   with SHA-256, SHA-384 and SHA-512; ML-DSA-44, -65 and -87 (FIPS 204,
-//!   RFC 9881, `MlDsaSigner`) behind `ml-dsa`, deterministic by default.
+//!   RFC 9881, `MlDsaSigner`) behind `ml-dsa`, deterministic by default;
+//!   DSA with SHA-256 (RFC 3279, RFC 5758, RFC 6979, `DsaSigner`) behind
+//!   `dsa`, on fixed 2048/256 domain parameters.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
 
 mod algorithm;
+#[cfg(feature = "dsa")]
+mod dsa;
 #[cfg(feature = "ec")]
 mod ecdsa;
 #[cfg(feature = "ed25519")]
@@ -56,6 +60,8 @@ pub use algorithm::{
     Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
     signature_algorithm,
 };
+#[cfg(feature = "dsa")]
+pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
 #[cfg(feature = "ec")]
 pub use ecdsa::{EcdsaSignature, EcdsaSigner};
 #[cfg(feature = "ed25519")]
