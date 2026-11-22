@@ -20,6 +20,10 @@ cli = []
 # variant. Other features (crypto families, host transports, serde) are
 # deferred until the code that uses them lands.
 ed25519 = ["dep:ed25519-dalek"]
+# ECDSA keys and signatures on P-256, P-384 and P-521 (RFC 5480, RFC 6979) on
+# the RustCrypto curve crates. Off by default: it adds three curve
+# implementations.
+ec = ["dep:p256", "dep:p384", "dep:p521", "dep:primeorder"]
 
 [[bin]]
 name = "certfuzz"
@@ -30,6 +34,10 @@ required-features = ["cli"]
 thiserror = "2"
 rand_core = { version = "0.10", default-features = false }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
+p521 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables"], optional = true }
+primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

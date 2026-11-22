@@ -103,6 +103,10 @@ fn rsa_key() -> Node {
     with_null(oid::RSA_ENCRYPTION)
 }
 
+//= https://www.rfc-editor.org/rfc/rfc5480#section-2.1.1
+//= type=implementation
+//# The parameter for id-ecPublicKey is as follows and MUST always be
+//# present:
 //= .duvet/specifications/cabforum/BR.md#7-1-3-1-2-ecdsa
 //= type=implementation
 //# The CA SHALL indicate an ECDSA key using the `id-ecPublicKey` (OID: 1.2.840.10045.2.1) algorithm identifier. The parameters MUST use the `namedCurve` encoding.

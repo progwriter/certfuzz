@@ -25,12 +25,16 @@
 //! - the [`Signer`] trait with its [`KeySigner`] enum, and the [`KeyPool`]
 //!   that derives and keeps the keys, from which a case draws an index
 //!   only; Ed25519 (RFC 8410) is the first family, behind the `ed25519`
-//!   feature.
+//!   feature;
+//! - `EcdsaSigner`, ECDSA on P-256, P-384 and P-521 (RFC 5480, RFC 6979)
+//!   behind the `ec` feature, with the signature value as two integers.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
 
 mod algorithm;
+#[cfg(feature = "ec")]
+mod ecdsa;
 #[cfg(feature = "ed25519")]
 mod ed25519;
 pub mod generate;
@@ -45,6 +49,8 @@ mod time;
 pub use algorithm::{
     Curve, Hash, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm, signature_algorithm,
 };
+#[cfg(feature = "ec")]
+pub use ecdsa::{EcdsaSignature, EcdsaSigner};
 #[cfg(feature = "ed25519")]
 pub use ed25519::Ed25519Signer;
 pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
