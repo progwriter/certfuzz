@@ -1,0 +1,434 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * The generic worker: the framing loop of spec/target-protocol.md around a
+ * shim. It owns the stream, the session order and the handshake frame; the
+ * answers to requests are built in sink.c and the byte primitives are in
+ * wire.c. It must not contain anything specific to an X.509 library.
+ *
+ * Every length and count read from the host is checked against the limits
+ * and the octets that remain before it is used, a BATCH is validated whole
+ * before its first request runs, and the payload buffer grows with the octets
+ * that arrive, not with the length a header claims.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "certfuzz_target.h"
+#include "sink.h"
+#include "wire.h"
+
+enum {
+	PROTOCOL_VERSION = 1,
+	PREAMBLE_LEN = 6,
+	HEADER_LEN = 5,
+	HELLO_LEN = 10,
+	MIN_REQUEST = 5, /* an op and one empty byte string */
+};
+
+enum {
+	MIN_FRAME = 1 << 16,
+	HARD_MAX_FRAME = 1 << 26,
+	HARD_MAX_BATCH = 1 << 20,
+	DEFAULT_MAX_FRAME = 1 << 24,
+	DEFAULT_MAX_BATCH = 4096,
+};
+
+enum msg_type {
+	MSG_HELLO = 1,
+	MSG_HANDSHAKE = 2,
+	MSG_BATCH = 3,
+	MSG_VERDICT = 4,
+	MSG_BATCH_END = 5,
+	MSG_ERROR = 6,
+	MSG_BYE = 7,
+};
+
+static const uint8_t MAGIC[4] = { 'C', 'F', 'Z', '1' };
+
+static struct {
+	const certfuzz_target_v1 *target;
+	int out_fd;
+	uint32_t max_frame;
+	uint32_t max_batch;
+	cf_wbuf in; /* the payload of the frame being handled */
+	cf_wbuf out; /* frames other than verdicts */
+	cf_sink sink;
+} w = { .max_frame = DEFAULT_MAX_FRAME, .max_batch = DEFAULT_MAX_BATCH };
+
+static bool write_all(const uint8_t *p, size_t n)
+{
+	while (n > 0) {
+		ssize_t k = write(w.out_fd, p, n);
+
+		if (k < 0) {
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		p += k;
+		n -= (size_t)k;
+	}
+	return true;
+}
+
+/* Reads up to n octets; fewer only at the end of the input or on an error. */
+static size_t read_full(uint8_t *p, size_t n)
+{
+	size_t got = 0;
+
+	while (got < n) {
+		ssize_t k = read(STDIN_FILENO, p + got, n - got);
+
+		if (k < 0 && errno == EINTR)
+			continue;
+		if (k <= 0)
+			break;
+		got += (size_t)k;
+	}
+	return got;
+}
+
+static void cleanup(void)
+{
+	free(w.in.p);
+	wb_free(&w.out);
+	sink_free(&w.sink);
+}
+
+/* Sends ERROR once, as the spec asks of a worker that meets an invalid
+ * frame or cannot go on, and stops. msg is ASCII. */
+static void fatal(const char *msg)
+{
+	size_t n = strlen(msg);
+
+	w.out.len = 0;
+	w.out.failed = false;
+	wb_u32(&w.out, (uint32_t)n);
+	wb_u8(&w.out, MSG_ERROR);
+	wb_put(&w.out, msg, n);
+	if (!w.out.failed)
+		(void)write_all(w.out.p, w.out.len);
+	fprintf(stderr, "certfuzz-worker: %s\n", msg);
+	exit(1);
+}
+
+/* Writes a frame whose payload is already in w.out after a header
+ * placeholder, checking it against max_frame. */
+static void send_out_frame(uint8_t type)
+{
+	size_t payload;
+
+	if (w.out.failed)
+		fatal("out of memory");
+	payload = w.out.len - HEADER_LEN;
+	if (payload > w.max_frame)
+		fatal("a frame does not fit max_frame");
+	for (int i = 0; i < 4; i++)
+		w.out.p[i] = (uint8_t)((uint32_t)payload >> (8 * i));
+	w.out.p[4] = type;
+	if (!write_all(w.out.p, w.out.len))
+		exit(1);
+}
+
+static void start_out_frame(void)
+{
+	w.out.len = 0;
+	w.out.failed = false;
+	wb_put(&w.out, "\0\0\0\0\0", HEADER_LEN);
+}
+
+/* Reads the next frame into w.in. False is the clean end of the input
+ * between two frames, which means BYE. */
+static bool read_frame(uint8_t *type, bool first)
+{
+	uint8_t h[HEADER_LEN];
+	uint32_t len;
+	size_t have = 0;
+
+	if (read_full(h, 1) == 0)
+		return false;
+	if (read_full(h + 1, HEADER_LEN - 1) != HEADER_LEN - 1)
+		fatal("end of input inside a frame header");
+	len = (uint32_t)h[0] | (uint32_t)h[1] << 8 | (uint32_t)h[2] << 16 |
+	      (uint32_t)h[3] << 24;
+	*type = h[4];
+	if (*type < MSG_HELLO || *type > MSG_BYE)
+		fatal("unknown message type");
+	if (len > w.max_frame)
+		fatal("frame exceeds max_frame");
+	if (first && (*type != MSG_HELLO || len != HELLO_LEN))
+		fatal("the first frame is not a valid HELLO");
+
+	while (have < len) {
+		size_t want = len - have;
+		size_t chunk = have > 65536 ? have : 65536;
+		size_t got;
+
+		if (want > chunk)
+			want = chunk;
+		if (have + want > w.in.cap) {
+			uint8_t *p = realloc(w.in.p, have + want);
+
+			if (p == NULL)
+				fatal("out of memory");
+			w.in.p = p;
+			w.in.cap = have + want;
+		}
+		got = read_full(w.in.p + have, want);
+		have += got;
+		if (got < want)
+			fatal("end of input inside a frame");
+	}
+	w.in.len = have;
+	return true;
+}
+
+static void read_preamble(void)
+{
+	uint8_t pre[PREAMBLE_LEN];
+	unsigned version;
+
+	if (read_full(pre, PREAMBLE_LEN) != PREAMBLE_LEN)
+		fatal("end of input inside the preamble");
+	if (memcmp(pre, MAGIC, sizeof(MAGIC)) != 0)
+		fatal("bad magic in the preamble");
+	version = (unsigned)pre[4] | (unsigned)pre[5] << 8;
+	/* The worker implements version 1 only: it answers with it, and stops
+	 * if the host's newest is older. */
+	if (version < PROTOCOL_VERSION)
+		fatal("the host speaks no protocol version this worker implements");
+}
+
+static void on_hello(void)
+{
+	cf_reader r;
+	uint16_t version;
+	uint32_t max_frame;
+	uint32_t max_batch;
+
+	rd_init(&r, w.in.p, w.in.len);
+	version = rd_u16(&r);
+	max_frame = rd_u32(&r);
+	max_batch = rd_u32(&r);
+	if (r.err != NULL || rd_left(&r) != 0)
+		fatal("invalid HELLO");
+	if (version != PROTOCOL_VERSION)
+		fatal("HELLO version differs from the preamble");
+	if (max_frame < MIN_FRAME || max_frame > HARD_MAX_FRAME || max_batch < 1 ||
+	    max_batch > HARD_MAX_BATCH)
+		fatal("HELLO limits out of range");
+	w.max_frame = max_frame;
+	w.max_batch = max_batch;
+	sink_init(&w.sink, max_frame);
+}
+
+static void put_str(const char *s)
+{
+	size_t n = s == NULL ? 0 : strlen(s);
+
+	if (s != NULL && !utf8_valid((const uint8_t *)s, n))
+		fatal("shim bug: a handshake string is not UTF-8");
+	wb_bytes(&w.out, s, n);
+}
+
+/* An id list from a mask of CF_BIT(id), ids 1 to max_id. */
+static void put_id_list(uint32_t mask, unsigned max_id)
+{
+	uint32_t valid = ((1u << (max_id + 1)) - 1) & ~1u;
+	unsigned count = 0;
+
+	if ((mask & ~valid) != 0)
+		fatal("shim bug: an unassigned id in a handshake mask");
+	for (unsigned id = 1; id <= max_id; id++)
+		count += (mask >> id) & 1u;
+	wb_u16(&w.out, (uint16_t)count);
+	for (unsigned id = 1; id <= max_id; id++) {
+		if ((mask >> id) & 1u)
+			wb_u8(&w.out, (uint8_t)id);
+	}
+}
+
+static void put_sig_algs(const cf_handshake *h)
+{
+	unsigned prev = 0;
+
+	if (h->sig_alg_count > UINT16_MAX || (h->sig_alg_count > 0 && h->sig_algs == NULL))
+		fatal("shim bug: bad sig_alg table");
+	wb_u16(&w.out, (uint16_t)h->sig_alg_count);
+	for (size_t i = 0; i < h->sig_alg_count; i++) {
+		const cf_sig_alg_entry *e = &h->sig_algs[i];
+		unsigned key = (unsigned)e->op << 8 | e->sig_alg;
+
+		if (e->op < CF_OP_PARSE || e->op > CF_OP_VERIFY || e->sig_alg < CF_SIG_RSA_PKCS1_SHA1 ||
+		    e->sig_alg > CF_SIG_DSA_SHA256 || key <= prev)
+			fatal("shim bug: sig_alg entries are unassigned or not strictly ascending");
+		prev = key;
+		wb_u8(&w.out, e->op);
+		wb_u8(&w.out, e->sig_alg);
+		wb_bool(&w.out, e->has_sizes != 0);
+		if (e->has_sizes) {
+			wb_u32(&w.out, e->min_bits);
+			wb_u32(&w.out, e->max_bits);
+		}
+	}
+}
+
+static void send_handshake(void)
+{
+	const cf_handshake *h = w.target->handshake;
+
+	start_out_frame();
+	wb_u32(&w.out, h->contract_version);
+	put_str(h->name);
+	put_str(h->version);
+	put_str(h->build);
+	put_id_list(h->ops, CF_OP_VERIFY);
+	put_sig_algs(h);
+	put_id_list(h->fields, CF_FIELD_SUBJECT_ALT_NAME);
+	put_id_list(h->features, CF_FEATURE_REJECTS_TRAILING_DATA);
+	send_out_frame(MSG_HANDSHAKE);
+}
+
+typedef struct request {
+	uint8_t op;
+	const uint8_t *a;
+	size_t a_len;
+	const uint8_t *b; /* the issuer SPKI of a Verify */
+	size_t b_len;
+} request;
+
+static void read_request(cf_reader *r, request *q)
+{
+	memset(q, 0, sizeof(*q));
+	q->op = rd_u8(r);
+	if (r->err != NULL)
+		return;
+	if (q->op != CF_OP_PARSE && q->op != CF_OP_VERIFY) {
+		r->err = "unassigned op in BATCH";
+		return;
+	}
+	q->a = rd_bytes(r, &q->a_len);
+	if (q->op == CF_OP_VERIFY)
+		q->b = rd_bytes(r, &q->b_len);
+}
+
+static void answer(const request *q, uint32_t index)
+{
+	char msg[160];
+
+	sink_begin(&w.sink, q->op, index);
+	if ((w.target->handshake->ops & CF_BIT(q->op)) == 0)
+		cf_unsupported(&w.sink, 0, NULL, 0);
+	else if (q->op == CF_OP_PARSE)
+		w.target->parse(&w.sink, q->a, q->a_len);
+	else
+		w.target->verify(&w.sink, q->a, q->a_len, q->b, q->b_len);
+	if (w.sink.misuse == NULL && !w.sink.done)
+		w.sink.misuse = "the shim returned without a verdict";
+	if (w.sink.misuse != NULL) {
+		snprintf(msg, sizeof(msg), "shim bug: %s", w.sink.misuse);
+		fatal(msg);
+	}
+	if (!write_all(w.sink.frame.p, w.sink.frame.len))
+		exit(1);
+}
+
+static void on_batch(void)
+{
+	cf_reader r;
+	request q;
+	uint32_t count;
+
+	/* The whole message is checked before any request runs. */
+	rd_init(&r, w.in.p, w.in.len);
+	count = rd_u32(&r);
+	if (r.err != NULL)
+		fatal("truncated BATCH");
+	if (count > w.max_batch)
+		fatal("BATCH exceeds max_batch");
+	if (count > rd_left(&r) / MIN_REQUEST)
+		fatal("BATCH count exceeds the payload");
+	for (uint32_t i = 0; i < count; i++) {
+		read_request(&r, &q);
+		if (r.err != NULL)
+			fatal(r.err);
+	}
+	if (rd_left(&r) != 0)
+		fatal("octets after the last request of BATCH");
+
+	rd_init(&r, w.in.p, w.in.len);
+	(void)rd_u32(&r);
+	for (uint32_t i = 0; i < count; i++) {
+		read_request(&r, &q);
+		if (r.err != NULL)
+			fatal("internal error: a validated BATCH no longer decodes");
+		answer(&q, i);
+	}
+	start_out_frame();
+	send_out_frame(MSG_BATCH_END);
+}
+
+static void load_target(void)
+{
+	const certfuzz_target_v1 *t = certfuzz_target_v1_get();
+
+	if (t == NULL || t->abi_version != CERTFUZZ_TARGET_ABI_VERSION ||
+	    t->struct_size < sizeof(*t) || t->handshake == NULL || t->parse == NULL ||
+	    t->verify == NULL)
+		fatal("shim bug: not a certfuzz target v1");
+	w.target = t;
+}
+
+int main(void)
+{
+	uint8_t type;
+	bool first = true;
+
+	/* Whatever the shim or its library prints must not become a frame. */
+	w.out_fd = dup(STDOUT_FILENO);
+	if (w.out_fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+		return 1;
+	atexit(cleanup);
+
+	wb_put(&w.out, MAGIC, sizeof(MAGIC));
+	wb_u16(&w.out, PROTOCOL_VERSION);
+	if (w.out.failed || !write_all(w.out.p, w.out.len))
+		return 1;
+
+	load_target();
+	read_preamble();
+	while (read_frame(&type, first)) {
+		switch (type) {
+		case MSG_HELLO:
+			if (!first)
+				fatal("unexpected HELLO");
+			on_hello();
+			send_handshake();
+			break;
+		case MSG_BATCH:
+			on_batch();
+			break;
+		case MSG_BYE:
+			if (w.in.len != 0)
+				fatal("BYE with a payload");
+			return 0;
+		case MSG_ERROR:
+			if (!utf8_valid(w.in.p, w.in.len))
+				fatal("the text of ERROR is not UTF-8");
+			fputs("certfuzz-worker: the host sent ERROR: ", stderr);
+			if (w.in.len > 0)
+				fwrite(w.in.p, 1, w.in.len, stderr);
+			fputc('\n', stderr);
+			return 1;
+		default:
+			fatal("unexpected message for the state of the session");
+		}
+		first = false;
+	}
+	return 0;
+}

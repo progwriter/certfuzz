@@ -51,6 +51,11 @@ Required tools:
 - Optional, for the adapters workspace once it depends on aws-lc-sys or ring: a C compiler (`cc`). Without it
   `cargo xtask adapters` skips with a reason, and `ci` prints `SKIP (ring needs a C compiler ... which is not installed)`.
 
+- Optional, for the C workers of `adapters/c`: cmake, ninja and a C compiler (`cc`) with the sanitizer runtimes of its
+  `-fsanitize=address,undefined`. Without cmake, ninja or `cc`, `cargo xtask build-c-adapters` skips with a reason and `ci`
+  prints `SKIP (... not installed)` for the `c-adapters` step; the tests that run the workers then pass without running
+  them.
+
 Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subcommands.
 `cargo xtask adapters` runs fmt, clippy, tests and `cargo deny` (with `adapters/rust/deny.toml`) on the separate
 `adapters/rust` workspace, which the root workspace excludes, and fails if any profile of either workspace sets
@@ -72,6 +77,17 @@ a node of the TBS before it is signed or of the signed certificate, trailing oct
 past the last deviation is a configuration error.
 Its `parity` test checks that generation there matches `crates/certfuzz/tests/parity.golden`; after an intended change
 to generation run `cargo test -p certfuzz --all-features --test parity -- --ignored bless` and commit the file.
+`adapters/c` holds the C side of the process transport: `include/certfuzz_target.h` is the ABI between the generic worker
+(`worker/`: the framing loop in `worker.c`, the verdict encoder behind the sink API in `sink.c`, the byte primitives in
+`wire.c`) and a shim for one library, and `dummy/shim.c` is a shim that wraps no library and does what the bytes of the
+request say (accept with a field view, reject, crash, hang, break the sink rules). `cargo xtask build-c-adapters` builds
+each worker with cmake and ninja (`-Wall -Wextra -Werror -std=c11`) into `target/c/<lib>/<variant>/certfuzz-worker`, in a
+`plain` and an `asan` (AddressSanitizer and UBSan) variant; `ci` runs it as the `c-adapters` step before the tests.
+`crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the dummy worker through `host::process`, and feeds
+the sanitized worker every truncation and single-octet mutation of a session and compares what it does with the Rust
+codec's reading of the same bytes. It skips what is not built. Fetching and building the libraries comes with their shims.
+`release-check` requires the SPDX line of AGENTS.md on the first line of every tracked `.rs` (`// SPDX-...`), `.c` and `.h`
+(`/* SPDX-... */`) file and every `CMakeLists.txt` or `.cmake` file (`# SPDX-...`).
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without
 it the pattern gate is skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
 

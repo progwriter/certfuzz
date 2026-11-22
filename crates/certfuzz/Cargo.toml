@@ -69,6 +69,11 @@ doc = false
 name = "process"
 required-features = ["host-subprocess"]
 
+# Runs the C worker that `cargo xtask build-c-adapters` builds, if it is there.
+[[test]]
+name = "c_worker"
+required-features = ["host-subprocess"]
+
 [dependencies]
 thiserror = "2"
 certfuzz-target = { path = "../certfuzz-target", version = "0.0.0" }

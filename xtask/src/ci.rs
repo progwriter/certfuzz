@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{Outcome, adapters, duvet, layers, release};
+use crate::{Outcome, adapters, c_adapters, duvet, layers, release};
 
 const MSRV_TOOLCHAIN: &str = "1.98";
 
@@ -15,6 +15,7 @@ enum Action {
         env: Vec<(&'static str, &'static str)>,
     },
     Adapters,
+    CAdapters,
     Layers,
     Duvet,
     ReleaseCheck,
@@ -115,6 +116,11 @@ fn steps(nextest: bool) -> Vec<Step> {
             ],
         ),
     ];
+    // Before the tests: the process tests run the dummy C worker it builds.
+    v.push(Step {
+        name: "c-adapters".to_owned(),
+        action: Action::CAdapters,
+    });
     v.extend(test_steps(nextest));
     // The digests of generated certificates must not depend on the features
     // the crate is built with; the tests above build it with all of them.
@@ -224,6 +230,7 @@ fn execute(step: &Step, root: &Path) -> Result<Outcome, String> {
             }
         }
         Action::Adapters => adapters::run(root),
+        Action::CAdapters => c_adapters::run(root),
         Action::Layers => layers::run(root).map(|()| Outcome::Ran),
         Action::Duvet => duvet::run(root, false),
         Action::ReleaseCheck => release::run(root),
@@ -432,6 +439,14 @@ mod tests {
         assert!(!line.contains("PASS"), "{line}");
         assert!(summary_line("fmt", &Status::Pass, took).contains("PASS"));
         assert!(summary_line("fmt", &Status::Fail, took).contains("FAIL"));
+    }
+
+    #[test]
+    fn c_adapters_are_built_before_the_tests_that_run_them() {
+        let n = names(false);
+        let build = n.iter().position(|s| s == "c-adapters").unwrap();
+        let tests = n.iter().position(|s| s.starts_with("tests")).unwrap();
+        assert!(build < tests);
     }
 
     #[test]

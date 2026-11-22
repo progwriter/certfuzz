@@ -12,6 +12,22 @@ use crate::Outcome;
 
 const PATTERNS_FILE: &str = ".release-check-patterns";
 const SPDX_HEADER: &str = "// SPDX-License-Identifier: Apache-2.0";
+const SPDX_HEADER_C: &str = "/* SPDX-License-Identifier: Apache-2.0 */";
+const SPDX_HEADER_CMAKE: &str = "# SPDX-License-Identifier: Apache-2.0";
+
+/// The first line a tracked file must have, by its name.
+fn required_header(file: &str) -> Option<&'static str> {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    if file.ends_with(".rs") {
+        Some(SPDX_HEADER)
+    } else if file.ends_with(".c") || file.ends_with(".h") {
+        Some(SPDX_HEADER_C)
+    } else if name == "CMakeLists.txt" || file.ends_with(".cmake") {
+        Some(SPDX_HEADER_CMAKE)
+    } else {
+        None
+    }
+}
 
 /// Parses one regex per line; blank lines and `#` comments are skipped.
 pub fn parse_patterns(text: &str) -> Result<Vec<Regex>, String> {
@@ -32,8 +48,8 @@ pub fn matching_lines(patterns: &[Regex], text: &str) -> Vec<usize> {
         .collect()
 }
 
-pub fn has_spdx_header(text: &str) -> bool {
-    text.lines().next() == Some(SPDX_HEADER)
+pub fn has_header(text: &str, header: &str) -> bool {
+    text.lines().next() == Some(header)
 }
 
 fn tracked_files(root: &Path) -> Result<Vec<String>, String> {
@@ -83,8 +99,10 @@ pub fn run(root: &Path) -> Result<Outcome, String> {
             }
         };
         let text = String::from_utf8_lossy(&bytes);
-        if file.ends_with(".rs") && !has_spdx_header(&text) {
-            errors.push(format!("{file}:1: missing `{SPDX_HEADER}` header"));
+        if let Some(header) = required_header(file)
+            && !has_header(&text, header)
+        {
+            errors.push(format!("{file}:1: missing `{header}` header"));
         }
         if let Some(patterns) = &patterns {
             for line in matching_lines(patterns, &text) {
@@ -126,8 +144,34 @@ mod tests {
 
     #[test]
     fn spdx_header_must_be_first_line() {
-        assert!(has_spdx_header(&format!("{SPDX_HEADER}\nfn main() {{}}\n")));
-        assert!(!has_spdx_header(&format!("\n{SPDX_HEADER}\n")));
-        assert!(!has_spdx_header("//! docs\n"));
+        assert!(has_header(
+            &format!("{SPDX_HEADER}\nfn main() {{}}\n"),
+            SPDX_HEADER
+        ));
+        assert!(!has_header(&format!("\n{SPDX_HEADER}\n"), SPDX_HEADER));
+        assert!(!has_header("//! docs\n", SPDX_HEADER));
+    }
+
+    #[test]
+    fn each_source_kind_needs_its_own_header_style() {
+        assert_eq!(required_header("a/b.rs"), Some(SPDX_HEADER));
+        assert_eq!(required_header("adapters/c/x.c"), Some(SPDX_HEADER_C));
+        assert_eq!(
+            required_header("adapters/c/include/x.h"),
+            Some(SPDX_HEADER_C)
+        );
+        assert_eq!(
+            required_header("adapters/c/CMakeLists.txt"),
+            Some(SPDX_HEADER_CMAKE)
+        );
+        assert_eq!(required_header("README.md"), None);
+        assert_eq!(required_header("docs/CMakeLists.txt.md"), None);
+        // A C file with the Rust style, or a CMake file with the C style, fails.
+        assert!(!has_header(SPDX_HEADER, SPDX_HEADER_C));
+        assert!(!has_header(SPDX_HEADER_C, SPDX_HEADER_CMAKE));
+        assert!(has_header(
+            &format!("{SPDX_HEADER_C}\n#include <x.h>\n"),
+            SPDX_HEADER_C
+        ));
     }
 }
