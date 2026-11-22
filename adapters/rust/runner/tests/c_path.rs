@@ -933,30 +933,48 @@ fn the_order_of_the_intermediates_decides_a_greedy_choice() {
 
 // ---- Malformed pools ----
 
-/// A certificate of the pool that does not decode, or that has trailing
-/// bytes, is the library's reject; one that is in neither list is not
-/// looked at.
+/// An intermediate or anchor that does not decode, or that has trailing
+/// bytes, is left out (spec 5.7): next to a valid path the chain is still
+/// accepted, and on the path it is as if it were missing. A leaf that does
+/// not decode is the library's Encoding reject. A certificate in neither
+/// list is not looked at.
 #[test]
-fn a_pool_certificate_that_does_not_decode_is_rejected() {
+fn certificates_that_do_not_decode_are_left_out_but_the_leaf() {
     let case = plain_case(1);
     let context = path_context(&case.context);
     let path = reachable(&case).expect("a path").to_vec();
     let ca = usize::try_from(path[1]).expect("an index");
-    let mut garbage = Pool::of(&case);
-    garbage.certs[ca] = vec![0x30, 0x03, 0x02, 0x01];
-    let mut trailing = Pool::of(&case);
-    trailing.certs[ca].push(0);
+    let garbage = vec![0x30, 0x03, 0x02, 0x01];
+    let extra = u32::try_from(case.certs.len()).expect("small");
+    let mut beside = Pool::of(&case);
+    beside.certs.push(garbage.clone());
+    beside.certs.push(vec![0x30, 0x80]);
+    beside.intermediates.insert(0, extra);
+    beside.anchors.insert(0, extra + 1);
+    let mut garbage_ca = Pool::of(&case);
+    garbage_ca.certs[ca] = garbage.clone();
+    let mut trailing_ca = Pool::of(&case);
+    trailing_ca.certs[ca].push(0);
+    let mut garbage_leaf = Pool::of(&case);
+    garbage_leaf.certs[usize::try_from(case.leaf).expect("an index")] = garbage.clone();
     let mut unused = Pool::of(&case);
     unused.certs.push(vec![0xff]);
     each_lib(|lib, host| {
-        for pool in [&garbage, &trailing] {
+        assert_eq!(
+            ask_pool(host, &case, &beside, &context),
+            Answer::Accepted(path.clone()),
+            "{lib}"
+        );
+        for pool in [&garbage_ca, &trailing_ca] {
             let answer = ask_pool(host, &case, pool, &context);
-            assert_eq!(
-                answer.class(),
-                Some(RejectClass::Encoding),
-                "{lib}: {answer:?}"
-            );
+            assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
         }
+        let answer = ask_pool(host, &case, &garbage_leaf, &context);
+        assert_eq!(
+            answer.class(),
+            Some(RejectClass::Encoding),
+            "{lib}: {answer:?}"
+        );
         assert_eq!(
             ask_pool(host, &case, &unused, &context),
             Answer::Accepted(path.clone()),

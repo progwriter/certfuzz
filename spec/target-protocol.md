@@ -301,7 +301,9 @@ pool.
 No two certificates of the pool are equal octet strings: the host does not send a request whose pool has two (it reports
 the request as not run), so a target that finds a certificate it chose by its bytes maps it back to one index. A target
 that cannot map the anchor or an intermediate it chose back to one index (its library hands back a copy that it cannot
-compare with the pool, say) reports the first index of the pool that matches.
+compare with the pool, say) reports the first index of the pool that matches. A certificate in `intermediates` or
+`anchors` that the target cannot decode (or that has bytes after it) is left out, as if it were not offered, and the
+target answers as it would without it; a leaf that it cannot decode is a Reject, of the class of the decoder's error.
 
 The time is any `i64`, before the epoch included; certfuzz generates times after it. A target whose library cannot
 represent a negative time MAY reject the request, with a detail that starts with `shim:` (5.4).

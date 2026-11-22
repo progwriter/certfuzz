@@ -223,19 +223,22 @@ static void reject_queued(cf_sink *sink, cf_reject_class fallback_cls, const cha
 /* ---- Decoding ---- */
 
 /* Decodes one certificate and checks that it is all of the input. On
- * failure the verdict has been given. */
+ * failure the verdict has been given, unless sink is NULL. */
 static X509 *decode(cf_sink *sink, const uint8_t *der, size_t len)
 {
 	const uint8_t *p = der;
 	X509 *x;
 
 	if (len > (size_t)INT32_MAX) {
-		reject_with(sink, CF_REJECT_ENCODING, "shim: input too long");
+		if (sink != NULL)
+			reject_with(sink, CF_REJECT_ENCODING, "shim: input too long");
 		return NULL;
 	}
 	x = d2i_X509(NULL, &p, (long)len);
 	if (x == NULL) {
-		reject_queued(sink, 0, "d2i_X509 failed");
+		if (sink != NULL)
+			reject_queued(sink, 0, "d2i_X509 failed");
+		ERR_clear_error();
 		return NULL;
 	}
 	if ((size_t)(p - der) != len) {
@@ -244,7 +247,8 @@ static X509 *decode(cf_sink *sink, const uint8_t *der, size_t len)
 		snprintf(text, sizeof text, "shim: %zu bytes of trailing data after the certificate",
 			 len - (size_t)(p - der));
 		X509_free(x);
-		reject_with(sink, CF_REJECT_ENCODING, text);
+		if (sink != NULL)
+			reject_with(sink, CF_REJECT_ENCODING, text);
 		return NULL;
 	}
 	return x;
@@ -783,7 +787,7 @@ static void path_free(path_state *s)
 }
 
 /* The certificate at `at`, decoded once. On failure the verdict has been
- * given. */
+ * given, unless sink is NULL. */
 static X509 *pool_cert(cf_sink *sink, path_state *s, const cf_bytes *certs, uint32_t at)
 {
 	if (s->pool[at] == NULL)
@@ -1061,21 +1065,23 @@ static void ossl_path(cf_sink *sink, const cf_bytes *certs, size_t cert_count, u
 	target = pool_cert(sink, &s, certs, leaf);
 	if (target == NULL)
 		goto out;
+	/* An intermediate or anchor that does not decode is left out (spec 5.7),
+	 * as a TLS stack leaves out a certificate it cannot use. */
 	for (size_t i = 0; i < intermediate_count; i++) {
-		X509 *x = pool_cert(sink, &s, certs, intermediates[i]);
+		X509 *x = pool_cert(NULL, &s, certs, intermediates[i]);
 
 		if (x == NULL)
-			goto out;
+			continue;
 		if (!sk_X509_push(s.untrusted, x)) {
 			reject_with(sink, CF_REJECT_OTHER, "shim: out of memory");
 			goto out;
 		}
 	}
 	for (size_t i = 0; i < anchor_count; i++) {
-		X509 *x = pool_cert(sink, &s, certs, anchors[i]);
+		X509 *x = pool_cert(NULL, &s, certs, anchors[i]);
 
 		if (x == NULL)
-			goto out;
+			continue;
 		if (!in_list(anchors, i, anchors[i]) && !X509_STORE_add_cert(s.store, x)) {
 			reject_with(sink, CF_REJECT_OTHER, "shim: X509_STORE_add_cert failed");
 			goto out;
