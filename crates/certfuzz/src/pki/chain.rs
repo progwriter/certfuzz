@@ -538,7 +538,7 @@ fn wrong_issuer_name() -> Name {
 #[derive(Clone, Debug)]
 struct Shape {
     basic: Option<BasicConstraints>,
-    usage: KeyUsage,
+    usage: Option<KeyUsage>,
     eku: Option<ExtKeyUsage>,
     san: Option<SubjectAltName>,
     constraints: Option<NameConstraints>,
@@ -552,11 +552,11 @@ impl Shape {
         let ca = matches!(role, Role::Root | Role::Ca);
         Self {
             basic: ca.then(|| BasicConstraints::ca(None)),
-            usage: if ca {
+            usage: Some(if ca {
                 KeyUsage::from_bits(KeyUsage::KEY_CERT_SIGN.bits() | KeyUsage::CRL_SIGN.bits())
             } else {
                 KeyUsage::DIGITAL_SIGNATURE
-            },
+            }),
             eku: None,
             san: (role == Role::Leaf).then(|| SubjectAltName {
                 names: names.iter().map(PeerName::general_name).collect(),
@@ -570,7 +570,7 @@ impl Shape {
     fn extensions(&self, parts: &CertParts, tc: &mut TestCase) -> Result<Vec<Node>, Stop> {
         let mut list: Vec<Extension> = Vec::new();
         list.extend(self.basic.map(|b| b.to_extension()));
-        list.push(self.usage.to_extension());
+        list.extend(self.usage.map(|u| u.to_extension()));
         list.extend(self.eku.as_ref().map(ExtKeyUsage::to_extension));
         list.extend(self.san.as_ref().map(|san| san.to_extension(false)));
         list.extend(self.constraints.as_ref().map(NameConstraints::to_extension));
@@ -621,10 +621,11 @@ impl EdgeBuild {
             EdgeDefect::NotCa => self.shape.basic = Some(BasicConstraints::end_entity()),
             EdgeDefect::NoBasicConstraints => self.shape.basic = None,
             EdgeDefect::NoKeyCertSign => {
-                self.shape.usage = KeyUsage::from_bits(
+                self.shape.usage = Some(KeyUsage::from_bits(
                     KeyUsage::DIGITAL_SIGNATURE.bits() | KeyUsage::CRL_SIGN.bits(),
-                );
+                ));
             }
+            EdgeDefect::CaNoKeyUsage => self.shape.usage = None,
             EdgeDefect::PathLenExceeded => {
                 let limit = cas_below.checked_sub(1).ok_or_else(|| tc.reject())?;
                 let limit = u64::try_from(limit).map_err(|_| tc.reject())?;
@@ -894,6 +895,7 @@ mod tests {
         let mut ids = context_ids(case);
         let stops = match defect {
             EdgeDefect::EkuMissingServerAuth => case.context.purpose == Some(Purpose::ServerAuth),
+            EdgeDefect::CaNoKeyUsage => false,
             _ => true,
         };
         if stops {
@@ -1055,7 +1057,9 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), EdgeDefect::ALL.len(), "{seen:?}");
-        assert_eq!(reasons.len(), EdgeDefect::ALL.len(), "{reasons:?}");
+        // Every defect but the keyUsage-free CA, which stops nothing.
+        assert_eq!(reasons.len(), EdgeDefect::ALL.len() - 1, "{reasons:?}");
+        assert!(!reasons.contains("pki.chain.ca-no-key-usage"));
         for defect in EdgeDefect::ALL {
             assert!(!defect.applies(0, 5), "{defect:?}");
         }
@@ -1143,6 +1147,38 @@ else:
             assert_eq!(defects.len(), 1, "{kind:?}");
             assert_eq!(defects[0].1, kind);
         }
+    }
+
+    #[test]
+    fn a_ca_without_key_usage_is_labelled_and_reachable() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If a key usage extension is present, verify that the
+        //# keyCertSign bit is set.
+        let pool = KeyPool::new(17);
+        let profile = profile(kinds()).with_defects_max(1);
+        let case = shrunk(&profile, &pool, |c| {
+            defects_of(c)
+                .iter()
+                .any(|&(_, d)| d == EdgeDefect::CaNoKeyUsage)
+        });
+        let [(edge, EdgeDefect::CaNoKeyUsage)] = defects_of(&case)[..] else {
+            panic!("{:?}", defects_of(&case));
+        };
+        let subject = case.graph.edges[edge].subject;
+        assert_eq!(case.graph.entities[subject].role, Role::Ca);
+        assert!(matches!(case.expected, Expectation::Reachable(_)));
+        let at = case.graph.pool.iter().position(|&e| e == edge).unwrap();
+        assert!(
+            case.labels[at]
+                .iter()
+                .any(|l| l.id == "pki.chain.ca-no-key-usage")
+        );
+        // The extension is gone, and the other CAs keep theirs.
+        let has_key_usage =
+            |der: &[u8]| der.windows(5).any(|w| w == [0x06, 0x03, 0x55, 0x1d, 0x0f]);
+        assert!(!has_key_usage(&case.certs[at]));
+        assert!(has_key_usage(&case.certs[case.anchors[0] as usize]));
     }
 
     #[test]

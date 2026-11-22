@@ -70,6 +70,15 @@ pub(super) const WRONG_ISSUER_NAME: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// Not a defect: a CA without keyUsage, which path validation accepts
+/// (6.1.4 (n) checks keyCertSign only if the extension is present). The
+/// label is intent: the path stays reachable.
+pub(super) const CA_NO_KEY_USAGE: Label = Label {
+    id: "pki.chain.ca-no-key-usage",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 /// Context-dependent: only a context that asks for server authentication
 /// makes a leaf without that purpose stop a path. Not a rule of section 6.
 pub(super) const EKU_MISSING_SERVER_AUTH: Label = Label {
@@ -150,6 +159,10 @@ pub enum EdgeDefect {
     /// The context's peer name is not in the leaf's subjectAltName; the leaf
     /// edge only. It changes the context, not the certificate.
     LeafPeerNameMismatch,
+    /// Not a defect but a variant that stops nothing: a CA certificate
+    /// without keyUsage, which 6.1.4 (n) allows. Drawn like the defects so
+    /// that it shrinks away the same way.
+    CaNoKeyUsage,
 }
 
 /// The extension or field a defect changes: two defects of one family on
@@ -158,13 +171,14 @@ pub enum EdgeDefect {
 pub(super) enum Family {
     Validity,
     BasicConstraints,
+    KeyUsage,
     Other(EdgeDefect),
 }
 
 impl EdgeDefect {
     /// Every defect, in the order a draw shrinks through: the first is the
     /// simplest.
-    pub const ALL: [EdgeDefect; 11] = [
+    pub const ALL: [EdgeDefect; 12] = [
         Self::Expired,
         Self::NotYetValid,
         Self::NotCa,
@@ -176,9 +190,11 @@ impl EdgeDefect {
         Self::EkuMissingServerAuth,
         Self::NameConstraintsExclude,
         Self::LeafPeerNameMismatch,
+        Self::CaNoKeyUsage,
     ];
 
-    /// The label of the rule this defect breaks.
+    /// The label of the rule this defect breaks (for
+    /// [`EdgeDefect::CaNoKeyUsage`], of the rule it keeps).
     pub fn label(self) -> Label {
         match self {
             Self::Expired => EXPIRED,
@@ -192,6 +208,7 @@ impl EdgeDefect {
             Self::EkuMissingServerAuth => EKU_MISSING_SERVER_AUTH,
             Self::NameConstraintsExclude => NAME_CONSTRAINTS_EXCLUDE,
             Self::LeafPeerNameMismatch => LEAF_PEER_NAME_MISMATCH,
+            Self::CaNoKeyUsage => CA_NO_KEY_USAGE,
         }
     }
 
@@ -220,6 +237,7 @@ impl EdgeDefect {
             Self::NotCa | Self::NoBasicConstraints | Self::PathLenExceeded => {
                 Family::BasicConstraints
             }
+            Self::NoKeyCertSign | Self::CaNoKeyUsage => Family::KeyUsage,
             other => Family::Other(other),
         }
     }
@@ -237,7 +255,8 @@ impl EdgeDefect {
             Self::NotCa
             | Self::NoBasicConstraints
             | Self::NoKeyCertSign
-            | Self::NameConstraintsExclude => is_ca,
+            | Self::NameConstraintsExclude
+            | Self::CaNoKeyUsage => is_ca,
             Self::PathLenExceeded => is_ca && id + 2 < count,
             Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch => id > 0 && id + 1 == count,
         }

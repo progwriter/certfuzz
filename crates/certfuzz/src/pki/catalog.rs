@@ -278,6 +278,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("pki.chain.leaf-peer-name-mismatch", CHAIN_LABEL),
     ("pki.chain.max-depth-exceeded", CHAIN_LABEL),
     ("pki.chain.explicit-policy-unmet", CHAIN_LABEL),
+    ("pki.chain.ca-no-key-usage", CHAIN_LABEL),
 ];
 
 /// Why the `pki.chain.*` labels are excluded: they say what is wrong with a
