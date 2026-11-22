@@ -19,7 +19,8 @@
 //!   [`Name::to_node_with_empty_rdn`]) whose labels are `pki.*` with kind
 //!   [`LabelKind::ValidDer`]: the bytes are valid DER, a rule of the profile
 //!   is broken;
-//! - engine generators for them ([`generate`]);
+//! - engine generators for them ([`generate`]), and for minimal conforming
+//!   v3 certificates ([`generate::certificates`]);
 //! - [`SeedRng`], a `rand_core` 0.10 source over a 32-byte seed from a
 //!   case, on the engine's pinned PRNG, for key material and signatures;
 //! - the [`Signer`] trait with its [`KeySigner`] enum, and the [`KeyPool`]

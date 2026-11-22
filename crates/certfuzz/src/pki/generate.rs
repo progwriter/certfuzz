@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Engine generators for the certificate building blocks: conforming
-//! values only; violations are applied to them afterwards.
+//! Engine generators for the certificate building blocks and for minimal
+//! certificates: conforming values only; violations are applied to them
+//! afterwards.
 
+use super::certificate::{Extension, Tbs, assemble};
+use super::keys::{KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn, StringType, preferred_string_type};
 use super::oid::{self, Arcs};
 use super::serial::Serial;
+use super::signer::Signer;
 use super::time::{Time, Validity};
-use crate::asn1::CivilTime;
+use crate::asn1::{CivilTime, EncodeLimits, Label, collect_labels, encode, octet_string};
 use crate::engine::{
     Generator, SpanLabel, Stop, TestCase, booleans, bytes, integers, labeled, vec,
 };
@@ -17,6 +21,11 @@ const ATTRIBUTE: SpanLabel = SpanLabel::from_name("pki.attribute");
 const TIME: SpanLabel = SpanLabel::from_name("pki.time");
 const VALIDITY: SpanLabel = SpanLabel::from_name("pki.validity");
 const SERIAL: SpanLabel = SpanLabel::from_name("pki.serial");
+const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
+
+/// The OID of the extension that generated certificates may carry: under
+/// an arbitrary private arc, so that no profile gives it a meaning.
+const OPAQUE_EXTENSION: Arcs = &[1, 3, 6, 1, 4, 1, 99999, 1];
 
 /// The attribute types names are drawn from.
 const ATTRIBUTES: &[Arcs] = &[
@@ -142,6 +151,46 @@ pub fn serials() -> impl Generator<Serial> {
         let mut magnitude = vec![u8::try_from(first).map_err(|_| Stop::Invalid)?];
         magnitude.extend(bytes(8..=19).draw(tc)?);
         Serial::from_magnitude(&magnitude).map_err(|_| tc.reject())
+    })
+}
+
+/// Minimal conforming v3 certificates, as DER and the labels of the tree
+/// (none, while only conforming parts are generated): a random serial
+/// number, issuer, validity and subject, the subject's key from the pool and
+/// the signature of another key of the same kind, and either no extension
+/// or one non-critical extension under a private OID with an OCTET STRING
+/// value. Which keys it uses is an index each, shrinking to key 0.
+pub fn certificates(pool: &KeyPool, kind: KeyKind) -> impl Generator<(Vec<u8>, Vec<Label>)> + '_ {
+    labeled(CERTIFICATE, move |tc: &mut TestCase| {
+        let (_, issuer_key) = pool.draw(tc, kind)?;
+        let (_, subject_key) = pool.draw(tc, kind)?;
+        let serial = serials().draw(tc)?;
+        let issuer = names().draw(tc)?;
+        let validity = validities().draw(tc)?;
+        let subject = names().draw(tc)?;
+        let mut tbs = Tbs::new(
+            issuer_key.signature_algorithm(),
+            serial.to_node(),
+            issuer.to_node(),
+            validity.to_node(),
+            subject.to_node(),
+            subject_key.subject_public_key_info(),
+        );
+        if booleans().draw(tc)? {
+            let value = octet_string(&bytes(0..=8).draw(tc)?);
+            let extension = Extension::new(OPAQUE_EXTENSION, false, value);
+            tbs.extensions
+                .push(extension.to_node().map_err(|_| Stop::Invalid)?);
+        }
+        let signature_index = tbs.signature_index();
+        let certificate =
+            assemble(tbs.to_node(), signature_index, issuer_key).map_err(|_| tc.reject())?;
+        let der = encode(&certificate, &EncodeLimits::default()).map_err(|_| Stop::Invalid)?;
+        let labels = collect_labels(&certificate)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect();
+        Ok((der, labels))
     })
 }
 
@@ -318,5 +367,61 @@ mod tests {
         let mut want = vec![1];
         want.extend([0; 8]);
         assert_eq!(serial.contents(), want);
+    }
+
+    fn kinds() -> Vec<KeyKind> {
+        vec![
+            #[cfg(feature = "ed25519")]
+            KeyKind::Ed25519,
+            #[cfg(feature = "ec")]
+            KeyKind::Ecdsa(crate::pki::Curve::P256),
+            #[cfg(feature = "rsa")]
+            KeyKind::Rsa(2048),
+            #[cfg(feature = "ml-dsa")]
+            KeyKind::MlDsa(crate::pki::Level::L44),
+            #[cfg(feature = "dsa")]
+            KeyKind::Dsa,
+        ]
+    }
+
+    #[test]
+    fn generated_certificates_parse_back_with_no_facts_and_no_labels() {
+        let pool = KeyPool::new(1);
+        let mut extensions = [0, 0];
+        for kind in kinds() {
+            for seed in 0..12 {
+                let (der, labels) = certificates(&pool, kind)
+                    .draw(&mut case(seed))
+                    .expect("draws");
+                assert!(labels.is_empty(), "{kind:?} seed {seed}");
+                let parsed = parse(&der, Limits::default()).expect("parses");
+                assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+                let again = parsed.to_node().expect("one root");
+                assert_eq!(encode(&again, &EncodeLimits::default()).unwrap(), der);
+                let root = parsed.node(parsed.roots()[0]).expect("a root");
+                let tbs = parsed.node(parsed.children(root)[0]).expect("the TBS");
+                let tbs_children = parsed.children(tbs).len();
+                assert!([7, 8].contains(&tbs_children), "{tbs_children}");
+                extensions[tbs_children - 7] += 1;
+            }
+        }
+        assert!(extensions.iter().all(|&n| n > 0), "{extensions:?}");
+    }
+
+    #[test]
+    fn certificates_shrink_to_the_simplest_serial_and_no_extension() {
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        let (der, _) = certificates(&pool, kind)
+            .draw(&mut simplest())
+            .expect("draws");
+        let parsed = parse(&der, Limits::default()).expect("parses");
+        let root = parsed.node(parsed.roots()[0]).unwrap();
+        let tbs = parsed.node(parsed.children(root)[0]).unwrap();
+        assert_eq!(parsed.children(tbs).len(), 7);
+        let serial = parsed.node(parsed.children(tbs)[1]).unwrap();
+        assert_eq!(parsed.bytes(&serial.contents), [1, 0, 0, 0, 0, 0, 0, 0, 0]);
     }
 }
