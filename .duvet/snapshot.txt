@@ -29,6 +29,20 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:    is zero.
     TEXT[implementation,test]: GeneralizedTime values MUST NOT include fractional seconds.
 
+SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8410
+  SECTION: [Curve25519 and Curve448 Algorithm Identifiers](#section-3)
+    TEXT[implementation,test]:    all of the OIDs, the parameters MUST be absent.
+
+  SECTION: [Subject Public Key Fields](#section-4)
+    TEXT[implementation,test]: subjectPublicKey contains the byte stream of the public key.  The
+    TEXT[implementation,test]:       algorithms defined in this document always encode the public key
+    TEXT[implementation,test]:       as an exact multiple of 8 bits.
+
+  SECTION: [EdDSA Signatures](#section-6)
+    TEXT[implementation]:    The same algorithm identifiers are used for signatures as are used
+    TEXT[implementation]:    for public keys.  When used to identify signature algorithms, the
+    TEXT[implementation]:    parameters MUST be absent.
+
 SPECIFICATION: [1. INTRODUCTION](.duvet/specifications/cabforum/BR.md)
   SECTION: [7.1.3.1.1 RSA](#7-1-3-1-1-rsa)
     TEXT[implementation]: The CA SHALL indicate an RSA key using the `rsaEncryption` (OID: 1.2.840.113549.1.1.1) algorithm identifier. The parameters MUST be present, and MUST be an explicit NULL.

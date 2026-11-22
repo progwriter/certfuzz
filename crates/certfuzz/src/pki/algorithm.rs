@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `AlgorithmIdentifier` builders for the SubjectPublicKeyInfo and signature
 //! algorithms the CA/Browser Forum Baseline Requirements permit (7.1.3),
-//! encoded byte for byte as they prescribe.
+//! encoded byte for byte as they prescribe, and Ed25519 (RFC 8410).
 
 use super::oid::{self, Arcs};
 use crate::asn1::{Class, Node, Tag, explicit, integer_u64, null, oid as oid_node, sequence};
@@ -55,6 +55,8 @@ pub enum PublicKeyAlgorithm {
     Rsa,
     /// ECDSA on a named curve.
     Ecdsa(Curve),
+    /// Ed25519 (RFC 8410), which the Baseline Requirements do not list.
+    Ed25519,
 }
 
 /// A signature algorithm with the parameters the Baseline Requirements fix.
@@ -68,6 +70,9 @@ pub enum SignatureAlgorithm {
     /// ECDSA with the hash that goes with the signing key's curve: SHA-256
     /// for P-256, SHA-384 for P-384, SHA-512 for P-521.
     Ecdsa(Curve),
+    /// Ed25519 in pure mode (RFC 8410), which the Baseline Requirements do
+    /// not list.
+    Ed25519,
 }
 
 fn context(number: u32) -> Tag {
@@ -110,11 +115,20 @@ fn ecdsa_key(curve: Curve) -> Node {
     sequence(vec![oid_node(oid::EC_PUBLIC_KEY), oid_node(named_curve)])
 }
 
-/// The `AlgorithmIdentifier` of a SubjectPublicKeyInfo (BR 7.1.3.1).
+//= https://www.rfc-editor.org/rfc/rfc8410#section-3
+//= type=implementation
+//# all of the OIDs, the parameters MUST be absent.
+fn ed25519() -> Node {
+    sequence(vec![oid_node(oid::ED25519)])
+}
+
+/// The `AlgorithmIdentifier` of a SubjectPublicKeyInfo (BR 7.1.3.1; RFC 8410
+/// section 3 for Ed25519).
 pub fn public_key_algorithm(algorithm: PublicKeyAlgorithm) -> Node {
     match algorithm {
         PublicKeyAlgorithm::Rsa => rsa_key(),
         PublicKeyAlgorithm::Ecdsa(curve) => ecdsa_key(curve),
+        PublicKeyAlgorithm::Ed25519 => ed25519(),
     }
 }
 
@@ -155,13 +169,20 @@ fn ecdsa(curve: Curve) -> Node {
     })])
 }
 
-/// The signature `AlgorithmIdentifier` of a certificate (BR 7.1.3.2): both
-/// the `signature` field of the TBSCertificate and `signatureAlgorithm`.
+//= https://www.rfc-editor.org/rfc/rfc8410#section-6
+//= type=implementation
+//# The same algorithm identifiers are used for signatures as are used
+//# for public keys.  When used to identify signature algorithms, the
+//# parameters MUST be absent.
+/// The signature `AlgorithmIdentifier` of a certificate (BR 7.1.3.2; RFC
+/// 8410 sections 3 and 6 for Ed25519): both the `signature` field of the
+/// TBSCertificate and `signatureAlgorithm`.
 pub fn signature_algorithm(algorithm: SignatureAlgorithm) -> Node {
     match algorithm {
         SignatureAlgorithm::RsaPkcs1(hash) => rsa_pkcs1(hash),
         SignatureAlgorithm::RsaPss(hash) => rsa_pss(hash),
         SignatureAlgorithm::Ecdsa(curve) => ecdsa(curve),
+        SignatureAlgorithm::Ed25519 => ed25519(),
     }
 }
 
@@ -313,8 +334,25 @@ mod tests {
     }
 
     #[test]
+    fn ed25519_identifiers_are_the_oid_alone_for_keys_and_signatures() {
+        //= https://www.rfc-editor.org/rfc/rfc8410#section-3
+        //= type=test
+        //# all of the OIDs, the parameters MUST be absent.
+        let want = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
+        assert_eq!(
+            der(&public_key_algorithm(PublicKeyAlgorithm::Ed25519)),
+            want
+        );
+        assert_eq!(der(&signature_algorithm(SignatureAlgorithm::Ed25519)), want);
+    }
+
+    #[test]
     fn every_identifier_parses_back_without_facts() {
-        let mut nodes = vec![public_key_algorithm(PublicKeyAlgorithm::Rsa)];
+        let mut nodes = vec![
+            public_key_algorithm(PublicKeyAlgorithm::Rsa),
+            public_key_algorithm(PublicKeyAlgorithm::Ed25519),
+            signature_algorithm(SignatureAlgorithm::Ed25519),
+        ];
         for curve in [Curve::P256, Curve::P384, Curve::P521] {
             nodes.push(public_key_algorithm(PublicKeyAlgorithm::Ecdsa(curve)));
             nodes.push(signature_algorithm(SignatureAlgorithm::Ecdsa(curve)));

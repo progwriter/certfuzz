@@ -21,25 +21,37 @@
 //!   is broken;
 //! - engine generators for them ([`generate`]);
 //! - [`SeedRng`], a `rand_core` 0.10 source over a 32-byte seed from a
-//!   case, on the engine's pinned PRNG, for key material and signatures.
+//!   case, on the engine's pinned PRNG, for key material and signatures;
+//! - the [`Signer`] trait with its [`KeySigner`] enum, and the [`KeyPool`]
+//!   that derives and keeps the keys, from which a case draws an index
+//!   only; Ed25519 (RFC 8410) is the first family, behind the `ed25519`
+//!   feature.
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
 
 mod algorithm;
+#[cfg(feature = "ed25519")]
+mod ed25519;
 pub mod generate;
+mod keys;
 mod name;
 pub mod oid;
 mod rng;
 mod serial;
+mod signer;
 mod time;
 
 pub use algorithm::{
     Curve, Hash, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm, signature_algorithm,
 };
+#[cfg(feature = "ed25519")]
+pub use ed25519::Ed25519Signer;
+pub use keys::{KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 pub use name::{Attribute, EmptyRdn, Name, Rdn, StringType, empty_issuer, preferred_string_type};
 pub use rng::SeedRng;
 pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
+pub use signer::{KeySigner, SignError, Signer};
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
 
 #[cfg(doc)]

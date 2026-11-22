@@ -10,11 +10,16 @@ rust-version.workspace = true
 authors.workspace = true
 
 [features]
-default = ["cli"]
+default = ["cli", "ed25519"]
 # Gates the `cli` module and the binary; will pull in clap and anyhow once a
-# subcommand exists. Other features (crypto families, host transports, serde)
-# are deferred until the code that uses them lands.
+# subcommand exists.
 cli = []
+# Ed25519 keys and signatures (RFC 8410) on ed25519-dalek. On by default: it
+# is the cheapest family (13.5 us per signature, a small dependency tree), so
+# a default build can sign. Without it `KeyKind` and `KeySigner` have no
+# variant. Other features (crypto families, host transports, serde) are
+# deferred until the code that uses them lands.
+ed25519 = ["dep:ed25519-dalek"]
 
 [[bin]]
 name = "certfuzz"
@@ -24,6 +29,7 @@ required-features = ["cli"]
 [dependencies]
 thiserror = "2"
 rand_core = { version = "0.10", default-features = false }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

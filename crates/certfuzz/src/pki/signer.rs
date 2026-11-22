@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Signing keys behind one trait, and the built-in key families.
+
+use crate::asn1::Node;
+
+/// Why a signature could not be made.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SignError {
+    /// The key or the backend refused to sign.
+    #[error("signing failed: {0}")]
+    Failed(String),
+}
+
+/// A key that signs and describes itself, so that a certificate can be built
+/// around it.
+///
+/// [`KeySigner`] holds the built-in keys. The trait exists for a second
+/// implementation, a signer injected by the issuance differential, which
+/// signs with a stack under test.
+pub trait Signer {
+    /// The `AlgorithmIdentifier` of the signatures, for the `signature` field
+    /// of the TBSCertificate and for `signatureAlgorithm`.
+    fn signature_algorithm(&self) -> Node;
+
+    /// The SubjectPublicKeyInfo of the key.
+    fn subject_public_key_info(&self) -> Node;
+
+    /// The raw signature over `message`: for Ed25519 its 64 octets. Callers
+    /// wrap it (a BIT STRING, and for ECDSA a SEQUENCE of two INTEGERs
+    /// first), so that its encoding can be varied.
+    ///
+    /// # Errors
+    ///
+    /// [`SignError`] if the key cannot sign.
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError>;
+}
+
+/// The built-in keys, one variant per enabled family.
+///
+/// Without any family feature there is no value of this type.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum KeySigner {
+    /// An Ed25519 key.
+    #[cfg(feature = "ed25519")]
+    Ed25519(super::ed25519::Ed25519Signer),
+}
+
+impl KeySigner {
+    fn key(&self) -> &dyn Signer {
+        match self {
+            #[cfg(feature = "ed25519")]
+            Self::Ed25519(key) => key,
+            #[cfg(not(any(feature = "ed25519")))]
+            _ => match *self {},
+        }
+    }
+}
+
+impl Signer for KeySigner {
+    fn signature_algorithm(&self) -> Node {
+        self.key().signature_algorithm()
+    }
+
+    fn subject_public_key_info(&self) -> Node {
+        self.key().subject_public_key_info()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+        self.key().sign(message)
+    }
+}
