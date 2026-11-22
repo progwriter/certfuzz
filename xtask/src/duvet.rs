@@ -163,10 +163,11 @@ fn check_snapshot_has_no_itu_text(root: &Path) -> Result<(), String> {
     }
 }
 
-/// `update` rewrites the snapshot instead of comparing against it.
+/// `update` rewrites the snapshot (and the list of ITU-T citations) instead
+/// of comparing against them.
 pub fn run(root: &Path, update: bool) -> Result<Outcome, String> {
     specs::verify_sums(&root.join(SUMS))?;
-    annotations::check(root)?;
+    annotations::check(root, update)?;
     if !update {
         check_snapshot_has_no_itu_text(root)?;
     }
@@ -261,12 +262,13 @@ mod tests {
         dir
     }
 
-    /// A project that `run` accepts: the specs are pinned.
+    /// A project that `run` accepts: the specs are pinned and the citations listed.
     fn full_project(name: &str, source: &str) -> PathBuf {
         let dir = project(name);
         let hash = specs::sha256_file(&dir.join(".duvet/specifications/s.md")).unwrap();
         fs::write(dir.join(SUMS), format!("{hash}  s.md\n")).unwrap();
         fs::write(dir.join(SOURCE), source).unwrap();
+        annotations::check(&dir, true).unwrap();
         dir
     }
 
@@ -524,6 +526,15 @@ mod tests {
         .unwrap();
         let e = run(&dir, false).err().expect("must fail");
         assert!(e.contains("not redistributable"), "{e}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run_fails_when_an_itu_annotation_is_deleted_until_update() {
+        let dir = full_project("duvet-run-inv", ITU_CITE);
+        fs::write(dir.join(SOURCE), "").unwrap();
+        let e = run(&dir, false).err().expect("must fail");
+        assert!(e.contains("itu-citations.txt"), "{e}");
         let _ = fs::remove_dir_all(dir);
     }
 

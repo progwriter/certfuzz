@@ -187,6 +187,14 @@ fn push_date_time(out: &mut Vec<u8>, time: &CivilTime, year_width: u32) {
     }
 }
 
+//= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.1
+//= type=implementation
+//# For the purposes of this profile, UTCTime values MUST be expressed in
+//# Greenwich Mean Time (Zulu) and MUST include seconds (i.e., times are
+//# YYMMDDHHMMSSZ), even where the number of seconds is zero.
+//~ .duvet/specifications/itu/x690.md#11-8-2
+//~ type=implementation
+//% The seconds element shall always be present.
 /// UTCTime `YYMMDDHHMMSSZ` (X.690 11.8).
 pub fn utc_time(time: &CivilTime) -> Node {
     let mut text = Vec::with_capacity(13);
@@ -195,6 +203,13 @@ pub fn utc_time(time: &CivilTime) -> Node {
     primitive(number::UTC_TIME, text)
 }
 
+//~ .duvet/specifications/itu/x690.md#11-7-2
+//~ type=implementation
+//% The seconds element shall always be present.
+//~ .duvet/specifications/itu/x690.md#11-7-3
+//~ type=implementation
+//% The fractional-seconds elements, if present, shall omit all trailing zeros; if the elements correspond to 0, they shall
+//% be wholly omitted, and the decimal point element also shall be omitted.
 /// GeneralizedTime `YYYYMMDDHHMMSS[.f]Z` (X.690 11.7): the fraction has no
 /// trailing zeros, is omitted when zero, and uses `.`.
 pub fn generalized_time(time: &CivilTime) -> Node {

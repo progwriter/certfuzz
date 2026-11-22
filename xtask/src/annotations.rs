@@ -12,13 +12,23 @@
 //! - an annotation takes one style throughout, and every citation is
 //!   followed directly by at least one quote line, so a quote that nothing
 //!   checks cannot hide behind the wrong comment prefix;
-//! - `//=` never cites an ITU-T text (`--update` would write its quote into
-//!   the snapshot) and `//~` cites only ITU-T texts (it would escape the
-//!   snapshot gate).
+//! - `//=` cites only an `https://www.rfc-editor.org/` URL or a file pinned
+//!   in `specifications/SHA256SUMS` (compared after resolving `.`, `..` and
+//!   repeated `/` lexically), so it can never cite an ITU-T text, whose quote
+//!   `--update` would write into the snapshot; `//~` cites only ITU-T texts
+//!   (it would escape the snapshot gate);
+//! - the set of ITU-T citations (target and type, no text) is committed in
+//!   `.duvet/itu-citations.txt`, because the ITU pass has no snapshot and
+//!   needs the texts, which are not always present: deleting or changing
+//!   such an annotation fails the gate until `--update`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+const INVENTORY: &str = ".duvet/itu-citations.txt";
+const INVENTORY_HEADER: &str = "# ITU-T citations in the source: target and type only, no ITU-T text.\n\
+# Regenerate with `cargo xtask duvet --update`.\n";
 /// Path fragment of every converted ITU-T text (see `fetch`).
 const ITU_TEXTS: &str = "specifications/itu/";
 
@@ -276,14 +286,74 @@ pub fn scan_tree(root: &Path) -> Result<(Vec<Annotation>, Vec<String>), String> 
     Ok((found, problems))
 }
 
-/// Applies the annotation rules to the sources.
-pub fn check(root: &Path) -> Result<(), String> {
-    let (_, problems) = scan_tree(root)?;
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(problems.join("\n"))
+/// The committed list of ITU-T citations: one `<target> <type>` line per
+/// annotation, sorted.
+pub fn inventory(annotations: &[Annotation]) -> String {
+    let mut lines: Vec<String> = annotations
+        .iter()
+        .filter(|a| a.style == Style::Itu)
+        .map(|a| format!("{} {}", a.target, a.kind))
+        .collect();
+    lines.sort();
+    let mut out = INVENTORY_HEADER.to_owned();
+    for l in lines {
+        out.push_str(&l);
+        out.push('\n');
     }
+    out
+}
+
+fn entries(text: &str) -> BTreeMap<&str, usize> {
+    let mut m = BTreeMap::new();
+    for l in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        *m.entry(l).or_insert(0) += 1;
+    }
+    m
+}
+
+/// Lines (`- removed` / `+ added`) that turn `old` into `new`.
+fn inventory_diff(old: &str, new: &str) -> Vec<String> {
+    let (old, new) = (entries(old), entries(new));
+    let mut out = Vec::new();
+    for (line, &n) in &old {
+        for _ in new.get(line).copied().unwrap_or(0)..n {
+            out.push(format!("- {line}"));
+        }
+    }
+    for (line, &n) in &new {
+        for _ in old.get(line).copied().unwrap_or(0)..n {
+            out.push(format!("+ {line}"));
+        }
+    }
+    out
+}
+
+/// Applies the annotation rules to the sources and compares (or, with
+/// `update`, rewrites) the ITU-T citation list.
+pub fn check(root: &Path, update: bool) -> Result<(), String> {
+    let (found, problems) = scan_tree(root)?;
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    let want = inventory(&found);
+    let path = root.join(INVENTORY);
+    if update {
+        return fs::write(&path, want).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let have = fs::read_to_string(&path)
+        .map_err(|e| format!("{INVENTORY}: {e}; run `cargo xtask duvet --update` to create it"))?;
+    let diff = inventory_diff(&have, &want);
+    if diff.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the ITU-T citations differ from {INVENTORY}; after an intended change run \
+         `cargo xtask duvet --update` and commit the file:\n{}",
+        diff.join("\n")
+    ))
 }
 
 #[cfg(test)]
@@ -455,25 +525,94 @@ mod tests {
         assert!(p[0].contains("escape the snapshot gate"), "{p:?}");
     }
 
+    #[test]
+    fn inventory_lists_only_itu_targets_and_types() {
+        let text = format!(
+            "//~ {ITU}\n//~ type=test\n//% SECRET ITU TEXT\n//= {STD}\n//# free text\n//~ {ITU}\n//% again\n"
+        );
+        let (found, p) = scan(&text);
+        assert!(p.is_empty(), "{p:?}");
+        let inv = inventory(&found);
+        assert!(
+            !inv.contains("SECRET") && !inv.contains("free text"),
+            "{inv}"
+        );
+        let lines: Vec<&str> = inv.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(lines, [format!("{ITU} citation"), format!("{ITU} test")]);
+    }
+
     fn tree(name: &str, source: &str) -> std::path::PathBuf {
         let dir = scratch(name);
         fs::create_dir_all(dir.join("crates/c/src")).unwrap();
+        fs::create_dir_all(dir.join(".duvet")).unwrap();
         fs::write(dir.join("crates/c/src/a.rs"), source).unwrap();
         dir
     }
 
+    fn cite(quote: &str, kind: &str) -> String {
+        format!("//~ {ITU}\n//~ type={kind}\n//% {quote}\nfn f() {{}}\n")
+    }
+
     #[test]
-    fn check_reads_every_rust_file_under_crates() {
-        let dir = tree("ann-tree", "fn f() {}\n");
-        check(&dir).unwrap();
-        fs::create_dir_all(dir.join("crates/d")).unwrap();
+    fn deleting_or_changing_an_itu_annotation_fails_until_update() {
+        let dir = tree("ann-inv", &cite("the quote", "test"));
+        assert!(
+            check(&dir, false)
+                .unwrap_err()
+                .contains("itu-citations.txt")
+        );
+        check(&dir, true).unwrap();
+        check(&dir, false).unwrap();
+        let file = dir.join("crates/c/src/a.rs");
+
+        fs::write(&file, "fn f() {}\n").unwrap();
+        let e = check(&dir, false).unwrap_err();
+        assert!(e.contains(&format!("- {ITU} test")), "{e}");
+
+        fs::write(&file, cite("the quote", "implementation")).unwrap();
+        let e = check(&dir, false).unwrap_err();
+        assert!(e.contains(&format!("- {ITU} test")), "{e}");
+        assert!(e.contains(&format!("+ {ITU} implementation")), "{e}");
+
+        fs::write(&file, cite("the quote", "test").replace("8-3-2", "8-3-3")).unwrap();
+        assert!(check(&dir, false).unwrap_err().contains("8-3-3"));
+
+        let twice = format!("{}{}", cite("a", "test"), cite("b", "test"));
+        fs::write(&file, &twice).unwrap();
+        assert!(
+            check(&dir, false).is_err(),
+            "a second citation of the same clause"
+        );
+        check(&dir, true).unwrap();
+        fs::write(&file, cite("a", "test")).unwrap();
+        assert!(
+            check(&dir, false).is_err(),
+            "deleting one of two identical citations"
+        );
+
+        fs::write(&file, cite("a", "test")).unwrap();
+        check(&dir, true).unwrap();
+        check(&dir, false).unwrap();
+        // The quote is ITU text that the pass with the texts checks; the
+        // list does not hold it.
+        fs::write(&file, cite("another quote", "test")).unwrap();
+        check(&dir, false).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_does_not_hide_a_rule_violation_and_writes_no_itu_text() {
+        let dir = tree("ann-update", &format!("//~ {ITU}\n//# never checked\n"));
+        assert!(check(&dir, true).is_err());
+        assert!(!dir.join(INVENTORY).exists());
         fs::write(
-            dir.join("crates/d/b.rs"),
-            format!("//~ {ITU}\n//# never checked\n"),
+            dir.join("crates/c/src/a.rs"),
+            cite("SECRET ITU TEXT", "test"),
         )
         .unwrap();
-        let e = check(&dir).unwrap_err();
-        assert!(e.contains("crates/d/b.rs:2:"), "{e}");
+        check(&dir, true).unwrap();
+        let written = fs::read_to_string(dir.join(INVENTORY)).unwrap();
+        assert!(!written.contains("SECRET"), "{written}");
         let _ = fs::remove_dir_all(dir);
     }
 }

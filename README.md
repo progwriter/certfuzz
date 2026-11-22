@@ -73,7 +73,10 @@ the source are matched against this text (pypdf 6.19.0 is pinned; add pdftotext'
 checks them (quotes must occur in the clause) when the texts are present and otherwise warns, and `ci` prints
 `SKIP (ITU-T texts not fetched)`. `cargo xtask duvet` also enforces, without Duvet or the texts, that an annotation uses
 one style throughout, that every citation is followed directly by a quote, that `//=` never cites an ITU text (its quote
-would reach the snapshot) and that `//~` cites only ITU texts, and it fails if the committed snapshot mentions one.
+would reach the snapshot) and that `//~` cites only ITU texts, and it fails if the committed snapshot mentions one. The ITU pass has no snapshot and needs the texts, so the
+citations themselves (target and type, never ITU text) are listed in `.duvet/itu-citations.txt`: adding, deleting or
+changing an ITU annotation fails `cargo xtask duvet` until `cargo xtask duvet --update` rewrites the list, whether or not
+the texts are present.
 
 ## Security
 

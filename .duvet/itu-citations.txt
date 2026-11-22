@@ -1,0 +1,5 @@
+# ITU-T citations in the source: target and type only, no ITU-T text.
+# Regenerate with `cargo xtask duvet --update`.
+.duvet/specifications/itu/x690.md#11-7-2 implementation
+.duvet/specifications/itu/x690.md#11-7-3 implementation
+.duvet/specifications/itu/x690.md#11-8-2 implementation

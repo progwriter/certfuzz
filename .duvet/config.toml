@@ -5,23 +5,24 @@
 # Specification texts are committed so CI needs no network. Their sha256 sums
 # are in specifications/SHA256SUMS and are verified by `cargo xtask duvet`.
 #
-# - RFC 5280: https://www.rfc-editor.org/rfc/rfc5280.txt. Duvet finds it in
-#   specifications/www.rfc-editor.org/rfc/ and does not download it.
+# No `[[specification]]` is listed: Duvet then loads only the specifications
+# the source cites, so the snapshot lists the cited lines and not every
+# requirement of every text. Quotes are still checked against the committed
+# texts (an annotation on a text that is absent is an error).
+#
+# - RFC 5280: cited as https://www.rfc-editor.org/rfc/rfc5280#section-<n>.
+#   Duvet finds rfc5280.txt in specifications/www.rfc-editor.org/rfc/ and does
+#   not download it.
 # - CA/Browser Forum TLS Baseline Requirements v2.3.1 (ballot SC104), the file
 #   docs/BR.md of https://github.com/cabforum/servercert at commit
-#   3574ae809e5f909b58ee4c26b7bac4a3b9e78421 (CC BY 4.0; see NOTICE).
+#   3574ae809e5f909b58ee4c26b7bac4a3b9e78421 (CC BY 4.0; see NOTICE), cited as
+#   .duvet/specifications/cabforum/BR.md#<section>.
 #
 # ITU-T X.680 and X.690 are not redistributable and are handled by itu.toml.
 '$schema' = "https://awslabs.github.io/duvet/config/v0.4.0.json"
 
 [[source]]
 pattern = "crates/**/*.rs"
-
-[[specification]]
-source = "https://www.rfc-editor.org/rfc/rfc5280"
-
-[[specification]]
-source = ".duvet/specifications/cabforum/BR.md"
 
 [report.html]
 enabled = false
