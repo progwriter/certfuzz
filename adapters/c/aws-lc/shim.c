@@ -47,9 +47,11 @@ static const cf_sig_alg_entry SIG_ALGS[] = { ALGS(CF_OP_VERIFY) ALGS(CF_OP_PATH)
  * check_policy(); the anchor's validity in internal_verify() and its
  * basicConstraints in check_chain_extensions() (must_be_ca for every
  * certificate above the leaf); name constraints of the five kinds in
- * nc_match_single() of v3_ncons.c. Not a backtracking builder: find_issuer()
- * takes the first issuer of the right name and key identifier (a time-valid
- * one if there is one), and with TRUSTED_FIRST no alternative chain is tried.
+ * nc_match_single() of v3_ncons.c. Not a backtracking builder: an issuer
+ * matches by name, key identifier and keyCertSign (X509_check_issued()), and
+ * find_issuer() for the intermediates and X509_STORE_CTX_get1_issuer() in
+ * x509_lu.c for the store take the first match that is valid at the time, or
+ * else the last match; with TRUSTED_FIRST no alternative chain is tried.
  */
 static const cf_handshake HANDSHAKE = {
 	.contract_version = CERTFUZZ_CONTRACT_VERSION,

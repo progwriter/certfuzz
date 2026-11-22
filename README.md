@@ -96,11 +96,12 @@ algorithms and RSA sizes it verifies, the fields it reports) and the few calls t
 them), `X509_verify` against `d2i_PUBKEY` of the issuer SPKI, and the path operation on `X509_verify_cert`: the anchors
 in an `X509_STORE` (no default paths, no configuration), the intermediates as the untrusted stack, `PARTIAL_CHAIN` and
 `TRUSTED_FIRST`, the time always set, `NEVER_CHECK_SUBJECT`, the purpose, peer name, depth and policy inputs only when
-the request has them, `X509_STRICT` for OpenSSL, and the chain of `X509_STORE_CTX_get0_chain` mapped back to the pool
-by the objects the shim decoded (all in the handshake's build string). Each shim declares the path features its
-library's source shows (cited in the shim). The typed extensions are not declared: the libraries
-decode them on use, so a certificate whose extension does not decode is still parsed, and there is nothing exact to
-report. The worker of a library is built when its library is, into `target/c/<lib>/plain/certfuzz-worker`.
+the request has them, and `X509_STRICT` for OpenSSL (these knobs are in the handshake's build string). The chain of
+`X509_STORE_CTX_get0_chain` is mapped back to the pool by the objects the shim decoded and cut at its first anchor.
+Each shim declares the path features its library's source shows (cited in the shim). The typed extensions are not
+declared: the libraries decode them on use, so a certificate whose extension does not decode is still parsed, and there
+is nothing exact to report. The worker of a library is built when its library is, into
+`target/c/<lib>/plain/certfuzz-worker`.
 `cargo xtask build-c-adapters` builds each worker with cmake and ninja (`-Wall -Wextra -Werror -std=c11`) into
 `target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan) variant; `ci` runs
 it as the `c-adapters` step before the tests. `crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the

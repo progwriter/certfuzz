@@ -16,7 +16,7 @@ use certfuzz::asn1::{
     Body, Class, ConstructedBit, EncodeLimits, LengthForm, Limits, Node, Parsed, ParsedNode, Path,
     Tag, TagForm, encode, node_at_mut, parse,
 };
-use certfuzz::diff::Differential;
+use certfuzz::diff::{ADAPTER_DETAIL_PREFIX, Differential};
 use certfuzz::engine::{Budget, Choice, Generator, Rng, TestCase};
 use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::generate::tbs_parts;
@@ -769,6 +769,13 @@ fn trailing_data_is_rejected_for_parse_and_verify() {
             };
             assert_eq!(reject.class, RejectClass::Encoding, "{lib}");
             assert!(reject.detail.contains("trailing"), "{}", reject.detail);
+            // The shim's reject, which the differential marks as such
+            // (`TargetReport::adapter_reject`).
+            assert!(
+                reject.detail.starts_with(ADAPTER_DETAIL_PREFIX),
+                "{}",
+                reject.detail
+            );
         }
         let mut padded = spki.clone();
         padded.push(0);
@@ -776,6 +783,11 @@ fn trailing_data_is_rejected_for_parse_and_verify() {
             panic!("{lib}: accepted trailing data after the SPKI");
         };
         assert_eq!(reject.class, RejectClass::Encoding, "{lib}");
+        assert!(
+            reject.detail.starts_with(ADAPTER_DETAIL_PREFIX),
+            "{}",
+            reject.detail
+        );
     });
 }
 

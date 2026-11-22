@@ -53,10 +53,12 @@ static const cf_sig_alg_entry SIG_ALGS[] = { ALGS(CF_OP_VERIFY) ALGS(CF_OP_PATH)
  * internal_verify() ("also for trust anchor cert") and its basicConstraints in
  * check_extensions() (must_be_ca above the leaf, and cA TRUE under
  * X509_STRICT); name constraints of the five kinds in nc_match_single() of
- * v3_ncons.c. Not a backtracking builder: get0_best_issuer_sk() takes the
- * first issuer by name and key identifier (a time-valid one if there is one,
- * else the latest notAfter), and with TRUSTED_FIRST, the default, build_chain()
- * tries no alternative chain.
+ * v3_ncons.c. Not a backtracking builder: an issuer matches by name, key
+ * identifier and a key of the type of the subject's signature algorithm
+ * (ossl_x509_likely_issued() in v3_purp.c), get0_best_issuer_sk() takes the
+ * first match that is valid at the time, or else the one with the latest
+ * notAfter, and with TRUSTED_FIRST, the default, build_chain() tries no
+ * alternative chain.
  */
 static const cf_handshake HANDSHAKE = {
 	.contract_version = CERTFUZZ_CONTRACT_VERSION,

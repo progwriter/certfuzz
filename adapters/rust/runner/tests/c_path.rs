@@ -598,6 +598,68 @@ fn an_explicit_policy_rejects_a_chain_without_policies() {
     });
 }
 
+/// An OID longer than the shim encodes is the shim's reject, with its own
+/// detail.
+#[test]
+fn a_policy_oid_too_long_for_the_shim_is_its_reject() {
+    let case = plain_case(1);
+    let long = with(&case, |c| {
+        c.policy = Some(PolicyInput {
+            initial: vec![vec![0x01; 70_000]],
+            ..PolicyInput::default()
+        });
+    });
+    each_lib(|lib, host| match ask_in(host, &case, &long) {
+        Answer::Rejected(r) => {
+            assert_eq!(r.class, RejectClass::Other, "{lib}: {r:?}");
+            assert!(
+                r.detail.starts_with("shim:") && r.detail.contains("65535"),
+                "{lib}: {r:?}"
+            );
+        }
+        other => panic!("{lib}: {other:?}"),
+    });
+}
+
+/// A leaf whose TBS signature algorithm has a NULL parameter that its
+/// signatureAlgorithm has not (same algorithm, so the issuer's key still
+/// matches): OpenSSL's X509_STRICT says
+/// X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY before it checks the
+/// signature, which the shim maps to Policy like the other profile checks;
+/// the other two reject it too.
+#[test]
+fn an_inconsistent_signature_algorithm_is_openssls_policy_reject() {
+    let case = plain_case(1);
+    let mut pool = Pool::of(&case);
+    let leaf = usize::try_from(case.leaf).expect("an index");
+    pool.certs[leaf] = edited(&pool.certs[leaf], |c| {
+        children(c, &[0, 2]).push(Node::new(
+            Tag {
+                class: Class::Universal,
+                constructed: false,
+                number: 5,
+            },
+            Body::Primitive(Vec::new()),
+        ));
+    });
+    let context = path_context(&case.context);
+    each_lib(|lib, host| {
+        let answer = ask_pool(host, &case, &pool, &context);
+        eprintln!("{lib}: {answer:?}");
+        match lib {
+            "openssl" => {
+                assert_eq!(answer.class(), Some(RejectClass::Policy), "{answer:?}");
+                let Answer::Rejected(r) = &answer else {
+                    unreachable!()
+                };
+                // X509_verify_cert_error_string of the inconsistency.
+                assert!(r.detail.contains("cert info signature"), "{r:?}");
+            }
+            _ => assert!(answer.class().is_some(), "{lib}: {answer:?}"),
+        }
+    });
+}
+
 /// The private policy of the tests, 1.3.6.1.4.1.99999.2, as arcs and as
 /// content octets.
 const PRIVATE_POLICY: &[u64] = &[1, 3, 6, 1, 4, 1, 99_999, 2];

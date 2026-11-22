@@ -230,7 +230,7 @@ static X509 *decode(cf_sink *sink, const uint8_t *der, size_t len)
 	X509 *x;
 
 	if (len > (size_t)INT32_MAX) {
-		reject_with(sink, CF_REJECT_ENCODING, "input too long");
+		reject_with(sink, CF_REJECT_ENCODING, "shim: input too long");
 		return NULL;
 	}
 	x = d2i_X509(NULL, &p, (long)len);
@@ -239,9 +239,9 @@ static X509 *decode(cf_sink *sink, const uint8_t *der, size_t len)
 		return NULL;
 	}
 	if ((size_t)(p - der) != len) {
-		char text[96];
+		char text[104];
 
-		snprintf(text, sizeof text, "%zu bytes of trailing data after the certificate",
+		snprintf(text, sizeof text, "shim: %zu bytes of trailing data after the certificate",
 			 len - (size_t)(p - der));
 		X509_free(x);
 		reject_with(sink, CF_REJECT_ENCODING, text);
@@ -599,7 +599,7 @@ static void ossl_verify(cf_sink *sink, const uint8_t *cert, size_t cert_len, con
 	if (x == NULL)
 		return;
 	if (spki_len > (size_t)INT32_MAX) {
-		reject_with(sink, CF_REJECT_ENCODING, "issuer SPKI too long");
+		reject_with(sink, CF_REJECT_ENCODING, "shim: issuer SPKI too long");
 		X509_free(x);
 		return;
 	}
@@ -610,9 +610,9 @@ static void ossl_verify(cf_sink *sink, const uint8_t *cert, size_t cert_len, con
 		return;
 	}
 	if ((size_t)(p - spki) != spki_len) {
-		char text[96];
+		char text[104];
 
-		snprintf(text, sizeof text, "%zu bytes of trailing data after the issuer SPKI",
+		snprintf(text, sizeof text, "shim: %zu bytes of trailing data after the issuer SPKI",
 			 spki_len - (size_t)(p - spki));
 		reject_with(sink, CF_REJECT_ENCODING, text);
 	} else {
@@ -664,9 +664,6 @@ static const struct {
 #endif
 #ifdef X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH
 	{ X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH, CF_REJECT_ALGORITHM },
-#endif
-#ifdef X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY
-	{ X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY, CF_REJECT_ALGORITHM },
 #endif
 	{ X509_V_ERR_INVALID_PURPOSE, CF_REJECT_USAGE },
 	{ X509_V_ERR_KEYUSAGE_NO_CERTSIGN, CF_REJECT_USAGE },
@@ -746,6 +743,9 @@ static const struct {
 #ifdef X509_V_ERR_EXTENSIONS_REQUIRE_VERSION_3
 	{ X509_V_ERR_EXTENSIONS_REQUIRE_VERSION_3, CF_REJECT_POLICY },
 #endif
+#ifdef X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY
+	{ X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY, CF_REJECT_POLICY },
+#endif
 };
 
 static cf_reject_class verify_error_class(int err)
@@ -817,7 +817,11 @@ static uint32_t pool_index(const path_state *s, const X509 *x)
 	return UINT32_MAX;
 }
 
-/* An ASN1_OBJECT of OID content octets, through the DER the decoders take. */
+/* The longest OID content object_of() encodes (a two-octet long form). */
+#define MAX_OID_LEN 0xffff
+
+/* An ASN1_OBJECT of OID content octets (at most MAX_OID_LEN), through the
+ * DER the decoders take. */
 static ASN1_OBJECT *object_of(const cf_bytes *oid)
 {
 	uint8_t *der;
@@ -825,7 +829,7 @@ static ASN1_OBJECT *object_of(const cf_bytes *oid)
 	size_t hdr = 2;
 	ASN1_OBJECT *obj = NULL;
 
-	if (oid->len > 0xffff)
+	if (oid->len > MAX_OID_LEN)
 		return NULL;
 	der = malloc(oid->len + 4);
 	if (der == NULL)
@@ -889,8 +893,15 @@ static int set_policy(cf_sink *sink, X509_VERIFY_PARAM *param, const cf_path_con
 	 * X509_policy_check() of policy.c). BoringSSL reads no set as anyPolicy.
 	 */
 	for (size_t i = 0; ok && i < n; i++) {
-		ASN1_OBJECT *obj = object_of(&oids[i]);
+		ASN1_OBJECT *obj;
 
+		if (oids[i].len > MAX_OID_LEN) {
+			reject_with(sink, CF_REJECT_OTHER,
+				    "shim: a policy OID of the request is longer than 65535 octets");
+			ok = 0;
+			break;
+		}
+		obj = object_of(&oids[i]);
 		if (obj == NULL || !sk_ASN1_OBJECT_push(policies, obj)) {
 			ASN1_OBJECT_free(obj);
 			reject_with(sink, CF_REJECT_OTHER,
