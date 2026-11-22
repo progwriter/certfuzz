@@ -34,6 +34,7 @@ use super::br_catalog::br_catalog;
 use super::br_rules::{
     BrRole, DOMAIN_VALIDATED, RESERVED_POLICIES, check_br, max_leaf_validity_days,
 };
+use super::catalog::Built;
 use super::catalog::set;
 use super::certificate::Extension;
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
@@ -658,7 +659,14 @@ impl BrProfile {
             }
         };
         label_br(self.role, &mut certificate, &claims);
-        make_case(&self.config(), pool, tc, &certificate, keys, None)
+        let signer = pool.signer(keys.1.0, keys.1.1).map_err(|_| tc.reject())?;
+        make_case(
+            &self.config(),
+            pool,
+            tc,
+            Built::plain(certificate, signer),
+            keys,
+        )
     }
 }
 

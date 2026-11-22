@@ -5,8 +5,8 @@
 
 #![cfg(feature = "ed25519")]
 
-#[path = "support/parity.rs"]
-mod parity;
+mod support;
+use support::parity;
 
 #[test]
 fn generated_certificates_match_the_golden_digests() {

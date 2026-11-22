@@ -185,14 +185,17 @@ impl<H: Host> Differential<H> {
             return None;
         }
         let (kind, index) = case.issuer;
-        let issuer_spki = self
-            .spkis
-            .entry((case.pool_seed, kind, index))
-            .or_insert_with(|| {
-                let spki = pool.signer(kind, index).ok()?.subject_public_key_info();
-                encode(&spki, &EncodeLimits::default()).ok()
-            })
-            .clone()?;
+        let issuer_spki = match &case.issuer_spki {
+            Some(spki) => spki.clone(),
+            None => self
+                .spkis
+                .entry((case.pool_seed, kind, index))
+                .or_insert_with(|| {
+                    let spki = pool.signer(kind, index).ok()?.subject_public_key_info();
+                    encode(&spki, &EncodeLimits::default()).ok()
+                })
+                .clone()?,
+        };
         Some(Verification {
             requirement: signing(&case.signed_with),
             issuer_spki,

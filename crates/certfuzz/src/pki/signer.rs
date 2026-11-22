@@ -125,6 +125,24 @@ pub enum KeySigner {
 }
 
 impl KeySigner {
+    /// The RSA key, if this is one.
+    #[cfg(feature = "rsa")]
+    pub fn rsa(&self) -> Option<&super::rsa::RsaSigner> {
+        match self {
+            Self::Rsa(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The ECDSA key, if this is one.
+    #[cfg(feature = "ec")]
+    pub fn ecdsa(&self) -> Option<&super::ecdsa::EcdsaSigner> {
+        match self {
+            Self::Ecdsa(key) => Some(key),
+            _ => None,
+        }
+    }
+
     fn key(&self) -> &dyn Signer {
         match self {
             #[cfg(feature = "ed25519")]

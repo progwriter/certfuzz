@@ -60,6 +60,24 @@ pub(super) const SIGNATURE_STALE: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+pub(super) const SPKI_ALGORITHM_KEY_MISMATCH: Label = Label {
+    id: "pki.spki.algorithm-key-mismatch",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.7"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const PSS_PARAMS_MISMATCH: Label = Label {
+    id: "pki.algorithm.pss-params-mismatch",
+    clause: &["https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const ECDSA_HASH_MISMATCH: Label = Label {
+    id: "pki.signature.ecdsa-hash-mismatch",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5480#section-4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 pub(super) const UNIQUE_ID_PRESENT: Label = Label {
     id: "pki.unique-id.present",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.8"],

@@ -8,6 +8,7 @@
 //! are built without their `std` feature, which keeps `getrandom` out of the
 //! build, so nothing here can draw OS randomness.
 
+use super::algorithm::ecdsa_with;
 use super::algorithm::{Curve, Hash, PublicKeyAlgorithm, SignatureAlgorithm};
 use super::signer::{SigScheme, SignError, SignedWith, Signer, unsigned};
 use super::{public_key_algorithm, signature_algorithm};
@@ -184,8 +185,9 @@ impl EcdsaSigner {
     /// The same key, signing with `hash` from now on, whatever the curve:
     /// the digest is truncated or left-padded to the field as ECDSA says
     /// (SEC 1 section 4.1.3), so a P-256 key can sign with SHA-384.
-    /// [`Signer::signature_algorithm`] still names the hash of the curve, so
-    /// a caller that wants the certificate to say what was done replaces it.
+    /// [`Signer::signature_algorithm`] then names that hash
+    /// (`ecdsa-with-SHA384`), which does not match the curve of the Baseline
+    /// Requirements (7.1.3.2.2).
     #[must_use]
     pub fn with_hash(mut self, hash: Hash) -> Self {
         self.hash = hash;
@@ -286,7 +288,11 @@ impl Signer for EcdsaSigner {
         //= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa
         //= type=implementation
         //# If the signing key is P-521, the signature MUST use ECDSA with SHA-512. When encoded, the `AlgorithmIdentifier` MUST be byte-for-byte identical with the following hex-encoded bytes: `300a06082a8648ce3d040304`.
-        signature_algorithm(SignatureAlgorithm::Ecdsa(self.curve()))
+        if self.hash == curve_hash(self.curve()) {
+            signature_algorithm(SignatureAlgorithm::Ecdsa(self.curve()))
+        } else {
+            ecdsa_with(self.hash)
+        }
     }
 
     fn subject_public_key_info(&self) -> Node {

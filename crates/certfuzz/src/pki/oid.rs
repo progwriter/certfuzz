@@ -42,6 +42,10 @@ pub const SECP256R1: Arcs = &[1, 2, 840, 10_045, 3, 1, 7];
 pub const SECP384R1: Arcs = &[1, 3, 132, 0, 34];
 /// secp521r1 (P-521).
 pub const SECP521R1: Arcs = &[1, 3, 132, 0, 35];
+/// ecdsa-with-SHA1 (RFC 3279 section 2.2.3), which the Baseline Requirements
+/// no longer permit.
+#[cfg(feature = "weak-crypto")]
+pub const ECDSA_WITH_SHA1: Arcs = &[1, 2, 840, 10_045, 4, 1];
 /// ecdsa-with-SHA256.
 pub const ECDSA_WITH_SHA256: Arcs = &[1, 2, 840, 10_045, 4, 3, 2];
 /// ecdsa-with-SHA384.

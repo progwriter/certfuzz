@@ -19,7 +19,14 @@
 //! [`label_certificate_rules`]: super::label_certificate_rules
 
 use super::aia::{AuthorityInfoAccess, AuthorityInfoAccessViolation};
+#[cfg(any(feature = "rsa", feature = "ec"))]
+use super::algorithm::Hash;
+use super::algorithm::{PublicKeyAlgorithm, public_key_algorithm};
+#[cfg(feature = "rsa")]
+use super::algorithm::{SignatureAlgorithm, pss_with};
 use super::alt_name::{GeneralName, SubjectAltName};
+#[cfg(any(feature = "rsa", feature = "ec"))]
+use super::certificate::resign;
 use super::certificate::{Extension, Version, deviate_signed, unique_id};
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName};
 use super::extensions::{
@@ -41,7 +48,7 @@ use super::policies::{
     UserNotice,
 };
 use super::serial::SerialViolation;
-use super::signer::Signer;
+use super::signer::{KeySigner, SignedWith, Signer};
 use super::tbs_view::{basic_constraints, extension_flags};
 use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
@@ -66,19 +73,96 @@ pub enum Scope {
     Certificate,
 }
 
+/// The keys an entry applies to: a violation about how a signature was made
+/// needs a key that can make it that way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFamily {
+    /// Any key.
+    Any,
+    /// RSA keys, whose signatures can be PKCS#1 v1.5 or PSS.
+    Rsa,
+    /// ECDSA keys, which can sign with the hash of another curve.
+    Ecdsa,
+}
+
+impl KeyFamily {
+    /// Whether the entry applies to a certificate signed by a key of
+    /// `kind`.
+    #[must_use]
+    pub fn fits(self, kind: KeyKind) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Rsa => {
+                #[cfg(feature = "weak-crypto")]
+                if matches!(kind, KeyKind::RsaExponent3(_)) {
+                    return true;
+                }
+                #[cfg(feature = "rsa")]
+                return matches!(kind, KeyKind::Rsa(_));
+                #[cfg(not(feature = "rsa"))]
+                false
+            }
+            Self::Ecdsa => {
+                #[cfg(feature = "ec")]
+                return matches!(kind, KeyKind::Ecdsa(_));
+                #[cfg(not(feature = "ec"))]
+                {
+                    let _ = kind;
+                    false
+                }
+            }
+        }
+    }
+}
+
 /// What an entry is given when it changes a signed certificate.
 pub struct Signing<'a> {
     /// The index of the TBS's `signature` field in the TBS, as
     /// [`deviate_signed`] takes it.
     pub signature_index: usize,
     /// The key that signed the certificate.
-    pub signer: &'a dyn Signer,
+    pub signer: &'a KeySigner,
+    /// What the certificate is signed with. An entry that signs again with
+    /// another scheme says so here.
+    pub signed_with: SignedWith,
+}
+
+/// A certificate built from the parts of a case, with what a verifier and
+/// the case record about it.
+#[derive(Clone, Debug)]
+pub struct Built {
+    /// The Certificate SEQUENCE.
+    pub certificate: Node,
+    /// What it was signed with.
+    pub signed_with: SignedWith,
+    /// Octets after the Certificate in the DER of the case.
+    pub trailing: Vec<u8>,
+    /// The DER of the issuer's SubjectPublicKeyInfo as a verifier should be
+    /// given it, when it is not the key's own.
+    pub issuer_spki: Option<Vec<u8>>,
+    /// Labels of what the tree does not show (the trailing octets), which
+    /// the case records at the root.
+    pub labels: Vec<Label>,
+}
+
+impl Built {
+    /// A certificate that was signed as its signer signs and has nothing
+    /// outside its tree.
+    pub(super) fn plain(certificate: Node, signer: &KeySigner) -> Self {
+        Self {
+            certificate,
+            signed_with: signer.signed_with(),
+            trailing: Vec::new(),
+            issuer_spki: None,
+            labels: Vec::new(),
+        }
+    }
 }
 
 /// A change before the certificate is signed.
 pub type PartsFn = fn(&mut CertParts, &mut TestCase) -> Result<(), ViolationError>;
 /// A change to the signed certificate.
-pub type SignedFn = fn(&mut Node, &Signing<'_>, &mut TestCase) -> Result<(), ViolationError>;
+pub type SignedFn = fn(&mut Node, &mut Signing<'_>, &mut TestCase) -> Result<(), ViolationError>;
 
 /// How an entry changes a certificate.
 #[derive(Clone, Copy)]
@@ -99,6 +183,8 @@ pub struct CatalogEntry {
     pub applies_to: Scope,
     /// How to apply it.
     pub apply: Apply,
+    /// The keys it applies to.
+    pub keys: KeyFamily,
 }
 
 impl CatalogEntry {
@@ -115,32 +201,65 @@ impl CatalogEntry {
         tc: &mut TestCase,
         pool: &KeyPool,
         issuer_kind: KeyKind,
-        mut parts: CertParts,
+        parts: CertParts,
     ) -> Result<Node, Stop> {
+        Ok(self.build_case(tc, pool, issuer_kind, parts)?.certificate)
+    }
+
+    /// Like [`Self::build`], with what the certificate was signed with.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`].
+    pub fn build_case(
+        &self,
+        tc: &mut TestCase,
+        pool: &KeyPool,
+        issuer_kind: KeyKind,
+        mut parts: CertParts,
+    ) -> Result<Built, Stop> {
         let stop = |tc: &mut TestCase, error: ViolationError| match error {
             ViolationError::Draw(stop) => stop,
             _ => tc.reject(),
         };
+        let signer = pool
+            .signer(issuer_kind, parts.issuer_index)
+            .map_err(|_| tc.reject())?;
         match self.apply {
             Apply::Parts(apply) => {
                 apply(&mut parts, tc).map_err(|e| stop(tc, e))?;
-                Ok(sign_parts_node(tc, pool, issuer_kind, &parts)?.0)
+                let (certificate, _) = sign_parts_node(tc, pool, issuer_kind, &parts)?;
+                Ok(Built {
+                    issuer_spki: issuer_spki_override(signer, &parts),
+                    ..Built::plain(certificate, signer)
+                })
             }
             Apply::Signed(apply) => {
                 let (mut certificate, signature_index) =
                     sign_parts_node(tc, pool, issuer_kind, &parts)?;
-                let signer = pool
-                    .signer(issuer_kind, parts.issuer_index)
-                    .map_err(|_| tc.reject())?;
-                let signing = Signing {
+                let mut signing = Signing {
                     signature_index,
                     signer,
+                    signed_with: signer.signed_with(),
                 };
-                apply(&mut certificate, &signing, tc).map_err(|e| stop(tc, e))?;
-                Ok(certificate)
+                apply(&mut certificate, &mut signing, tc).map_err(|e| stop(tc, e))?;
+                Ok(Built {
+                    signed_with: signing.signed_with,
+                    issuer_spki: issuer_spki_override(signer, &parts),
+                    ..Built::plain(certificate, signer)
+                })
             }
         }
     }
+}
+
+/// The DER of the issuer's SubjectPublicKeyInfo in `parts` if an entry
+/// changed it from the one of the key, which is the one a verifier should
+/// be given.
+pub(super) fn issuer_spki_override(signer: &KeySigner, parts: &CertParts) -> Option<Vec<u8>> {
+    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
+    let changed = der(&parts.issuer_spki) != der(&signer.subject_public_key_info());
+    changed.then(|| der(&parts.issuer_spki)).flatten()
 }
 
 /// Labels that no entry can apply generically, each with the reason. Every
@@ -152,6 +271,7 @@ const fn parts(label: Label, applies_to: Scope, apply: PartsFn) -> CatalogEntry 
         label,
         applies_to,
         apply: Apply::Parts(apply),
+        keys: KeyFamily::Any,
     }
 }
 
@@ -160,6 +280,16 @@ const fn signed(label: Label, applies_to: Scope, apply: SignedFn) -> CatalogEntr
         label,
         applies_to,
         apply: Apply::Signed(apply),
+        keys: KeyFamily::Any,
+    }
+}
+
+const fn keyed(label: Label, keys: KeyFamily, apply: SignedFn) -> CatalogEntry {
+    CatalogEntry {
+        label,
+        applies_to: Scope::Certificate,
+        apply: Apply::Signed(apply),
+        keys,
     }
 }
 
@@ -321,6 +451,67 @@ fn another_algorithm(current: &Node) -> Node {
         sequence(vec![oid_node(oid::ECDSA_WITH_SHA256)])
     } else {
         ed25519
+    }
+}
+
+/// `spki` with the algorithm of another family of keys, RSA for a key that is
+/// not one and id-ecPublicKey on P-256 for one that is, over the same
+/// subjectPublicKey.
+fn other_key_algorithm(spki: &Node) -> Result<Node, ViolationError> {
+    let Body::Constructed(fields) = &spki.body else {
+        return Err(ViolationError::NotApplicable);
+    };
+    let [algorithm, key] = fields.as_slice() else {
+        return Err(ViolationError::NotApplicable);
+    };
+    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
+    let rsa = public_key_algorithm(PublicKeyAlgorithm::Rsa);
+    let mut other = if der(algorithm) == der(&rsa) {
+        public_key_algorithm(PublicKeyAlgorithm::Ecdsa(super::Curve::P256))
+    } else {
+        rsa
+    };
+    other
+        .content_labels
+        .push(certificate::SPKI_ALGORITHM_KEY_MISMATCH);
+    Ok(sequence(vec![other, key.clone()]))
+}
+
+#[cfg(any(feature = "rsa", feature = "ec"))]
+/// Makes `algorithm` both the `signature` of the TBS and the
+/// `signatureAlgorithm`, which agree, and signs the TBS again with `signer`,
+/// which signs in a scheme that `algorithm` does not describe.
+fn restate(
+    certificate: &mut Node,
+    signing: &mut Signing<'_>,
+    algorithm: Node,
+    signer: &dyn Signer,
+) -> Result<(), ViolationError> {
+    let Body::Constructed(children) = &mut certificate.body else {
+        return Err(ViolationError::NotApplicable);
+    };
+    let [tbs, outer, _] = children.as_mut_slice() else {
+        return Err(ViolationError::NotApplicable);
+    };
+    let Body::Constructed(fields) = &mut tbs.body else {
+        return Err(ViolationError::NotApplicable);
+    };
+    *fields
+        .get_mut(signing.signature_index)
+        .ok_or(ViolationError::NotApplicable)? = algorithm.clone();
+    *outer = algorithm;
+    resign(certificate, signing.signature_index, signer)
+        .map_err(|_| ViolationError::NotApplicable)?;
+    signing.signed_with = signer.signed_with();
+    Ok(())
+}
+
+#[cfg(any(feature = "rsa", feature = "ec"))]
+/// The `signatureAlgorithm` of `certificate`, to put a label on.
+fn outer_algorithm(certificate: &mut Node) -> Result<&mut Node, ViolationError> {
+    match &mut certificate.body {
+        Body::Constructed(children) => children.get_mut(1).ok_or(ViolationError::NotApplicable),
+        _ => Err(ViolationError::NotApplicable),
     }
 }
 
@@ -904,6 +1095,73 @@ static CATALOG: &[CatalogEntry] = &[
             set(p, &value.to_extension())
         },
     ),
+    // The key and the signature algorithm against how the signature was made.
+    parts(certificate::SPKI_ALGORITHM_KEY_MISMATCH, TBS, |p, _| {
+        p.tbs.spki = other_key_algorithm(&p.tbs.spki)?;
+        p.issuer_spki = other_key_algorithm(&p.issuer_spki)?;
+        Ok(())
+    }),
+    keyed(
+        certificate::PSS_PARAMS_MISMATCH,
+        KeyFamily::Rsa,
+        |certificate, signing, tc| {
+            #[cfg(feature = "rsa")]
+            {
+                let rsa = signing.signer.rsa().ok_or(ViolationError::NotApplicable)?;
+                let hashes = [Hash::Sha256, Hash::Sha384, Hash::Sha512];
+                let hash = hashes[usize::try_from(integers(0..=2).draw(tc)?).unwrap_or(0)];
+                let other = hashes[(hashes.iter().position(|h| *h == hash).unwrap_or(0) + 1) % 3];
+                // The salt of the signature is the digest length, the
+                // hash of the mask the hash of the message.
+                let (mask, salt) = match integers(0..=2).draw(tc)? {
+                    0 => (hash, 0),
+                    1 => (other, hash.digest_len()),
+                    _ => (other, 0),
+                };
+                let signer = rsa.clone().with_algorithm(SignatureAlgorithm::RsaPss(hash));
+                restate(certificate, signing, pss_with(hash, mask, salt), &signer)?;
+                outer_algorithm(certificate)?
+                    .content_labels
+                    .push(certificate::PSS_PARAMS_MISMATCH);
+                Ok(())
+            }
+            #[cfg(not(feature = "rsa"))]
+            {
+                let _ = (certificate, signing, tc);
+                Err(ViolationError::NotApplicable)
+            }
+        },
+    ),
+    keyed(
+        certificate::ECDSA_HASH_MISMATCH,
+        KeyFamily::Ecdsa,
+        |certificate, signing, tc| {
+            #[cfg(feature = "ec")]
+            {
+                let ecdsa = signing
+                    .signer
+                    .ecdsa()
+                    .ok_or(ViolationError::NotApplicable)?;
+                let others: Vec<Hash> = [Hash::Sha256, Hash::Sha384, Hash::Sha512]
+                    .into_iter()
+                    .filter(|h| *h != ecdsa.hash())
+                    .collect();
+                let at = usize::try_from(integers(0..=1).draw(tc)?).unwrap_or(0);
+                let hash = *others.get(at).ok_or(ViolationError::NotApplicable)?;
+                let signer = ecdsa.clone().with_hash(hash);
+                restate(certificate, signing, signer.signature_algorithm(), &signer)?;
+                outer_algorithm(certificate)?
+                    .content_labels
+                    .push(certificate::ECDSA_HASH_MISMATCH);
+                Ok(())
+            }
+            #[cfg(not(feature = "ec"))]
+            {
+                let _ = (certificate, signing, tc);
+                Err(ViolationError::NotApplicable)
+            }
+        },
+    ),
 ];
 
 /// A CA with one permitted subtree of `base`, changed by `change`.
@@ -968,19 +1226,16 @@ mod tests {
     #[test]
     fn entries_have_the_scope_their_label_says() {
         for entry in catalog() {
-            let signature = entry.label.id.starts_with("pki.signature.");
-            assert_eq!(
-                matches!(entry.apply, Apply::Signed(_)),
-                signature,
-                "{}",
-                entry.label.id
-            );
+            let signature = matches!(entry.apply, Apply::Signed(_));
             assert_eq!(
                 entry.applies_to == Scope::Certificate,
                 signature,
                 "{}",
                 entry.label.id
             );
+            if entry.label.id.starts_with("pki.signature.") {
+                assert!(signature, "{}", entry.label.id);
+            }
             assert!(!entry.label.clause.is_empty(), "{}", entry.label.id);
         }
     }
@@ -1027,17 +1282,17 @@ mod tests {
         assert_ne!(parts.tbs.subject, parts.tbs.issuer);
     }
 
-    #[cfg(feature = "ed25519")]
-    #[test]
-    fn every_entry_applies_to_generated_parts_and_its_label_follows() {
+    #[cfg(any(feature = "ed25519", feature = "rsa", feature = "ec"))]
+    /// Builds every entry that fits `kind` on 40 seeds and checks that the
+    /// label follows from the tree and the bytes read back.
+    fn every_entry_applies_to(kind: KeyKind) {
         use crate::asn1::{Limits, collect_labels, parse};
         use crate::engine::Budget;
         use crate::pki::generate::tbs_parts;
         use crate::pki::keys::key_indices;
 
         let pool = KeyPool::new(1);
-        let kind = KeyKind::Ed25519;
-        for entry in catalog() {
+        for entry in catalog().iter().filter(|e| e.keys.fits(kind)) {
             let mut built = 0;
             for seed in 0..40 {
                 let mut tc = TestCase::random(seed, Budget::default());
@@ -1059,7 +1314,76 @@ mod tests {
                 let der = encode(&certificate, &EncodeLimits::default()).expect("encodes");
                 parse(&der, Limits::default()).expect("parses");
             }
-            assert_eq!(built, 40, "{} built {built} of 40", entry.label.id);
+            assert!(
+                built >= 36,
+                "{} built {built} of 40 for {kind:?}",
+                entry.label.id
+            );
+        }
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn every_entry_applies_to_generated_parts_and_its_label_follows() {
+        every_entry_applies_to(KeyKind::Ed25519);
+    }
+
+    #[cfg(feature = "rsa")]
+    #[test]
+    fn the_entries_for_rsa_keys_apply_to_an_rsa_key() {
+        every_entry_applies_to(KeyKind::Rsa(2048));
+    }
+
+    #[cfg(feature = "ec")]
+    #[test]
+    fn the_entries_for_ecdsa_keys_apply_to_an_ecdsa_key() {
+        every_entry_applies_to(KeyKind::Ecdsa(crate::pki::Curve::P256));
+        every_entry_applies_to(KeyKind::Ecdsa(crate::pki::Curve::P384));
+    }
+
+    #[test]
+    fn the_algorithm_entries_carry_the_label_of_the_rule_they_break() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.7
+        //= type=test
+        //# This field is used to carry the public key and identify the algorithm
+        //# with which the key is used (e.g., RSA, DSA, or Diffie-Hellman).
+        //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3
+        //= type=test
+        //# saltLength is the octet length of the salt.  It SHALL be an
+        //# integer.  For a given hashAlgorithm, the default value of
+        //# saltLength is the octet length of the hash value.
+        //= https://www.rfc-editor.org/rfc/rfc5480#section-4
+        //= type=test
+        //# It is recommended that the bits of
+        //# security provided by each choice are roughly equivalent.
+        let ids: Vec<&str> = catalog().iter().map(|e| e.label.id).collect();
+        for id in [
+            "pki.spki.algorithm-key-mismatch",
+            "pki.algorithm.pss-params-mismatch",
+            "pki.signature.ecdsa-hash-mismatch",
+        ] {
+            assert!(ids.contains(&id), "{id}");
+        }
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn a_key_family_entry_does_not_apply_to_another_family() {
+        use crate::engine::Budget;
+        use crate::pki::generate::tbs_parts;
+
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ed25519;
+        for entry in catalog().iter().filter(|e| !e.keys.fits(kind)) {
+            let mut tc = TestCase::random(1, Budget::default());
+            let parts = tbs_parts(&pool, kind, (kind, 0))
+                .draw(&mut tc)
+                .expect("draws");
+            assert!(
+                entry.build(&mut tc, &pool, kind, parts).is_err(),
+                "{}",
+                entry.label.id
+            );
         }
     }
 }

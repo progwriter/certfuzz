@@ -233,12 +233,21 @@ fn rsa_pss(hash: Hash) -> Node {
     if hash == Hash::Sha1 {
         return sequence(vec![oid_node(oid::RSASSA_PSS), sequence(Vec::new())]);
     }
+    pss_with(hash, hash, hash.digest_len())
+}
+
+/// The `AlgorithmIdentifier` of RSASSA-PSS with `hash`, MGF-1 on `mask_hash`
+/// and `salt_length`, every field written out. [`signature_algorithm`] has
+/// the same hash for both and the digest length; another combination is a
+/// parameter set that a signature made with the standard one does not
+/// satisfy.
+pub(super) fn pss_with(hash: Hash, mask_hash: Hash, salt_length: u64) -> Node {
     let hash_algorithm = explicit(context(0), hash_identifier(hash));
     let mask_generation = explicit(
         context(1),
-        sequence(vec![oid_node(oid::MGF1), hash_identifier(hash)]),
+        sequence(vec![oid_node(oid::MGF1), hash_identifier(mask_hash)]),
     );
-    let salt_length = explicit(context(2), integer_u64(hash.digest_len()));
+    let salt_length = explicit(context(2), integer_u64(salt_length));
     sequence(vec![
         oid_node(oid::RSASSA_PSS),
         sequence(vec![hash_algorithm, mask_generation, salt_length]),
@@ -249,10 +258,22 @@ fn rsa_pss(hash: Hash) -> Node {
 //= type=implementation
 //# The CA SHALL use the appropriate signature algorithm and encoding based upon the signing key used.
 fn ecdsa(curve: Curve) -> Node {
-    sequence(vec![oid_node(match curve {
-        Curve::P256 => oid::ECDSA_WITH_SHA256,
-        Curve::P384 => oid::ECDSA_WITH_SHA384,
-        Curve::P521 => oid::ECDSA_WITH_SHA512,
+    ecdsa_with(match curve {
+        Curve::P256 => Hash::Sha256,
+        Curve::P384 => Hash::Sha384,
+        Curve::P521 => Hash::Sha512,
+    })
+}
+
+/// The `AlgorithmIdentifier` of ECDSA with `hash` whatever the key's
+/// curve (RFC 5758 section 3.2): the identifier does not name the curve.
+pub(super) fn ecdsa_with(hash: Hash) -> Node {
+    sequence(vec![oid_node(match hash {
+        #[cfg(feature = "weak-crypto")]
+        Hash::Sha1 => oid::ECDSA_WITH_SHA1,
+        Hash::Sha256 => oid::ECDSA_WITH_SHA256,
+        Hash::Sha384 => oid::ECDSA_WITH_SHA384,
+        Hash::Sha512 => oid::ECDSA_WITH_SHA512,
     })])
 }
 

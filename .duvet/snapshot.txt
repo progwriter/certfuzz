@@ -69,6 +69,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:    is zero.
     TEXT[implementation,test]: GeneralizedTime values MUST NOT include fractional seconds.
 
+  SECTION: [Subject Public Key Info](#section-4.1.2.7)
+    TEXT[test]:    This field is used to carry the public key and identify the algorithm
+    TEXT[test]:    with which the key is used (e.g., RSA, DSA, or Diffie-Hellman).
+
   SECTION: [Unique Identifiers](#section-4.1.2.8)
     TEXT[implementation,test]:    These fields MUST only appear if the version is 2 or 3 (Section
     TEXT[implementation,test]:    4.1.2.1).  These fields MUST NOT appear if the version is 1.
@@ -197,6 +201,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
     TEXT[implementation,test]:    document MUST support the uncompressed form and MAY support the
     TEXT[implementation,test]:    compressed form of the ECC public key.
 
+  SECTION: [Security Considerations](#section-4)
+    TEXT[test]: It is recommended that the bits of
+    TEXT[test]:    security provided by each choice are roughly equivalent.
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5758
   SECTION: [DSA Signature Algorithm](#section-3.1)
     TEXT[implementation,test]:    When the id-dsa-with-sha224 or id-dsa-with-sha256 algorithm
@@ -235,6 +243,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
     TEXT[implementation,test]:        hashAlgorithm      [0] HashAlgorithm      DEFAULT sha1,
     TEXT[implementation,test]:        maskGenAlgorithm   [1] MaskGenAlgorithm   DEFAULT mgf1SHA1,
     TEXT[implementation,test]:        saltLength         [2] INTEGER            DEFAULT 20,
+    TEXT[test]: saltLength is the octet length of the salt.  It SHALL be an
+    TEXT[test]:       integer.  For a given hashAlgorithm, the default value of
+    TEXT[test]:       saltLength is the octet length of the hash value.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8410
   SECTION: [Curve25519 and Curve448 Algorithm Identifiers](#section-3)

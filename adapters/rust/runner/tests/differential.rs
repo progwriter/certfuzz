@@ -5,7 +5,7 @@
 //! (`docs/design/findings.md`) among the ones the generator can make.
 
 use certfuzz::diff::{Finding, Kind, Report};
-use certfuzz::pki::{KeyKind, KeyPool, profile_from_config};
+use certfuzz::pki::{KeyKind, KeyPool, catalog, profile_from_config};
 use certfuzz_rust::differential;
 use certfuzz_target::Op;
 
@@ -31,6 +31,16 @@ fn kinds() -> [KeyKind; 3] {
     ]
 }
 
+/// A run of `cases` cases that all have the violation of the catalog entry
+/// with the label `label`.
+fn run_entry(kind: KeyKind, label: &str, cases: u64) -> Report {
+    let index = catalog()
+        .iter()
+        .position(|entry| entry.label.id == label)
+        .unwrap_or_else(|| panic!("{label} is not in the catalog"));
+    run(kind, &format!("entry={index}"), cases)
+}
+
 /// The example of a split of `op` whose labels are exactly `labels`.
 fn split<'a>(report: &'a Report, op: Op, labels: &[&str]) -> Option<&'a Finding> {
     report
@@ -52,10 +62,14 @@ fn class(finding: &Finding, class: usize) -> Vec<&str> {
     names
 }
 
-fn assert_known_splits(report: &Report, at: &str) {
+/// The splits that review found by hand, each from the violation that makes
+/// them (a random run finds them too, but by luck).
+fn assert_known_splits(kind: KeyKind) {
+    let at = kind.config_name();
     // X4: duplicate extensions. webpki rejects a duplicate of the extensions
     // it tracks; the other two accept.
-    let duplicate = split(report, Op::Parse, &["pki.extension.duplicate"])
+    let report = run_entry(kind, "pki.extension.duplicate", 60);
+    let duplicate = split(&report, Op::Parse, &["pki.extension.duplicate"])
         .unwrap_or_else(|| panic!("{at}: no split for duplicate extensions"));
     assert_eq!(class(duplicate, 0), [CERT, PARSER], "{at}");
     assert_eq!(class(duplicate, 1), [WEBPKI], "{at}");
@@ -65,23 +79,26 @@ fn assert_known_splits(report: &Report, at: &str) {
     // X10: the signature algorithm inside the TBS is not compared with the
     // outer one by x509-parser's verify; webpki compares at parse time and
     // the x509-cert adapter at verify.
-    let parse = split(report, Op::Parse, &["pki.algorithm.mismatch"])
+    let report = run_entry(kind, "pki.algorithm.mismatch", 60);
+    let parse = split(&report, Op::Parse, &["pki.algorithm.mismatch"])
         .unwrap_or_else(|| panic!("{at}: no parse split for an algorithm mismatch"));
     assert_eq!(class(parse, 1), [WEBPKI], "{at}");
-    let verify = split(report, Op::Verify, &["pki.algorithm.mismatch"])
+    let verify = split(&report, Op::Verify, &["pki.algorithm.mismatch"])
         .unwrap_or_else(|| panic!("{at}: no verify split for an algorithm mismatch"));
     assert_eq!(class(verify, 0), [PARSER], "{at}");
     assert_eq!(class(verify, 1), [CERT], "{at}");
 
     // webpki accepts a fractional-seconds GeneralizedTime (validity is not
     // read at parse time); the two others reject it.
-    let fractions = split(report, Op::Parse, &["pki.time.fractional-seconds"])
+    let report = run_entry(kind, "pki.time.fractional-seconds", 60);
+    let fractions = split(&report, Op::Parse, &["pki.time.fractional-seconds"])
         .unwrap_or_else(|| panic!("{at}: no split for fractional seconds"));
     assert_eq!(class(fractions, 0), [WEBPKI], "{at}");
 
     // C1: the notAfter of 2050 or later is a UTCTime whose YY reads as
     // 1950 to 1969, which x509-cert alone rejects.
-    let utc = split(report, Op::Parse, &["pki.time.utc-after-2049"])
+    let report = run_entry(kind, "pki.time.utc-after-2049", 120);
+    let utc = split(&report, Op::Parse, &["pki.time.utc-after-2049"])
         .unwrap_or_else(|| panic!("{at}: no split for a UTCTime after 2049"));
     assert_eq!(class(utc, 1), [CERT], "{at}");
 }
@@ -106,8 +123,8 @@ fn rediscovers_the_known_splits_in_a_short_run() {
         let at = kind.config_name();
         let report = run(kind, "random", 500);
         assert_eq!(report.cases + report.ungenerated, 500, "{at}");
-        assert_known_splits(&report, &at);
         assert_no_crash_or_violation(&report, &at);
+        assert_known_splits(kind);
         let webpki = &report.targets[0];
         assert_eq!(webpki.target, WEBPKI);
         assert_eq!(
@@ -149,7 +166,7 @@ fn first_run_with_three_thousand_cases_per_key_kind() {
             ..certfuzz_rust::Options::default()
         };
         println!("{}", certfuzz_rust::render(&options, &report, false));
-        assert_known_splits(&report, &kind.config_name());
+        assert_known_splits(kind);
         assert_no_crash_or_violation(&report, &kind.config_name());
     }
 }

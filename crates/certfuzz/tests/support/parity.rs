@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 const GOLDEN: &str = include_str!("../parity.golden");
 
 const POOL_SEED: u64 = 1;
-const SEEDS: std::ops::Range<u64> = 0..4;
+const SEEDS: std::ops::Range<u64> = 0..16;
 const CONFIGS: &[&str] = &[
     "rfc5280;subject=ed25519;issuer=ed25519;violations=never",
     "rfc5280;subject=ed25519;issuer=ed25519;violations=random",

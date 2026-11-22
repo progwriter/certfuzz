@@ -11,11 +11,11 @@
 //! contain I/O, nor the stacks under test.
 
 use super::br::{BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrError, BrIntermediate, BrLeaf, BrRoot};
-use super::catalog::catalog;
+use super::catalog::{Built, catalog};
 use super::generate::{sign_parts_node, tbs_parts};
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::rules::check_certificate;
-use super::signer::{SignedWith, Signer};
+use super::signer::SignedWith;
 use super::time::{Time, Validity};
 use crate::asn1::{CivilTime, EncodeLimits, Label, Node, Path, collect_labels, encode};
 use crate::engine::{Choice, Generator, Stop, TestCase, integers, just, map, weighted};
@@ -53,6 +53,10 @@ pub struct Case {
     /// The `signatureAlgorithm` of the certificate may say otherwise; a
     /// verifier is gated by this.
     pub signed_with: SignedWith,
+    /// The DER of the issuer's SubjectPublicKeyInfo as a verifier should be
+    /// given it, if it is not the one of the issuer's key in the pool: a
+    /// violation changed what the key says it is.
+    pub issuer_spki: Option<Vec<u8>>,
     /// The choices the generator drew.
     pub choices: Vec<Choice>,
     /// The certificate.
@@ -88,8 +92,8 @@ pub trait Profile {
     fn check(&self, cert: &Node) -> Vec<Label>;
 }
 
-/// The [`Case`] of the Certificate SEQUENCE `certificate`, which the
-/// profile `profile` generated from `tc` and `pool`.
+/// The [`Case`] of the certificate `built`, which the profile `profile`
+/// generated from `tc` and `pool`.
 ///
 /// # Errors
 ///
@@ -98,28 +102,24 @@ pub(super) fn make_case(
     profile: &str,
     pool: &KeyPool,
     tc: &mut TestCase,
-    certificate: &Node,
+    built: Built,
     (subject, issuer): KeyPair,
-    signed_with: Option<SignedWith>,
 ) -> Result<Case, Stop> {
-    let der = encode(certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
-    let signed_with = match signed_with {
-        Some(signed_with) => signed_with,
-        None => pool
-            .signer(issuer.0, issuer.1)
-            .map_err(|_| tc.reject())?
-            .signed_with(),
-    };
+    let mut der = encode(&built.certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
+    der.extend_from_slice(&built.trailing);
+    let mut labels = collect_labels(&built.certificate);
+    labels.extend(built.labels.iter().map(|label| (Path::default(), *label)));
     Ok(Case {
         certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
         profile: profile.to_owned(),
         pool_seed: pool.seed(),
         subject,
         issuer,
-        signed_with,
+        signed_with: built.signed_with,
+        issuer_spki: built.issuer_spki,
         choices: tc.choices().to_vec(),
         der,
-        labels: collect_labels(certificate),
+        labels,
     })
 }
 
@@ -348,21 +348,40 @@ impl Profile for Rfc5280 {
             Violations::Never => None,
             Violations::Entry(index) => Some(index),
             Violations::Random => {
+                let applicable: Vec<usize> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.keys.fits(self.issuer))
+                    .map(|(i, _)| i)
+                    .collect();
                 let last =
-                    u64::try_from(entries.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
+                    u64::try_from(applicable.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
                 let none = just(None);
-                let one = map(integers(0..=last), |index| usize::try_from(index).ok());
+                let one = map(integers(0..=last), |at| {
+                    usize::try_from(at)
+                        .ok()
+                        .and_then(|at| applicable.get(at).copied())
+                });
                 weighted(&[(1, &none), (1, &one)]).draw(tc)?
             }
         };
-        let certificate = match picked {
-            None => sign_parts_node(tc, pool, self.issuer, &parts)?.0,
+        let built = match picked {
+            None => {
+                let signer = pool
+                    .signer(self.issuer, parts.issuer_index)
+                    .map_err(|_| tc.reject())?;
+                let certificate = sign_parts_node(tc, pool, self.issuer, &parts)?.0;
+                Built::plain(certificate, signer)
+            }
             Some(index) => {
                 let entry = entries.get(index).ok_or_else(|| tc.reject())?;
-                entry.build(tc, pool, self.issuer, parts)?
+                if !entry.keys.fits(self.issuer) {
+                    return Err(tc.reject());
+                }
+                entry.build_case(tc, pool, self.issuer, parts)?
             }
         };
-        make_case(&self.config(), pool, tc, &certificate, keys, None)
+        make_case(&self.config(), pool, tc, built, keys)
     }
 
     fn check(&self, cert: &Node) -> Vec<Label> {
@@ -602,6 +621,9 @@ mod tests {
     fn forced(kind: KeyKind, seeds: u64) {
         let pool = KeyPool::new(1);
         for (index, entry) in catalog().iter().enumerate() {
+            if !entry.keys.fits(kind) {
+                continue;
+            }
             let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
             for seed in 0..seeds {
                 let at = format!("{kind:?} {} seed {seed}", entry.label.id);
@@ -723,7 +745,11 @@ mod tests {
         );
         assert_eq!(report.stop_reason, StopReason::Completed, "{report:?}");
         let seen = seen.into_inner();
-        let labels: BTreeSet<&str> = catalog().iter().map(|e| e.label.id).collect();
+        let labels: BTreeSet<&str> = catalog()
+            .iter()
+            .filter(|e| e.keys.fits(KeyKind::Ed25519))
+            .map(|e| e.label.id)
+            .collect();
         let missing: Vec<_> = labels.difference(&seen).collect();
         assert!(
             missing.len() < 5,
@@ -771,6 +797,7 @@ mod tests {
             "pki.serial.zero" => &["pki.serial.non-positive"],
             "pki.unique-id.v1" => &["pki.unique-id.present"],
             "pki.signature.algorithm-not-signer" => &["pki.algorithm.mismatch"],
+            "pki.algorithm.pss-params-mismatch" => &["pki.signature.algorithm-not-signer"],
             _ => &[],
         }
     }
@@ -779,6 +806,9 @@ mod tests {
     fn every_entry_on_the_simplest_certificate_carries_only_its_own_labels() {
         let pool = KeyPool::new(1);
         for (index, entry) in catalog().iter().enumerate() {
+            if !entry.keys.fits(KeyKind::Ed25519) {
+                continue;
+            }
             let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Entry(index));
             let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
             let case = profile.generate(&mut tc, &pool).expect("generates");
