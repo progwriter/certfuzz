@@ -241,6 +241,9 @@ pub enum ConfigError {
         /// The entries of the catalog plus the encoding deviations.
         count: usize,
     },
+    /// A chain profile with no key kind to draw from.
+    #[error("a chain profile needs at least one key kind")]
+    NoKinds,
     /// The key kinds are not allowed by the profile.
     #[error("{0}")]
     Br(#[from] BrError),

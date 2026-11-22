@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The chain backbone: an entity graph whose edges are certificates, and the
+//! [`PathCase`] built from it (design 0007 section 3).
+//!
+//! Owns the entities and edges of a chain, the reachability that says what a
+//! validator should answer, and the generator of a straight chain from a root
+//! to a leaf. It must not contain a validation context beyond the time, edge
+//! defects or anything that talks to a target.
+
+use super::certificate::Extension;
+use super::extensions::{BasicConstraints, KeyUsage};
+use super::generate::{CertParts, sign_parts, tbs_parts};
+use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
+use super::keys::{KeyKind, KeyPool, key_indices};
+use super::name::{Attribute, Name, Rdn};
+use super::oid;
+use super::profile::{ConfigError, signing_times};
+use super::signer::{SignedWith, Signer};
+use super::time::Validity;
+use crate::asn1::Label;
+use crate::engine::{Choice, Generator, Stop, TestCase, integers, vec};
+
+/// The id of the chain profile, the start of its configuration.
+pub const CHAIN: &str = "chain";
+
+/// The default most intermediates a generated chain has.
+pub const DEFAULT_DEPTH_MAX: u8 = 4;
+
+/// The index of an entity in [`ChainGraph::entities`].
+pub type EntityId = usize;
+
+/// What an entity is in the chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A trust anchor that signs itself.
+    Root,
+    /// An intermediate certification authority.
+    Ca,
+    /// The end-entity certificate.
+    Leaf,
+}
+
+/// Someone who has a name and a key: it is the issuer of the certificates it
+/// signs and the subject of the ones signed for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entity {
+    /// The name in the subject of its certificates and the issuer of the
+    /// ones it signs.
+    pub name: Name,
+    /// The kind and pool index of its key.
+    pub key: (KeyKind, u8),
+    /// What it is.
+    pub role: Role,
+}
+
+/// What the authorityKeyIdentifier of a certificate says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AkiMode {
+    /// The key identifier of the issuer's key.
+    Match,
+}
+
+/// A certificate: signed by the `issuer` entity for the `subject` entity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edge {
+    /// Who signs.
+    pub issuer: EntityId,
+    /// Whom it is for.
+    pub subject: EntityId,
+    /// The certificate before it is signed.
+    pub parts: CertParts,
+    /// What its authorityKeyIdentifier says.
+    pub aki: AkiMode,
+    /// The labels of the signed certificate's tree; empty until signed.
+    pub labels: Vec<Label>,
+}
+
+/// A trust anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// The self-signed certificate that is this edge.
+    SelfSigned(usize),
+}
+
+/// The entities and certificates of a case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainGraph {
+    /// The entities.
+    pub entities: Vec<Entity>,
+    /// The certificates.
+    pub edges: Vec<Edge>,
+    /// The edge of the end-entity certificate.
+    pub leaf: usize,
+    /// The trust anchors.
+    pub anchors: Vec<Anchor>,
+    /// The order of the certificates in the pool a target sees: the edge at
+    /// each position.
+    pub pool: Vec<usize>,
+}
+
+impl ChainGraph {
+    /// The edges, by index, of a path from the leaf to an anchor, found by
+    /// depth-first search that tries each issuer once: the leaf first, the
+    /// anchor last. `None` if no path reaches an anchor.
+    pub fn reachable(&self) -> Option<Vec<usize>> {
+        let mut visited = vec![false; self.edges.len()];
+        let mut path = Vec::new();
+        self.walk(self.leaf, &mut visited, &mut path)
+            .then_some(path)
+    }
+
+    fn walk(&self, edge: usize, visited: &mut [bool], path: &mut Vec<usize>) -> bool {
+        let Some(seen) = visited.get_mut(edge) else {
+            return false;
+        };
+        if std::mem::replace(seen, true) {
+            return false;
+        }
+        path.push(edge);
+        if self.anchors.contains(&Anchor::SelfSigned(edge)) {
+            return true;
+        }
+        let issuer = self.edges.get(edge).map(|e| e.issuer);
+        let next: Vec<usize> = (0..self.edges.len())
+            .filter(|&i| self.edges.get(i).map(|e| e.subject) == issuer)
+            .collect();
+        if next.into_iter().any(|i| self.walk(i, visited, path)) {
+            return true;
+        }
+        path.pop();
+        false
+    }
+
+    /// The position in the pool of the certificate of `edge`.
+    fn position(&self, edge: usize) -> Option<u32> {
+        self.pool
+            .iter()
+            .position(|&e| e == edge)
+            .and_then(|p| u32::try_from(p).ok())
+    }
+}
+
+/// What a validator should answer, as an intent for triage, never a gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Expectation {
+    /// A path exists: the indices into [`PathCase::certs`] of the leaf, the
+    /// intermediates on the path and the anchor.
+    Reachable(Vec<u32>),
+    /// No path exists.
+    Unreachable,
+}
+
+/// A chain case: the certificates of a graph, signed, with what to ask a
+/// validator and what it should say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathCase {
+    /// The version of certfuzz that generated it.
+    pub certfuzz_version: String,
+    /// The configuration of the profile ([`ChainProfile::config`]).
+    pub profile: String,
+    /// The seed of the [`KeyPool`] the keys came from.
+    pub pool_seed: u64,
+    /// The choices the generator drew.
+    pub choices: Vec<Choice>,
+    /// The graph the certificates are the edges of.
+    pub graph: ChainGraph,
+    /// The DER of every certificate of the pool, in pool order.
+    pub certs: Vec<Vec<u8>>,
+    /// The index in `certs` of the end-entity certificate.
+    pub leaf: u32,
+    /// The indices in `certs` offered as intermediates.
+    pub intermediates: Vec<u32>,
+    /// The indices in `certs` of the trust anchors.
+    pub anchors: Vec<u32>,
+    /// The validation time in seconds since the Unix epoch. The context a
+    /// validator is given has more fields, which a later generator adds;
+    /// this crate layer cannot name the contract's type.
+    pub time: i64,
+    /// What a validator should answer.
+    pub expected: Expectation,
+    /// What signed each certificate of `certs`, which gates targets.
+    pub requirements: Vec<SignedWith>,
+    /// The labels of each certificate of `certs`.
+    pub labels: Vec<Vec<Label>>,
+}
+
+/// The profile that generates straight chains from a root to a leaf.
+///
+/// Every certificate is valid at the validation time, names its issuer as the
+/// subject of its parent and carries the parent's key identifier, so a
+/// validator should find the path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainProfile {
+    kinds: Vec<KeyKind>,
+    depth_max: u8,
+}
+
+impl ChainProfile {
+    /// A profile whose entities have keys of `kinds`: each entity draws one,
+    /// shrinking to the first. One kind gives every entity that kind.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::NoKinds`] if `kinds` is empty.
+    pub fn new(kinds: Vec<KeyKind>) -> Result<Self, ConfigError> {
+        if kinds.is_empty() {
+            return Err(ConfigError::NoKinds);
+        }
+        Ok(Self {
+            kinds,
+            depth_max: DEFAULT_DEPTH_MAX,
+        })
+    }
+
+    /// The same profile with at most `depth_max` intermediates.
+    #[must_use]
+    pub fn with_depth_max(self, depth_max: u8) -> Self {
+        Self { depth_max, ..self }
+    }
+
+    /// The profile that `config` ([`ChainProfile::config`]) describes.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] if `config` is not one.
+    pub fn from_config(config: &str) -> Result<Self, ConfigError> {
+        let malformed = || ConfigError::Malformed(config.to_owned());
+        let mut fields = config.split(';');
+        if fields.next() != Some(CHAIN) {
+            return Err(malformed());
+        }
+        let mut value = |name: &str| {
+            fields
+                .next()
+                .and_then(|field| field.strip_prefix(name))
+                .and_then(|field| field.strip_prefix('='))
+                .ok_or_else(malformed)
+        };
+        let (depth_max, kinds) = (value("depth-max")?, value("kinds")?);
+        if fields.next().is_some() {
+            return Err(malformed());
+        }
+        let depth_max: u8 = depth_max.parse().map_err(|_| malformed())?;
+        let kinds = kinds
+            .split(',')
+            .map(|name| {
+                KeyKind::from_config_name(name).ok_or_else(|| ConfigError::KeyKind(name.to_owned()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::new(kinds)?.with_depth_max(depth_max))
+    }
+
+    /// Everything [`ChainProfile::generate`] depends on besides the case and
+    /// the key pool: `chain;depth-max=N;kinds=a,b`.
+    pub fn config(&self) -> String {
+        let kinds: Vec<String> = self.kinds.iter().map(|k| k.config_name()).collect();
+        format!(
+            "{CHAIN};depth-max={};kinds={}",
+            self.depth_max,
+            kinds.join(",")
+        )
+    }
+
+    /// A chain drawn from `tc`: a depth, the key of each entity, a validation
+    /// time, then every certificate, signed last.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`] if the case ends or is rejected.
+    pub fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<PathCase, Stop> {
+        // The intermediates are a vector so that the shrinker can delete
+        // one together with the choices that make its key kind.
+        let kind = |tc: &mut TestCase| {
+            let last = u64::try_from(self.kinds.len() - 1).map_err(|_| Stop::Invalid)?;
+            let pick = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            self.kinds.get(pick).copied().ok_or(Stop::Invalid)
+        };
+        let root_kind = kind(tc)?;
+        let ca_kinds = vec(0..=usize::from(self.depth_max), kind).draw(tc)?;
+        let leaf_kind = kind(tc)?;
+        let kinds: Vec<KeyKind> = [root_kind]
+            .into_iter()
+            .chain(ca_kinds)
+            .chain([leaf_kind])
+            .collect();
+        let count = kinds.len();
+        let root_index = key_indices().draw(tc)?;
+        let signing = signing_times(2000..=2060).draw(tc)?;
+        let validity = Validity {
+            not_before: signing.add_seconds(-86_400).map_err(|_| tc.reject())?,
+            not_after: signing.add_days(365).map_err(|_| tc.reject())?,
+        };
+
+        let mut entities = Vec::with_capacity(count);
+        let mut edges = Vec::with_capacity(count);
+        for (id, &kind) in kinds.iter().enumerate() {
+            let role = match id {
+                0 => Role::Root,
+                _ if id == count - 1 => Role::Leaf,
+                _ => Role::Ca,
+            };
+            let name = entity_name(role, id);
+            // The subject's key is the one `tbs_parts` draws, except for the
+            // root, whose key is its own issuer's.
+            let (issuer_id, issuer_key) = match id {
+                0 => (0, (kind, root_index)),
+                _ => (id - 1, entity_key(&entities, id - 1, tc)?),
+            };
+            let mut parts = tbs_parts(pool, kind, issuer_key).draw(tc)?;
+            if id == 0 {
+                parts.tbs.spki = parts.issuer_spki.clone();
+                parts.subject_index = root_index;
+            }
+            let issuer_name = match id {
+                0 => name.to_node(),
+                _ => entity_ref(&entities, issuer_id, tc)?.name.to_node(),
+            };
+            let entity = Entity {
+                name,
+                key: (kind, parts.subject_index),
+                role,
+            };
+            parts.tbs.issuer = issuer_name;
+            parts.tbs.subject = entity.name.to_node();
+            parts.tbs.validity = validity.to_node();
+            parts.tbs.extensions = extensions(&parts, role, tc)?;
+            edges.push(Edge {
+                issuer: issuer_id,
+                subject: id,
+                parts,
+                aki: AkiMode::Match,
+                labels: Vec::new(),
+            });
+            entities.push(entity);
+        }
+        // The root's certificate is edge 0, the leaf's the last.
+        let graph = ChainGraph {
+            leaf: edges.len() - 1,
+            anchors: vec![Anchor::SelfSigned(0)],
+            pool: (0..edges.len()).collect(),
+            entities,
+            edges,
+        };
+        self.sign(tc, pool, graph, signing.unix_seconds())
+    }
+
+    fn sign(
+        &self,
+        tc: &mut TestCase,
+        pool: &KeyPool,
+        mut graph: ChainGraph,
+        time: i64,
+    ) -> Result<PathCase, Stop> {
+        let mut signed = Vec::new();
+        for edge in &mut graph.edges {
+            let issuer_kind = graph
+                .entities
+                .get(edge.issuer)
+                .ok_or_else(|| tc.reject())?
+                .key
+                .0;
+            let (der, labels) = sign_parts(tc, pool, issuer_kind, &edge.parts)?;
+            edge.labels = labels;
+            let signer = pool
+                .signer(issuer_kind, edge.parts.issuer_index)
+                .map_err(|_| tc.reject())?;
+            signed.push((der, signer.signed_with()));
+        }
+        let at = |edge: usize| graph.position(edge).ok_or(Stop::Invalid);
+        let mut certs = Vec::new();
+        let mut requirements = Vec::new();
+        let mut labels = Vec::new();
+        for edge in &graph.pool {
+            let (der, with) = signed.get(*edge).ok_or_else(|| tc.reject())?;
+            certs.push(der.clone());
+            requirements.push(*with);
+            labels.push(
+                graph
+                    .edges
+                    .get(*edge)
+                    .ok_or_else(|| tc.reject())?
+                    .labels
+                    .clone(),
+            );
+        }
+        let expected = match graph.reachable() {
+            Some(path) => {
+                Expectation::Reachable(path.iter().map(|&e| at(e)).collect::<Result<Vec<_>, _>>()?)
+            }
+            None => Expectation::Unreachable,
+        };
+        let leaf = at(graph.leaf)?;
+        let anchors = graph
+            .anchors
+            .iter()
+            .map(|&Anchor::SelfSigned(edge)| at(edge))
+            .collect::<Result<Vec<_>, _>>()?;
+        let intermediates = graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                *i != graph.leaf
+                    && graph
+                        .entities
+                        .get(e.subject)
+                        .is_some_and(|s| s.role == Role::Ca)
+            })
+            .map(|(i, _)| at(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PathCase {
+            certfuzz_version: env!("CARGO_PKG_VERSION").to_owned(),
+            profile: self.config(),
+            pool_seed: pool.seed(),
+            choices: tc.choices().to_vec(),
+            graph,
+            certs,
+            leaf,
+            intermediates,
+            anchors,
+            time,
+            expected,
+            requirements,
+            labels,
+        })
+    }
+}
+
+/// Chains drawn by `profile`.
+pub fn chain_cases<'a>(
+    pool: &'a KeyPool,
+    profile: &'a ChainProfile,
+) -> impl Generator<PathCase> + 'a {
+    move |tc: &mut TestCase| profile.generate(tc, pool)
+}
+
+fn entity_ref<'a>(
+    entities: &'a [Entity],
+    id: EntityId,
+    tc: &mut TestCase,
+) -> Result<&'a Entity, Stop> {
+    entities.get(id).ok_or_else(|| tc.reject())
+}
+
+fn entity_key(entities: &[Entity], id: EntityId, tc: &mut TestCase) -> Result<(KeyKind, u8), Stop> {
+    Ok(entity_ref(entities, id, tc)?.key)
+}
+
+/// A name that no other entity of the chain has.
+fn entity_name(role: Role, id: EntityId) -> Name {
+    let text = match role {
+        Role::Root => "certfuzz root".to_owned(),
+        Role::Ca => format!("certfuzz ca {id}"),
+        Role::Leaf => "certfuzz leaf".to_owned(),
+    };
+    Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, &text))])
+}
+
+/// The extensions of a certificate of `role`: a CA has basicConstraints cA
+/// and keyCertSign, every certificate has the subject's key identifier and
+/// the issuer's.
+fn extensions(
+    parts: &CertParts,
+    role: Role,
+    tc: &mut TestCase,
+) -> Result<Vec<crate::asn1::Node>, Stop> {
+    let mut list: Vec<Extension> = Vec::new();
+    match role {
+        Role::Root | Role::Ca => {
+            list.push(BasicConstraints::ca(None).to_extension());
+            list.push(
+                KeyUsage::from_bits(KeyUsage::KEY_CERT_SIGN.bits() | KeyUsage::CRL_SIGN.bits())
+                    .to_extension(),
+            );
+        }
+        Role::Leaf => list.push(KeyUsage::DIGITAL_SIGNATURE.to_extension()),
+    }
+    list.extend(SubjectKeyIdentifier::from_spki(&parts.tbs.spki).map(|v| v.to_extension()));
+    list.extend(
+        key_identifier(&parts.issuer_spki)
+            .map(AuthorityKeyIdentifier::from_key_id)
+            .map(|v| v.to_extension()),
+    );
+    list.into_iter()
+        .map(|e| e.to_node().map_err(|_| tc.reject()))
+        .collect()
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use super::*;
+    use crate::engine::{Budget, Tail};
+
+    fn kinds() -> Vec<KeyKind> {
+        vec![
+            KeyKind::Ed25519,
+            #[cfg(feature = "ec")]
+            KeyKind::Ecdsa(crate::pki::Curve::P256),
+        ]
+    }
+
+    fn profile(kinds: Vec<KeyKind>) -> ChainProfile {
+        ChainProfile::new(kinds).expect("kinds")
+    }
+
+    fn random(profile: &ChainProfile, pool: &KeyPool, seed: u64) -> PathCase {
+        profile
+            .generate(&mut TestCase::random(seed, Budget::default()), pool)
+            .expect("generates")
+    }
+
+    fn simplest(profile: &ChainProfile, pool: &KeyPool) -> PathCase {
+        let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
+        profile.generate(&mut tc, pool).expect("generates")
+    }
+
+    #[test]
+    fn the_simplest_case_is_a_root_and_a_leaf() {
+        let pool = KeyPool::new(1);
+        let case = simplest(&profile(vec![KeyKind::Ed25519]), &pool);
+        assert_eq!(case.certs.len(), 2);
+        assert_eq!(case.graph.entities.len(), 2);
+        assert!(case.intermediates.is_empty());
+        assert_eq!((case.leaf, case.anchors.clone()), (1, vec![0]));
+        assert_eq!(case.expected, Expectation::Reachable(vec![1, 0]));
+        assert_eq!(case.requirements.len(), 2);
+    }
+
+    #[test]
+    fn names_and_key_identifiers_follow_the_parent() {
+        let pool = KeyPool::new(3);
+        let profile = profile(kinds());
+        for seed in 0..60 {
+            let case = random(&profile, &pool, seed);
+            let graph = &case.graph;
+            for edge in &graph.edges {
+                let issuer = &graph.entities[edge.issuer];
+                let subject = &graph.entities[edge.subject];
+                assert_eq!(edge.parts.tbs.issuer, issuer.name.to_node(), "seed {seed}");
+                assert_eq!(
+                    edge.parts.tbs.subject,
+                    subject.name.to_node(),
+                    "seed {seed}"
+                );
+                let issuer_spki = pool
+                    .signer(issuer.key.0, issuer.key.1)
+                    .unwrap()
+                    .subject_public_key_info();
+                assert_eq!(edge.parts.issuer_spki, issuer_spki);
+                assert_eq!(
+                    edge.parts.tbs.spki,
+                    pool.signer(subject.key.0, subject.key.1)
+                        .unwrap()
+                        .subject_public_key_info()
+                );
+            }
+            // The certificates agree with the graph: each parses and the
+            // identifiers sit in the DER.
+            for (position, &edge) in graph.pool.iter().enumerate() {
+                let e = &graph.edges[edge];
+                let der = &case.certs[position];
+                let issuer_key = pool
+                    .signer(
+                        graph.entities[e.issuer].key.0,
+                        graph.entities[e.issuer].key.1,
+                    )
+                    .unwrap();
+                let id = key_identifier(&issuer_key.subject_public_key_info()).unwrap();
+                assert!(
+                    der.windows(id.len()).any(|w| w == id.as_slice()),
+                    "seed {seed}: the authority key identifier is the parent's key identifier"
+                );
+            }
+            let Expectation::Reachable(path) = &case.expected else {
+                panic!("seed {seed}: backbone must be reachable");
+            };
+            assert_eq!(path.len(), case.intermediates.len() + 2);
+            assert_eq!(path.first(), Some(&case.leaf));
+            assert_eq!(path.last(), case.anchors.first());
+        }
+    }
+
+    #[test]
+    fn replay_from_config_pool_seed_and_choices_is_byte_identical() {
+        let pool = KeyPool::new(9);
+        let profile = profile(kinds()).with_depth_max(3);
+        for seed in 0..30 {
+            let case = random(&profile, &pool, seed);
+            let again = ChainProfile::from_config(&case.profile).expect("config");
+            assert_eq!(again, profile);
+            let pool = KeyPool::new(case.pool_seed);
+            let mut tc = TestCase::replay(case.choices.clone(), Tail::Simplest, Budget::default());
+            let replayed = again.generate(&mut tc, &pool).expect("replays");
+            assert_eq!(replayed.certs, case.certs, "seed {seed}");
+            assert_eq!(replayed, case, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn the_configuration_is_read_back_and_bad_ones_are_refused() {
+        let profile = profile(kinds()).with_depth_max(2);
+        assert_eq!(ChainProfile::from_config(&profile.config()), Ok(profile));
+        for bad in [
+            "",
+            "chain",
+            "chain;depth-max=4",
+            "chain;depth-max=x;kinds=ed25519",
+            "chain;depth-max=4;kinds=ed25519;extra=1",
+            "rfc5280;depth-max=4;kinds=ed25519",
+        ] {
+            assert!(ChainProfile::from_config(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            ChainProfile::from_config("chain;depth-max=4;kinds=ed448"),
+            Err(ConfigError::KeyKind("ed448".to_owned()))
+        );
+        assert_eq!(ChainProfile::new(Vec::new()), Err(ConfigError::NoKinds));
+    }
+}

@@ -87,6 +87,10 @@
 //!   ([`BrLevel`]), [`check_br`], which decides the `br.*` rules of
 //!   [`BR_LABELS`] from a tree, and [`br_catalog`], the violations of the
 //!   profiles, each of which makes one rule fail.
+//! - the chain backbone ([`ChainGraph`] of [`Entity`]s and [`Edge`]s, a
+//!   certificate each) and [`ChainProfile`], which generates a straight
+//!   chain from a root through up to four CAs to a leaf as a [`PathCase`],
+//!   with the reachability a validator should find ([`Expectation`]).
 //!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
@@ -99,6 +103,7 @@ mod br_catalog;
 mod br_rules;
 mod catalog;
 mod certificate;
+mod chain;
 mod crl_dp;
 #[cfg(feature = "dsa")]
 mod dsa;
@@ -148,6 +153,10 @@ pub use catalog::{
 };
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,
+};
+pub use chain::{
+    AkiMode, Anchor, CHAIN, ChainGraph, ChainProfile, DEFAULT_DEPTH_MAX, Edge, Entity, EntityId,
+    Expectation, PathCase, Role, chain_cases,
 };
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
