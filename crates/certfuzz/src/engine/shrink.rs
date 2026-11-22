@@ -1782,6 +1782,31 @@ mod tests {
     }
 
     #[test]
+    fn reorder_spans_tries_runs_that_differ_in_length_but_agree_over_the_shorter() {
+        use crate::engine::span::SpanLabel;
+        const PAIR: SpanLabel = SpanLabel::from_name("test.pair");
+        const ITEM: SpanLabel = SpanLabel::from_name("test.item");
+        // The first item draws two integers and the second one, so the runs
+        // [2, 7] and [2] are equal over the shorter. They are not compared
+        // further, and the replay decides: swapping them gives [2, 2, 7],
+        // which fails the same way and is simpler at its second choice.
+        let mut s = shrinker(ints(&[2, 7, 2]), |tc| {
+            tc.start_span(PAIR);
+            tc.start_span(ITEM);
+            let a = tc.draw_integer(0, 9, 0).ok()?;
+            let b = tc.draw_integer(0, 9, 0).ok()?;
+            tc.stop_span(false);
+            tc.start_span(ITEM);
+            let c = tc.draw_integer(0, 9, 0).ok()?;
+            tc.stop_span(false);
+            tc.stop_span(false);
+            (a + b + c >= 11).then_some(0)
+        });
+        s.reorder_spans();
+        assert_eq!(s.best.choices, ints(&[2, 2, 7]));
+    }
+
+    #[test]
     fn reorder_spans_leaves_a_sorted_sequence_alone() {
         let g = vec(0..=5, integers(0..=9));
         let initial = flags(&[Some(3), Some(5), Some(9)]);
