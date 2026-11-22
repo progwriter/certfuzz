@@ -1,3 +1,5 @@
 reports/
 # Extracted from the configured specifications on every run
 requirements/
+# Not redistributable; created by `cargo xtask fetch-specs`
+specifications/itu/

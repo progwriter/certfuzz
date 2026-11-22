@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Checks the ITU-T X.680/X.690 annotations, which are written with `//~`
+# (meta) and `//%` (quote) instead of `//=` and `//#`, so that config.toml and
+# the committed snapshot never see them. Their specification texts are not
+# redistributable: `cargo xtask fetch-specs` creates them under
+# specifications/itu/ (ignored by git). Cite a clause as
+#
+#   //~ .duvet/specifications/itu/x690.md#8-3-2
+#   //~ type=implementation
+#   //% quoted text
+#
+# This run has no snapshot and no HTML report, so it writes nothing tracked.
+'$schema' = "https://awslabs.github.io/duvet/config/v0.4.0.json"
+
+[[source]]
+pattern = "crates/**/*.rs"
+comment-style = { meta = "//~", content = "//%" }
+
+[report.html]
+enabled = false
+
+[report.snapshot]
+enabled = false

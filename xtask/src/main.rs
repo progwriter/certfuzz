@@ -4,8 +4,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod annotations;
 mod ci;
 mod duvet;
+mod fetch;
 mod layers;
 mod release;
 mod specs;
@@ -14,6 +16,10 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     ("check-layers", "verify module and crate dependency rules"),
     ("release-check", "pre-release gates"),
     ("duvet", "check the Duvet snapshot (--update rewrites it)"),
+    (
+        "fetch-specs",
+        "download and convert the ITU-T X.680/X.690 texts",
+    ),
     ("ci", "run the full local CI pipeline"),
 ];
 
@@ -41,9 +47,17 @@ fn repo_root() -> PathBuf {
         .map_or(manifest_dir.clone(), PathBuf::from)
 }
 
-fn report(result: Result<(), String>) -> ExitCode {
+/// What a step did when it did not fail.
+pub enum Outcome {
+    /// Every check of the step ran.
+    Ran,
+    /// The step ran without part of its checks, for the reason given.
+    Skipped(String),
+}
+
+fn report<T>(result: Result<T, String>) -> ExitCode {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -68,6 +82,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("fetch-specs") => report(fetch::run(&repo_root())),
         Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");

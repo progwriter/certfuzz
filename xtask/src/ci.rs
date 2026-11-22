@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{duvet, layers, release};
+use crate::{Outcome, duvet, layers, release};
 
 const MSRV_TOOLCHAIN: &str = "1.98";
 
@@ -194,7 +194,7 @@ fn missing_tool_hint(step: &Step) -> Option<String> {
     None
 }
 
-fn execute(step: &Step, root: &Path) -> Result<(), String> {
+fn execute(step: &Step, root: &Path) -> Result<Outcome, String> {
     if let Some(hint) = missing_tool_hint(step) {
         return Err(hint);
     }
@@ -207,47 +207,75 @@ fn execute(step: &Step, root: &Path) -> Result<(), String> {
                 .status()
                 .map_err(|e| format!("failed to run cargo: {e}"))?;
             if status.success() {
-                Ok(())
+                Ok(Outcome::Ran)
             } else {
                 Err(format!("`cargo {}` failed ({status})", args.join(" ")))
             }
         }
-        Action::Layers => layers::run(root),
+        Action::Layers => layers::run(root).map(|()| Outcome::Ran),
         Action::Duvet => duvet::run(root, false),
         Action::ReleaseCheck => release::run(root),
     }
 }
 
+enum Status {
+    Pass,
+    /// The step passed without part of its checks.
+    Skip(String),
+    Fail,
+}
+
+fn summary_line(name: &str, status: &Status, took: Duration) -> String {
+    let secs = took.as_secs_f32();
+    match status {
+        Status::Pass => format!("  PASS  {name:<32} {secs:.1}s"),
+        Status::Skip(reason) => format!("  SKIP  {name:<32} {secs:.1}s ({reason})"),
+        Status::Fail => format!("  FAIL  {name:<32} {secs:.1}s"),
+    }
+}
+
 pub fn run(root: &Path) -> Result<(), String> {
     let plan = steps(has_nextest());
-    let mut results: Vec<(String, bool, Duration)> = Vec::new();
+    let mut results: Vec<(String, Status, Duration)> = Vec::new();
     let mut failure = None;
 
     for step in &plan {
         eprintln!("\n==> {}", step.name);
         let start = Instant::now();
-        match execute(step, root) {
-            Ok(()) => results.push((step.name.clone(), true, start.elapsed())),
-            Err(e) => {
-                results.push((step.name.clone(), false, start.elapsed()));
-                failure = Some(e);
-                break;
-            }
+        let (status, error) = match execute(step, root) {
+            Ok(Outcome::Ran) => (Status::Pass, None),
+            Ok(Outcome::Skipped(reason)) => (Status::Skip(reason), None),
+            Err(e) => (Status::Fail, Some(e)),
+        };
+        results.push((step.name.clone(), status, start.elapsed()));
+        if error.is_some() {
+            failure = error;
+            break;
         }
     }
 
     println!("\nci summary");
-    for (name, ok, took) in &results {
-        let status = if *ok { "PASS" } else { "FAIL" };
-        println!("  {status}  {name:<32} {:.1}s", took.as_secs_f32());
+    for (name, status, took) in &results {
+        println!("{}", summary_line(name, status, *took));
     }
     for step in plan.iter().skip(results.len()) {
-        println!("  SKIP  {}", step.name);
+        println!("  ----  {}  (not run)", step.name);
     }
 
     match failure {
         None => {
-            println!("ci: all {} steps passed", results.len());
+            let skipped = results
+                .iter()
+                .filter(|(_, s, _)| matches!(s, Status::Skip(_)))
+                .count();
+            if skipped == 0 {
+                println!("ci: all {} steps passed", results.len());
+            } else {
+                println!(
+                    "ci: {} steps passed, {skipped} of them with skipped checks",
+                    results.len()
+                );
+            }
             Ok(())
         }
         Some(e) => Err(e),
@@ -362,6 +390,21 @@ mod tests {
         let n = names(false);
         let duvet = n.iter().position(|s| s == "duvet").unwrap();
         assert!(duvet < n.len() - 1);
+    }
+
+    #[test]
+    fn a_skipped_step_is_never_summarised_as_pass() {
+        let took = Duration::from_millis(100);
+        let line = summary_line(
+            "duvet",
+            &Status::Skip("duvet 0.4.3 is not installed".into()),
+            took,
+        );
+        assert!(line.contains("SKIP"), "{line}");
+        assert!(line.contains("(duvet 0.4.3 is not installed)"), "{line}");
+        assert!(!line.contains("PASS"), "{line}");
+        assert!(summary_line("fmt", &Status::Pass, took).contains("PASS"));
+        assert!(summary_line("fmt", &Status::Fail, took).contains("FAIL"));
     }
 
     #[test]

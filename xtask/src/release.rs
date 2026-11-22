@@ -8,6 +8,8 @@ use std::process::Command;
 
 use regex::Regex;
 
+use crate::Outcome;
+
 const PATTERNS_FILE: &str = ".release-check-patterns";
 const SPDX_HEADER: &str = "// SPDX-License-Identifier: Apache-2.0";
 
@@ -53,14 +55,16 @@ fn tracked_files(root: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
-pub fn run(root: &Path) -> Result<(), String> {
+pub fn run(root: &Path) -> Result<Outcome, String> {
     let mut errors = Vec::new();
+    let mut skipped = None;
     let files = tracked_files(root)?;
 
     let patterns = match fs::read_to_string(root.join(PATTERNS_FILE)) {
         Ok(text) => Some(parse_patterns(&text)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             eprintln!("warning: {PATTERNS_FILE} not found; skipping the forbidden-pattern gate");
+            skipped = Some(format!("{PATTERNS_FILE} not found"));
             None
         }
         Err(e) => return Err(format!("{PATTERNS_FILE}: {e}")),
@@ -95,7 +99,7 @@ pub fn run(root: &Path) -> Result<(), String> {
 
     if errors.is_empty() {
         println!("release-check: ok ({} tracked files)", files.len());
-        return Ok(());
+        return Ok(skipped.map_or(Outcome::Ran, Outcome::Skipped));
     }
     for e in &errors {
         eprintln!("error: {e}");
