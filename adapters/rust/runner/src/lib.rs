@@ -7,10 +7,14 @@
 //! and the text report. Wiring this into `certfuzz::cli::run` waits for that
 //! function to exist; the adapters are added to [`targets`] as they land.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use certfuzz::diff::{Differential, Finding, GroupKey, Host, Kind, Report, Requirement};
-use certfuzz::engine::Choice;
+use certfuzz::diff::{Differential, Group, GroupKey, Host, Kind, Report, Requirement};
+use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::host::InProcess;
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
 use certfuzz_adapter_webpki::WebpkiTarget;
@@ -38,12 +42,21 @@ pub fn targets() -> Vec<Box<dyn Target>> {
     factories().into_iter().map(|mut f| f()).collect()
 }
 
+/// The panics that a replay did not reproduce (see
+/// [`InProcess::unreproduced`]), by target: how many batches and the first
+/// panic. The outcomes of those batches say the targets returned, so this
+/// is the only trace of them.
+pub type Unreproduced = Rc<RefCell<BTreeMap<String, (u64, String)>>>;
+
 /// An in-process host seen as a `diff::Host`.
-pub struct Hosted(InProcess<Factory>);
+pub struct Hosted {
+    host: InProcess<Factory>,
+    unreproduced: Unreproduced,
+}
 
 impl Host for Hosted {
     fn handshake(&self) -> &Handshake {
-        self.0.handshake()
+        self.host.handshake()
     }
 
     fn run_gated(
@@ -51,7 +64,14 @@ impl Host for Hosted {
         batch: &[Request<'_>],
         requirements: &[Option<Requirement>],
     ) -> Vec<Outcome> {
-        self.0.run_gated(batch, requirements)
+        let outcomes = self.host.run_gated(batch, requirements);
+        if let Some(detail) = self.host.unreproduced() {
+            let name = self.host.handshake().name.clone();
+            let mut notes = self.unreproduced.borrow_mut();
+            let entry = notes.entry(name).or_insert_with(|| (0, detail.to_owned()));
+            entry.0 += 1;
+        }
+        outcomes
     }
 }
 
@@ -62,11 +82,24 @@ impl Host for Hosted {
 /// The description of the contract violation of the first adapter whose
 /// handshake is refused.
 pub fn differential() -> Result<Differential<Hosted>, String> {
+    differential_noting(&Unreproduced::default())
+}
+
+/// Like [`differential`], and the hosts note in `unreproduced` the panics
+/// that their replays did not reproduce.
+///
+/// # Errors
+///
+/// As [`differential`].
+pub fn differential_noting(unreproduced: &Unreproduced) -> Result<Differential<Hosted>, String> {
     let hosts = factories()
         .into_iter()
         .map(|f| {
             InProcess::new(f)
-                .map(Hosted)
+                .map(|host| Hosted {
+                    host,
+                    unreproduced: Rc::clone(unreproduced),
+                })
                 .map_err(|violation| format!("handshake refused: {violation}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -94,7 +127,8 @@ pub struct Options {
     pub profile: String,
     /// The kind of the subject's and the issuer's keys.
     pub kind: KeyKind,
-    /// `never` or `random`.
+    /// `never`, `random` or `entry=N` (the catalog entry N, or the encoding
+    /// deviation N less the length of the catalog).
     pub violations: String,
     /// The pool seed, and the seed of the first case.
     pub seed: u64,
@@ -104,11 +138,18 @@ pub struct Options {
     pub show_choices: bool,
     /// Print the handshakes and exit.
     pub list_targets: bool,
+    /// Run the one case of this replay file (see [`export`]) instead of
+    /// generating cases.
+    pub replay: Option<PathBuf>,
+    /// Write the DER, the replay file and, for verify findings, the issuer
+    /// SPKI of the example of every group of divergences, crashes and
+    /// violations to this directory.
+    pub der_out: Option<PathBuf>,
 }
 
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root] \
-[--kind KEY_KIND] [--violations never|random] [--seed N] [--cases N] [--show-choices] [--list-targets]
+[--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.";
 
@@ -122,6 +163,8 @@ impl Default for Options {
             cases: 100,
             show_choices: false,
             list_targets: false,
+            replay: None,
+            der_out: None,
         }
     }
 }
@@ -157,11 +200,17 @@ impl Options {
                 }
                 "--show-choices" => options.show_choices = true,
                 "--list-targets" => options.list_targets = true,
+                "--replay" => options.replay = Some(PathBuf::from(value("--replay")?)),
+                "--der-out" => options.der_out = Some(PathBuf::from(value("--der-out")?)),
                 _ => return Err(format!("unknown argument {flag:?}")),
             }
         }
-        if !matches!(options.violations.as_str(), "never" | "random") {
-            return Err("--violations is never or random".to_owned());
+        let entry = options
+            .violations
+            .strip_prefix("entry=")
+            .is_some_and(|n| n.parse::<usize>().is_ok());
+        if !(matches!(options.violations.as_str(), "never" | "random") || entry) {
+            return Err("--violations is never, random or entry=N".to_owned());
         }
         Ok(options)
     }
@@ -182,17 +231,121 @@ impl Options {
     }
 }
 
-/// Runs the differential the options describe.
+/// Runs the differential the options describe: the cases of the profile, or
+/// the one case of [`Options::replay`]. Returns the target names, the report
+/// and the panics that no replay reproduced (see [`render_unreproduced`]).
 ///
 /// # Errors
 ///
-/// A message when the profile or a handshake is refused.
-pub fn run(options: &Options) -> Result<(Vec<String>, Report), String> {
+/// A message when the profile, a handshake or the replay file is refused.
+pub fn run(options: &Options) -> Result<(Vec<String>, Report, Unreproduced), String> {
+    let unreproduced = Unreproduced::default();
+    if let Some(path) = &options.replay {
+        let (names, report) = replay(path, &unreproduced)?;
+        return Ok((names, report, unreproduced));
+    }
     let profile = options.profile()?;
-    let mut differential = differential()?;
+    let mut differential = differential_noting(&unreproduced)?;
     let pool = KeyPool::new(options.seed);
     let report = differential.run_profile(profile.as_ref(), &pool, options.seed, options.cases);
+    Ok((differential.names(), report, unreproduced))
+}
+
+/// The case of the replay file `path`, as [`export`] writes it, through the
+/// differential.
+fn replay(path: &Path, unreproduced: &Unreproduced) -> Result<(Vec<String>, Report), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (profile, pool_seed, choices) = read_replay(&text)?;
+    let profile = profile_from_config(&profile).map_err(|e| e.to_string())?;
+    let pool = KeyPool::new(pool_seed);
+    let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+    let case = profile
+        .generate(&mut tc, &pool)
+        .map_err(|stop| format!("the replay does not generate a case: {stop:?}"))?;
+    let mut differential = differential_noting(unreproduced)?;
+    let mut report = Report::new(&differential.names());
+    report.add(&differential.run_case(&pool, &case));
     Ok((differential.names(), report))
+}
+
+/// The profile configuration, the pool seed and the choices of a replay
+/// file: the lines `profile=`, `pool_seed=` and `choices=`.
+fn read_replay(text: &str) -> Result<(String, u64, Vec<Choice>), String> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
+            .ok_or_else(|| format!("the replay file has no {name} line"))
+    };
+    let pool_seed = field("pool_seed")?
+        .parse()
+        .map_err(|_| "pool_seed is not an unsigned integer".to_owned())?;
+    Ok((
+        field("profile")?.to_owned(),
+        pool_seed,
+        parse_choices(field("choices")?)?,
+    ))
+}
+
+fn parse_choices(text: &str) -> Result<Vec<Choice>, String> {
+    let bad = |item: &str| format!("{item:?} is not a choice");
+    text.split(',')
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            let (kind, rest) = item.split_at(1);
+            match kind {
+                "i" => rest.parse().map(Choice::Integer).map_err(|_| bad(item)),
+                "b" => match rest {
+                    "0" => Ok(Choice::Boolean(false)),
+                    "1" => Ok(Choice::Boolean(true)),
+                    _ => Err(bad(item)),
+                },
+                "x" if rest.len() % 2 == 0 => (0..rest.len())
+                    .step_by(2)
+                    .map(|at| u8::from_str_radix(&rest[at..at + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()
+                    .map(Choice::Bytes)
+                    .map_err(|_| bad(item)),
+                _ => Err(bad(item)),
+            }
+        })
+        .collect()
+}
+
+/// Writes, for the example of every partition of every group of `report`,
+/// the DER (`NNN.der`), a replay file (`NNN.replay`: the profile
+/// configuration, the pool seed and the choices, which `--replay` reads)
+/// and, for a finding about a verification, the issuer SPKI the targets were
+/// given (`NNN.issuer.der`, for inspection) to `dir`, which is created. Returns how many examples were written.
+///
+/// # Errors
+///
+/// The message of the failed file operation.
+pub fn export(dir: &Path, report: &Report) -> Result<usize, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut count = 0;
+    for group in report.groups.values() {
+        for (_, example) in group.partitions.values() {
+            let name = format!("{count:03}");
+            let replay = &example.replay;
+            let text = format!(
+                "profile={}\npool_seed={}\nchoices={}\n",
+                replay.profile,
+                replay.pool_seed,
+                choices_text(&replay.choices)
+            );
+            let issuer = replay
+                .issuer_spki
+                .as_deref()
+                .map(|spki| ("issuer.der", spki));
+            let files = [("der", replay.der.as_slice()), ("replay", text.as_bytes())];
+            for (extension, bytes) in files.into_iter().chain(issuer) {
+                let path = dir.join(format!("{name}.{extension}"));
+                std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn choices_text(choices: &[Choice]) -> String {
@@ -230,50 +383,62 @@ fn kind_text(kind: &Kind) -> String {
     }
 }
 
-fn describe_group(out: &mut String, key: &GroupKey, count: u64, example: &Finding, full: bool) {
-    let _ = writeln!(out, "  {count:>6}  {}", kind_text(&key.kind));
-    let sides = |class: usize| -> Vec<&str> {
-        key.partition
-            .iter()
-            .filter(|(_, c)| *c == class)
-            .map(|(t, _)| t.as_str())
-            .collect()
-    };
-    let classes = key
-        .partition
-        .iter()
-        .map(|(_, c)| *c)
-        .max()
-        .map_or(0, |m| m + 1);
-    for class in 0..classes {
-        let _ = writeln!(out, "          class {class}: {}", sides(class).join(", "));
-    }
-    let _ = writeln!(out, "          labels: {}", key.labels.join(", "));
+fn describe_group(out: &mut String, key: &GroupKey, group: &Group, full: bool) {
     let _ = writeln!(
         out,
-        "          example: profile {} pool_seed {} choices {}",
-        example.replay.profile,
-        example.replay.pool_seed,
-        example.replay.choices.len()
+        "  {:>6}  {}\n          labels: {}",
+        group.count,
+        kind_text(&key.kind),
+        key.labels.join(", ")
     );
-    if full {
+    for (partition, (count, example)) in &group.partitions {
+        let sides = |class: usize| -> Vec<&str> {
+            partition
+                .iter()
+                .filter(|(_, c)| *c == class)
+                .map(|(t, _)| t.as_str())
+                .collect()
+        };
+        let classes = partition.iter().map(|(_, c)| *c).max().map_or(0, |m| m + 1);
+        let _ = writeln!(out, "          {count} with");
+        for class in 0..classes {
+            let _ = writeln!(
+                out,
+                "            class {class}: {}",
+                sides(class).join(", ")
+            );
+        }
         let _ = writeln!(
             out,
-            "          choices: {}",
-            choices_text(&example.replay.choices)
+            "            example: profile {} pool_seed {} choices {}",
+            example.replay.profile,
+            example.replay.pool_seed,
+            example.replay.choices.len()
         );
-    }
-    for t in &example.targets {
-        let value = t
-            .value
-            .as_ref()
-            .map_or(String::new(), |v| format!(" = {}", cut(v, 160)));
-        let _ = writeln!(
-            out,
-            "            {}: {}{value}",
-            t.target,
-            cut(&t.observed.describe(), 160)
-        );
+        if full {
+            let _ = writeln!(
+                out,
+                "            choices: {}",
+                choices_text(&example.replay.choices)
+            );
+        }
+        for t in &example.targets {
+            let value = t
+                .value
+                .as_ref()
+                .map_or(String::new(), |v| format!(" = {}", cut(v, 160)));
+            let parse = if t.rejected_parse {
+                " (it rejected the parse)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "              {}: {}{parse}{value}",
+                t.target,
+                cut(&t.observed.describe(), 160)
+            );
+        }
     }
 }
 
@@ -310,8 +475,30 @@ pub fn render(options: &Options, report: &Report, full: bool) -> String {
         let findings: u64 = groups.iter().map(|(_, g)| g.count).sum();
         let _ = writeln!(out, "{title}: {} groups, {findings} findings", groups.len());
         for (key, group) in groups {
-            describe_group(&mut out, key, group.count, &group.example, full);
+            describe_group(&mut out, key, group, full);
         }
+    }
+    out
+}
+
+/// The panics of a run that no replay reproduced, or an empty text if there
+/// were none: a batch of requests panicked, but one request at a time on a
+/// fresh instance did not, so every request of the batch counts as returned
+/// in the report.
+#[must_use]
+pub fn render_unreproduced(unreproduced: &Unreproduced) -> String {
+    let notes = unreproduced.borrow();
+    if notes.is_empty() {
+        return String::new();
+    }
+    let mut out =
+        String::from("unreproduced panics (the report counts these batches as returned):\n");
+    for (target, (batches, detail)) in notes.iter() {
+        let _ = writeln!(
+            out,
+            "  {target}: {batches} batches, first: {}",
+            cut(detail, 200)
+        );
     }
     out
 }
@@ -394,6 +581,8 @@ mod tests {
             &["--kind", "rot13"],
             &["--violations", "sometimes"],
             &["--cases", "1", "extra"],
+            &["--replay"],
+            &["--der-out"],
         ] {
             assert!(Options::parse(args(bad)).is_err(), "{bad:?}");
         }
@@ -410,19 +599,164 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_past_the_end_is_a_configuration_error() {
+        let o = Options::parse(args(&["--violations", "entry=999999"])).expect("flags");
+        let message = o.profile().err().expect("refused");
+        assert!(message.contains("out of range"), "{message}");
+        let o = Options::parse(args(&["--violations", "entry=0"])).expect("flags");
+        assert!(o.profile().is_ok());
+    }
+
+    #[test]
+    fn a_panic_that_no_replay_reproduces_is_noted_and_rendered() {
+        use certfuzz_target::{Response, Verdict};
+        /// Panics when it gets two requests at once.
+        struct Stateful;
+        impl Target for Stateful {
+            fn handshake(&self) -> Handshake {
+                let mut capabilities = Capabilities::default();
+                capabilities.ops.insert(Op::Verify);
+                capabilities
+                    .sig_algs
+                    .insert((Op::Verify, certfuzz_target::SigAlg::Ed25519), None);
+                Handshake {
+                    capabilities,
+                    ..handshake("stateful")
+                }
+            }
+            fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>) {
+                assert!(batch.len() < 2, "needs the earlier requests");
+                out.extend(batch.iter().map(|_| Verdict::Accept(Response::Verified)));
+            }
+        }
+        let unreproduced = Unreproduced::default();
+        let factory: Factory = Box::new(|| Box::new(Stateful));
+        let mut hosted = Hosted {
+            host: InProcess::new(factory).expect("valid"),
+            unreproduced: Rc::clone(&unreproduced),
+        };
+        assert_eq!(render_unreproduced(&unreproduced), "");
+        let verify = Request::Verify {
+            cert: b"x",
+            issuer_spki: b"y",
+        };
+        let outcomes = hosted.run_gated(&[verify, verify], &[None, None]);
+        assert!(outcomes.iter().all(|o| matches!(o, Outcome::Returned(_))));
+        let text = render_unreproduced(&unreproduced);
+        assert!(text.contains("stateful: 1 batches"), "{text}");
+        assert!(text.contains("needs the earlier requests"), "{text}");
+    }
+
+    #[test]
     fn a_small_run_reports_every_target() {
         let options = Options {
             cases: 4,
             violations: "never".to_owned(),
             ..Options::default()
         };
-        let (names, report) = run(&options).expect("runs");
+        let (names, report, _) = run(&options).expect("runs");
         assert_eq!(names.len(), 3);
         assert_eq!(report.cases, 4);
         let text = render(&options, &report, false);
         assert!(text.contains("4 cases"), "{text}");
         assert!(text.contains("x509-parser"), "{text}");
         assert!(text.contains("divergences: 0 groups"), "{text}");
+    }
+
+    #[test]
+    fn choices_read_back_as_they_are_written() {
+        let choices = vec![
+            Choice::Integer(u64::MAX),
+            Choice::Boolean(true),
+            Choice::Boolean(false),
+            Choice::Bytes(vec![0, 255, 16]),
+            Choice::Bytes(Vec::new()),
+        ];
+        assert_eq!(parse_choices(&choices_text(&choices)), Ok(choices));
+        assert_eq!(parse_choices(""), Ok(Vec::new()));
+        for bad in ["i-1", "b2", "xz0", "x123", "q1", "i"] {
+            assert!(parse_choices(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_exported_example_replays_to_the_same_certificate() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-export-{}", std::process::id()));
+        let options = Options {
+            cases: 200,
+            seed: 1,
+            ..Options::default()
+        };
+        let (_, report, _) = run(&options).expect("runs");
+        let written = export(&dir, &report).expect("writes");
+        assert!(written > 0, "a 200-case run has a divergence");
+        let replay_file = dir.join("000.replay");
+        let (_, again, _) = run(&Options {
+            replay: Some(replay_file),
+            ..Options::default()
+        })
+        .expect("replays");
+        let der = std::fs::read(dir.join("000.der")).expect("the DER");
+        let first = report
+            .groups
+            .values()
+            .next()
+            .and_then(|g| g.partitions.values().next())
+            .expect("an example");
+        assert_eq!(first.1.replay.der, der);
+        assert_eq!(again.cases, 1);
+        let replayed = again
+            .groups
+            .values()
+            .next()
+            .and_then(|g| g.partitions.values().next())
+            .expect("the replay finds it again");
+        assert_eq!(replayed.1.replay.der, der);
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn a_verify_example_is_exported_with_its_issuer_spki() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-spki-{}", std::process::id()));
+        let options = Options {
+            cases: 300,
+            seed: 1,
+            ..Options::default()
+        };
+        let (_, report, _) = run(&options).expect("runs");
+        let verify_groups = report
+            .groups
+            .iter()
+            .filter(|(key, _)| key.kind == Kind::Split(Op::Verify))
+            .count();
+        assert!(verify_groups > 0, "a 300-case run has a verify split");
+        let written = export(&dir, &report).expect("writes");
+        let spkis = (0..written)
+            .filter(|n| dir.join(format!("{n:03}.issuer.der")).exists())
+            .count();
+        let examples: usize = report.groups.values().map(|g| g.partitions.len()).sum();
+        assert_eq!(written, examples);
+        let verify_examples: usize = report
+            .groups
+            .iter()
+            .filter(|(key, _)| {
+                matches!(
+                    key.kind,
+                    Kind::Split(Op::Verify)
+                        | Kind::Crash(Op::Verify)
+                        | Kind::Violation(Op::Verify, _)
+                )
+            })
+            .map(|(_, g)| g.partitions.len())
+            .sum();
+        assert_eq!(spkis, verify_examples);
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn a_replay_file_that_is_not_one_is_an_error() {
+        assert!(read_replay("profile=x\npool_seed=1\n").is_err());
+        assert!(read_replay("profile=x\npool_seed=q\nchoices=\n").is_err());
     }
 
     #[test]

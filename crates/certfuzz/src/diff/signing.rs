@@ -16,7 +16,9 @@ use certfuzz_target::SigAlg;
 /// This is what the signer did, not what the `AlgorithmIdentifier` says. A
 /// [`SigAlg`] names only the curve and hash pairs of the Baseline
 /// Requirements, so ECDSA with another hash is gated as the curve's own
-/// algorithm: the case is meant to show whether a target notices.
+/// algorithm, and also by the algorithm of the hash (`extra_hash`): a target that cannot do the hash
+/// at all has not seen the case, and a `Unsupported` answer from one that
+/// declares both is a contract violation like any other.
 #[must_use]
 pub fn signing(signed_with: &SignedWith) -> (SigAlg, u32) {
     let alg = match signed_with.scheme {
@@ -40,6 +42,24 @@ pub fn signing(signed_with: &SignedWith) -> (SigAlg, u32) {
         SigScheme::Dsa => SigAlg::DsaSha256,
     };
     (alg, signed_with.bits)
+}
+
+/// For ECDSA signed with a hash that is not the curve's own, the
+/// [`SigAlg`] of the Baseline Requirements pair that uses that hash, which
+/// a target must declare as well. `None` for the curve's own hash, other
+/// schemes and a hash that no pair uses (SHA-1).
+pub(super) fn extra_hash(signed_with: &SignedWith) -> Option<SigAlg> {
+    let SigScheme::Ecdsa(_, hash) = signed_with.scheme else {
+        return None;
+    };
+    let alg = match hash {
+        #[cfg(feature = "weak-crypto")]
+        Hash::Sha1 => return None,
+        Hash::Sha256 => SigAlg::EcdsaP256Sha256,
+        Hash::Sha384 => SigAlg::EcdsaP384Sha384,
+        Hash::Sha512 => SigAlg::EcdsaP521Sha512,
+    };
+    (alg != signing(signed_with).0).then_some(alg)
 }
 
 #[cfg(test)]
@@ -77,6 +97,22 @@ mod tests {
             signing(&with(SigScheme::Ecdsa(Curve::P256, Hash::Sha384), 0)),
             (SigAlg::EcdsaP256Sha256, 0)
         );
+    }
+
+    #[test]
+    fn a_mismatched_hash_needs_the_algorithm_of_that_hash_too() {
+        let ecdsa = |curve, hash| extra_hash(&with(SigScheme::Ecdsa(curve, hash), 0));
+        assert_eq!(ecdsa(Curve::P256, Hash::Sha256), None);
+        assert_eq!(ecdsa(Curve::P384, Hash::Sha384), None);
+        assert_eq!(
+            ecdsa(Curve::P256, Hash::Sha384),
+            Some(SigAlg::EcdsaP384Sha384)
+        );
+        assert_eq!(
+            ecdsa(Curve::P384, Hash::Sha256),
+            Some(SigAlg::EcdsaP256Sha256)
+        );
+        assert_eq!(extra_hash(&with(SigScheme::Ed25519, 0)), None);
     }
 
     #[cfg(all(feature = "ed25519", feature = "rsa"))]

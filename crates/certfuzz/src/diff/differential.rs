@@ -7,12 +7,12 @@
 
 use super::normalize::{FIELDS, values};
 use super::report::{Finding, Kind, Report, TargetReport};
-use super::signing::signing;
+use super::signing::{extra_hash, signing};
 use crate::asn1::{EncodeLimits, encode};
 use crate::engine::{Budget, TestCase};
 use crate::pki::{Case, KeyKind, KeyPool, Profile, Signer};
 use certfuzz_target::{
-    Capability, FieldView, Handshake, Op, Outcome, Request, Response, SigAlg, Verdict,
+    Capability, FieldView, Handshake, Op, Outcome, Request, Response, SigAlg, Verdict, Violation,
 };
 use std::collections::BTreeMap;
 
@@ -21,8 +21,9 @@ use std::collections::BTreeMap;
 pub type Requirement = (SigAlg, u32);
 
 /// A target as the differential sees it: a handshake and a batch call with
-/// requirements. `certfuzz::host::InProcess` is one; the module that owns
-/// the hosts adapts it, because `diff` never depends on `host`.
+/// requirements. `certfuzz::host::InProcess` is not one: `diff` never depends
+/// on `host`, so the code that runs the targets (the runner of the adapters)
+/// wraps it in a type that implements this trait.
 pub trait Host {
     /// The handshake taken when the target was set up.
     fn handshake(&self) -> &Handshake;
@@ -91,6 +92,8 @@ pub struct Differential<H: Host> {
 /// What a verify request of a case needs.
 struct Verification {
     requirement: Requirement,
+    /// A second algorithm the target must declare (see [`extra_hash`]).
+    extra: Option<SigAlg>,
     issuer_spki: Vec<u8>,
 }
 
@@ -169,12 +172,24 @@ impl<H: Host> Differential<H> {
         let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
         cases
             .iter()
-            .map(|case| {
+            .zip(&verifications)
+            .map(|(case, verification)| {
                 let targets: Vec<TargetResult> = per_target
                     .iter_mut()
                     .map(|results| results.next().expect("one result per case and target"))
                     .collect();
-                let findings = analyze(case, &names, &targets);
+                let mut findings = analyze(case, &names, &targets);
+                for finding in &mut findings {
+                    if matches!(
+                        finding.kind,
+                        Kind::Split(Op::Verify)
+                            | Kind::Crash(Op::Verify)
+                            | Kind::Violation(Op::Verify, _)
+                    ) {
+                        finding.replay.issuer_spki =
+                            verification.as_ref().map(|v| v.issuer_spki.clone());
+                    }
+                }
                 CaseResult { targets, findings }
             })
             .collect()
@@ -198,6 +213,7 @@ impl<H: Host> Differential<H> {
         };
         Some(Verification {
             requirement: signing(&case.signed_with),
+            extra: extra_hash(&case.signed_with),
             issuer_spki,
         })
     }
@@ -240,7 +256,12 @@ fn run_host<H: Host>(
         }
         let Some(v) = verification else { continue };
         let (alg, bits) = v.requirement;
-        if caps.supports(Op::Verify, alg, bits) {
+        let missing_extra = v
+            .extra
+            .filter(|extra| !caps.supports(Op::Verify, *extra, 0));
+        if let Some(extra) = missing_extra {
+            results[i].verify = Some(Observed::Skipped(missing(caps, extra, 0)));
+        } else if caps.supports(Op::Verify, alg, bits) {
             batch.push(Request::Verify {
                 cert: &case.der,
                 issuer_spki: &v.issuer_spki,
@@ -251,7 +272,17 @@ fn run_host<H: Host>(
             results[i].verify = Some(Observed::Skipped(missing(caps, alg, bits)));
         }
     }
-    let outcomes = host.run_gated(&batch, &requirements);
+    let mut outcomes = host.run_gated(&batch, &requirements);
+    if outcomes.len() != slots.len() {
+        let violation = Violation::WrongVerdictCount {
+            expected: slots.len(),
+            got: outcomes.len(),
+        };
+        outcomes = slots
+            .iter()
+            .map(|_| Outcome::Violation(violation.clone()))
+            .collect();
+    }
     for (slot, outcome) in slots.into_iter().zip(outcomes) {
         match slot {
             Slot::Parse(i) => results[i].parse = Observed::Ran(outcome),
@@ -263,6 +294,14 @@ fn run_host<H: Host>(
 
 /// What a verification needed that the target did not declare.
 fn missing(caps: &certfuzz_target::Capabilities, alg: SigAlg, bits: u32) -> Capability {
+    if !caps.ops.contains(&Op::Verify) {
+        return Capability {
+            op: Op::Verify,
+            sig_alg: None,
+            key_bits: None,
+            feature: None,
+        };
+    }
     let algorithm_declared = caps.sig_algs.contains_key(&(Op::Verify, alg));
     Capability {
         op: Op::Verify,
@@ -270,6 +309,20 @@ fn missing(caps: &certfuzz_target::Capabilities, alg: SigAlg, bits: u32) -> Capa
         key_bits: (algorithm_declared && alg.has_key_sizes()).then_some(bits),
         feature: None,
     }
+}
+
+/// The kind of a violation without the numbers of the batch it was found
+/// in, so that the same breach has the same key whatever the batch size.
+fn violation_name(violation: &Violation) -> String {
+    match violation {
+        Violation::UnsupportedButDeclared => "unsupported answer to a declared request",
+        Violation::WrongVerdictCount { .. } => "wrong number of verdicts",
+        Violation::WrongResponseKind => "response kind does not match the request",
+        Violation::FieldViewMismatch(_) => "field view does not match the declaration",
+        Violation::InvalidCapabilities(_) => "invalid declaration",
+        Violation::HandshakeVersion { .. } => "wrong contract version",
+    }
+    .to_owned()
 }
 
 fn parsed(observed: &Observed) -> Option<&FieldView> {
@@ -297,6 +350,11 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
             target: names[i].clone(),
             observed: o.clone(),
             value: None,
+            rejected_parse: op == Op::Verify
+                && matches!(
+                    targets[i].parse,
+                    Observed::Ran(Outcome::Returned(Verdict::Reject(_)))
+                ),
         };
         let (mut accepting, mut rejecting) = (Vec::new(), Vec::new());
         for &(i, o) in &observed {
@@ -309,7 +367,7 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
                 )),
                 Observed::Ran(Outcome::Violation(v)) => findings.push(Finding::new(
                     case,
-                    Kind::Violation(op, v.to_string()),
+                    Kind::Violation(op, violation_name(v)),
                     vec![report(i, o)],
                     vec![0],
                 )),
@@ -371,6 +429,7 @@ fn field_findings(case: &Case, names: &[String], targets: &[TargetResult]) -> Ve
                     target: names[i].clone(),
                     observed: targets[i].parse.clone(),
                     value: Some(text.clone()),
+                    rejected_parse: false,
                 }
             })
             .collect();
@@ -397,6 +456,8 @@ mod tests {
         handshake: Handshake,
         answer: Box<dyn Fn(&Request<'_>) -> Outcome>,
         seen: Seen,
+        /// How many outcomes to leave out of every batch.
+        short_by: usize,
     }
 
     fn caps(verify: Option<SigAlg>) -> Capabilities {
@@ -425,6 +486,7 @@ mod tests {
             },
             answer: Box::new(answer),
             seen: Rc::default(),
+            short_by: 0,
         }
     }
 
@@ -439,7 +501,7 @@ mod tests {
             requirements: &[Option<Requirement>],
         ) -> Vec<Outcome> {
             assert_eq!(batch.len(), requirements.len());
-            batch
+            let mut outcomes: Vec<Outcome> = batch
                 .iter()
                 .map(|r| {
                     let spki = match r {
@@ -449,7 +511,9 @@ mod tests {
                     self.seen.borrow_mut().push((r.op(), spki));
                     (self.answer)(r)
                 })
-                .collect()
+                .collect();
+            outcomes.truncate(outcomes.len().saturating_sub(self.short_by));
+            outcomes
         }
     }
 
@@ -491,6 +555,74 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_returns_the_wrong_number_of_outcomes_violates_for_every_request() {
+        let mut short = mock("short", caps(Some(SigAlg::Ed25519)), accept_all);
+        short.short_by = 1;
+        let ok = mock("ok", caps(Some(SigAlg::Ed25519)), accept_all);
+        let (result, _) = run(vec![short, ok], Violations::Never);
+        let target = &result.targets[0];
+        let wrong = Outcome::Violation(Violation::WrongVerdictCount {
+            expected: 2,
+            got: 1,
+        });
+        assert_eq!(target.parse, Observed::Ran(wrong.clone()));
+        assert_eq!(target.verify, Some(Observed::Ran(wrong)));
+        let kinds: Vec<_> = result.findings.iter().map(|f| f.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Violation(Op::Parse, "wrong number of verdicts".into()),
+                Kind::Violation(Op::Verify, "wrong number of verdicts".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_verification_that_follows_a_rejected_parse_is_marked() {
+        let a = mock("a", caps(Some(SigAlg::Ed25519)), accept_all);
+        let b = mock("b", caps(Some(SigAlg::Ed25519)), |_| reject());
+        let (result, _) = run(vec![a, b], Violations::Never);
+        let verify = result
+            .findings
+            .iter()
+            .find(|f| f.kind == Kind::Split(Op::Verify))
+            .expect("a verify split");
+        let marked: Vec<_> = verify
+            .targets
+            .iter()
+            .map(|t| (t.target.as_str(), t.rejected_parse))
+            .collect();
+        assert_eq!(marked, [("a", false), ("b", true)]);
+        assert!(
+            verify
+                .replay
+                .issuer_spki
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+        );
+        let parse = result
+            .findings
+            .iter()
+            .find(|f| f.kind == Kind::Split(Op::Parse))
+            .expect("a parse split");
+        assert!(parse.targets.iter().all(|t| !t.rejected_parse));
+        assert_eq!(parse.replay.issuer_spki, None);
+    }
+
+    #[test]
+    fn a_target_that_declares_no_verify_is_skipped_for_the_operation() {
+        let a = mock("a", caps(None), accept_all);
+        let (result, _) = run(vec![a], Violations::Never);
+        let Some(Observed::Skipped(missing)) = &result.targets[0].verify else {
+            panic!("{:?}", result.targets[0].verify);
+        };
+        assert_eq!(
+            (missing.op, missing.sig_alg, missing.key_bits),
+            (Op::Verify, None, None)
+        );
+    }
+
+    #[test]
     fn a_split_of_accept_and_reject_is_a_finding_with_the_replay_record() {
         let a = mock("a", caps(None), |_| accept(FieldView::default()));
         let b = mock("b", caps(None), |_| reject());
@@ -501,9 +633,8 @@ mod tests {
         };
         assert_eq!(finding.kind, Kind::Split(Op::Parse));
         assert!(!finding.labels.is_empty());
-        let key = finding.key();
         assert_eq!(
-            key.partition,
+            finding.partition(),
             [("a".into(), 0), ("b".into(), 1), ("c".into(), 0)]
         );
         assert_eq!(finding.replay.profile, case.profile);
@@ -519,6 +650,39 @@ mod tests {
             mock("b", caps(None), |_| reject()),
         ];
         assert!(run(hosts, Violations::Never).0.findings.is_empty());
+    }
+
+    #[test]
+    fn a_mismatched_hash_is_verified_only_by_a_target_that_declares_both_algorithms() {
+        use crate::pki::{Curve, Hash, SigScheme, SignedWith};
+        let (pool, mut case) = setup(Violations::Never);
+        case.signed_with = SignedWith {
+            scheme: SigScheme::Ecdsa(Curve::P256, Hash::Sha384),
+            bits: 0,
+        };
+        let with_both = {
+            let mut c = caps(Some(SigAlg::EcdsaP256Sha256));
+            c.sig_algs
+                .insert((Op::Verify, SigAlg::EcdsaP384Sha384), None);
+            c
+        };
+        let only_curve = mock("curve", caps(Some(SigAlg::EcdsaP256Sha256)), accept_all);
+        let both = mock("both", with_both, accept_all);
+        let seen = only_curve.seen.clone();
+        let seen_both = both.seen.clone();
+        let result = Differential::new(vec![only_curve, both]).run_case(&pool, &case);
+        let Some(Observed::Skipped(missing)) = &result.targets[0].verify else {
+            panic!("{:?}", result.targets[0].verify);
+        };
+        assert_eq!(missing.sig_alg, Some(SigAlg::EcdsaP384Sha384));
+        assert!(seen.borrow().iter().all(|(op, _)| *op == Op::Parse));
+        assert!(matches!(
+            result.targets[1].verify,
+            Some(Observed::Ran(Outcome::Returned(Verdict::Accept(
+                Response::Verified
+            ))))
+        ));
+        assert!(seen_both.borrow().iter().any(|(op, _)| *op == Op::Verify));
     }
 
     #[test]

@@ -11,8 +11,9 @@
 //! contain I/O, nor the stacks under test.
 
 use super::br::{BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrError, BrIntermediate, BrLeaf, BrRoot};
+use super::br_catalog::br_catalog;
 use super::catalog::{Built, catalog};
-use super::encoding::build as build_encoded;
+use super::encoding::{build as build_encoded, deviations};
 use super::generate::{sign_parts_node, tbs_parts};
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::rules::check_certificate;
@@ -231,6 +232,15 @@ pub enum ConfigError {
     /// A root is signed by its own key.
     #[error("the issuer of a root is its subject")]
     RootIssuer,
+    /// `violations=entry=N` with an N past the catalog and the encoding
+    /// deviations of the profile, which would generate no case.
+    #[error("violations entry={index} is out of range: this profile has {count} entries, 0 to {}", .count - 1)]
+    EntryOutOfRange {
+        /// The index asked for.
+        index: usize,
+        /// The entries of the catalog plus the encoding deviations.
+        count: usize,
+    },
     /// The key kinds are not allowed by the profile.
     #[error("{0}")]
     Br(#[from] BrError),
@@ -242,7 +252,8 @@ pub enum ConfigError {
 ///
 /// # Errors
 ///
-/// [`ConfigError`] if `config` is not one.
+/// [`ConfigError`] if `config` is not one, or asks for an entry that the
+/// profile does not have.
 // Keep the `any` list in step with the family features (also in
 // `KeySigner::key`).
 #[cfg_attr(
@@ -275,6 +286,17 @@ pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError
     };
     let (subject, issuer) = (kind(subject)?, kind(issuer)?);
     let violations = Violations::from_config(violations).ok_or_else(malformed)?;
+    if let Violations::Entry(index) = violations {
+        let catalog_len = match id {
+            RFC5280 => catalog().len(),
+            BR_ROOT | BR_INTERMEDIATE | BR_LEAF => br_catalog().len(),
+            _ => return Err(malformed()),
+        };
+        let count = catalog_len + deviations().len();
+        if index >= count {
+            return Err(ConfigError::EntryOutOfRange { index, count });
+        }
+    }
     Ok(match id {
         RFC5280 => Box::new(
             Rfc5280::new(subject)
@@ -583,6 +605,26 @@ mod tests {
             "rfc5280;subject=ed25519;issuer=ed25519;violations=entry=x",
         ] {
             assert!(profile_from_config(config).is_err(), "{config}");
+        }
+        let mut ranges = vec![("rfc5280", "ed25519", catalog().len() + deviations().len())];
+        #[cfg(feature = "ec")]
+        ranges.push((
+            "br-leaf",
+            "ecdsa-p256",
+            br_catalog().len() + deviations().len(),
+        ));
+        for (id, kind, last) in ranges {
+            let config =
+                |n: usize| format!("{id};subject={kind};issuer={kind};violations=entry={n}");
+            assert!(profile_from_config(&config(last - 1)).is_ok(), "{id}");
+            assert_eq!(
+                profile_from_config(&config(last)).err(),
+                Some(ConfigError::EntryOutOfRange {
+                    index: last,
+                    count: last
+                }),
+                "{id}"
+            );
         }
         let config = "rfc5280;subject=ed25519;issuer=ed25519;violations=entry=7";
         let profile = profile_from_config(config).expect("valid");

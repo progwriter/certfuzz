@@ -130,7 +130,10 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
     /// a fresh instance, did not reproduce: a panic that needs the state the
     /// earlier requests left, or that is not deterministic. Every request of
     /// that batch is then reported as returned, so this is the only trace of
-    /// the panic. `None` when the last batch did not panic or the replay
+    /// the panic. It is also kept, with the panic of the factory, when the
+    /// factory panicked while the replay rebuilt the instance, since the
+    /// requests after it are then crashes of the factory and not of the
+    /// target. `None` when the last batch did not panic or the replay
     /// found the panicking request.
     #[must_use]
     pub fn unreproduced(&self) -> Option<&str> {
@@ -211,10 +214,15 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
                 (outcomes, Vec::new())
             }
             Err(detail) => {
-                let (outcomes, times) = self.replay(batch, requirements);
-                if !outcomes.iter().any(|o| matches!(o, Outcome::Crash { .. })) {
-                    self.unreproduced = Some(detail);
-                }
+                let (outcomes, times, factory) = self.replay(batch, requirements);
+                let reproduced = outcomes.iter().any(|o| matches!(o, Outcome::Crash { .. }));
+                self.unreproduced = match (reproduced, factory) {
+                    (false, _) => Some(detail),
+                    (true, Some(factory)) => {
+                        Some(format!("{detail}; during the replay, {factory}"))
+                    }
+                    (true, None) => None,
+                };
                 (outcomes, times)
             }
         };
@@ -229,13 +237,16 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
     /// instance, to find the request or requests that panic. A panic that
     /// needs the earlier requests of the batch (state in the target) is not
     /// reproduced here: every request then comes back as returned, and the
-    /// panic is kept in [`unreproduced`](Self::unreproduced).
+    /// panic is kept in [`unreproduced`](Self::unreproduced). The third
+    /// value is the first panic of the factory during the replay, which
+    /// hides the requests after it behind a crash that is the factory's.
     fn replay(
         &mut self,
         batch: &[Request<'_>],
         requirements: &[Option<Requirement>],
-    ) -> (Vec<Outcome>, Vec<Duration>) {
+    ) -> (Vec<Outcome>, Vec<Duration>, Option<String>) {
         let mut broken = self.rebuild().err();
+        let mut factory = broken.clone();
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut times = Vec::with_capacity(batch.len());
         for (i, request) in batch.iter().enumerate() {
@@ -260,13 +271,14 @@ impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
                 }),
                 Err(detail) => {
                     broken = self.rebuild().err();
+                    factory = factory.or_else(|| broken.clone());
                     Outcome::Crash { detail }
                 }
             };
             times.push(start.elapsed());
             outcomes.push(outcome);
         }
-        (outcomes, times)
+        (outcomes, times, factory)
     }
 
     /// Drops the current instance, if any, and builds another. Both are
@@ -320,12 +332,18 @@ fn install_hook() {
     HOOK.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if SILENT.with(Cell::get) {
+            // A panic while this thread's locals are destroyed finds them
+            // gone; a panic in the hook would abort the process, so it falls
+            // back to the previous hook.
+            let recorded = SILENT.try_with(Cell::get).unwrap_or(false) && {
                 let at = info
                     .location()
                     .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
-                LOCATION.with(|c| *c.borrow_mut() = at);
-            } else {
+                LOCATION
+                    .try_with(|c| c.try_borrow_mut().map(|mut c| *c = at).is_ok())
+                    .unwrap_or(false)
+            };
+            if !recorded {
                 previous(info);
             }
         }));
@@ -703,6 +721,8 @@ mod tests {
         .expect("valid");
         let outcomes = host.run(&[parse(b"a"), parse(PANIC)]);
         assert_eq!(outcomes.len(), 2);
+        let kept = host.unreproduced().expect("the factory panic is reported");
+        assert!(kept.contains("during the replay, the factory panicked: no target today"));
         let Outcome::Crash { detail } = &outcomes[0] else {
             panic!("{:?}", outcomes[0]);
         };

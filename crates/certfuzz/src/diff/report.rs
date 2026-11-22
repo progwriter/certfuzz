@@ -19,8 +19,8 @@ pub enum Kind {
     Field(Field),
     /// A target crashed on the operation.
     Crash(Op),
-    /// A target broke the contract on the operation; the text is the
-    /// violation's description.
+    /// A target broke the contract on the operation; the text names the
+    /// kind of violation, without the numbers of the batch it was in.
     Violation(Op, String),
 }
 
@@ -40,6 +40,9 @@ pub struct Replay {
     pub choices: Vec<Choice>,
     /// The certificate, for inspection; it is not needed to replay.
     pub der: Vec<u8>,
+    /// For a finding about a verification, the issuer SPKI the targets were
+    /// given, for inspection; it is not needed to replay.
+    pub issuer_spki: Option<Vec<u8>>,
 }
 
 impl Replay {
@@ -50,6 +53,7 @@ impl Replay {
             pool_seed: case.pool_seed,
             choices: case.choices.clone(),
             der: case.der.clone(),
+            issuer_spki: None,
         }
     }
 }
@@ -63,21 +67,28 @@ pub struct TargetReport {
     pub observed: Observed,
     /// For a field finding, the normalised value it reported.
     pub value: Option<String>,
+    /// The target rejected the parse of the case, so a rejection of the
+    /// verification says nothing more than that the parse failed.
+    pub rejected_parse: bool,
 }
 
-/// The identity of a group of findings. See the module documentation for
-/// its limits.
+/// The identity of a group of findings: the kind and the labels of the
+/// case. It does not name the targets, so adding or removing a target does
+/// not change it; which targets agreed with which is the [`Partition`] of a
+/// finding, counted inside the group. A real grouping (M9) is needed before
+/// the counts mean one cause each.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GroupKey {
     /// What the finding is about.
     pub kind: Kind,
     /// The distinct ids of the case's labels, sorted.
     pub labels: Vec<&'static str>,
-    /// For each target in the finding, sorted by name, the class of what it
-    /// did: 0 accept and 1 reject for a split, and for a field the order of
-    /// first appearance of its value; 0 for a crash or a violation.
-    pub partition: Vec<(String, usize)>,
 }
+
+/// For each target in a finding, sorted by name, the class of what it did:
+/// 0 accept and 1 reject for a split, and for a field the order of first
+/// appearance of its value; 0 for a crash or a violation.
+pub type Partition = Vec<(String, usize)>;
 
 /// One finding about one case.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +101,7 @@ pub struct Finding {
     /// The targets the finding is about: for a split the accepting ones
     /// first, otherwise in the order the targets were given.
     pub targets: Vec<TargetReport>,
-    /// The class of each target of `targets` (see [`GroupKey::partition`]).
+    /// The class of each target of `targets` (see [`Partition`]).
     pub classes: Vec<usize>,
     /// How to make the case again.
     pub replay: Replay,
@@ -118,18 +129,23 @@ impl Finding {
     /// The key that groups this finding with the like ones.
     #[must_use]
     pub fn key(&self) -> GroupKey {
-        let mut partition: Vec<(String, usize)> = self
+        GroupKey {
+            kind: self.kind.clone(),
+            labels: self.labels.clone(),
+        }
+    }
+
+    /// Which targets of the finding did what.
+    #[must_use]
+    pub fn partition(&self) -> Partition {
+        let mut partition: Partition = self
             .targets
             .iter()
             .zip(&self.classes)
             .map(|(t, &class)| (t.target.clone(), class))
             .collect();
         partition.sort();
-        GroupKey {
-            kind: self.kind.clone(),
-            labels: self.labels.clone(),
-            partition,
-        }
+        partition
     }
 }
 
@@ -180,6 +196,9 @@ pub struct Group {
     pub count: u64,
     /// The first of them.
     pub example: Finding,
+    /// How many findings have each partition of the targets, and the first
+    /// of each.
+    pub partitions: BTreeMap<Partition, (u64, Finding)>,
 }
 
 /// What a run found.
@@ -224,13 +243,17 @@ impl Report {
             }
         }
         for finding in &result.findings {
-            self.groups
-                .entry(finding.key())
-                .and_modify(|group| group.count += 1)
-                .or_insert_with(|| Group {
-                    count: 1,
-                    example: finding.clone(),
-                });
+            let group = self.groups.entry(finding.key()).or_insert_with(|| Group {
+                count: 0,
+                example: finding.clone(),
+                partitions: BTreeMap::new(),
+            });
+            group.count += 1;
+            group
+                .partitions
+                .entry(finding.partition())
+                .and_modify(|(count, _)| *count += 1)
+                .or_insert_with(|| (1, finding.clone()));
         }
     }
 

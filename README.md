@@ -56,12 +56,20 @@ Run every check with `cargo xtask ci`. Run `cargo xtask` to list the other subco
 `adapters/rust` workspace, which the root workspace excludes, and fails if any profile of either workspace sets
 `panic = "abort"`. `ci` runs it as the `adapters` step. The adapters workspace links the bundled AWS-LC source, never a
 system one: `adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`. `cargo xtask adapters` passes that file
-to the clippy and test steps; a manual `cargo` run picks it up from `adapters/rust` or below, not from the repository
-root.
+to the clippy and test steps and fails if another `AWS_LC_SYS_*` variable is set in the environment; a manual `cargo`
+run picks the file up from `adapters/rust` or below, not from the repository root.
 `certfuzz-rust` (`adapters/rust/runner`) runs the parse and verify differential over the Rust adapters and prints the
 per-target counts and the divergences, crashes and violations it found, grouped, with one replayable example each:
-`cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- --profile rfc5280 --kind rsa-2048
---violations random --seed 1 --cases 1000` (also `--show-choices` and `--list-targets`; an unknown flag prints the usage).
+`cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- --profile rfc5280 --kind rsa-2048 --violations
+random --seed 1 --cases 1000` (also `--show-choices`, `--list-targets`, `--violations never|random|entry=N`, `--der-out
+DIR`, which writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each example,
+and `--replay FILE`, which runs one; an unknown flag prints the usage). After the groups it lists the panics that a
+replay did not reproduce (a batch that panicked while its requests one at a time did not, or a factory that panicked
+during the replay); the report counts those batches as returned. With `random`, a third of the cases are conforming, a
+third carry one violation of the profile's catalog and a third one encoding deviation (a framing or content deviation at
+a node of the TBS before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE);
+`entry=N` forces the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N
+past the last deviation is a configuration error.
 Its `parity` test checks that generation there matches `crates/certfuzz/tests/parity.golden`; after an intended change
 to generation run `cargo test -p certfuzz --all-features --test parity -- --ignored bless` and commit the file.
 Maintainers may keep a local, untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without

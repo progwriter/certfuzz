@@ -18,16 +18,19 @@
 //! Each [`Finding`] carries the labels of the case and what every target
 //! said, and a [`Replay`] record (profile configuration, pool seed, choices)
 //! that makes the case again. [`Report`] counts findings per [`GroupKey`].
-//! The key is the kind, the label set and which of the targets in the
-//! finding agreed with which; it does not name the targets that took no
-//! part, but adding a target that does take part changes the key. A real
-//! grouping (M9) is needed before the counts mean one cause each.
+//! The key is the kind and the label set, so it does not depend on which
+//! targets are present; which of them agreed with which is the
+//! [`Partition`] of a finding, counted inside the group
+//! ([`Group::partitions`]). A rejection of a verification by a target that
+//! rejected the parse of the case is marked ([`TargetReport::rejected_parse`]).
+//! A real grouping (M9) is needed before the counts mean one cause each.
 //!
 //! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
 //! own policy, not the stack's, and its name says so.
 //!
 //! The differential drives targets through [`Host`], which `diff` defines
-//! and the code that owns the hosts implements: `diff` never depends on the
+//! and the code that runs the targets implements (the runner of the adapters
+//! wraps `host::InProcess` in a type that does): `diff` never depends on the
 //! `host` module.
 //!
 //! Must not contain transports. May use `certfuzz_target`, `engine`,
@@ -40,7 +43,7 @@ mod signing;
 
 pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
 pub use report::{
-    Finding, Group, GroupKey, Kind, OpStats, Replay, Report, TargetReport, TargetStats,
+    Finding, Group, GroupKey, Kind, OpStats, Partition, Replay, Report, TargetReport, TargetStats,
 };
 pub use signing::signing;
 
