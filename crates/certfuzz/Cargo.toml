@@ -23,6 +23,7 @@ required-features = ["cli"]
 
 [dependencies]
 thiserror = "2"
+rand_core = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
