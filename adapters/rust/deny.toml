@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Policy for the adapters workspace (adapters/rust). It has no stack bans: the
+# stacks under test live here. The core deny.toml bans them for the core
+# workspace, which cannot see this one. `cargo xtask adapters` passes this
+# file explicitly.
+
+[graph]
+all-features = true
+
+[advisories]
+# Defaults check the RustSec database for vulnerabilities and unmaintained or
+# yanked crates.
+version = 2
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    # Added for the stacks under test (aws-lc-sys, ring, webpki, x509-parser).
+    "MIT-0",
+    "OpenSSL",
+    "BSD-1-Clause",
+    "Apache-2.0 WITH LLVM-exception",
+]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

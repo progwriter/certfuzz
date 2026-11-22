@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "certfuzz-rust"
+description = "Runner binary that hosts the Rust stack adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+certfuzz-target = { path = "../../../crates/certfuzz-target" }
+
+[lints]
+workspace = true
