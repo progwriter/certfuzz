@@ -24,11 +24,12 @@
 #include "wire.h"
 
 enum {
-	PROTOCOL_VERSION = 1,
+	PROTOCOL_VERSION = 2,
 	PREAMBLE_LEN = 6,
 	HEADER_LEN = 5,
 	HELLO_LEN = 10,
 	MIN_REQUEST = 5, /* an op and one empty byte string */
+	MIN_BYTES = 4, /* an empty byte string, and a u32 */
 };
 
 enum {
@@ -51,8 +52,18 @@ enum msg_type {
 
 static const uint8_t MAGIC[4] = { 'C', 'F', 'Z', '1' };
 
+/* What the arrays of a path request point to while the shim answers it. */
+struct path_mem {
+	cf_bytes *certs;
+	uint32_t *intermediates;
+	uint32_t *anchors;
+	cf_bytes *policy;
+};
+
 static struct {
 	const certfuzz_target_v1 *target;
+	bool has_path; /* the table has a path function */
+	struct path_mem pm;
 	int in_fd;
 	int out_fd;
 	uint32_t max_frame;
@@ -95,8 +106,18 @@ static size_t read_full(uint8_t *p, size_t n)
 	return got;
 }
 
+static void free_path_mem(void)
+{
+	free(w.pm.certs);
+	free(w.pm.intermediates);
+	free(w.pm.anchors);
+	free(w.pm.policy);
+	memset(&w.pm, 0, sizeof(w.pm));
+}
+
 static void cleanup(void)
 {
+	free_path_mem();
 	free(w.in.p);
 	wb_free(&w.out);
 	sink_free(&w.sink);
@@ -200,7 +221,7 @@ static void read_preamble(void)
 	if (memcmp(pre, MAGIC, sizeof(MAGIC)) != 0)
 		fatal("bad magic in the preamble");
 	version = (unsigned)pre[4] | (unsigned)pre[5] << 8;
-	/* The worker implements version 1 only: it answers with it, and stops
+	/* The worker implements version 2 only: it answers with it, and stops
 	 * if the host's newest is older. */
 	if (version < PROTOCOL_VERSION)
 		fatal("the host speaks no protocol version this worker implements");
@@ -266,7 +287,7 @@ static void put_sig_algs(const cf_handshake *h)
 		const cf_sig_alg_entry *e = &h->sig_algs[i];
 		unsigned key = (unsigned)e->op << 8 | e->sig_alg;
 
-		if (e->op < CF_OP_PARSE || e->op > CF_OP_VERIFY || e->sig_alg < CF_SIG_RSA_PKCS1_SHA1 ||
+		if (e->op < CF_OP_PARSE || e->op > CF_OP_PATH || e->sig_alg < CF_SIG_RSA_PKCS1_SHA1 ||
 		    e->sig_alg > CF_SIG_DSA_SHA256 || key <= prev)
 			fatal("shim bug: sig_alg entries are unassigned or not strictly ascending");
 		prev = key;
@@ -289,10 +310,10 @@ static void send_handshake(void)
 	put_str(h->name);
 	put_str(h->version);
 	put_str(h->build);
-	put_id_list(h->ops, CF_OP_VERIFY);
+	put_id_list(h->ops, CF_OP_PATH);
 	put_sig_algs(h);
 	put_id_list(h->fields, CF_FIELD_SUBJECT_ALT_NAME);
-	put_id_list(h->features, CF_FEATURE_REJECTS_TRAILING_DATA);
+	put_id_list(h->features, CF_FEATURE_REPORTS_CHAIN);
 	send_out_frame(MSG_HANDSHAKE);
 }
 
@@ -302,16 +323,228 @@ typedef struct request {
 	size_t a_len;
 	const uint8_t *b; /* the issuer SPKI of a Verify */
 	size_t b_len;
+	/* A path: the arrays are in w.pm when the request is read to be run. */
+	uint32_t leaf;
+	size_t cert_count;
+	size_t intermediate_count;
+	size_t anchor_count;
+	cf_path_context ctx;
 } request;
 
-static void read_request(cf_reader *r, request *q)
+/* Reads a list of indices into a pool of n certificates; stores them in *out
+ * (allocated) only if run. */
+static void read_indices(cf_reader *r, uint32_t n, bool run, uint32_t **out, size_t *count)
+{
+	uint32_t c = rd_u32(r);
+
+	if (r->err != NULL)
+		return;
+	if (c > rd_left(r) / MIN_BYTES) {
+		r->err = "an index count exceeds the payload";
+		return;
+	}
+	*count = c;
+	if (run && c > 0) {
+		*out = malloc((size_t)c * sizeof(**out));
+		if (*out == NULL)
+			fatal("out of memory");
+	}
+	for (uint32_t i = 0; i < c; i++) {
+		uint32_t index = rd_u32(r);
+
+		if (r->err != NULL)
+			return;
+		if (index >= n) {
+			r->err = "a path index outside the pool";
+			return;
+		}
+		if (run)
+			(*out)[i] = index;
+	}
+}
+
+/* The policy inputs: three bools, a count and that many OIDs, consumed
+ * exactly. */
+static void read_policy(cf_reader *v, request *q, bool run)
+{
+	cf_path_context *c = &q->ctx;
+	uint32_t count;
+
+	c->has_policy = 1;
+	c->policy_explicit = rd_bool(v);
+	c->policy_inhibit_any = rd_bool(v);
+	c->policy_inhibit_map = rd_bool(v);
+	count = rd_u32(v);
+	if (v->err != NULL)
+		return;
+	if (count > rd_left(v) / MIN_BYTES) {
+		v->err = "a policy count exceeds the payload";
+		return;
+	}
+	c->policy_initial_count = count;
+	if (run && count > 0) {
+		w.pm.policy = malloc((size_t)count * sizeof(*w.pm.policy));
+		if (w.pm.policy == NULL)
+			fatal("out of memory");
+		c->policy_initial = w.pm.policy;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		size_t len;
+		const uint8_t *p = rd_bytes(v, &len);
+
+		if (v->err != NULL)
+			return;
+		if (run) {
+			w.pm.policy[i].p = p;
+			w.pm.policy[i].len = len;
+		}
+	}
+}
+
+/* A DNS or email name is ASCII, an IP address 4 or 16 octets (spec 5.7). */
+static void check_peer_name(cf_reader *v, const cf_path_context *c)
+{
+	if (c->peer_kind == CF_PEER_IP) {
+		if (c->peer_name_len != 4 && c->peer_name_len != 16)
+			v->err = "an IP peer name that is not 4 or 16 octets";
+		return;
+	}
+	for (size_t i = 0; i < c->peer_name_len; i++) {
+		if (c->peer_name[i] > 0x7f) {
+			v->err = "a peer name that is not ASCII";
+			return;
+		}
+	}
+}
+
+/* One optional item of the context, whose value is v. */
+static void read_context_item(unsigned id, cf_reader *v, request *q, bool run)
+{
+	cf_path_context *c = &q->ctx;
+	uint8_t kind;
+
+	switch (id) {
+	case 1:
+		kind = rd_u8(v);
+		if (v->err == NULL && (kind < CF_PURPOSE_SERVER_AUTH || kind > CF_PURPOSE_OID))
+			v->err = "an unassigned purpose";
+		c->purpose_kind = (cf_purpose_kind)kind;
+		if (v->err == NULL && kind == CF_PURPOSE_OID) {
+			c->purpose_oid_len = rd_left(v);
+			c->purpose_oid = rd_take(v, c->purpose_oid_len);
+		}
+		break;
+	case 2:
+		kind = rd_u8(v);
+		if (v->err == NULL && (kind < CF_PEER_DNS || kind > CF_PEER_EMAIL))
+			v->err = "an unassigned peer name kind";
+		c->peer_kind = (cf_peer_kind)kind;
+		c->peer_name_len = rd_left(v);
+		c->peer_name = rd_take(v, c->peer_name_len);
+		if (v->err == NULL)
+			check_peer_name(v, c);
+		break;
+	case 3:
+		c->has_max_depth = 1;
+		c->max_depth = rd_u8(v);
+		break;
+	default:
+		read_policy(v, q, run);
+		break;
+	}
+	if (v->err == NULL && rd_left(v) != 0)
+		v->err = "octets after a context item";
+}
+
+/* The time and the optional items of a context. */
+static void read_context(cf_reader *r, request *q, bool run)
+{
+	cf_reader items;
+	size_t len;
+	const uint8_t *p;
+	unsigned prev = 0;
+
+	q->ctx.time = rd_i64(r);
+	p = rd_bytes(r, &len);
+	if (r->err != NULL)
+		return;
+	rd_init(&items, p, len);
+	while (rd_left(&items) > 0) {
+		cf_reader v;
+		unsigned id = rd_u8(&items);
+		size_t vlen;
+		const uint8_t *vp = rd_bytes(&items, &vlen);
+
+		if (items.err != NULL) {
+			r->err = items.err;
+			return;
+		}
+		if (id < 1 || id > 4) {
+			r->err = "an unassigned context item";
+			return;
+		}
+		if (id <= prev) {
+			r->err = "context items are not strictly ascending";
+			return;
+		}
+		prev = id;
+		rd_init(&v, vp, vlen);
+		read_context_item(id, &v, q, run);
+		if (v.err != NULL) {
+			r->err = v.err;
+			return;
+		}
+	}
+}
+
+static void read_path(cf_reader *r, request *q, bool run)
+{
+	uint32_t n = rd_u32(r);
+
+	if (r->err != NULL)
+		return;
+	if (n > rd_left(r) / MIN_BYTES) {
+		r->err = "a certificate count exceeds the payload";
+		return;
+	}
+	q->cert_count = n;
+	if (run && n > 0) {
+		w.pm.certs = malloc((size_t)n * sizeof(*w.pm.certs));
+		if (w.pm.certs == NULL)
+			fatal("out of memory");
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		size_t len;
+		const uint8_t *p = rd_bytes(r, &len);
+
+		if (r->err != NULL)
+			return;
+		if (run) {
+			w.pm.certs[i].p = p;
+			w.pm.certs[i].len = len;
+		}
+	}
+	q->leaf = rd_u32(r);
+	if (r->err == NULL && q->leaf >= n)
+		r->err = "a path index outside the pool";
+	read_indices(r, n, run, &w.pm.intermediates, &q->intermediate_count);
+	read_indices(r, n, run, &w.pm.anchors, &q->anchor_count);
+	read_context(r, q, run);
+}
+
+/* Reads one request. A path request's arrays are allocated only if run. */
+static void read_request(cf_reader *r, request *q, bool run)
 {
 	memset(q, 0, sizeof(*q));
 	q->op = rd_u8(r);
 	if (r->err != NULL)
 		return;
-	if (q->op != CF_OP_PARSE && q->op != CF_OP_VERIFY) {
+	if (q->op != CF_OP_PARSE && q->op != CF_OP_VERIFY && q->op != CF_OP_PATH) {
 		r->err = "unassigned op in BATCH";
+		return;
+	}
+	if (q->op == CF_OP_PATH) {
+		read_path(r, q, run);
 		return;
 	}
 	q->a = rd_bytes(r, &q->a_len);
@@ -328,8 +561,11 @@ static void answer(const request *q, uint32_t index)
 		cf_unsupported(&w.sink, 0, NULL, 0);
 	else if (q->op == CF_OP_PARSE)
 		w.target->parse(&w.sink, q->a, q->a_len);
-	else
+	else if (q->op == CF_OP_VERIFY)
 		w.target->verify(&w.sink, q->a, q->a_len, q->b, q->b_len);
+	else
+		w.target->path(&w.sink, w.pm.certs, q->cert_count, q->leaf, w.pm.intermediates,
+			       q->intermediate_count, w.pm.anchors, q->anchor_count, &q->ctx);
 	if (w.sink.misuse == NULL && !w.sink.done)
 		w.sink.misuse = "the shim returned without a verdict";
 	if (w.sink.misuse != NULL) {
@@ -356,7 +592,7 @@ static void on_batch(void)
 	if (count > rd_left(&r) / MIN_REQUEST)
 		fatal("BATCH count exceeds the payload");
 	for (uint32_t i = 0; i < count; i++) {
-		read_request(&r, &q);
+		read_request(&r, &q, false);
 		if (r.err != NULL)
 			fatal(r.err);
 	}
@@ -366,10 +602,11 @@ static void on_batch(void)
 	rd_init(&r, w.in.p, w.in.len);
 	(void)rd_u32(&r);
 	for (uint32_t i = 0; i < count; i++) {
-		read_request(&r, &q);
+		read_request(&r, &q, true);
 		if (r.err != NULL)
 			fatal("internal error: a validated BATCH no longer decodes");
 		answer(&q, i);
+		free_path_mem();
 	}
 	start_out_frame();
 	send_out_frame(MSG_BATCH_END);
@@ -380,10 +617,13 @@ static void load_target(void)
 	const certfuzz_target_v1 *t = certfuzz_target_v1_get();
 
 	if (t == NULL || t->abi_version != CERTFUZZ_TARGET_ABI_VERSION ||
-	    t->struct_size < sizeof(*t) || t->handshake == NULL || t->parse == NULL ||
-	    t->verify == NULL)
+	    t->struct_size < CERTFUZZ_TARGET_V1_BASE_SIZE || t->handshake == NULL ||
+	    t->parse == NULL || t->verify == NULL)
 		fatal("shim bug: not a certfuzz target v1");
 	w.target = t;
+	w.has_path = t->struct_size >= sizeof(*t) && t->path != NULL;
+	if ((t->handshake->ops & CF_BIT(CF_OP_PATH)) != 0 && !w.has_path)
+		fatal("shim bug: the handshake declares Path but the table has no path function");
 }
 
 int main(void)

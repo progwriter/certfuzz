@@ -4,7 +4,7 @@
 #include <string.h>
 
 enum { MSG_VERDICT = 4 };
-enum { KIND_PARSED = 1, KIND_VERIFIED = 2, KIND_REJECT = 3, KIND_UNSUPPORTED = 4 };
+enum { KIND_PARSED = 1, KIND_VERIFIED = 2, KIND_REJECT = 3, KIND_UNSUPPORTED = 4, KIND_PATH_OK = 5 };
 enum { MAX_GENERAL_NAME_TAG = 30 };
 enum { UNSUPPORTED_SIG_ALG = 1, UNSUPPORTED_KEY_BITS = 2, UNSUPPORTED_FEATURE = 4 };
 /* The slack the item headers of a field take beyond its bytes. */
@@ -357,6 +357,10 @@ void cf_accept(cf_sink *s)
 
 	if (!usable(s))
 		return;
+	if (s->op == CF_OP_PATH) {
+		misuse(s, "cf_accept for a path request, which cf_path_ok answers");
+		return;
+	}
 	for (int i = 1; i <= CF_FIELD_MAX; i++) {
 		if (s->stage[i].buf.failed) {
 			misuse(s, "out of memory");
@@ -381,6 +385,34 @@ void cf_accept(cf_sink *s)
 	finish_frame(s);
 }
 
+void cf_path_ok(cf_sink *s, const uint32_t *chain, size_t len)
+{
+	cf_wbuf *w;
+
+	if (!usable(s))
+		return;
+	if (s->op != CF_OP_PATH) {
+		misuse(s, "cf_path_ok for a request that is not a path");
+		return;
+	}
+	if (chain == NULL && len != 0) {
+		misuse(s, "a chain of no memory with a length");
+		return;
+	}
+	if (len > s->max_frame / 4) {
+		misuse(s, "the verdict does not fit max_frame");
+		return;
+	}
+	w = start_frame(s, KIND_PATH_OK);
+	wb_bool(w, chain != NULL);
+	if (chain != NULL) {
+		wb_u32(w, (uint32_t)len);
+		for (size_t i = 0; i < len; i++)
+			wb_u32(w, chain[i]);
+	}
+	finish_frame(s);
+}
+
 void cf_reject(cf_sink *s, cf_reject_class cls, const char *detail, size_t detail_len)
 {
 	cf_wbuf *w;
@@ -388,7 +420,7 @@ void cf_reject(cf_sink *s, cf_reject_class cls, const char *detail, size_t detai
 
 	if (!usable(s))
 		return;
-	if ((unsigned)cls < CF_REJECT_ENCODING || (unsigned)cls > CF_REJECT_OTHER) {
+	if ((unsigned)cls < CF_REJECT_ENCODING || (unsigned)cls > CF_REJECT_PATH) {
 		misuse(s, "an unassigned reject class");
 		return;
 	}
@@ -420,7 +452,7 @@ void cf_unsupported(cf_sink *s, cf_sig_alg sig_alg, const uint32_t *key_bits,
 	if (!usable(s))
 		return;
 	if ((unsigned)sig_alg > CF_SIG_DSA_SHA256 ||
-	    (unsigned)feature > CF_FEATURE_REJECTS_TRAILING_DATA) {
+	    (unsigned)feature > CF_FEATURE_REPORTS_CHAIN) {
 		misuse(s, "an unassigned id in an unsupported verdict");
 		return;
 	}

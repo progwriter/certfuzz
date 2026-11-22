@@ -84,7 +84,11 @@ an intended change to generation run `cargo test -p certfuzz --all-features --te
 the file. `adapters/c` holds the C side of the process transport: `include/certfuzz_target.h` is the ABI between the
 generic worker (`worker/`: the framing loop in `worker.c`, the verdict encoder behind the sink API in `sink.c`, the byte
 primitives in `wire.c`) and a shim for one library, and `dummy/shim.c` is a shim that wraps no library and does what the
-bytes of the request say (accept with a field view, reject, crash, hang, break the sink rules).
+bytes of the request say (accept with a field view, reject, crash, hang, break the sink rules; a path request is
+answered with the chain `[leaf, anchors[0]]`, or, for the leaf `describe`, with a reject that spells out everything the
+worker decoded of it). The table of the ABI ends in the `path` slot, which a shim built against the first header lacks
+(its `struct_size` is `CERTFUZZ_TARGET_V1_BASE_SIZE`): the worker accepts such a shim and stops with an error if it
+declares the path operation anyway. The three library shims do not declare it yet.
 `aws-lc/`, `openssl/` and `boringssl/` each hold a `shim.c`, the declaration of one library (name, version, the
 algorithms and RSA sizes it verifies, the fields it reports) and the few calls that differ between them, over
 `common/ossl.c`, the target the three share: `d2i_X509` with the trailing bytes rejected, the field view read from the

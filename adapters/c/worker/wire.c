@@ -56,6 +56,28 @@ uint32_t rd_u32(cf_reader *r)
 	       (uint32_t)b[3] << 24;
 }
 
+int64_t rd_i64(cf_reader *r)
+{
+	const uint8_t *b = rd_take(r, 8);
+	uint64_t u = 0;
+
+	if (b == NULL)
+		return 0;
+	for (int i = 7; i >= 0; i--)
+		u = u << 8 | b[i];
+	/* Two's complement, as the protocol says; no conversion is undefined. */
+	return u > (uint64_t)INT64_MAX ? -(int64_t)(~u) - 1 : (int64_t)u;
+}
+
+bool rd_bool(cf_reader *r)
+{
+	uint8_t b = rd_u8(r);
+
+	if (r->err == NULL && b > 1)
+		r->err = "a boolean that is neither 0 nor 1";
+	return b == 1;
+}
+
 const uint8_t *rd_bytes(cf_reader *r, size_t *n)
 {
 	uint32_t len = rd_u32(r);

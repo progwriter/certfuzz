@@ -19,8 +19,8 @@ use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz_target::codec::{self, Batch, Hello, Limits, Message};
 use certfuzz_target::{
     BasicConstraints, Bytes, Capabilities, Extension, Feature, Field, FieldView, GeneralName,
-    KeySizes, Op, Outcome, Provenance, Reject, RejectClass, Request, Response, SigAlg, Time,
-    Validity, Verdict, Violation,
+    KeySizes, Op, Outcome, PathContext, PeerName, PolicyInput, Provenance, Purpose, Reject,
+    RejectClass, Request, Response, SigAlg, Time, Validity, Verdict, Violation,
 };
 
 const VARIANTS: [&str; 2] = ["plain", "asan"];
@@ -152,10 +152,24 @@ fn the_handshake_is_the_static_declaration_of_the_shim() {
         let caps: &Capabilities = &h.capabilities;
         assert_eq!(
             caps.ops.iter().copied().collect::<Vec<_>>(),
-            [Op::Parse, Op::Verify]
+            [Op::Parse, Op::Verify, Op::Path]
         );
         assert_eq!(caps.fields.len(), Field::ALL.len());
         assert!(caps.has(Feature::RejectsTrailingData));
+        assert_eq!(
+            caps.features.iter().copied().collect::<Vec<_>>(),
+            [
+                Feature::RejectsTrailingData,
+                Feature::PeerNameDns,
+                Feature::PeerNameIp,
+                Feature::PeerNameEmail,
+                Feature::PurposeCheck,
+                Feature::PurposeOid,
+                Feature::MaxDepth,
+                Feature::PolicyCheck,
+                Feature::ReportsChain,
+            ]
+        );
         assert_eq!(
             caps.sig_algs[&(Op::Verify, SigAlg::RsaPkcs1Sha256)],
             Some(KeySizes {
@@ -164,7 +178,15 @@ fn the_handshake_is_the_static_declaration_of_the_shim() {
             })
         );
         assert_eq!(caps.sig_algs[&(Op::Verify, SigAlg::Ed25519)], None);
-        assert_eq!(caps.sig_algs.len(), 2);
+        assert_eq!(caps.sig_algs[&(Op::Path, SigAlg::Ed25519)], None);
+        assert_eq!(
+            caps.sig_algs[&(Op::Path, SigAlg::RsaPkcs1Sha256)],
+            Some(KeySizes {
+                min_bits: 1024,
+                max_bits: 3072
+            })
+        );
+        assert_eq!(caps.sig_algs.len(), 4);
     });
 }
 
@@ -394,6 +416,335 @@ fn close_says_bye_and_the_worker_leaves_cleanly() {
     });
 }
 
+/// The text that `describe_path` of `adapters/c/dummy/shim.c` makes of a path
+/// request.
+fn describe(
+    certs: &[&[u8]],
+    leaf: u32,
+    intermediates: &[u32],
+    anchors: &[u32],
+    context: &PathContext,
+) -> String {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let list = |l: &[u32]| {
+        let items: Vec<String> = l.iter().map(u32::to_string).collect();
+        format!("[{}]", items.join(","))
+    };
+    let pool: Vec<String> = certs
+        .iter()
+        .map(|c| format!("{}:{}", c.len(), hex(&c[..c.len().min(4)])))
+        .collect();
+    let purpose = match &context.purpose {
+        None => "none".to_owned(),
+        Some(Purpose::Oid(oid)) => format!("oid:{}", hex(oid)),
+        Some(Purpose::ServerAuth) => "kind1".to_owned(),
+        Some(Purpose::ClientAuth) => "kind2".to_owned(),
+        Some(Purpose::Any) => "kind3".to_owned(),
+    };
+    let peer = match &context.peer_name {
+        None => "none".to_owned(),
+        Some(PeerName::Dns(n)) => format!("kind1:{}", hex(n)),
+        Some(PeerName::Ip(n)) => format!("kind2:{}", hex(n)),
+        Some(PeerName::Email(n)) => format!("kind3:{}", hex(n)),
+    };
+    let depth = context
+        .max_depth
+        .map_or("none".to_owned(), |d| d.to_string());
+    let policy = context.policy.as_ref().map_or("none".to_owned(), |p| {
+        let set: Vec<String> = p.initial.iter().map(|o| hex(o)).collect();
+        format!(
+            "{}{}{}:{}",
+            u8::from(p.explicit),
+            u8::from(p.inhibit_any),
+            u8::from(p.inhibit_map),
+            set.join(",")
+        )
+    });
+    format!(
+        "certs={} leaf={leaf} intermediates={} anchors={} time={} purpose={purpose} peer={peer} \
+         depth={depth} policy={policy}",
+        pool.join(","),
+        list(intermediates),
+        list(anchors),
+        context.time
+    )
+}
+
+fn path_reject(detail: String) -> Outcome {
+    Outcome::Returned(Verdict::Reject(Reject {
+        class: RejectClass::Path,
+        detail,
+    }))
+}
+
+#[test]
+fn path_requests_round_trip_through_the_c_decoder_and_the_shim() {
+    struct Xorshift(u64);
+    impl Xorshift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+        }
+        fn bytes(&mut self, max: usize) -> Vec<u8> {
+            (0..self.below(max + 1))
+                .map(|_| self.next().to_le_bytes()[0])
+                .collect()
+        }
+        fn index(&mut self, pool: usize) -> u32 {
+            u32::try_from(self.below(pool)).unwrap()
+        }
+    }
+    each_variant(|path| {
+        let mut r = Xorshift(0x2545_f491_4f6c_dd1d);
+        let mut host = host(path);
+        for round in 0..200 {
+            let pool = 1 + r.below(5);
+            let leaf = r.index(pool);
+            // The host does not send a pool with two equal certificates, so
+            // each starts with its index.
+            let mut certs: Vec<Vec<u8>> = (0..pool)
+                .map(|i| [vec![u8::try_from(i).unwrap()], r.bytes(12)].concat())
+                .collect();
+            certs[usize::try_from(leaf).unwrap()] = b"describe".to_vec();
+            let slices: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
+            let intermediates: Vec<u32> = (0..r.below(4)).map(|_| r.index(pool)).collect();
+            let anchors: Vec<u32> = (0..r.below(4)).map(|_| r.index(pool)).collect();
+            let context = PathContext {
+                time: i64::from_le_bytes(r.next().to_le_bytes()),
+                purpose: [
+                    None,
+                    Some(Purpose::ServerAuth),
+                    Some(Purpose::ClientAuth),
+                    Some(Purpose::Any),
+                    Some(Purpose::Oid(r.bytes(9))),
+                ][r.below(5)]
+                .clone(),
+                // The codecs refuse a name that is not ASCII, and an
+                // address that is not 4 or 16 octets.
+                peer_name: match r.below(4) {
+                    0 => None,
+                    1 => Some(PeerName::Dns(
+                        r.bytes(20).iter().map(|b| b & 0x7f).collect(),
+                    )),
+                    2 => {
+                        let len = [4, 16][r.below(2)];
+                        Some(PeerName::Ip(
+                            (0..len).map(|_| r.next().to_le_bytes()[0]).collect(),
+                        ))
+                    }
+                    _ => Some(PeerName::Email(
+                        r.bytes(20).iter().map(|b| b & 0x7f).collect(),
+                    )),
+                },
+                max_depth: (r.below(2) == 0).then(|| u8::try_from(r.below(256)).unwrap()),
+                policy: (r.below(2) == 0).then(|| PolicyInput {
+                    initial: (0..r.below(4)).map(|_| r.bytes(9)).collect(),
+                    explicit: r.below(2) == 0,
+                    inhibit_any: r.below(2) == 0,
+                    inhibit_map: r.below(2) == 0,
+                }),
+            };
+            let request = Request::Path {
+                certs: &slices,
+                leaf,
+                intermediates: &intermediates,
+                anchors: &anchors,
+                context: &context,
+            };
+            let expected = describe(&slices, leaf, &intermediates, &anchors, &context);
+            assert_eq!(
+                host.run(&[request]),
+                [path_reject(expected)],
+                "round {round}"
+            );
+        }
+        assert_eq!(host.restarts(), 0);
+    });
+}
+
+#[test]
+fn a_path_is_answered_with_a_chain_or_the_ways_a_shim_can_fail() {
+    each_variant(|path| {
+        let mut host = host(path);
+        let context = bare_context();
+        // A macro, so that the pool lives as long as the statement.
+        macro_rules! path_of {
+            ($leaf_cert:expr, $anchors:expr) => {
+                Request::Path {
+                    certs: &[b"root", $leaf_cert],
+                    leaf: 1,
+                    intermediates: &[],
+                    anchors: $anchors,
+                    context,
+                }
+            };
+        }
+        let chain =
+            |c: Option<Vec<u32>>| Outcome::Returned(Verdict::Accept(Response::Path { chain: c }));
+        let outcomes = host.run(&[
+            path_of!(b"fine", &[0]),
+            path_of!(b"fine", &[]),
+            path_of!(b"reject", &[0]),
+            path_of!(b"no-chain", &[0]),
+            path_of!(b"bad-chain", &[0]),
+            path_of!(b"unsupported", &[0]),
+            path_of!(b"fine", &[0]),
+        ]);
+        assert_eq!(outcomes[0], chain(Some(vec![1, 0])));
+        // Without an anchor the shim reports the leaf alone, which is not a
+        // chain the contract allows.
+        assert_eq!(
+            outcomes[1],
+            Outcome::Violation(Violation::BadChain("does not end at an anchor"))
+        );
+        assert_eq!(
+            outcomes[2],
+            Outcome::Returned(Verdict::Reject(Reject {
+                class: RejectClass::Path,
+                detail: "rejected".to_owned()
+            }))
+        );
+        // The shim declares ReportsChain, so what the host checks is the
+        // chain, whose breaches the host reports.
+        assert_eq!(
+            outcomes[3],
+            Outcome::Violation(Violation::BadChain(
+                "missing although ReportsChain is declared"
+            ))
+        );
+        assert_eq!(
+            outcomes[4],
+            Outcome::Violation(Violation::BadChain("has an index outside the pool"))
+        );
+        // The Unsupported of the shim names a feature that it declares.
+        assert_eq!(
+            outcomes[5],
+            Outcome::Violation(Violation::UnsupportedButDeclared)
+        );
+        assert_eq!(outcomes[6], chain(Some(vec![1, 0])));
+        assert_eq!(host.restarts(), 0);
+    });
+}
+
+#[test]
+fn a_shim_that_breaks_the_rules_of_a_path_gets_an_error_frame() {
+    each_variant(|path| {
+        let mut host = host(path);
+        let context = bare_context();
+        macro_rules! path_of {
+            ($leaf_cert:expr) => {
+                Request::Path {
+                    certs: &[$leaf_cert],
+                    leaf: 0,
+                    intermediates: &[],
+                    anchors: &[0],
+                    context,
+                }
+            };
+        }
+        let outcomes = host.run(&[
+            path_of!(b"no-verdict"),
+            path_of!(b"twice"),
+            path_of!(b"fine"),
+        ]);
+        for (outcome, message) in outcomes.iter().zip([
+            "the shim returned without a verdict",
+            "the shim called the sink after its verdict",
+        ]) {
+            assert!(
+                crash_detail(outcome).contains(&format!("shim bug: {message}")),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(
+            outcomes[2],
+            Outcome::Returned(Verdict::Accept(Response::Path {
+                chain: Some(vec![0])
+            }))
+        );
+        // cf_accept is not how a path is answered, and cf_path_ok is not how
+        // anything else is.
+        let outcomes = host.run(&[parse(b"fine"), path_of!(b"fine")]);
+        assert!(matches!(outcomes[0], Outcome::Returned(_)));
+    });
+}
+
+#[test]
+fn a_shim_of_the_first_header_may_not_declare_path() {
+    let Some(path) = sanitized_or_plain() else {
+        return;
+    };
+    let old = |mode: &str, input: &[u8]| {
+        let mut cmd = command(&path);
+        cmd.env("CF_DUMMY_OLD_ABI", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawns");
+        let mut stdin = child.stdin.take().expect("piped");
+        let _ = stdin.write_all(input);
+        drop(stdin);
+        let out = child.wait_with_output().expect("waits");
+        (
+            out.status.code().unwrap_or(-1),
+            out.stdout,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // It declares Path but its table ends before the slot: the worker stops
+    // before the handshake, with an ERROR.
+    let (code, stdout, stderr) = old("declare", &stream(&[hello()], STREAM_LIMITS));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("declares Path but the table has no path function"),
+        "{stderr}"
+    );
+    let (message, _) =
+        codec::decode_frame(&stdout[codec::PREAMBLE_LEN..], Limits::DEFAULT).expect("a frame");
+    assert!(matches!(message, Message::Error(_)));
+    // It does not declare Path: it works, and a path request that comes
+    // anyway is answered Unsupported, as for any operation not declared.
+    let request = Request::Path {
+        certs: &[b"fine"],
+        leaf: 0,
+        intermediates: &[],
+        anchors: &[],
+        context: bare_context(),
+    };
+    let batch = Message::Batch(Batch::new(&[parse(b"x"), request]));
+    let input = stream(&[hello(), batch, Message::Bye], STREAM_LIMITS);
+    let (code, stdout, stderr) = old("quiet", &input);
+    assert_eq!(code, 0, "{stderr}");
+    let mut at = codec::PREAMBLE_LEN;
+    let mut frames = Vec::new();
+    while at < stdout.len() {
+        let (message, used) = codec::decode_frame(&stdout[at..], Limits::DEFAULT).unwrap();
+        frames.push(own(message));
+        at += used;
+    }
+    let Message::Handshake(h) = &frames[0] else {
+        panic!("{frames:?}");
+    };
+    assert!(!h.capabilities.ops.contains(&Op::Path));
+    assert_eq!(
+        frames[2],
+        Message::Verdict {
+            index: 1,
+            verdict: Verdict::Unsupported(certfuzz_target::Capability {
+                op: Op::Path,
+                sig_alg: None,
+                key_bits: None,
+                feature: None,
+            })
+        }
+    );
+}
+
 // ---- Raw streams against a model built from the Rust codec ----
 
 /// How a session ends.
@@ -427,7 +778,7 @@ fn model(input: &[u8]) -> Model {
     let Some(preamble) = input.first_chunk::<{ codec::PREAMBLE_LEN }>() else {
         return m;
     };
-    if !codec::decode_preamble(*preamble).is_ok_and(|v| v >= 1) {
+    if !codec::decode_preamble(*preamble).is_ok_and(|v| v >= codec::PROTOCOL_VERSION) {
         return m;
     }
     let mut stream = Cursor::new(&input[codec::PREAMBLE_LEN..]);
@@ -439,7 +790,9 @@ fn model(input: &[u8]) -> Model {
             Ok(None) => Some(End::Clean),
             Ok(Some(Message::Bye)) if !first => Some(End::Clean),
             Ok(Some(Message::Error(_))) if !first => Some(End::Silent),
-            Ok(Some(Message::Hello(h))) if first && h.protocol_version == 1 => {
+            Ok(Some(Message::Hello(h)))
+                if first && h.protocol_version == codec::PROTOCOL_VERSION =>
+            {
                 limits = h.limits;
                 None
             }
@@ -482,7 +835,10 @@ fn run_raw(path: &PathBuf, input: &[u8]) -> Run {
     let stdout = out.stdout;
     assert!(stdout.len() >= codec::PREAMBLE_LEN, "no preamble: {stderr}");
     let preamble: [u8; codec::PREAMBLE_LEN] = stdout[..codec::PREAMBLE_LEN].try_into().unwrap();
-    assert_eq!(codec::decode_preamble(preamble), Ok(1));
+    assert_eq!(
+        codec::decode_preamble(preamble),
+        Ok(codec::PROTOCOL_VERSION)
+    );
     let mut frames = Vec::new();
     let mut at = codec::PREAMBLE_LEN;
     while at < stdout.len() {
@@ -566,9 +922,33 @@ const STREAM_LIMITS: Limits = Limits {
 
 fn hello() -> Message<'static> {
     Message::Hello(Hello {
-        protocol_version: 1,
+        protocol_version: codec::PROTOCOL_VERSION,
         limits: STREAM_LIMITS,
     })
+}
+
+fn golden_context() -> &'static PathContext {
+    static CONTEXT: std::sync::LazyLock<PathContext> = std::sync::LazyLock::new(|| PathContext {
+        time: 1_000,
+        purpose: Some(Purpose::Oid(vec![0x2b, 0x06])),
+        peer_name: Some(PeerName::Dns(b"a.b".to_vec())),
+        max_depth: Some(3),
+        policy: Some(PolicyInput {
+            initial: vec![vec![0x55, 0x1d]],
+            explicit: true,
+            inhibit_any: false,
+            inhibit_map: true,
+        }),
+    });
+    &CONTEXT
+}
+
+fn bare_context() -> &'static PathContext {
+    static CONTEXT: std::sync::LazyLock<PathContext> = std::sync::LazyLock::new(|| PathContext {
+        time: -1,
+        ..PathContext::default()
+    });
+    &CONTEXT
 }
 
 fn golden_batches() -> Vec<Message<'static>> {
@@ -587,6 +967,22 @@ fn golden_batches() -> Vec<Message<'static>> {
         Message::Batch(Batch::new(&[Request::Parse {
             der: &[0x02, 0x01, 0x07, 0x00],
         }])),
+        Message::Batch(Batch::new(&[
+            Request::Path {
+                certs: &[&[0x30, 0x00], &[0x30], &[]],
+                leaf: 1,
+                intermediates: &[2, 0],
+                anchors: &[0],
+                context: golden_context(),
+            },
+            Request::Path {
+                certs: &[&[0x30]],
+                leaf: 0,
+                intermediates: &[],
+                anchors: &[],
+                context: bare_context(),
+            },
+        ])),
     ]
 }
 
@@ -635,7 +1031,26 @@ fn the_golden_session_is_answered_exactly() {
         assert_eq!(run.frames[5], Message::BatchEnd);
         assert_eq!(verdict(6).0, 0);
         assert_eq!(run.frames[7], Message::BatchEnd);
-        assert_eq!(run.frames.len(), 8);
+        assert_eq!(
+            verdict(8),
+            (
+                0,
+                Verdict::Accept(Response::Path {
+                    chain: Some(vec![1, 0])
+                })
+            )
+        );
+        assert_eq!(
+            verdict(9),
+            (
+                1,
+                Verdict::Accept(Response::Path {
+                    chain: Some(vec![0])
+                })
+            )
+        );
+        assert_eq!(run.frames[10], Message::BatchEnd);
+        assert_eq!(run.frames.len(), 11);
     });
 }
 
@@ -700,6 +1115,26 @@ fn crafted_violations_of_the_session_are_errors() {
         p.extend_from_slice(body);
         frame(3, &p)
     };
+    const V: u16 = codec::PROTOCOL_VERSION;
+    let path_case = |certs: &[&[u8]], leaf: u32, inter: &[u32], anchors: &[u32], items: &[u8]| {
+        let mut body = vec![3];
+        body.extend_from_slice(&u32::try_from(certs.len()).unwrap().to_le_bytes());
+        for c in certs {
+            body.extend_from_slice(&u32::try_from(c.len()).unwrap().to_le_bytes());
+            body.extend_from_slice(c);
+        }
+        body.extend_from_slice(&leaf.to_le_bytes());
+        for list in [inter, anchors] {
+            body.extend_from_slice(&u32::try_from(list.len()).unwrap().to_le_bytes());
+            for i in list {
+                body.extend_from_slice(&i.to_le_bytes());
+            }
+        }
+        body.extend_from_slice(&(-5_i64).to_le_bytes());
+        body.extend_from_slice(&u32::try_from(items.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(items);
+        batch(1, &body)
+    };
     let hello_with = |version: u16, max_frame: u32, max_batch: u32| {
         let mut p = version.to_le_bytes().to_vec();
         p.extend_from_slice(&max_frame.to_le_bytes());
@@ -736,7 +1171,7 @@ fn crafted_violations_of_the_session_are_errors() {
         ("ERROR that is not UTF-8", with_hello(&frame(6, &[0xff]))),
         ("unknown message type", with_hello(&frame(8, &[]))),
         ("type 0", with_hello(&frame(0, &[]))),
-        ("unassigned op", with_hello(&batch(1, &[3, 0, 0, 0, 0]))),
+        ("unassigned op", with_hello(&batch(1, &[4, 0, 0, 0, 0]))),
         ("trailing octets in BATCH", with_hello(&batch(0, &[0]))),
         ("count above max_batch", with_hello(&batch(65, &[0; 400]))),
         (
@@ -770,19 +1205,228 @@ fn crafted_violations_of_the_session_are_errors() {
             "HELLO too short",
             [&codec::encode_preamble()[..], &frame(1, &[1; 9])].concat(),
         ),
-        ("HELLO version 2", hello_with(2, 1 << 16, 64)),
-        ("max_frame below the minimum", hello_with(1, 65535, 64)),
-        ("max_frame at the minimum", hello_with(1, 1 << 16, 64)),
+        (
+            "a path request with nothing after the op",
+            with_hello(&batch(1, &[3])),
+        ),
+        (
+            "a path whose leaf is outside the pool",
+            with_hello(&path_case(&[b"a"], 1, &[], &[], &[])),
+        ),
+        (
+            "a path without certificates",
+            with_hello(&path_case(&[], 0, &[], &[], &[])),
+        ),
+        (
+            "an intermediate outside the pool",
+            with_hello(&path_case(&[b"a", b"b"], 0, &[1, 2], &[], &[])),
+        ),
+        (
+            "an anchor of 2^32-1",
+            with_hello(&path_case(&[b"a"], 0, &[], &[u32::MAX], &[])),
+        ),
+        (
+            "indices that are the last of the pool",
+            with_hello(&path_case(&[b"a", b"b"], 1, &[0, 1], &[1], &[])),
+        ),
+        (
+            "an unassigned context item",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[0, 0, 0, 0, 0])),
+        ),
+        (
+            "context item 5",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[5, 0, 0, 0, 0])),
+        ),
+        (
+            "context items out of order",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[3, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 3],
+            )),
+        ),
+        (
+            "a context item twice",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[3, 1, 0, 0, 0, 1, 3, 1, 0, 0, 0, 1],
+            )),
+        ),
+        (
+            "purpose 0",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[1, 1, 0, 0, 0, 0])),
+        ),
+        (
+            "purpose 5",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[1, 1, 0, 0, 0, 5])),
+        ),
+        (
+            "an empty purpose OID",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[1, 1, 0, 0, 0, 4])),
+        ),
+        (
+            "a purpose Any with an octet more",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[1, 2, 0, 0, 0, 3, 9])),
+        ),
+        (
+            "peer kind 4",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[2, 2, 0, 0, 0, 4, 1])),
+        ),
+        (
+            "an empty peer item",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[2, 0, 0, 0, 0])),
+        ),
+        (
+            "a DNS peer name with an octet above 0x7f",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[2, 3, 0, 0, 0, 1, b'a', 0x80],
+            )),
+        ),
+        (
+            "a DNS peer name of 0x7f",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[2, 2, 0, 0, 0, 1, 0x7f])),
+        ),
+        (
+            "an empty DNS peer name",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[2, 1, 0, 0, 0, 1])),
+        ),
+        (
+            "an email peer name that is not ASCII",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[2, 3, 0, 0, 0, 3, 0xc3, 0xa9],
+            )),
+        ),
+        (
+            "an IP peer name of 3 octets",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[2, 4, 0, 0, 0, 2, 1, 2, 3],
+            )),
+        ),
+        (
+            "an IP peer name of 5 octets",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[2, 6, 0, 0, 0, 2, 1, 2, 3, 4, 5],
+            )),
+        ),
+        (
+            "an empty IP peer name",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[2, 1, 0, 0, 0, 2])),
+        ),
+        (
+            "an IP peer name of 4 octets",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[2, 5, 0, 0, 0, 2, 1, 2, 3, 4],
+            )),
+        ),
+        (
+            "an IP peer name of 16 octets",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[[2, 17, 0, 0, 0, 2].as_slice(), &[9; 16]].concat(),
+            )),
+        ),
+        (
+            "an IP peer name of 17 octets",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[[2, 18, 0, 0, 0, 2].as_slice(), &[9; 17]].concat(),
+            )),
+        ),
+        (
+            "max_depth with two octets",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[3, 2, 0, 0, 0, 1, 2])),
+        ),
+        (
+            "a policy with a bool of 2",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[4, 7, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+            )),
+        ),
+        (
+            "a policy with an octet after its set",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9],
+            )),
+        ),
+        (
+            "a policy count above its item",
+            with_hello(&path_case(
+                &[b"a"],
+                0,
+                &[],
+                &[],
+                &[4, 7, 0, 0, 0, 1, 0, 1, 255, 255, 255, 255],
+            )),
+        ),
+        (
+            "a context item longer than the region",
+            with_hello(&path_case(&[b"a"], 0, &[], &[], &[3, 9, 0, 0, 0, 1])),
+        ),
+        (
+            "a certificate count of 2^32-1",
+            with_hello(&batch(1, &[3, 255, 255, 255, 255])),
+        ),
+        (
+            "a certificate longer than the payload",
+            with_hello(&batch(1, &[3, 1, 0, 0, 0, 200, 0, 0, 0, 1])),
+        ),
+        (
+            "a path with octets after its context",
+            with_hello(&[path_case(&[b"a"], 0, &[], &[], &[]), vec![0]].concat()),
+        ),
+        ("HELLO version 1", hello_with(1, 1 << 16, 64)),
+        ("HELLO version 3", hello_with(3, 1 << 16, 64)),
+        ("max_frame below the minimum", hello_with(V, 65535, 64)),
+        ("max_frame at the minimum", hello_with(V, 1 << 16, 64)),
         (
             "max_frame above the maximum",
-            hello_with(1, (1 << 26) + 1, 64),
+            hello_with(V, (1 << 26) + 1, 64),
         ),
-        ("max_frame at the maximum", hello_with(1, 1 << 26, 64)),
-        ("max_batch 0", hello_with(1, 1 << 16, 0)),
-        ("max_batch 2^20", hello_with(1, 1 << 16, 1 << 20)),
+        ("max_frame at the maximum", hello_with(V, 1 << 26, 64)),
+        ("max_batch 0", hello_with(V, 1 << 16, 0)),
+        ("max_batch 2^20", hello_with(V, 1 << 16, 1 << 20)),
         (
             "max_batch above 2^20",
-            hello_with(1, 1 << 16, (1 << 20) + 1),
+            hello_with(V, 1 << 16, (1 << 20) + 1),
         ),
     ];
     for (what, input) in &cases {
@@ -790,7 +1434,7 @@ fn crafted_violations_of_the_session_are_errors() {
     }
     // A header that claims 64 MiB less 1 and a stream that ends at once: the
     // worker must not pay for the claim.
-    let mut claim = hello_with(1, 1 << 26, 64);
+    let mut claim = hello_with(V, 1 << 26, 64);
     claim.extend_from_slice(&[255, 255, 255, 3, 3]);
     check(&path, &claim, "a claimed 64 MiB frame");
 }

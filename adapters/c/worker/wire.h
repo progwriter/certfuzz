@@ -29,6 +29,9 @@ const uint8_t *rd_take(cf_reader *r, size_t n);
 uint8_t rd_u8(cf_reader *r);
 uint16_t rd_u16(cf_reader *r);
 uint32_t rd_u32(cf_reader *r);
+int64_t rd_i64(cf_reader *r);
+/* A bool octet: 0 or 1; anything else sets err. */
+bool rd_bool(cf_reader *r);
 /* A u32 length and that many octets; the length is checked against what
  * remains before the pointer is formed. */
 const uint8_t *rd_bytes(cf_reader *r, size_t *n);

@@ -5,17 +5,19 @@
  * that wraps one X.509 stack.
  *
  * A shim exports one symbol, certfuzz_target_v1_get(), which returns a table
- * of static data and two functions. The worker calls parse() or verify()
- * once per request; the shim answers by calling the sink functions below on
- * the sink it was given, ending with exactly one of cf_accept(),
- * cf_reject() and cf_unsupported().
+ * of static data and two or three functions. The worker calls parse(),
+ * verify() or path() once per request; the shim answers by calling the sink
+ * functions below on the sink it was given, ending with exactly one of
+ * cf_accept() (parse and verify), cf_path_ok() (path), cf_reject() and
+ * cf_unsupported().
  *
  * Ownership: every pointer that crosses this interface is borrowed for the
  * duration of the call it is passed in and never freed by the other side.
- * The request bytes a shim receives stay valid until parse() or verify()
- * returns; the bytes it passes to a sink function are copied before that
- * function returns, so the shim may point into library-owned memory that it
- * releases afterwards. The handshake and everything it points to must stay
+ * The request bytes a shim receives, and the arrays and the context of a
+ * path request, stay valid until parse(), verify() or path() returns; the
+ * bytes it passes to a sink function are copied before that function
+ * returns, so the shim may point into library-owned memory that it releases
+ * afterwards. The handshake and everything it points to must stay
  * valid for the life of the process. A shim never allocates memory that the
  * worker frees, and the worker never allocates memory that a shim frees.
  *
@@ -24,7 +26,8 @@
  * "none" value 0 of the optional ids below is not an id.
  *
  * Calls that break the rules (a second verdict, a field reported twice, a view
- * for Verify, a general name tag above 30, no verdict at all) are a bug of the
+ * for Verify, cf_accept() for a path, cf_path_ok() for anything else, a general
+ * name tag above 30, no verdict at all) are a bug of the
  * shim: the worker sends ERROR and exits. The worker does not compare the
  * fields with the handshake: a field that is declared and left out, or
  * reported and not declared, is a contract violation that the host reports.
@@ -45,6 +48,7 @@ extern "C" {
 typedef enum cf_op {
 	CF_OP_PARSE = 1,
 	CF_OP_VERIFY = 2,
+	CF_OP_PATH = 3, /* protocol version 2 and later; needs the path slot of the table */
 } cf_op;
 
 typedef enum cf_sig_alg {
@@ -81,6 +85,25 @@ typedef enum cf_field {
 
 typedef enum cf_feature {
 	CF_FEATURE_REJECTS_TRAILING_DATA = 1,
+	CF_FEATURE_PEER_NAME_DNS = 2,
+	CF_FEATURE_PEER_NAME_IP = 3,
+	CF_FEATURE_PEER_NAME_EMAIL = 4,
+	CF_FEATURE_PURPOSE_CHECK = 5,
+	CF_FEATURE_PURPOSE_OID = 6,
+	CF_FEATURE_KEY_USAGE_CHECK = 7,
+	CF_FEATURE_MAX_DEPTH = 8,
+	CF_FEATURE_POLICY_CHECK = 9,
+	CF_FEATURE_NAME_CONSTRAINTS_DNS = 10,
+	CF_FEATURE_NAME_CONSTRAINTS_IP = 11,
+	CF_FEATURE_NAME_CONSTRAINTS_EMAIL = 12,
+	CF_FEATURE_NAME_CONSTRAINTS_DN = 13,
+	CF_FEATURE_NAME_CONSTRAINTS_URI = 14,
+	CF_FEATURE_CHECKS_ANCHOR_VALIDITY = 15,
+	CF_FEATURE_CHECKS_ANCHOR_BASIC_CONSTRAINTS = 16,
+	CF_FEATURE_ANCHOR_OFFERED_AS_INTERMEDIATE = 17,
+	CF_FEATURE_CA_CERT_AS_ANCHOR = 18,
+	CF_FEATURE_BACKTRACKING_PATH_BUILDER = 19,
+	CF_FEATURE_REPORTS_CHAIN = 20,
 } cf_feature;
 
 typedef enum cf_reject_class {
@@ -93,6 +116,7 @@ typedef enum cf_reject_class {
 	CF_REJECT_USAGE = 7,
 	CF_REJECT_NAME = 8,
 	CF_REJECT_OTHER = 9,
+	CF_REJECT_PATH = 10,
 } cf_reject_class;
 
 typedef enum cf_provenance {
@@ -100,6 +124,23 @@ typedef enum cf_provenance {
 	CF_PROV_ORIGINAL = 1,  /* sliced from the input */
 	CF_PROV_REENCODED = 2, /* decoded and encoded again by the stack or the shim */
 } cf_provenance;
+
+/* What a chain must be valid for; the numbers are those of the wire. */
+typedef enum cf_purpose_kind {
+	CF_PURPOSE_NONE = 0, /* no purpose is asked */
+	CF_PURPOSE_SERVER_AUTH = 1,
+	CF_PURPOSE_CLIENT_AUTH = 2,
+	CF_PURPOSE_ANY = 3,
+	CF_PURPOSE_OID = 4, /* the OID content octets are in purpose_oid */
+} cf_purpose_kind;
+
+/* The kind of the name the leaf must match. */
+typedef enum cf_peer_kind {
+	CF_PEER_NONE = 0, /* no name is asked */
+	CF_PEER_DNS = 1,
+	CF_PEER_IP = 2,
+	CF_PEER_EMAIL = 3,
+} cf_peer_kind;
 
 /* The bit of an id in the masks of the handshake: 1u << id. */
 #define CF_BIT(id) (1u << (unsigned)(id))
@@ -137,12 +178,47 @@ typedef struct cf_handshake {
 	size_t sig_alg_count;
 } cf_handshake;
 
+/* An octet string with its length. */
+typedef struct cf_bytes {
+	const uint8_t *p;
+	size_t len;
+} cf_bytes;
+
+/*
+ * The validation context of a path request (spec 5.7). A field the harness
+ * does not ask for is zero, and the target need not declare the feature that
+ * checks it. Appending a member is an incompatible change, as for cf_time:
+ * the worker builds the structure and the shim reads it, so both must agree
+ * on its size.
+ */
+typedef struct cf_path_context {
+	int64_t time; /* the validation time, seconds since the Unix epoch */
+	cf_purpose_kind purpose_kind;
+	const uint8_t *purpose_oid; /* CF_PURPOSE_OID only: the OID content octets */
+	size_t purpose_oid_len;
+	cf_peer_kind peer_kind;
+	const uint8_t *peer_name; /* ASCII, or 4 or 16 octets for an IP (checked) */
+	size_t peer_name_len;
+	int has_max_depth; /* nonzero: max_depth is asked for (0 is a depth) */
+	uint8_t max_depth; /* the most intermediates a chain may have */
+	int has_policy; /* nonzero: the policy inputs below are asked for */
+	int policy_explicit; /* initial-explicit-policy */
+	int policy_inhibit_any; /* initial-any-policy-inhibit */
+	int policy_inhibit_map; /* initial-policy-mapping-inhibit */
+	const cf_bytes *policy_initial; /* user-initial-policy-set: OID content octets */
+	size_t policy_initial_count; /* 0 means anyPolicy */
+} cf_path_context;
+
 /* The answer under construction for one request; opaque to the shim. */
 typedef struct cf_sink cf_sink;
 
 /*
  * The vtable. A newer ABI appends members and raises struct_size; abi_version
- * changes only for an incompatible change.
+ * changes only for an incompatible change. The worker reads only the members
+ * that lie within the struct_size the shim gives, so a shim built against an
+ * older header (CERTFUZZ_TARGET_V1_BASE_SIZE octets, without path) still
+ * works, and must not declare CF_OP_PATH: the worker stops with an error if
+ * it does.
  *
  * Appending a member to cf_handshake, cf_sig_alg_entry or cf_time is an
  * incompatible change too, whatever the size field of the vtable says: the
@@ -159,15 +235,42 @@ typedef struct certfuzz_target_v1 {
 	/* Check the signature of cert against the issuer SubjectPublicKeyInfo. */
 	void (*verify)(cf_sink *sink, const uint8_t *cert, size_t cert_len,
 		       const uint8_t *spki, size_t spki_len);
+	/*
+	 * Build and validate a chain from the certificate certs[leaf] to a trust
+	 * anchor (spec 5.7). certs is the pool of cert_count certificates, in the
+	 * order the host gave them. The three index lists hold indices into it
+	 * (all below cert_count): the intermediates offered, in order, and the
+	 * trust anchors, in order; a list that is empty may be NULL. context is
+	 * never NULL. Answer with
+	 * cf_path_ok(), cf_reject() (use CF_REJECT_PATH when the cause is not a
+	 * time, usage, name or signature error) or cf_unsupported(). May be NULL
+	 * if the handshake does not declare CF_OP_PATH. Appended after the first
+	 * version of this table.
+	 */
+	void (*path)(cf_sink *sink, const cf_bytes *certs, size_t cert_count, uint32_t leaf,
+		     const uint32_t *intermediates, size_t intermediate_count,
+		     const uint32_t *anchors, size_t anchor_count, const cf_path_context *context);
 } certfuzz_target_v1;
+
+/* The size of the table before path was appended. */
+#define CERTFUZZ_TARGET_V1_BASE_SIZE offsetof(certfuzz_target_v1, path)
 
 const certfuzz_target_v1 *certfuzz_target_v1_get(void);
 
 /* ---- Verdicts: call exactly one of these last. ---- */
 
 /* The request was accepted: Parsed with the fields reported so far for a
- * parse, Verified for a verify (which has no fields). */
+ * parse, Verified for a verify (which has no fields). Not for a path: see
+ * cf_path_ok(). */
 void cf_accept(cf_sink *sink);
+
+/* A path was built and validated (answers a path request only). chain is the
+ * chain the target built, as len indices into the pool of the request, from the
+ * leaf to the anchor: the first is the leaf, and every one is below the
+ * pool's size, which the host checks. A target that declares
+ * CF_FEATURE_REPORTS_CHAIN passes it always; one that does not passes NULL
+ * (with len 0). */
+void cf_path_ok(cf_sink *sink, const uint32_t *chain, size_t len);
 
 /* The request was rejected. detail is the stack's own message, kept
  * verbatim except that octets that are not UTF-8 become U+FFFD. */
