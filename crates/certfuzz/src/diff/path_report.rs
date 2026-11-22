@@ -23,6 +23,10 @@ pub enum PathKind {
     /// One target accepted a chain that is not a valid path of the case's
     /// graph (see [`PathTargetReport::chain_breaks`]).
     InvalidChain,
+    /// One target's verdict is the expectation but not what its model
+    /// (`TargetModel`) predicts: a finding about the model, which would
+    /// misclassify a divergence of that kind.
+    ModelMismatch,
     /// A target crashed.
     Crash,
     /// A target did not answer in time and was killed.
@@ -303,6 +307,14 @@ impl PathReport {
                 PathKind::Split | PathKind::VsExpectation | PathKind::InvalidChain
             )
         })
+    }
+
+    /// The groups of verdicts that agree with the expectation but not with
+    /// the target's model.
+    pub fn model_mismatches(&self) -> impl Iterator<Item = (&PathGroupKey, &PathGroup)> {
+        self.groups
+            .iter()
+            .filter(|(key, _)| key.kind == PathKind::ModelMismatch)
     }
 
     /// The groups of crashes, timeouts and resource kills.

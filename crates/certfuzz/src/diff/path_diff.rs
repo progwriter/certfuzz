@@ -246,9 +246,10 @@ fn explain(case: &PathCase, target: &PathTargetResult, model: &TargetModel) -> E
 }
 
 /// Every finding of one case: the crashes and violations, the split of
-/// accept against reject, each verdict against the expectation, then each
-/// accepted chain that is not a valid path, each explained by the model
-/// of its target.
+/// accept against reject, each verdict against the expectation, each
+/// verdict that agrees with the expectation but not with the target's
+/// model, then each accepted chain that is not a valid path, each
+/// explained by the model of its target.
 fn analyze(
     case: &PathCase,
     targets: &[PathTargetResult],
@@ -320,9 +321,18 @@ fn analyze(
         ));
     }
     if let Some(reachable) = expected {
-        let wrong = if reachable { &rejecting } else { &accepting };
+        let (wrong, right) = if reachable {
+            (&rejecting, &accepting)
+        } else {
+            (&accepting, &rejecting)
+        };
         for &(target, model) in wrong {
             findings.push(one(PathKind::VsExpectation, against(target, model)));
+        }
+        for &(target, model) in right {
+            if model.predicts_accept(case) == Some(!reachable) {
+                findings.push(one(PathKind::ModelMismatch, report(target)));
+            }
         }
     }
     for &(target, model) in &accepting {
@@ -594,6 +604,37 @@ mod tests {
             result.findings[0].key().explanation,
             Explanation::Unexplained
         );
+    }
+
+    /// A verdict that is the expectation but not what the target's model
+    /// predicts is a finding about the model, unexplained.
+    #[test]
+    fn a_verdict_the_model_does_not_predict_is_a_model_mismatch() {
+        let ossl = [
+            Feature::KeyUsageCheck,
+            Feature::AkidIssuerMatching,
+            Feature::ChecksAnchorValidity,
+            Feature::ChecksAnchorBasicConstraints,
+        ];
+        let case = case_where(|c| {
+            plain(c)
+                && matches!(c.expected, Expectation::Reachable(_))
+                && TargetModel::of(&mock("boringssl", &ossl, |_| reject()).handshake)
+                    .predicts_accept(c)
+                    == Some(false)
+        });
+        let path = expected_path(&case);
+        let mut differential = Differential::new(vec![mock("boringssl", &ossl, move |_| {
+            accept(path.clone())
+        })]);
+        let result = differential.run_path_case(&case);
+        assert_eq!(kinds(&result), [PathKind::ModelMismatch]);
+        assert_eq!(result.findings[0].explanation, Explanation::Unexplained);
+        // A target without a model has nothing to contradict.
+        let path = expected_path(&case);
+        let mut differential =
+            Differential::new(vec![mock("other", &ossl, move |_| accept(path.clone()))]);
+        assert!(differential.run_path_case(&case).findings.is_empty());
     }
 
     #[test]

@@ -150,6 +150,7 @@ fn kind_text(kind: &PathKind) -> String {
         PathKind::Split => "split path".to_owned(),
         PathKind::VsExpectation => "path vs expectation".to_owned(),
         PathKind::InvalidChain => "invalid chain".to_owned(),
+        PathKind::ModelMismatch => "model mismatch".to_owned(),
         PathKind::Crash => "crash path".to_owned(),
         PathKind::Timeout => "timeout path".to_owned(),
         PathKind::Resource => "resource path".to_owned(),
@@ -306,8 +307,12 @@ pub fn render_path(options: &Options, report: &PathReport, full: bool) -> String
             s.not_run
         );
     }
-    let sections: [(&str, Vec<_>); 5] = [
+    let sections: [(&str, Vec<_>); 6] = [
         ("unexplained divergences", report.unexplained().collect()),
+        (
+            "model mismatches (verdict as expected, not as the model predicts)",
+            report.model_mismatches().collect(),
+        ),
         (
             "flagged divergences (feature-only or model undetermined)",
             report.flagged().collect(),

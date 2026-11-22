@@ -124,6 +124,11 @@ fn check(name: &str, report: &PathReport, model: &Model) {
         eprintln!("  model {target}: {predicted} predicted, {unknown} not told");
     }
     assert_eq!(report.crashes().count(), 0, "{name}: crashes");
+    assert_eq!(
+        report.model_mismatches().count(),
+        0,
+        "{name}: model mismatches"
+    );
     assert_eq!(report.violations().count(), 0, "{name}: violations");
     let unexplained: Vec<String> = report
         .unexplained()
@@ -303,6 +308,7 @@ fn the_runner_runs_a_chain_profile() {
         "{stdout}"
     );
     assert!(stdout.contains("flagged divergences"), "{stdout}");
+    assert!(stdout.contains("model mismatches"), "{stdout}");
     // Targets without path validation are not listed.
     assert!(stdout.contains("rustls-webpki"), "{stdout}");
     assert!(
