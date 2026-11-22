@@ -62,6 +62,35 @@ pub(super) const SKI_CRITICAL: Label = Label {
     visibility: Visibility::Schema,
 };
 
+/// The contents of the subjectPublicKey BIT STRING of the
+/// SubjectPublicKeyInfo `spki`, without the count of unused bits; `None` if
+/// `spki` is not a SEQUENCE whose second child is a primitive BIT STRING
+/// with contents.
+fn public_key_bits(spki: &Node) -> Option<&[u8]> {
+    let Body::Constructed(children) = &spki.body else {
+        return None;
+    };
+    let key = children.get(1)?;
+    if key.tag.class != Class::Universal || key.tag.number != BIT_STRING {
+        return None;
+    }
+    let Body::Primitive(contents) = &key.body else {
+        return None;
+    };
+    contents.get(1..)
+}
+
+/// Whether two SubjectPublicKeyInfo nodes hold the same key: the same
+/// subjectPublicKey bits, however the AlgorithmIdentifier is written (RFC
+/// 5280 6.1 compares keys, not encodings). Nodes whose bits cannot be read
+/// are the same only if they are equal.
+pub(super) fn same_public_key(a: &Node, b: &Node) -> bool {
+    match (public_key_bits(a), public_key_bits(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// The key identifier of the SubjectPublicKeyInfo `spki`: the leftmost 160
 /// bits of the SHA-256 hash of the contents of its subjectPublicKey BIT
 /// STRING, without the tag, the length and the count of unused bits.
@@ -75,17 +104,7 @@ pub fn key_identifier(spki: &Node) -> Option<Vec<u8>> {
     //# specification RECOMMENDS use of one of these methods for generating
     //# keyIdentifiers or use of a similar method that uses a different hash
     //# algorithm.
-    let Body::Constructed(children) = &spki.body else {
-        return None;
-    };
-    let key = children.get(1)?;
-    if key.tag.class != Class::Universal || key.tag.number != BIT_STRING {
-        return None;
-    }
-    let Body::Primitive(contents) = &key.body else {
-        return None;
-    };
-    let hash = Sha256::digest(contents.get(1..)?);
+    let hash = Sha256::digest(public_key_bits(spki)?);
     Some(hash.get(..KEY_IDENTIFIER_OCTETS)?.to_vec())
 }
 
@@ -328,6 +347,25 @@ mod tests {
         assert_eq!(hex(&id), "ba7816bf8f01cfea414140de5dae2223b00361a3");
         assert!(key_identifier(&sequence(Vec::new())).is_none());
         assert!(key_identifier(&sequence(vec![sequence(Vec::new()), integer_u64(1)])).is_none());
+    }
+
+    #[test]
+    fn the_same_key_is_the_same_however_its_algorithm_is_written() {
+        let key = bit_string(&[1, 2, 3], 0);
+        let spki = |algorithm: Node, key: Node| sequence(vec![algorithm, key]);
+        let full = sequence(vec![oid_node(oid::ED25519), crate::asn1::null()]);
+        let bare = sequence(vec![oid_node(oid::ED25519)]);
+        assert!(same_public_key(
+            &spki(full.clone(), key.clone()),
+            &spki(bare.clone(), key.clone())
+        ));
+        assert!(!same_public_key(
+            &spki(full.clone(), key.clone()),
+            &spki(full.clone(), bit_string(&[1, 2, 4], 0))
+        ));
+        // Bits that cannot be read are compared as nodes.
+        assert!(same_public_key(&bare, &bare));
+        assert!(!same_public_key(&bare, &full));
     }
 
     #[test]

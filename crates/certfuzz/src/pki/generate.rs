@@ -8,7 +8,9 @@ use super::alt_name::{GeneralName, SubjectAltName};
 use super::certificate::{Extension, Tbs, assemble};
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
-use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
+use super::key_id::{
+    AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier, same_public_key,
+};
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::name::{Attribute, Name, Rdn, StringType, preferred_string_type};
 use super::name_constraints::{GeneralSubtree, NameConstraints, ip_range};
@@ -538,7 +540,10 @@ impl CertParts {
     /// rule that is broken in it ([`label_certificate_rules_with_keys`]).
     pub fn tbs_node(&self) -> Node {
         let mut node = self.tbs.to_node();
-        label_certificate_rules_with_keys(&mut node, self.tbs.spki == self.issuer_spki);
+        label_certificate_rules_with_keys(
+            &mut node,
+            same_public_key(&self.tbs.spki, &self.issuer_spki),
+        );
         node
     }
 }
@@ -585,7 +590,7 @@ pub fn tbs_parts(
         let issuer_spki = issuer_key.subject_public_key_info();
         // A key that signs itself usually names itself too, which makes the
         // certificate self-signed (RFC 5280 6.1).
-        if same_name && issuer_spki == subject_spki {
+        if same_name && same_public_key(&issuer_spki, &subject_spki) {
             issuer_name = subject.clone();
         }
         let mut tbs = Tbs::new(
@@ -628,7 +633,7 @@ pub fn tbs_parts(
         let ski = (with_ski || basic.is_some_and(|b| b.ca))
             .then(|| SubjectKeyIdentifier::from_spki(&subject_spki))
             .flatten();
-        let self_signed = issuer_spki == subject_spki && issuer_name == subject;
+        let self_signed = same_public_key(&issuer_spki, &subject_spki) && issuer_name == subject;
         let aki = (with_aki || !self_signed)
             .then(|| key_identifier(&issuer_spki).map(AuthorityKeyIdentifier::from_key_id))
             .flatten();

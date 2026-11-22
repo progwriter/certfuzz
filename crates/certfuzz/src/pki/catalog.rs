@@ -30,7 +30,7 @@ use super::generate::{
 };
 use super::key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
-    SubjectKeyIdentifierViolation, key_identifier,
+    SubjectKeyIdentifierViolation, key_identifier, same_public_key,
 };
 use super::keys::{KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn, empty_issuer};
@@ -241,7 +241,8 @@ fn ca(parts: &mut CertParts, path_len: Option<u64>, critical: bool) -> Result<()
 /// issuer are equal, and so are their keys (RFC 5280 6.1).
 fn self_signed(parts: &CertParts) -> bool {
     let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
-    der(&parts.tbs.subject) == der(&parts.tbs.issuer) && parts.tbs.spki == parts.issuer_spki
+    der(&parts.tbs.subject) == der(&parts.tbs.issuer)
+        && same_public_key(&parts.tbs.spki, &parts.issuer_spki)
 }
 
 /// Makes the certificate not self-signed, so that a missing

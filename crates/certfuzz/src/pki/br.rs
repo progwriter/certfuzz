@@ -1766,6 +1766,117 @@ print('OK', n)
         }
     }
 
+    fn from_hex(hex: &str) -> Node {
+        let digits: Vec<u8> = hex.bytes().filter(u8::is_ascii_hexdigit).collect();
+        let der: Vec<u8> = digits
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).expect("ascii"), 16))
+            .collect::<Result<_, _>>()
+            .expect("hex");
+        parse(&der, Limits::default())
+            .expect("parses")
+            .to_node()
+            .expect("one root")
+    }
+
+    /// Both algorithm fields of `cert` made `algorithm`.
+    fn with_algorithm(cert: &Node, algorithm: &Node) -> Node {
+        let mut cert = cert.clone();
+        let Body::Constructed(parts) = &mut cert.body else {
+            panic!("a SEQUENCE");
+        };
+        let Body::Constructed(tbs) = &mut parts[0].body else {
+            panic!("a SEQUENCE");
+        };
+        tbs[2] = algorithm.clone();
+        parts[1] = algorithm.clone();
+        cert
+    }
+
+    #[test]
+    fn check_accepts_the_signature_algorithms_of_7_1_3_2_byte_for_byte() {
+        //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+        //= type=test
+        //# 304106092a864886f70d01010a3034a00f300d0609608648016503040201
+        //# 0500a11c301a06092a864886f70d010108300d0609608648016503040201
+        //# 0500a203020120
+        //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+        //= type=test
+        //# 304106092a864886f70d01010a3034a00f300d0609608648016503040202
+        //# 0500a11c301a06092a864886f70d010108300d0609608648016503040202
+        //# 0500a203020130
+        //= .duvet/specifications/cabforum/BR.md#7-1-3-2-1-rsa
+        //= type=test
+        //# 304106092a864886f70d01010a3034a00f300d0609608648016503040203
+        //# 0500a11c301a06092a864886f70d010108300d0609608648016503040203
+        //# 0500a203020140
+        let pool = KeyPool::new(1);
+        let (b, mut tc) = leaf_parts(&pool);
+        let cert = b.sign(&mut tc, &pool).expect("signs");
+        let accepted = [
+            "304106092a864886f70d01010a3034a00f300d0609608648016503040201
+             0500a11c301a06092a864886f70d010108300d0609608648016503040201
+             0500a203020120",
+            "304106092a864886f70d01010a3034a00f300d0609608648016503040202
+             0500a11c301a06092a864886f70d010108300d0609608648016503040202
+             0500a203020130",
+            "304106092a864886f70d01010a3034a00f300d0609608648016503040203
+             0500a11c301a06092a864886f70d010108300d0609608648016503040203
+             0500a203020140",
+            "300d06092a864886f70d01010b0500",
+            "300a06082a8648ce3d040302",
+        ];
+        for hex in accepted {
+            let found = ids(&check_br(
+                BrRole::Leaf,
+                &with_algorithm(&cert, &from_hex(hex)),
+            ));
+            assert!(
+                !found.contains("br.signature.algorithm-not-allowed"),
+                "{hex}"
+            );
+            assert!(!found.contains("br.signature.algorithm-mismatch"), "{hex}");
+        }
+        // The salt length of PSS with SHA-384 is 48 bytes, not 47 or 64.
+        for salt in ["2f", "40"] {
+            let hex = format!(
+                "304106092a864886f70d01010a3034a00f300d0609608648016503040202
+                 0500a11c301a06092a864886f70d010108300d0609608648016503040202
+                 0500a2030201{salt}"
+            );
+            let found = ids(&check_br(
+                BrRole::Leaf,
+                &with_algorithm(&cert, &from_hex(&hex)),
+            ));
+            assert!(
+                found.contains("br.signature.algorithm-not-allowed"),
+                "{salt}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_root_whose_key_is_written_differently_from_its_issuers_is_still_self_signed() {
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        let (mut b, mut tc) = root_parts(&pool, kind);
+        remove(&mut b.parts, oid::AUTHORITY_KEY_IDENTIFIER);
+        let Body::Constructed(spki) = &mut b.parts.tbs.spki.body else {
+            panic!("a SEQUENCE");
+        };
+        let Body::Constructed(algorithm) = &mut spki[0].body else {
+            panic!("a SEQUENCE");
+        };
+        algorithm.truncate(1);
+        assert_ne!(b.parts.tbs.spki, b.parts.issuer_spki);
+        let cert = b.sign(&mut tc, &pool).expect("signs");
+        let labels: BTreeSet<_> = crate::asn1::collect_labels(&cert)
+            .into_iter()
+            .map(|(_, label)| label.id)
+            .collect();
+        assert!(!labels.contains("pki.aki.missing"), "{labels:?}");
+    }
+
     #[test]
     fn the_size_of_an_rsa_modulus_is_checked() {
         let pool = KeyPool::new(1);
