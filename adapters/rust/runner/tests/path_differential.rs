@@ -6,7 +6,8 @@
 //! Every divergence of a generated chain or a BetterTLS case must be
 //! explained (`diff::path_model`), but for the known findings of
 //! [`ALLOWLIST`], and each target's model must predict its verdict on
-//! every case it was sent, not only on the divergences.
+//! every case it was sent, not only on the divergences, and give the
+//! reason of each of its rejects.
 
 use std::collections::BTreeMap;
 

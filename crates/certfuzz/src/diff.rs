@@ -45,7 +45,13 @@
 //! Next come the flagged ones: a target without a model (models are known
 //! by handshake name) is explained from its features and the case's labels
 //! alone ([`Explanation::FeatureOnly`]), and a model that cannot tell the
-//! verdict says why ([`PathClass::ModelUndetermined`]).
+//! verdict says why ([`PathClass::ModelUndetermined`]). A reject is
+//! explained only for a reason the model gives it: its class and, where the
+//! model knows the library's text, that text. A verdict that is the
+//! expectation is checked against the model too: the other verdict, or a
+//! reject for a reason the model does not give, is a
+//! [`PathKind::ModelMismatch`], a finding about the model that the report
+//! lists in a section of its own ([`PathReport::model_mismatches`]).
 //!
 //! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
 //! own policy, not the stack's, and its name says so.

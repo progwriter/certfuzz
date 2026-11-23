@@ -313,7 +313,7 @@ pub fn render_path(options: &Options, report: &PathReport, full: bool) -> String
     let sections: [(&str, Vec<_>); 6] = [
         ("unexplained divergences", report.unexplained().collect()),
         (
-            "model mismatches (verdict as expected, not as the model predicts)",
+            "model mismatches (verdict as expected, but not the model's verdict or reason)",
             report.model_mismatches().collect(),
         ),
         (

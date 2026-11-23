@@ -248,7 +248,8 @@ fn explain(case: &PathCase, target: &PathTargetResult, model: &TargetModel) -> E
 /// Every finding of one case: the crashes and violations, the split of
 /// accept against reject, each verdict against the expectation, each
 /// verdict that agrees with the expectation but not with the target's
-/// model, then each accepted chain that is not a valid path, each
+/// model (the other verdict, or a reject for a reason the model does not
+/// give), then each accepted chain that is not a valid path, each
 /// explained by the model of its target.
 fn analyze(
     case: &PathCase,
@@ -330,7 +331,11 @@ fn analyze(
             findings.push(one(PathKind::VsExpectation, against(target, model)));
         }
         for &(target, model) in right {
-            if model.predicts_accept(case) == Some(!reachable) {
+            let reject = match &target.observed {
+                Observed::Ran(Outcome::Returned(Verdict::Reject(reject))) => Some(reject),
+                _ => None,
+            };
+            if model.contradicts(case, reject) {
                 findings.push(one(PathKind::ModelMismatch, report(target)));
             }
         }
@@ -634,6 +639,61 @@ mod tests {
         let path = expected_path(&case);
         let mut differential =
             Differential::new(vec![mock("other", &ossl, move |_| accept(path.clone()))]);
+        assert!(differential.run_path_case(&case).findings.is_empty());
+    }
+
+    /// A reject that agrees with the expectation is checked for its
+    /// reason too: of a class the model does not give, or a budget webpki
+    /// does not run out of, it is a model mismatch.
+    #[test]
+    fn a_reject_for_a_reason_the_model_does_not_give_is_a_model_mismatch() {
+        let case = case_where(|c| {
+            plain(c)
+                && matches!(&c.expected, Expectation::Unreachable(l)
+                    if l.len() == 1 && l[0].id == "pki.chain.bad-signature")
+        });
+        let rejecting = |class: RejectClass, detail: &'static str| {
+            move |_: &Request<'_>| {
+                Outcome::Returned(Verdict::Reject(Reject {
+                    class,
+                    detail: detail.to_owned(),
+                }))
+            }
+        };
+        let ossl = [
+            Feature::KeyUsageCheck,
+            Feature::AkidIssuerMatching,
+            Feature::ChecksAnchorValidity,
+            Feature::ChecksAnchorBasicConstraints,
+        ];
+        let budget = "MaximumSignatureChecksExceeded (webpki budget: 100 signature checks)";
+        for (name, features) in [
+            ("boringssl", &ossl[..]),
+            ("rustls-webpki", &[Feature::BacktrackingPathBuilder][..]),
+        ] {
+            for (class, detail, mismatch) in [
+                (RejectClass::Signature, "bad signature", false),
+                (RejectClass::Name, "hostname mismatch", true),
+                (RejectClass::Time, "expired", true),
+                (RejectClass::Path, budget, true),
+            ] {
+                let mut differential =
+                    Differential::new(vec![mock(name, features, rejecting(class, detail))]);
+                let result = differential.run_path_case(&case);
+                let want: &[PathKind] = if mismatch {
+                    &[PathKind::ModelMismatch]
+                } else {
+                    &[]
+                };
+                assert_eq!(kinds(&result), want, "{name} {class:?}");
+            }
+        }
+        // A target without a model has no reason to contradict.
+        let mut differential = Differential::new(vec![mock(
+            "other",
+            &ossl,
+            rejecting(RejectClass::Name, "hostname mismatch"),
+        )]);
         assert!(differential.run_path_case(&case).findings.is_empty());
     }
 

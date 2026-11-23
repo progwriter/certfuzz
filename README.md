@@ -286,15 +286,18 @@ unexplained divergences come first, then the flagged ones: a target without a mo
 name) is explained from its features alone (feature-only), and a model that cannot tell says why (model-undetermined:
 several matching anchors, a leaf that is an anchor, or webpki's name-constraint comparisons, which the model bounds
 rather than counts, may run out). The webpki model follows webpki's search in its order and counts its signature checks
-and path-building calls exactly. `--stats` adds each target's accept, reject and gated counts
+and path-building calls exactly. A reject is explained only for a reason its model gives (the class, and the library's
+text where the model knows it). The model-mismatch section lists the verdicts that agree with the expectation but not
+with the target's model: the other verdict, or a reject for a reason the model does not give; each is a finding about
+the model. `--stats` adds each target's accept, reject and gated counts
 and its findings by kind and class; `--der-out DIR` writes for each example a replay file, every certificate of the
 pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the anchors, the context, the
 expectation, each certificate's labels and each target's answer); `--replay FILE` replays a chain from its
 configuration and choices and a BetterTLS case from its configuration alone. The test
 `adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles and the BetterTLS cases
-through webpki and the three C libraries and fails on any unexplained divergence and on any verdict a model
-mispredicts; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's
-signature and path-building budgets.
+through webpki and the three C libraries and fails on any unexplained divergence and on any model mismatch;
+`adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's signature and
+path-building budgets.
 
 ### C adapters
 

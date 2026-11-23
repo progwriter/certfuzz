@@ -2,13 +2,17 @@
 //! webpki's search budgets against the model of its search
 //! (`diff::path_model`): requests built from generated chains whose anchors
 //! and intermediates are repeated so that the search runs out of a budget
-//! or stops just short of it, answered by webpki itself.
+//! or stops just short of it, answered by webpki itself, and by a fake of
+//! the same handshake that answers the other reject.
 
-use certfuzz::diff::{Differential, Explanation, PathClass, PathKind, TargetModel};
+use certfuzz::diff::{
+    Differential, Explanation, Host, Observed, PathCaseResult, PathClass, PathKind, Requirement,
+    TargetModel,
+};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Anchor, ChainProfile, Expectation, Extra, KeyPool, PathCase};
 use certfuzz_rust::Hosted;
-use certfuzz_target::{Op, Outcome, Reject, RejectClass, Verdict};
+use certfuzz_target::{Handshake, Op, Outcome, Reject, RejectClass, Request, Verdict};
 
 const SIGNATURE_BUDGET: &str = "MaximumSignatureChecksExceeded";
 const CALL_BUDGET: &str = "MaximumPathBuildCallsExceeded";
@@ -18,6 +22,40 @@ fn webpki() -> Differential<Hosted> {
     differential.retain(|h| h.capabilities.ops.contains(&Op::Path));
     assert_eq!(differential.names(), ["rustls-webpki"]);
     differential
+}
+
+/// A target of `handshake` that rejects every request with `reject`.
+struct Fake {
+    handshake: Handshake,
+    reject: Reject,
+}
+
+impl Host for Fake {
+    fn handshake(&self) -> &Handshake {
+        &self.handshake
+    }
+
+    fn run_gated(&mut self, batch: &[Request<'_>], _: &[Option<Requirement>]) -> Vec<Outcome> {
+        batch
+            .iter()
+            .map(|_| Outcome::Returned(Verdict::Reject(self.reject.clone())))
+            .collect()
+    }
+}
+
+/// The kinds of the findings of `result`.
+fn kinds(result: &PathCaseResult) -> Vec<PathKind> {
+    result.findings.iter().map(|f| f.kind.clone()).collect()
+}
+
+/// The kinds of the findings when a fake of webpki's handshake answers
+/// `case` with `reject`.
+fn faked(handshake: &Handshake, case: &PathCase, reject: Reject) -> Vec<PathKind> {
+    let fake = Fake {
+        handshake: handshake.clone(),
+        reject,
+    };
+    kinds(&Differential::new(vec![fake]).run_path_case(case))
 }
 
 /// The first case of `config` that `keep` keeps, among those webpki is
@@ -64,16 +102,18 @@ fn with_anchors(case: &PathCase, anchors: Vec<u32>) -> PathCase {
     case
 }
 
-/// webpki's answer: `None` for an accept.
-fn answer(differential: &mut Differential<Hosted>, case: &PathCase) -> Option<Reject> {
+/// webpki's answer (`None` for an accept) and the findings.
+fn answer(
+    differential: &mut Differential<Hosted>,
+    case: &PathCase,
+) -> (Option<Reject>, PathCaseResult) {
     let result = differential.run_path_case(case);
-    match &result.targets[0].observed {
-        certfuzz::diff::Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => None,
-        certfuzz::diff::Observed::Ran(Outcome::Returned(Verdict::Reject(reject))) => {
-            Some(reject.clone())
-        }
+    let reject = match &result.targets[0].observed {
+        Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => None,
+        Observed::Ran(Outcome::Returned(Verdict::Reject(reject))) => Some(reject.clone()),
         other => panic!("{other:?}"),
-    }
+    };
+    (reject, result)
 }
 
 /// A leaf, a CA and the root, and an alternate root of the root's name
@@ -81,7 +121,8 @@ fn answer(differential: &mut Differential<Hosted>, case: &PathCase) -> Option<Re
 /// costs webpki one signature check (the CA's), the root two. With 98 the
 /// path is found on the 100th check; with 99 the 101st runs out, a reject
 /// the model explains by the budget. Without the root the 100th check
-/// fails as a bad signature and the 101st runs out.
+/// fails as a bad signature and the 101st runs out: each reject agrees
+/// with the expectation, and the other one would be a model mismatch.
 #[test]
 fn the_signature_budget_runs_out_where_the_model_says() {
     let base = find(
@@ -109,12 +150,21 @@ fn the_signature_budget_runs_out_where_the_model_says() {
             .all(|a| matches!(a, Anchor::SelfSigned(_)))
     );
     let mut differential = webpki();
-    let model = TargetModel::of(&differential.handshakes()[0]);
+    let handshake = differential.handshakes()[0].clone();
+    let model = TargetModel::of(&handshake);
+    let signature = Reject {
+        class: RejectClass::Signature,
+        detail: "InvalidSignatureForPublicKey".to_owned(),
+    };
+    let budget = Reject {
+        class: RejectClass::Path,
+        detail: format!("{SIGNATURE_BUDGET} (webpki budget: 100 signature checks)"),
+    };
     for (count, with_root, want) in [
         (98, true, None),
-        (99, true, Some(SIGNATURE_BUDGET)),
-        (100, false, Some("InvalidSignatureForPublicKey")),
-        (101, false, Some(SIGNATURE_BUDGET)),
+        (99, true, Some(&budget)),
+        (100, false, Some(&signature)),
+        (101, false, Some(&budget)),
     ] {
         let mut anchors = vec![alternate; count];
         if with_root {
@@ -125,28 +175,33 @@ fn the_signature_budget_runs_out_where_the_model_says() {
             matches!(case.expected, Expectation::Reachable(_)),
             with_root
         );
-        let got = answer(&mut differential, &case);
-        assert_eq!(
-            got.as_ref()
-                .map(|r| r.detail.split(' ').next().expect("a word")),
-            want,
-            "{count}"
-        );
+        let (got, result) = answer(&mut differential, &case);
+        assert_eq!(got.as_ref(), want, "{count}");
         assert_eq!(
             model.predicts_accept(&case),
             Some(want.is_none()),
             "{count}"
         );
-        let findings = differential.run_path_case(&case).findings;
         if with_root && want.is_some() {
-            assert_eq!(findings.len(), 1, "{count}: {findings:?}");
-            assert_eq!(findings[0].kind, PathKind::VsExpectation);
+            assert_eq!(kinds(&result), [PathKind::VsExpectation], "{count}");
             assert_eq!(
-                findings[0].explanation,
+                result.findings[0].explanation,
                 Explanation::Expected(vec![PathClass::Budget])
             );
         } else {
-            assert!(findings.is_empty(), "{count}: {findings:?}");
+            assert!(result.findings.is_empty(), "{count}: {:?}", result.findings);
+        }
+        if !with_root {
+            let other = if want == Some(&budget) {
+                &signature
+            } else {
+                &budget
+            };
+            assert_eq!(
+                faked(&handshake, &case, other.clone()),
+                [PathKind::ModelMismatch],
+                "{count}"
+            );
         }
     }
 }
@@ -154,7 +209,8 @@ fn the_signature_budget_runs_out_where_the_model_says() {
 /// A leaf and six CAs without an anchor, each CA offered several times:
 /// webpki pushes every copy of each CA under every copy of the one
 /// below, one call each. With 200 000 pushes it reports the issuer it did
-/// not find, with 200 001 the budget.
+/// not find, with 200 001 the budget; the other reject would be a model
+/// mismatch.
 #[test]
 fn the_path_building_budget_runs_out_where_the_model_says() {
     let base = find(
@@ -163,12 +219,21 @@ fn the_path_building_budget_runs_out_where_the_model_says() {
     );
     let cas = path(&base)[1..7].to_vec();
     let mut differential = webpki();
-    let model = TargetModel::of(&differential.handshakes()[0]);
+    let handshake = differential.handshakes()[0].clone();
+    let model = TargetModel::of(&handshake);
+    let unknown = Reject {
+        class: RejectClass::Path,
+        detail: "UnknownIssuer".to_owned(),
+    };
+    let budget = Reject {
+        class: RejectClass::Path,
+        detail: format!("{CALL_BUDGET} (webpki budget: 200000 path-building calls)"),
+    };
     // 10 + 10*7 + ... + 10*7*7*11*6*5 = 200 000, and the same of
     // 3, 6, 10, 10, 10, 10 is 200 001.
-    for (copies, want) in [
-        ([10, 7, 7, 11, 6, 5], "UnknownIssuer"),
-        ([3, 6, 10, 10, 10, 10], CALL_BUDGET),
+    for (copies, want, other) in [
+        ([10, 7, 7, 11, 6, 5], &unknown, &budget),
+        ([3, 6, 10, 10, 10, 10], &budget, &unknown),
     ] {
         let mut case = with_anchors(&base, Vec::new());
         case.intermediates = cas
@@ -176,9 +241,14 @@ fn the_path_building_budget_runs_out_where_the_model_says() {
             .zip(copies)
             .flat_map(|(&at, n)| std::iter::repeat_n(at, n))
             .collect();
-        let got = answer(&mut differential, &case).expect("a reject");
-        assert_eq!(got.class, RejectClass::Path);
-        assert!(got.detail.starts_with(want), "{copies:?}: {got:?}");
+        let (got, result) = answer(&mut differential, &case);
+        assert_eq!(got.as_ref(), Some(want), "{copies:?}");
         assert_eq!(model.predicts_accept(&case), Some(false));
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
+        assert_eq!(
+            faked(&handshake, &case, other.clone()),
+            [PathKind::ModelMismatch],
+            "{copies:?}"
+        );
     }
 }

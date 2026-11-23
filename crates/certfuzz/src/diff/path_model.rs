@@ -398,6 +398,25 @@ impl TargetModel {
         }
     }
 
+    /// Whether the model contradicts a verdict of the target that is the
+    /// expectation of `case`, an accept (`None`) or this reject: it
+    /// predicts the other verdict, or a reject for none of this one's
+    /// reasons (its class and, where the model gives texts, its text).
+    pub(super) fn contradicts(&self, case: &PathCase, reject: Option<&Reject>) -> bool {
+        let Some(Prediction {
+            accept: Some(accept),
+            reasons,
+            ..
+        }) = self.predict(case)
+        else {
+            return false;
+        };
+        match reject {
+            None => !accept,
+            Some(reject) => accept || !reasons.iter().any(|r| r.allows(reject)),
+        }
+    }
+
     /// The explanation of an accepted chain that breaks the rules
     /// `breaks` (label ids) as a path of the case's graph.
     pub(super) fn explain_chain(&self, breaks: &[&str]) -> Explanation {
