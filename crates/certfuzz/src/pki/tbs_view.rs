@@ -5,7 +5,8 @@
 //!
 //! Owns the positions of the TBSCertificate fields and the decoding of the
 //! few extension values those rules need (cA, a path length, the keyUsage
-//! bits, requireExplicitPolicy). The decoding reads what BER allows too (a
+//! bits, requireExplicitPolicy, how many names a subjectAltName and
+//! subtrees a nameConstraints holds). The decoding reads what BER allows too (a
 //! BOOLEAN that is any non-zero octet, a constructed OCTET STRING or BIT
 //! STRING, a BIT STRING with unused bits), and a value that cannot be
 //! decoded is [`Decoded::Unreadable`], not absent: a rule that needs it is
@@ -292,6 +293,45 @@ impl super::Edge {
         find_extension(&self.parts.tbs.extensions, oid::SUBJECT_KEY_IDENTIFIER).is_some()
     }
 
+    /// The number of GeneralNames in the certificate's subjectAltName
+    /// (RFC 5280 4.2.1.6): 0 without the extension, `None` if its value
+    /// cannot be read.
+    pub fn subject_alt_name_count(&self) -> Option<usize> {
+        let Some((extension, _)) =
+            find_extension(&self.parts.tbs.extensions, oid::SUBJECT_ALT_NAME)
+        else {
+            return Some(0);
+        };
+        match &value_root(extension)?.body {
+            Body::Constructed(names) => Some(names.len()),
+            _ => None,
+        }
+    }
+
+    /// The number of GeneralSubtrees in the permittedSubtrees and the
+    /// excludedSubtrees of the certificate's nameConstraints (RFC 5280
+    /// 4.2.1.10): 0 without the extension, `None` if its value cannot be
+    /// read.
+    pub fn name_constraint_subtree_count(&self) -> Option<usize> {
+        let Some((extension, _)) =
+            find_extension(&self.parts.tbs.extensions, oid::NAME_CONSTRAINTS)
+        else {
+            return Some(0);
+        };
+        let root = value_root(extension)?;
+        let Body::Constructed(fields) = &root.body else {
+            return None;
+        };
+        fields.iter().try_fold(0, |count, field| match &field.body {
+            Body::Constructed(subtrees)
+                if field.tag == context(0, true) || field.tag == context(1, true) =>
+            {
+                Some(count + subtrees.len())
+            }
+            _ => None,
+        })
+    }
+
     /// The requireExplicitPolicy SkipCerts of the certificate's
     /// policyConstraints (RFC 5280 4.2.1.11), `None` without the
     /// extension, without the field or if it cannot be read.
@@ -376,6 +416,43 @@ mod tests {
             .extensions
             .retain(|e| extension_flags(e, oid::SUBJECT_KEY_IDENTIFIER).is_none());
         assert!(!edge.has_subject_key_identifier());
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn names_and_subtrees_are_counted_and_zero_without_the_extension() {
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::{
+            ChainProfile, GeneralName, GeneralSubtree, KeyKind, KeyPool, NameConstraints,
+        };
+        let case = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .generate(
+                &mut TestCase::random(0, Budget::default()),
+                &KeyPool::new(1),
+            )
+            .expect("generates");
+        let mut edge = case.graph.edges[case.graph.leaf].clone();
+        assert_eq!(
+            edge.subject_alt_name_count(),
+            Some(case.graph.leaf_names.len())
+        );
+        assert_eq!(edge.name_constraint_subtree_count(), Some(0));
+        let subtree = |name| GeneralSubtree::new(GeneralName::dns(name));
+        let constraints = NameConstraints {
+            permitted: Some(vec![subtree("a.example")]),
+            excluded: Some(vec![subtree("b.example"), subtree("c.example")]),
+        };
+        edge.parts
+            .tbs
+            .extensions
+            .push(constraints.to_extension().to_node().expect("encodes"));
+        assert_eq!(edge.name_constraint_subtree_count(), Some(3));
+        edge.parts
+            .tbs
+            .extensions
+            .retain(|e| extension_flags(e, oid::SUBJECT_ALT_NAME).is_none());
+        assert_eq!(edge.subject_alt_name_count(), Some(0));
     }
 
     #[test]

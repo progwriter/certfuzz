@@ -6,7 +6,8 @@
 //! expectation ([`PathClass`], [`Explanation`]) and the models of the
 //! targets' path builders that decide whether a class explains it: a
 //! backtracking builder (webpki: keyUsage ignored, at most six
-//! intermediates, search budgets) and the greedy builders of the OpenSSL
+//! intermediates, and its search simulated in its order for its budgets)
+//! and the greedy builders of the OpenSSL
 //! family (AWS-LC: trusted first, the first issuer valid at the time else
 //! the last match, keyCertSign in the match; OpenSSL: the first valid at
 //! the time else the latest notAfter, a key of the signature's type in the
@@ -20,10 +21,12 @@
 //! explained by its declared features and the case's labels alone, which
 //! the explanation says ([`Explanation::FeatureOnly`]). Where a model
 //! cannot tell the verdict (several matching anchors, a leaf that is an
-//! anchor), the class is [`PathClass::ModelUndetermined`] with the reason. A class explains a verdict only
-//! when the model predicts that verdict and the class is the reason it
-//! differs from the expectation: a verdict the model does not predict is
-//! unexplained even if the case's labels suggest a class.
+//! anchor, webpki's name-constraint comparisons that may run out), the
+//! class is [`PathClass::ModelUndetermined`] with the reason. A class
+//! explains a verdict only when the model predicts that verdict and the
+//! class is the reason it differs from the expectation: a verdict the
+//! model does not predict is unexplained even if the case's labels suggest
+//! a class.
 
 use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
@@ -90,6 +93,9 @@ pub enum Undetermined {
     /// The leaf is an anchor, and the library builds and checks above it
     /// before it trusts it (AWS-LC, OpenSSL; findings P1).
     LeafIsAnchor,
+    /// The bound of webpki's name-constraint comparisons reaches their
+    /// budget, so whether its search runs out of it is not known.
+    ComparisonBudget,
 }
 
 /// Whether a divergence has an expected cause.
@@ -166,15 +172,48 @@ impl Explanation {
 const WEBPKI: &str = "rustls-webpki";
 /// webpki's `MAX_SUB_CA_COUNT`.
 const WEBPKI_MAX_INTERMEDIATES: u8 = 6;
-/// The starts of webpki's fatal budget errors, as its adapter reports them,
-/// with the size of each budget (webpki's `Budget::default`).
-const WEBPKI_BUDGETS: [(&str, u64); 3] = [
-    ("MaximumSignatureChecksExceeded", 100),
-    ("MaximumPathBuildCallsExceeded", 200_000),
-    ("MaximumNameConstraintComparisonsExceeded", 250_000),
-];
+
+/// A fatal budget of webpki's search (verify_cert.rs `Budget`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebpkiBudget {
+    Signatures,
+    Calls,
+    Comparisons,
+}
+
+impl WebpkiBudget {
+    const ALL: [Self; 3] = [Self::Signatures, Self::Calls, Self::Comparisons];
+
+    /// Its size (`Budget::default`).
+    const fn size(self) -> u64 {
+        match self {
+            Self::Signatures => 100,
+            Self::Calls => 200_000,
+            Self::Comparisons => 250_000,
+        }
+    }
+
+    /// The start of its error as the adapter reports it, as a one-text
+    /// slice for a [`Reason`].
+    const fn error(self) -> &'static [&'static str] {
+        match self {
+            Self::Signatures => &["MaximumSignatureChecksExceeded"],
+            Self::Calls => &["MaximumPathBuildCallsExceeded"],
+            Self::Comparisons => &["MaximumNameConstraintComparisonsExceeded"],
+        }
+    }
+
+    /// Whether `detail` is its error.
+    fn reports(self, detail: &str) -> bool {
+        self.error().iter().any(|e| detail.starts_with(e))
+    }
+}
 
 const AMBIGUOUS_ISSUER: &str = "pki.chain.ambiguous-issuer";
+const BAD_SIGNATURE: &str = "pki.chain.bad-signature";
+const PATH_LEN_EXCEEDED: &str = "pki.chain.path-len-exceeded";
+const NAME_CONSTRAINTS_EXCLUDE: &str = "pki.chain.name-constraints-exclude";
+const PEER_NAME_MISMATCH: &str = "pki.chain.leaf-peer-name-mismatch";
 const AKI_NAMES_DECOY: &str = "pki.chain.aki-names-decoy";
 const NO_KEY_CERT_SIGN: &str = "pki.chain.issuer-no-key-cert-sign";
 const CA_NO_KEY_USAGE: &str = "pki.chain.ca-no-key-usage";
@@ -245,9 +284,17 @@ impl Reason {
         Self { class, texts: &[] }
     }
 
+    /// Whether `reject` is of this reason. A reason without texts does not
+    /// allow a webpki budget error: only the prediction that the search
+    /// runs out of that budget does.
     fn allows(self, reject: &Reject) -> bool {
+        let budget = WebpkiBudget::ALL.iter().any(|b| b.reports(&reject.detail));
         reject.class == self.class
-            && (self.texts.is_empty() || self.texts.iter().any(|t| reject.detail.contains(t)))
+            && if self.texts.is_empty() {
+                !budget
+            } else {
+                self.texts.iter().any(|t| reject.detail.contains(t))
+            }
     }
 }
 
@@ -267,11 +314,11 @@ static STRICT_TEXTS: [&str; 4] = [
 /// or is refused for its keyUsage (Usage).
 fn label_reasons(id: &str) -> Vec<Reason> {
     let classes: &[RejectClass] = match id {
-        "pki.chain.bad-signature" => &[RejectClass::Signature],
+        BAD_SIGNATURE => &[RejectClass::Signature],
         "pki.chain.expired" | "pki.chain.not-yet-valid" => &[RejectClass::Time],
         NO_KEY_CERT_SIGN => &[RejectClass::Path, RejectClass::Usage],
         "pki.chain.eku-missing-server-auth" => &[RejectClass::Usage],
-        "pki.chain.leaf-peer-name-mismatch" => &[RejectClass::Name],
+        PEER_NAME_MISMATCH => &[RejectClass::Name],
         _ => &[RejectClass::Path],
     };
     classes.iter().map(|&c| Reason::class(c)).collect()
@@ -327,19 +374,8 @@ impl TargetModel {
     /// reject for another reason is unexplained, not flagged.
     pub(super) fn explain_verdict(&self, case: &PathCase, reject: Option<&Reject>) -> Explanation {
         let accepted = reject.is_none();
-        let detail = reject.map_or("", |r| r.detail.as_str());
         if expected_reachable(case).is_none() {
             return Explanation::of(vec![PathClass::SearchLimit]);
-        }
-        if !accepted && self.budgets {
-            let work = webpki_work(case);
-            let reached = WEBPKI_BUDGETS
-                .iter()
-                .zip([work.signatures, work.calls, work.comparisons])
-                .any(|((name, budget), spent)| detail.starts_with(name) && spent >= *budget);
-            if reached {
-                return Explanation::of(vec![PathClass::Budget]);
-            }
         }
         match self.predict(case) {
             Some(Prediction {
@@ -374,8 +410,8 @@ impl TargetModel {
 
     /// Whether the model says the target accepts `case`: `None` when it
     /// cannot tell (the expectation is not known, the target's selection
-    /// is not modelled, or the order of a library's trust store decides).
-    /// The budgets and policy constraints of a target are not modelled.
+    /// is not modelled, the order of a library's trust store decides, or
+    /// webpki's name-constraint comparisons may run out).
     #[must_use]
     pub fn predicts_accept(&self, case: &PathCase) -> Option<bool> {
         self.predict(case).and_then(|p| p.accept)
@@ -393,7 +429,9 @@ impl TargetModel {
     }
 
     /// The reachability with keyUsage ignored (when the target does not
-    /// check it) and the depth capped (when the target has a cap).
+    /// check it) and the depth capped (when the target has a cap); for
+    /// webpki, the verdict of its search ([`WebpkiSearch`]), which also
+    /// runs out of its budgets.
     fn backtracking(&self, case: &PathCase, expected: bool) -> Prediction {
         let blind = (!self.key_usage).then(|| {
             let mut graph = case.graph.clone();
@@ -407,12 +445,31 @@ impl TargetModel {
             ..case.context.clone()
         });
         let reach = |graph: &ChainGraph, context: &ChainContext| graph.reachable(context).is_ok();
-        let accept = reach(
-            blind.as_ref().unwrap_or(&case.graph),
-            capped.as_ref().unwrap_or(&case.context),
-        );
+        let search = webpki_search(case);
+        let end = self.budgets.then_some(search.end);
+        let accept = match end {
+            Some(SearchEnd::ComparisonsUnbounded) => {
+                return Prediction {
+                    accept: None,
+                    causes: vec![PathClass::ModelUndetermined(Undetermined::ComparisonBudget)],
+                    reasons: Vec::new(),
+                };
+            }
+            Some(SearchEnd::Budget(_) | SearchEnd::Exhausted) => false,
+            Some(SearchEnd::Found) => case
+                .context
+                .peer_name
+                .as_ref()
+                .is_none_or(|name| case.graph.leaf_names.contains(name)),
+            None => reach(
+                blind.as_ref().unwrap_or(&case.graph),
+                capped.as_ref().unwrap_or(&case.context),
+            ),
+        };
         let mut causes = Vec::new();
-        if accept != expected {
+        if accept != expected && matches!(end, Some(SearchEnd::Budget(_))) {
+            causes.push(PathClass::Budget);
+        } else if accept != expected {
             if let Some(blind) = &blind
                 && reach(blind, &case.context) != expected
             {
@@ -429,16 +486,25 @@ impl TargetModel {
                 causes.extend(capped.map(|_| PathClass::DepthCap));
             }
         }
-        // webpki reports the most specific error of all the branches it
-        // tried and ranks its cap (MaximumPathDepthExceeded, Path) below
-        // every rule, so a reject may be the error of a shorter branch:
-        // any rule a branch within the cap breaks.
-        let mut reasons = vec![Reason::class(RejectClass::Path)];
-        if !accept {
-            for id in webpki_work(case).rules {
-                reasons.extend(label_reasons(id));
+        // A budget error is returned as it is. A path found fails only for
+        // the peer name. Otherwise webpki reports the most specific error
+        // of all the branches it tried and ranks its cap
+        // (MaximumPathDepthExceeded, Path) below every rule, so a reject
+        // may be the error of a shorter branch: any rule a branch broke.
+        let reasons = match end {
+            Some(SearchEnd::Budget(budget)) => vec![Reason {
+                class: RejectClass::Path,
+                texts: budget.error(),
+            }],
+            Some(SearchEnd::Found) => label_reasons(PEER_NAME_MISMATCH),
+            _ => {
+                let mut reasons = vec![Reason::class(RejectClass::Path)];
+                for id in search.rules {
+                    reasons.extend(label_reasons(id));
+                }
+                reasons
             }
-        }
+        };
         Prediction {
             accept: Some(accept),
             causes,
@@ -776,27 +842,54 @@ impl TargetModel {
     }
 }
 
-/// An upper bound of what webpki's path search spends on `case`: every
-/// path of name matches from the leaf (no certificate's entity twice, at
-/// most six intermediates) is tried to the end, where webpki stops at the
-/// first valid one and at the first certificate that fails on its own.
-/// At each certificate it tries the anchors of the issuer's name, checking
-/// the signature of every certificate of the path (and comparing each
-/// leaf name with each name-constrained certificate of it), then recurses
-/// into the intermediates of that name.
-#[derive(Default)]
-struct WebpkiWork {
+/// How webpki's search of a case ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchEnd {
+    /// At a path whose signatures and name constraints hold (the peer name
+    /// is checked after the search).
+    Found,
+    /// Every branch failed.
+    Exhausted,
+    /// This budget ran out.
+    Budget(WebpkiBudget),
+    /// The bound of the name-constraint comparisons reached their budget,
+    /// so whether it runs out is not known.
+    ComparisonsUnbounded,
+}
+
+/// What webpki 0.103.17's path search (verify_cert.rs `build_chain_inner`)
+/// does on a case, in its order: from the leaf, it checks each certificate
+/// on its own (validity, basicConstraints with the pathLenConstraint, the
+/// purpose; keyUsage is ignored) and stops the branch at the first that
+/// fails; then it tries the offered anchors of the issuer's name in order,
+/// checking the signatures from the head down to the leaf (each one
+/// consuming one of the signature budget before it is verified, the first
+/// bad one ending the try) and the name constraints of the anchor and of
+/// every certificate of the path over the ones below it; then the offered
+/// intermediates of that name in order, leaving out one whose key and name
+/// a certificate of the path has (RFC 4158 5.2), each consuming one
+/// path-building call before the push, which fails past six
+/// intermediates. It stops at the first path that holds and at the first
+/// budget that runs out (the consumption that finds it at 0), which ends
+/// the search with that error.
+///
+/// The signatures and calls are counted exactly. The name-constraint
+/// comparisons are an upper bound: each constraint holder costs its
+/// subtrees for each subjectAltName and the directoryName of each
+/// certificate below it, where webpki stops at the first violation.
+struct WebpkiSearch {
+    end: SearchEnd,
     signatures: u64,
     calls: u64,
     comparisons: u64,
-    /// The ids of the rules the branches it tries break (keyUsage left
-    /// out, which webpki does not check): the errors it may report, since
-    /// it reports the most specific error of all its branches.
+    /// The ids of the rules the branches it tried broke: the errors it may
+    /// report, since it reports the most specific error of all of them.
     rules: BTreeSet<&'static str>,
 }
 
-/// [`WebpkiWork`] of `case`, counted up to the largest budget.
-fn webpki_work(case: &PathCase) -> WebpkiWork {
+/// [`WebpkiSearch`] of `case`, over its anchors and intermediates in the
+/// order the request gives them.
+fn webpki_search(case: &PathCase) -> WebpkiSearch {
     let graph = &case.graph;
     let edges = |list: &[u32]| -> Vec<usize> {
         list.iter()
@@ -807,104 +900,182 @@ fn webpki_work(case: &PathCase) -> WebpkiWork {
             })
             .collect()
     };
-    let (anchors, intermediates) = (edges(&case.anchors), edges(&case.intermediates));
-    let names = u64::try_from(graph.leaf_names.len()).unwrap_or(u64::MAX);
-    let mut work = WebpkiWork::default();
-    let mut path = vec![graph.leaf];
     let walk = Walk {
         graph,
         context: &case.context,
-        anchors: &anchors,
-        intermediates: &intermediates,
-        names,
+        anchors: edges(&case.anchors),
+        intermediates: edges(&case.intermediates),
     };
-    work.note(graph.edge_blocks(graph.leaf, &case.context));
-    walk.from(&mut path, &mut work);
-    work
-}
-
-impl WebpkiWork {
-    fn note(&mut self, labels: Vec<crate::asn1::Label>) {
-        self.rules.extend(
-            labels
-                .iter()
-                .map(|l| l.id)
-                .filter(|&id| id != NO_KEY_CERT_SIGN),
-        );
-    }
+    let mut search = WebpkiSearch {
+        end: SearchEnd::Exhausted,
+        signatures: 0,
+        calls: 0,
+        comparisons: 0,
+        rules: BTreeSet::new(),
+    };
+    search.end = walk.from(&mut vec![graph.leaf], 0, &mut search);
+    search
 }
 
 /// What webpki's search walks over.
 struct Walk<'a> {
     graph: &'a ChainGraph,
     context: &'a ChainContext,
-    anchors: &'a [usize],
-    intermediates: &'a [usize],
-    names: u64,
+    anchors: Vec<usize>,
+    intermediates: Vec<usize>,
 }
 
 impl Walk<'_> {
-    fn from(&self, path: &mut Vec<usize>, work: &mut WebpkiWork) {
-        let (graph, anchors, intermediates, names) =
-            (self.graph, self.anchors, self.intermediates, self.names);
-        const LIMIT: u64 = 250_000;
-        if work.calls >= LIMIT {
-            return;
-        }
-        work.calls += 1;
-        let Some(head) = path.last().and_then(|&e| graph.edges.get(e)) else {
-            return;
+    fn edge(&self, edge: usize) -> Option<&crate::pki::Edge> {
+        self.graph.edges.get(edge)
+    }
+
+    /// The search from the head of `path`, with `sub_cas` intermediates
+    /// below it: `Exhausted` when this branch fails.
+    fn from(&self, path: &mut Vec<usize>, sub_cas: usize, search: &mut WebpkiSearch) -> SearchEnd {
+        let Some(&head) = path.last() else {
+            return SearchEnd::Exhausted;
         };
-        let issuer = &head.parts.tbs.issuer;
-        let length = u64::try_from(path.len()).unwrap_or(u64::MAX);
-        let constrained = u64::try_from(
-            path.iter()
-                .filter(|&&e| {
-                    graph
-                        .edges
-                        .get(e)
-                        .is_some_and(|e| e.defects.contains(&EdgeDefect::NameConstraintsExclude))
-                })
-                .count(),
-        )
-        .unwrap_or(u64::MAX);
-        for &anchor in anchors {
-            if graph
-                .edges
-                .get(anchor)
-                .is_some_and(|a| &a.parts.tbs.subject == issuer)
+        let Some(certificate) = self.edge(head) else {
+            return SearchEnd::Exhausted;
+        };
+        let mut blocks: Vec<&'static str> = self
+            .graph
+            .edge_blocks(head, self.context)
+            .iter()
+            .map(|l| l.id)
+            .filter(|&id| id != NO_KEY_CERT_SIGN)
+            .collect();
+        if path.len() > 1
+            && certificate
+                .path_len
+                .is_some_and(|limit| u64::try_from(sub_cas).is_ok_and(|n| n > limit))
+        {
+            blocks.push(PATH_LEN_EXCEEDED);
+        }
+        if !blocks.is_empty() {
+            search.rules.extend(blocks);
+            return SearchEnd::Exhausted;
+        }
+        let issuer = &certificate.parts.tbs.issuer;
+        for &anchor in &self.anchors {
+            if self
+                .edge(anchor)
+                .is_none_or(|a| &a.parts.tbs.subject != issuer)
             {
-                work.signatures = work.signatures.saturating_add(length);
-                work.comparisons = work
-                    .comparisons
-                    .saturating_add(constrained.saturating_mul(names));
-                path.push(anchor);
-                if let Err(labels) = graph.check_path(path, self.context) {
-                    work.note(labels);
-                }
-                path.pop();
+                continue;
+            }
+            match self.try_anchor(path, anchor, search) {
+                SearchEnd::Exhausted => {}
+                end => return end,
             }
         }
-        // The leaf and at most six intermediates.
-        if path.len() > usize::from(WEBPKI_MAX_INTERMEDIATES) {
-            return;
-        }
-        for &next in intermediates {
-            let Some(candidate) = graph.edges.get(next) else {
+        let next_sub_cas = if path.len() > 1 { sub_cas + 1 } else { sub_cas };
+        for &next in &self.intermediates {
+            let Some(candidate) = self.edge(next) else {
                 continue;
             };
-            let looped = path.iter().any(|&e| {
-                graph
-                    .edges
-                    .get(e)
-                    .is_some_and(|e| e.subject == candidate.subject)
-            });
-            if &candidate.parts.tbs.subject == issuer && !looped {
-                work.note(graph.edge_blocks(next, self.context));
-                path.push(next);
-                self.from(path, work);
-                path.pop();
+            if &candidate.parts.tbs.subject != issuer
+                || path.iter().any(|&e| self.same_key_and_name(e, next))
+            {
+                continue;
             }
+            if search.calls == WebpkiBudget::Calls.size() {
+                return SearchEnd::Budget(WebpkiBudget::Calls);
+            }
+            search.calls += 1;
+            // webpki's push fails past MAX_SUB_CA_COUNT, after the call.
+            if path.len() > usize::from(WEBPKI_MAX_INTERMEDIATES) {
+                continue;
+            }
+            path.push(next);
+            let end = self.from(path, next_sub_cas, search);
+            path.pop();
+            if end != SearchEnd::Exhausted {
+                return end;
+            }
+        }
+        SearchEnd::Exhausted
+    }
+
+    /// webpki's try of `anchor` over `path`: its signatures from the head
+    /// down, then the name constraints (check_signed_chain,
+    /// check_signed_chain_name_constraints).
+    fn try_anchor(&self, path: &[usize], anchor: usize, search: &mut WebpkiSearch) -> SearchEnd {
+        let mut signer = anchor;
+        for &certificate in path.iter().rev() {
+            if search.signatures == WebpkiBudget::Signatures.size() {
+                return SearchEnd::Budget(WebpkiBudget::Signatures);
+            }
+            search.signatures += 1;
+            if !self.signs(signer, certificate) {
+                search.rules.insert(BAD_SIGNATURE);
+                return SearchEnd::Exhausted;
+            }
+            signer = certificate;
+        }
+        // The anchor's constraints apply to the whole path, each
+        // certificate's to the ones below it.
+        let mut bound: u64 = 0;
+        for (below, &holder) in path.iter().chain([&anchor]).enumerate().skip(1) {
+            let Some(subtrees) = self
+                .edge(holder)
+                .and_then(crate::pki::Edge::name_constraint_subtree_count)
+            else {
+                return SearchEnd::ComparisonsUnbounded;
+            };
+            for &certificate in path.iter().take(below) {
+                let Some(names) = self
+                    .edge(certificate)
+                    .and_then(crate::pki::Edge::subject_alt_name_count)
+                else {
+                    return SearchEnd::ComparisonsUnbounded;
+                };
+                let cost = u64::try_from(subtrees.saturating_mul(names.saturating_add(1)))
+                    .unwrap_or(u64::MAX);
+                bound = bound.saturating_add(cost);
+            }
+        }
+        search.comparisons = search.comparisons.saturating_add(bound);
+        if search.comparisons > WebpkiBudget::Comparisons.size() {
+            return SearchEnd::ComparisonsUnbounded;
+        }
+        let mut chain = path.to_vec();
+        chain.push(anchor);
+        let excluded = self
+            .graph
+            .check_path(&chain, self.context)
+            .is_err_and(|labels| labels.iter().any(|l| l.id == NAME_CONSTRAINTS_EXCLUDE));
+        if excluded {
+            search.rules.insert(NAME_CONSTRAINTS_EXCLUDE);
+            return SearchEnd::Exhausted;
+        }
+        SearchEnd::Found
+    }
+
+    /// Whether the key of `signer`'s subject made the signature of
+    /// `certificate`.
+    fn signs(&self, signer: usize, certificate: usize) -> bool {
+        let key = |entity: usize| self.graph.entities.get(entity).map(|e| e.key);
+        match (self.edge(signer), self.edge(certificate)) {
+            (Some(signer), Some(certificate)) => {
+                let signed_by =
+                    key(certificate.issuer).map(|k| (k.0, certificate.parts.issuer_index));
+                signed_by.is_some() && signed_by == key(signer.subject)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the certificates of `a` and `b` have the same subject name
+    /// and key, webpki's loop check.
+    fn same_key_and_name(&self, a: usize, b: usize) -> bool {
+        let key = |entity: usize| self.graph.entities.get(entity).map(|e| e.key);
+        match (self.edge(a), self.edge(b)) {
+            (Some(a), Some(b)) => {
+                a.parts.tbs.subject == b.parts.tbs.subject && key(a.subject) == key(b.subject)
+            }
+            _ => false,
         }
     }
 }
@@ -1473,25 +1644,15 @@ mod tests {
         assert_eq!(webpki().predicts_accept(&short), Some(true));
     }
 
-    /// A budget reject is explained only where webpki's search can spend
-    /// the budget: not on a short chain, but with a hundred namesake
-    /// anchors over the leaf's issuer.
-    #[test]
-    fn a_budget_reject_is_explained_where_the_search_can_spend_the_budget() {
-        let mut case = find(
-            2,
-            0,
-            0,
-            |c| matches!(&c.expected, Expectation::Reachable(p) if p.len() == 3),
-        );
-        let detail = "MaximumSignatureChecksExceeded (webpki budget: 100 signature checks)";
-        assert_eq!(
-            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
-            Explanation::Unexplained
-        );
+    /// `case` with `count` more trust anchors of the name of its anchor
+    /// over the leaf's issuer, each with a key that signed nothing, offered
+    /// before the anchors of the case if `first`, else after them.
+    fn with_namesake_anchors(case: &PathCase, count: usize, first: bool) -> PathCase {
+        let mut case = case.clone();
         let graph = &mut case.graph;
         let root = graph.anchors[0].edge();
-        for _ in 0..60 {
+        let mut added = Vec::new();
+        for _ in 0..count {
             let namesake = graph.entities.len();
             graph.entities.push(crate::pki::Entity {
                 key: (KeyKind::Ed25519, 30),
@@ -1504,29 +1665,276 @@ mod tests {
                 .anchors
                 .push(Anchor::SelfSigned(graph.edges.len() - 1));
             graph.pool.push(graph.edges.len() - 1);
-            case.anchors
-                .push(u32::try_from(graph.pool.len() - 1).expect("an index"));
+            added.push(u32::try_from(graph.pool.len() - 1).expect("an index"));
         }
-        // 61 anchors over the CA, each costing the leaf's and the CA's
-        // signatures: 122 checks at most.
-        assert_eq!(webpki_work(&case).signatures, 122);
+        if first {
+            added.extend(case.anchors.iter().copied());
+            case.anchors = added;
+        } else {
+            case.anchors.extend(added);
+        }
+        case
+    }
+
+    /// A leaf, one CA and the root, valid, without a peer name.
+    fn short() -> PathCase {
+        find(2, 0, 0, |c| {
+            matches!(&c.expected, Expectation::Reachable(p) if p.len() == 3)
+                && c.context.peer_name.is_none()
+        })
+    }
+
+    const SIGNATURE_BUDGET: &str =
+        "MaximumSignatureChecksExceeded (webpki budget: 100 signature checks)";
+
+    /// webpki checks one signature (the CA's) for each namesake anchor
+    /// before the root, then two through the root: with 98 namesakes the
+    /// path is found on the 100th check, with 99 the 101st runs out.
+    #[test]
+    fn the_signature_budget_runs_out_on_the_hundred_and_first_check() {
+        let case = short();
+        for (count, signatures, end) in [
+            (0, 2, SearchEnd::Found),
+            (98, 100, SearchEnd::Found),
+            (99, 100, SearchEnd::Budget(WebpkiBudget::Signatures)),
+            (120, 100, SearchEnd::Budget(WebpkiBudget::Signatures)),
+        ] {
+            let case = with_namesake_anchors(&case, count, true);
+            let search = webpki_search(&case);
+            assert_eq!(
+                (search.signatures, search.end),
+                (signatures, end),
+                "{count}"
+            );
+            // The leaf's own call is not counted, the CA's push is.
+            assert_eq!(search.calls, 1, "{count}");
+            let budget = end != SearchEnd::Found;
+            assert_eq!(webpki().predicts_accept(&case), Some(!budget), "{count}");
+            let reject = rejected(RejectClass::Path, SIGNATURE_BUDGET);
+            assert_eq!(
+                webpki().explain_verdict(&case, Some(&reject)),
+                if budget {
+                    expected(&[PathClass::Budget])
+                } else {
+                    Explanation::Unexplained
+                },
+                "{count}"
+            );
+        }
+        let case = with_namesake_anchors(&case, 99, true);
+        // The budget's error, of another class or another budget's, is
+        // not the one webpki returns.
+        for reject in [
+            rejected(RejectClass::Encoding, SIGNATURE_BUDGET),
+            rejected(
+                RejectClass::Path,
+                "MaximumPathBuildCallsExceeded (webpki budget: 200000 path-building calls)",
+            ),
+            rejected(RejectClass::Signature, "InvalidSignatureForPublicKey"),
+        ] {
+            assert_eq!(
+                webpki().explain_verdict(&case, Some(&reject)),
+                Explanation::Unexplained,
+                "{reject:?}"
+            );
+        }
         assert_eq!(
-            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
-            expected(&[PathClass::Budget])
-        );
-        let calls = "MaximumPathBuildCallsExceeded (webpki budget: 200000 path-building calls)";
-        assert_eq!(
-            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, calls))),
+            aws_lc().explain_verdict(&case, Some(&rejected(RejectClass::Path, SIGNATURE_BUDGET))),
             Explanation::Unexplained
         );
+    }
+
+    /// With the namesakes after the root, webpki finds the path through
+    /// the root first and never checks them: a budget reject is not
+    /// explained, though every branch together would cost 122 checks.
+    #[test]
+    fn a_budget_reject_after_the_first_valid_path_is_unexplained() {
+        let case = with_namesake_anchors(&short(), 60, false);
+        let search = webpki_search(&case);
+        assert_eq!((search.signatures, search.end), (2, SearchEnd::Found));
         assert_eq!(
-            aws_lc().explain_verdict(&case, Some(&rejected(RejectClass::Path, detail))),
+            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, SIGNATURE_BUDGET))),
             Explanation::Unexplained
         );
+    }
+
+    /// A budget that runs out on a case without a valid path is the
+    /// expected reject, though webpki would accept it with budget left
+    /// (it ignores the missing keyCertSign): the model predicts the reject.
+    #[test]
+    fn a_budget_reject_of_an_unreachable_case_is_predicted() {
+        let base = find(2, 1, 0, |c| {
+            matches!(&c.expected, Expectation::Unreachable(l)
+                if l.len() == 1 && l[0].id == NO_KEY_CERT_SIGN)
+                && c.intermediates.len() == 1
+                && c.context.peer_name.is_none()
+        });
+        assert_eq!(webpki().predicts_accept(&base), Some(true));
+        let case = with_namesake_anchors(&base, 99, true);
         assert_eq!(
-            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Encoding, "BadDer"))),
-            Explanation::Unexplained
+            webpki_search(&case).end,
+            SearchEnd::Budget(WebpkiBudget::Signatures)
         );
+        assert_eq!(webpki().predicts_accept(&case), Some(false));
+        let prediction = webpki().predict(&case).expect("a prediction");
+        assert!(prediction.causes.is_empty());
+        assert!(
+            prediction
+                .reasons
+                .iter()
+                .any(|r| r.allows(&rejected(RejectClass::Path, SIGNATURE_BUDGET)))
+        );
+    }
+
+    /// Each push of an intermediate costs a call, the one past six
+    /// intermediates too, and the leaf's own none; a branch stops at its
+    /// first certificate that fails on its own.
+    #[test]
+    fn path_building_calls_are_counted_per_push() {
+        let deep = find(8, 0, 0, |c| {
+            matches!(&c.expected, Expectation::Reachable(p) if p.len() == 9)
+                && c.context.peer_name.is_none()
+        });
+        // Seven CAs: six pushed, the seventh's push fails at the cap.
+        let search = webpki_search(&deep);
+        assert_eq!(
+            (search.calls, search.signatures, search.end),
+            (7, 0, SearchEnd::Exhausted)
+        );
+        // Without anchors, each copy of each CA is tried under each copy
+        // of the one below: 3 + 3*2 + 3*2*2 calls for three levels.
+        let mut copied = short();
+        let three = find(3, 0, 0, |c| {
+            matches!(&c.expected, Expectation::Reachable(p) if p.len() == 5)
+                && c.context.peer_name.is_none()
+        });
+        let Expectation::Reachable(path) = three.expected.clone() else {
+            unreachable!("reachable");
+        };
+        copied.clone_from(&three);
+        copied.anchors.clear();
+        copied.intermediates = [3, 2, 2]
+            .iter()
+            .zip(&path[1..4])
+            .flat_map(|(&n, &at)| std::iter::repeat_n(at, n))
+            .collect();
+        let search = webpki_search(&copied);
+        assert_eq!(
+            (search.calls, search.signatures, search.end),
+            (3 + 6 + 12, 0, SearchEnd::Exhausted)
+        );
+        // An expired leaf ends the search before any call.
+        let mut expired = three.clone();
+        let leaf = expired.graph.leaf;
+        let time = expired.context.time;
+        expired.graph.edges[leaf].validity = (time - 2, time - 1);
+        let search = webpki_search(&expired);
+        assert_eq!((search.calls, search.signatures), (0, 0));
+        assert!(search.rules.contains("pki.chain.expired"));
+    }
+
+    /// Name constraints cost a comparison per subtree for each name of
+    /// each certificate below their holder, as a bound; a bound that
+    /// reaches the budget leaves the model undetermined.
+    #[test]
+    fn name_constraint_comparisons_are_bounded() {
+        use crate::pki::{GeneralName, GeneralSubtree, NameConstraints};
+        let case = short();
+        assert_eq!(webpki_search(&case).comparisons, 0);
+        let constrained = |subtrees: usize| {
+            let mut case = case.clone();
+            let root = case.graph.anchors[0].edge();
+            let constraints = NameConstraints {
+                permitted: None,
+                excluded: Some(vec![
+                    GeneralSubtree::new(GeneralName::dns("other.example"));
+                    subtrees
+                ]),
+            };
+            case.graph.edges[root]
+                .parts
+                .tbs
+                .extensions
+                .push(constraints.to_extension().to_node().expect("encodes"));
+            case
+        };
+        let names = |case: &PathCase, edge: usize| {
+            u64::try_from(
+                case.graph.edges[edge]
+                    .subject_alt_name_count()
+                    .expect("a readable subjectAltName"),
+            )
+            .expect("fits")
+        };
+        let two = constrained(2);
+        let ca = (0..two.graph.edges.len())
+            .find(|&e| e != two.graph.leaf && !two.graph.is_anchor(e))
+            .expect("the CA");
+        let below = names(&two, two.graph.leaf) + 1 + names(&two, ca) + 1;
+        let search = webpki_search(&two);
+        assert_eq!(
+            (search.comparisons, search.end),
+            (2 * below, SearchEnd::Found)
+        );
+        let many = constrained(usize::try_from(250_000 / below + 1).expect("fits"));
+        assert_eq!(webpki_search(&many).end, SearchEnd::ComparisonsUnbounded);
+        assert_eq!(webpki().predicts_accept(&many), None);
+        assert_eq!(
+            webpki().explain_verdict(&many, None),
+            expected(&[PathClass::ModelUndetermined(Undetermined::ComparisonBudget)])
+        );
+    }
+
+    /// Without a budget that runs out, webpki's search accepts exactly
+    /// the cases that have a valid path with keyUsage ignored and at most
+    /// six intermediates.
+    #[test]
+    fn the_search_agrees_with_reachability_within_the_budgets() {
+        let pool = KeyPool::new(41);
+        let mut budgets = 0;
+        for (depth, defects, extras) in [(4, 2, 2), (8, 3, 4), (8, 0, 8)] {
+            let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+                .expect("kinds")
+                .with_depth_max(depth)
+                .with_defects_max(defects)
+                .with_extras_max(extras);
+            for seed in 0..1000 {
+                let case = profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .expect("generates");
+                // webpki's adapter answers neither a policy nor a depth.
+                if expected_reachable(&case).is_none()
+                    || case.context.policy.is_some()
+                    || case.context.max_depth.is_some()
+                {
+                    continue;
+                }
+                let search = webpki_search(&case);
+                if let SearchEnd::Budget(_) = search.end {
+                    budgets += 1;
+                    continue;
+                }
+                let mut graph = case.graph.clone();
+                for edge in &mut graph.edges {
+                    edge.defects.retain(|d| *d != EdgeDefect::NoKeyCertSign);
+                }
+                let context = ChainContext {
+                    max_depth: Some(WEBPKI_MAX_INTERMEDIATES),
+                    ..case.context.clone()
+                };
+                let peer = case
+                    .context
+                    .peer_name
+                    .as_ref()
+                    .is_none_or(|n| case.graph.leaf_names.contains(n));
+                assert_eq!(
+                    search.end == SearchEnd::Found && peer,
+                    graph.reachable(&context).is_ok(),
+                    "{depth}/{defects}/{extras} seed {seed}"
+                );
+            }
+        }
+        assert_eq!(budgets, 0);
     }
 
     #[test]

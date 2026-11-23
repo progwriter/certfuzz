@@ -176,6 +176,9 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::ModelUndetermined(Undetermined::LeafIsAnchor) => {
             "model-undetermined (the leaf is an anchor)"
         }
+        PathClass::ModelUndetermined(Undetermined::ComparisonBudget) => {
+            "model-undetermined (name-constraint comparisons may run out)"
+        }
     }
 }
 

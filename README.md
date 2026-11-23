@@ -284,14 +284,17 @@ builder (`diff::path_model`: greedy issuer choice, an AKI that names a decoy, ke
 budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's policy constraints, a leaf that is an anchor). The
 unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake
 name) is explained from its features alone (feature-only), and a model that cannot tell says why (model-undetermined:
-several matching anchors, or a leaf that is an anchor). `--stats` adds each target's accept, reject and gated counts
+several matching anchors, a leaf that is an anchor, or webpki's name-constraint comparisons, which the model bounds
+rather than counts, may run out). The webpki model follows webpki's search in its order and counts its signature checks
+and path-building calls exactly. `--stats` adds each target's accept, reject and gated counts
 and its findings by kind and class; `--der-out DIR` writes for each example a replay file, every certificate of the
 pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the anchors, the context, the
 expectation, each certificate's labels and each target's answer); `--replay FILE` replays a chain from its
 configuration and choices and a BetterTLS case from its configuration alone. The test
 `adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles and the BetterTLS cases
 through webpki and the three C libraries and fails on any unexplained divergence and on any verdict a model
-mispredicts.
+mispredicts; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's
+signature and path-building budgets.
 
 ### C adapters
 
