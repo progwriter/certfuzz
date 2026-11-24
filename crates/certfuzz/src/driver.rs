@@ -5,8 +5,7 @@
 //! in-process driver ([`InProcess`]), the subprocess driver (`Subprocess`,
 //! feature `driver-subprocess`, in `subprocess`), which talks the protocol
 //! of `spec/adapter-protocol.md` to a worker over pipes and isolates crashes,
-//! hangs and memory use, and, later, the shared-memory coverage map. Any
-//! `unsafe` lives in small `ffi`/`shm` submodules.
+//! hangs and memory use.
 //!
 //! The in-process driver needs no cargo feature: it has no dependency beyond
 //! `certfuzz_adapter` and no `unsafe`. The subprocess driver has none either,
@@ -20,7 +19,7 @@
 //! `catch_unwind` sees only unwinding panics. A target built with
 //! `panic = "abort"` kills the whole process, which the in-process driver
 //! cannot detect or contain; `cargo xtask adapters` rejects that setting and
-//! the M5 worker is the isolation for everything else (aborts, hangs,
+//! the subprocess driver is the isolation for everything else (aborts, hangs,
 //! memory faults). The same goes for a panic that starts while another one
 //! unwinds (a destructor that panics during the unwind): Rust aborts the
 //! process there, with or without `panic = "abort"`, and no driver in the
@@ -42,7 +41,7 @@ pub use subprocess::{NO_CORE_DUMPS, STDERR_TAIL, SpawnError, Subprocess, Subproc
 
 use certfuzz_adapter::{
     Adapter, CONTRACT_VERSION, Capabilities, Capability, Feature, Field, FieldView, Handshake, Op,
-    Outcome, PeerName, Request, Requirement, Response, SigAlg, Verdict, Violation,
+    Outcome, PeerName, Request, Requirement, Response, Verdict, Violation,
 };
 
 /// Wall-clock time spent by the last [`InProcess::run`].
@@ -586,7 +585,7 @@ fn unsupported_but_declared(
 ) -> Option<Violation> {
     let declared = match (request.op(), requirement) {
         // Parse is gated by the operation alone.
-        (Op::Parse, _) => caps.supports(Op::Parse, SigAlg::Ed25519, 0),
+        (Op::Parse, _) => caps.ops.contains(&Op::Parse),
         (Op::Verify, Some(&Requirement::Verify(alg, bits))) => caps.supports(Op::Verify, alg, bits),
         (Op::Path, Some(Requirement::Path(needs))) => caps.supports_path(needs),
         // Without the requirement the driver cannot tell.
@@ -603,7 +602,7 @@ mod tests {
 
     use certfuzz_adapter::{
         Bytes, Feature, InvalidCapabilities, KeySizes, PathContext, PathRequirements, Provenance,
-        Reject, RejectClass,
+        Reject, RejectClass, SigAlg,
     };
 
     use super::*;

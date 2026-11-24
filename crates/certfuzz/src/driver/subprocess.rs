@@ -612,8 +612,8 @@ impl Subprocess {
         self.run_with(batch, &[])
     }
 
-    /// Like [`run`](Self::run), with the requirement of each verification
-    /// request, as [`InProcess::run_gated`](super::InProcess::run_gated).
+    /// Like [`run`](Self::run), with the requirement of each verification or
+    /// path request, as [`InProcess::run_gated`](super::InProcess::run_gated).
     ///
     /// # Panics
     ///

@@ -1184,9 +1184,6 @@ fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize]) -> bool {
     valid.is_some_and(|v| v.is_empty())
 }
 
-/// Whether OpenSSL's `X509_STRICT` checks refuse a certificate of `chain`
-/// (edges, anchor last): a CA without keyUsage anywhere, a missing AKI key
-/// identifier below the last, a CA without a subjectKeyIdentifier.
 /// The texts OpenSSL's `X509_STRICT` checks can refuse a certificate of
 /// `chain` (edges, anchor last) with, each a one-text slice of
 /// [`STRICT_TEXTS`]. A CA with a pathLenConstraint and no keyCertSign
@@ -1230,6 +1227,9 @@ fn strict_texts(case: &PathCase, chain: &[usize]) -> Vec<&'static [&'static str]
     texts
 }
 
+/// Whether OpenSSL's `X509_STRICT` checks refuse a certificate of `chain`
+/// (edges, anchor last): a CA without keyUsage anywhere, a missing AKI key
+/// identifier below the last, a CA without a subjectKeyIdentifier.
 fn strict_rejected(case: &PathCase, chain: &[usize]) -> bool {
     if chain.len() < 2 {
         return false;
