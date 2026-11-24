@@ -833,19 +833,14 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
     // has checked to be one it implements; the HELLO names it.
     let version = match session.preamble(deadline) {
         Ok(version) => version,
-        Err(Lost::Deadline) => {
-            return Err(SpawnError::Failed(format!(
-                "no preamble within {:?}",
-                limits.request_timeout
-            )));
+        Err(lost) => {
+            return Err(lost_at_start(
+                lost,
+                "preamble",
+                limits.request_timeout,
+                &mut session,
+            ));
         }
-        Err(Lost::Closed(why)) => {
-            return Err(SpawnError::Failed(format!(
-                "{why}{}",
-                exit_note(&session.reap())
-            )));
-        }
-        Err(Lost::Protocol(why)) => return Err(Violation::Protocol(why).into()),
     };
     session.version = version;
     if version < PATH_VERSION {
@@ -879,19 +874,14 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
         Ok(Incoming::Other(ty)) => {
             return Err(Violation::Protocol(format!("{ty:?} from the worker")).into());
         }
-        Err(Lost::Deadline) => {
-            return Err(SpawnError::Failed(format!(
-                "no handshake within {:?}",
-                limits.request_timeout
-            )));
+        Err(lost) => {
+            return Err(lost_at_start(
+                lost,
+                "handshake",
+                limits.request_timeout,
+                &mut session,
+            ));
         }
-        Err(Lost::Closed(why)) => {
-            return Err(SpawnError::Failed(format!(
-                "{why}{}",
-                exit_note(&session.reap())
-            )));
-        }
-        Err(Lost::Protocol(why)) => return Err(Violation::Protocol(why).into()),
     };
     validate_handshake(&handshake)?;
     if session.version < PATH_VERSION
@@ -906,9 +896,22 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
     Ok((session, handshake))
 }
 
+/// Why the worker could not be started when the wait of `timeout` for its
+/// `what` (the preamble or the handshake) ended with `lost`.
+fn lost_at_start(lost: Lost, what: &str, timeout: Duration, session: &mut Session) -> SpawnError {
+    match lost {
+        Lost::Deadline => SpawnError::Failed(format!("no {what} within {timeout:?}")),
+        Lost::Closed(why) => SpawnError::Failed(format!("{why}{}", exit_note(&session.reap()))),
+        Lost::Protocol(why) => Violation::Protocol(why).into(),
+    }
+}
+
 /// The first protocol version with the path operation and what goes with it
 /// (spec section 7).
 const PATH_VERSION: u16 = 2;
+
+/// The one feature that protocol version 1 has.
+const V1_FEATURE: Feature = Feature::RejectsTrailingData;
 
 /// What a declaration uses that protocol version 2 added, if anything: the
 /// path operation or a feature other than the one version 1 has.
@@ -919,7 +922,7 @@ fn added_by_path(handshake: &Handshake) -> Option<String> {
     }
     caps.features
         .iter()
-        .find(|&&f| f != Feature::RejectsTrailingData)
+        .find(|&&f| f != V1_FEATURE)
         .map(|f| format!("the feature {f:?}"))
 }
 
@@ -940,9 +943,7 @@ fn added_by_path_in_verdict(verdict: &Verdict) -> Option<String> {
         Verdict::Unsupported(Capability {
             feature: Some(feature),
             ..
-        }) if *feature != Feature::RejectsTrailingData => {
-            Some(format!("an Unsupported of the feature {feature:?}"))
-        }
+        }) if *feature != V1_FEATURE => Some(format!("an Unsupported of the feature {feature:?}")),
         Verdict::Accept(_) | Verdict::Reject(_) | Verdict::Unsupported(_) => None,
     }
 }
@@ -959,28 +960,31 @@ fn kill_group(child: &Child) {
 #[cfg(not(target_os = "linux"))]
 fn kill_group(_child: &Child) {}
 
+/// Sets both the soft and the hard limit of `resource` of `child`.
 #[cfg(target_os = "linux")]
-fn limit_memory(child: &Child, bytes: u64) -> Result<(), SpawnError> {
-    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+fn set_rlimit(
+    child: &Child,
+    resource: rustix::process::Resource,
+    value: u64,
+) -> Result<(), SpawnError> {
+    use rustix::process::{Pid, Rlimit, prlimit};
     let limit = Rlimit {
-        current: Some(bytes),
-        maximum: Some(bytes),
+        current: Some(value),
+        maximum: Some(value),
     };
-    prlimit(Some(Pid::from_child(child)), Resource::As, limit)
+    prlimit(Some(Pid::from_child(child)), resource, limit)
         .map(|_| ())
         .map_err(|e| SpawnError::Io(e.into()))
 }
 
 #[cfg(target_os = "linux")]
+fn limit_memory(child: &Child, bytes: u64) -> Result<(), SpawnError> {
+    set_rlimit(child, rustix::process::Resource::As, bytes)
+}
+
+#[cfg(target_os = "linux")]
 fn no_core_dumps(child: &Child) -> Result<(), SpawnError> {
-    use rustix::process::{Pid, Resource, Rlimit, prlimit};
-    let zero = Rlimit {
-        current: Some(0),
-        maximum: Some(0),
-    };
-    prlimit(Some(Pid::from_child(child)), Resource::Core, zero)
-        .map(|_| ())
-        .map_err(|e| SpawnError::Io(e.into()))
+    set_rlimit(child, rustix::process::Resource::Core, 0)
 }
 
 #[cfg(not(target_os = "linux"))]
