@@ -30,7 +30,7 @@
 
 use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
-use crate::pki::{AkiMode, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase};
+use crate::pki::{AkiMode, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase, oid};
 use certfuzz_target::{Feature, Handshake, Reject, RejectClass};
 use std::collections::BTreeSet;
 
@@ -1119,9 +1119,11 @@ fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize]) -> bool {
     if !required {
         return false;
     }
+    let any_policy = crate::asn1::oid(oid::ANY_POLICY);
+    let is_any = |policy: &Vec<u8>| matches!(&any_policy.body, crate::asn1::Body::Primitive(any) if any == policy);
     let mut valid: Option<Vec<&Vec<u8>>> = None;
     for edge in below_anchor.iter().filter_map(|&e| graph.edges.get(e)) {
-        if edge.policies.iter().any(|p| p.as_slice() == ANY_POLICY) {
+        if edge.policies.iter().any(is_any) {
             continue;
         }
         valid = Some(match valid {
@@ -1134,9 +1136,6 @@ fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize]) -> bool {
     }
     valid.is_some_and(|v| v.is_empty())
 }
-
-/// The contents octets of anyPolicy (2.5.29.32.0).
-const ANY_POLICY: &[u8] = &[0x55, 0x1d, 0x20, 0x00];
 
 /// Whether OpenSSL's `X509_STRICT` checks refuse a certificate of `chain`
 /// (edges, anchor last): a CA without keyUsage anywhere, a missing AKI key
@@ -2048,6 +2047,12 @@ mod tests {
             edge.policies = vec![policy.clone()];
         }
         assert_eq!(boringssl().predicts_accept(&met), Some(true));
+        // anyPolicy (2.5.29.32.0) matches every policy.
+        let mut any = case.clone();
+        for edge in &mut any.graph.edges {
+            edge.policies = vec![vec![0x55, 0x1d, 0x20, 0x00]];
+        }
+        assert_eq!(boringssl().predicts_accept(&any), Some(true));
         // SkipCerts 3 is more than the certificates below it.
         let mut later = case.clone();
         later.graph.edges[upper_ca].parts.tbs.extensions.pop();
