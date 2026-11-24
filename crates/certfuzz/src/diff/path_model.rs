@@ -31,7 +31,7 @@
 use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
 use crate::pki::{AkiMode, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase, oid};
-use certfuzz_target::{Feature, Handshake, Reject, RejectClass};
+use certfuzz_adapter::{Feature, Handshake, Reject, RejectClass};
 use std::collections::BTreeSet;
 
 /// Why a target's verdict on a path case may differ from the expectation
@@ -1235,7 +1235,7 @@ mod tests {
     use super::*;
     use crate::engine::{Budget, TestCase};
     use crate::pki::{Anchor, ChainProfile, Expectation, KeyPool, SEARCH_LIMIT};
-    use certfuzz_target::{CONTRACT_VERSION, Capabilities, Op};
+    use certfuzz_adapter::{CONTRACT_VERSION, Capabilities, Op};
 
     fn handshake(name: &str, build: &str, features: &[Feature]) -> Handshake {
         let mut capabilities = Capabilities::default();

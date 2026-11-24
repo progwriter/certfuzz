@@ -11,27 +11,27 @@ use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
 use serde_json::Value;
 
 /// Name used for references to the adapter-contract crate.
-const TARGET_CRATE: &str = "certfuzz_target";
+const ADAPTER_CRATE: &str = "certfuzz_adapter";
 
 /// The single source of truth for allowed module edges: `(module, may use)`.
 const MODULE_RULES: &[(&str, &[&str])] = &[
     ("asn1", &[]),
     ("engine", &[]),
     ("pki", &["asn1", "engine"]),
-    ("host", &[TARGET_CRATE]),
+    ("host", &[ADAPTER_CRATE]),
     ("io", &["pki", "engine"]),
-    ("diff", &["asn1", "engine", "pki", "io", TARGET_CRATE]),
+    ("diff", &["asn1", "engine", "pki", "io", ADAPTER_CRATE]),
     (
         "cli",
-        &["asn1", "engine", "pki", "host", "io", "diff", TARGET_CRATE],
+        &["asn1", "engine", "pki", "host", "io", "diff", ADAPTER_CRATE],
     ),
 ];
 
 /// Files directly in `crates/certfuzz/src` that are not modules.
 const CRATE_ROOT_FILES: &[&str] = &["lib.rs", "main.rs"];
 
-/// Dependencies `certfuzz-target` may have outside of dev-dependencies.
-const TARGET_DEP_ALLOWLIST: &[&str] = &["thiserror", "serde"];
+/// Dependencies `certfuzz-adapter` may have outside of dev-dependencies.
+const ADAPTER_DEP_ALLOWLIST: &[&str] = &["thiserror", "serde"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Violation {
@@ -105,8 +105,8 @@ fn walk(stream: TokenStream, module_depth: usize, refs: &mut Vec<(usize, String)
     while i < toks.len() {
         match &toks[i] {
             TokenTree::Group(g) => walk(g.stream(), module_depth, refs),
-            TokenTree::Ident(id) if id == TARGET_CRATE => {
-                refs.push((id.span().start().line, TARGET_CRATE.to_owned()));
+            TokenTree::Ident(id) if id == ADAPTER_CRATE => {
+                refs.push((id.span().start().line, ADAPTER_CRATE.to_owned()));
             }
             // Also matches `$crate::` in `macro_rules!` bodies.
             TokenTree::Ident(id) if id == "crate" && is_path_sep(&toks, i + 1) => {
@@ -146,7 +146,7 @@ pub fn scan_references(
 ) -> Result<Vec<(usize, String)>, proc_macro2::LexError> {
     let mut refs = Vec::new();
     walk(src.parse()?, module_path.len(), &mut refs);
-    refs.retain(|(_, t)| is_module(t) || t == TARGET_CRATE);
+    refs.retain(|(_, t)| is_module(t) || t == ADAPTER_CRATE);
     refs.sort();
     refs.dedup();
     Ok(refs)
@@ -161,7 +161,7 @@ fn lex_violation(display_path: &str, e: &proc_macro2::LexError) -> Violation {
 }
 
 /// Resolves a `use` leaf path (as written, with any `{ … }` prefix already
-/// joined) to the layered module or target crate it names, if it names
+/// joined) to the layered module or adapter crate it names, if it names
 /// exactly one: `crate::pki`, `self::pki`, `super::pki`, `pki`.
 fn aliased_layer(path: &[String]) -> Option<&str> {
     let mut path = path;
@@ -173,14 +173,14 @@ fn aliased_layer(path: &[String]) -> Option<&str> {
         .skip_while(|s| matches!(s.as_str(), "crate" | "self" | "super"))
         .collect();
     match rest[..] {
-        [name] if is_module(name) || name == TARGET_CRATE => Some(name.as_str()),
+        [name] if is_module(name) || name == ADAPTER_CRATE => Some(name.as_str()),
         _ => None,
     }
 }
 
 /// Walks one use-tree (the tokens between `use` and `;`, or one item of a
 /// `{ … }` group) and records every `as` rename of a layered module or the
-/// target crate. Renaming items (`pki::Case as C`) is fine.
+/// adapter crate. Renaming items (`pki::Case as C`) is fine.
 fn use_tree_aliases(toks: &[TokenTree], prefix: &[String], out: &mut Vec<(usize, String)>) {
     let mut path = prefix.to_vec();
     let mut i = 0;
@@ -262,10 +262,10 @@ fn has_path_attr(attr: TokenStream) -> bool {
         })
 }
 
-/// Constructs that hide a layered module or the target crate from the edge
+/// Constructs that hide a layered module or the adapter crate from the edge
 /// scan, in any file of the crate (including `lib.rs`, which may otherwise
 /// reference every module): `use`/`pub use` renames of a layered module or
-/// the target crate, `extern crate … as …`, and `#[path]` modules. These are
+/// the adapter crate, `extern crate … as …`, and `#[path]` modules. These are
 /// forbidden outright rather than resolved.
 pub fn check_forbidden(display_path: &str, src: &str) -> Vec<Violation> {
     let stream: TokenStream = match src.parse() {
@@ -411,27 +411,27 @@ pub fn check_metadata(root: &Path, meta: &Value) -> Vec<Violation> {
             let path = dep.get("path").and_then(Value::as_str);
 
             if let Some(rename) = dep.get("rename").and_then(Value::as_str)
-                && dep_name == "certfuzz-target"
-                && rename.replace('-', "_") != TARGET_CRATE
+                && dep_name == "certfuzz-adapter"
+                && rename.replace('-', "_") != ADAPTER_CRATE
             {
                 out.push(manifest_violation(format!(
-                    "`{name}` renames dependency `certfuzz-target` as `{rename}`; renamed target dependencies hide layer edges"
+                    "`{name}` renames dependency `certfuzz-adapter` as `{rename}`; renamed adapter dependencies hide layer edges"
                 )));
             }
 
-            if name == "certfuzz-target" && !is_dev {
+            if name == "certfuzz-adapter" && !is_dev {
                 if dep_name.starts_with("certfuzz") {
                     out.push(manifest_violation(format!(
-                        "`certfuzz-target` must not depend on certfuzz crate `{dep_name}`"
+                        "`certfuzz-adapter` must not depend on certfuzz crate `{dep_name}`"
                     )));
                 } else if dep_name == "serde" && !optional {
                     out.push(manifest_violation(
-                        "`certfuzz-target` must declare `serde` as optional = true".to_owned(),
+                        "`certfuzz-adapter` must declare `serde` as optional = true".to_owned(),
                     ));
-                } else if !TARGET_DEP_ALLOWLIST.contains(&dep_name) {
+                } else if !ADAPTER_DEP_ALLOWLIST.contains(&dep_name) {
                     out.push(manifest_violation(format!(
-                        "`certfuzz-target` dependency `{dep_name}` is outside the allowlist ({})",
-                        TARGET_DEP_ALLOWLIST.join(", ")
+                        "`certfuzz-adapter` dependency `{dep_name}` is outside the allowlist ({})",
+                        ADAPTER_DEP_ALLOWLIST.join(", ")
                     )));
                 }
             }
@@ -542,8 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn target_crate_edges() {
-        let src = "use certfuzz_target::Target;\n";
+    fn adapter_crate_edges() {
+        let src = "use certfuzz_adapter::Adapter;\n";
         assert!(check_source("host.rs", &["host"], src).is_empty());
         assert_eq!(check_source("asn1.rs", &["asn1"], src).len(), 1);
     }
@@ -557,7 +557,7 @@ mod tests {
     fn every_rule_names_known_modules() {
         for (_, allowed) in MODULE_RULES {
             for a in *allowed {
-                assert!(is_module(a) || *a == TARGET_CRATE);
+                assert!(is_module(a) || *a == ADAPTER_CRATE);
             }
         }
     }
@@ -567,10 +567,10 @@ mod tests {
     }
 
     #[test]
-    fn target_dependency_rules() {
+    fn adapter_dependency_rules() {
         let ok = pkg(
-            "certfuzz-target",
-            "/r/crates/certfuzz-target/Cargo.toml",
+            "certfuzz-adapter",
+            "/r/crates/certfuzz-adapter/Cargo.toml",
             &json!([
                 {"name": "thiserror", "kind": null},
                 {"name": "serde", "kind": null, "optional": true},
@@ -580,22 +580,22 @@ mod tests {
         assert!(check_metadata(Path::new("/r"), &json!({"packages": [ok]})).is_empty());
 
         let bad = pkg(
-            "certfuzz-target",
-            "/r/crates/certfuzz-target/Cargo.toml",
+            "certfuzz-adapter",
+            "/r/crates/certfuzz-adapter/Cargo.toml",
             &json!([{"name": "certfuzz", "kind": null}, {"name": "tokio", "kind": null}]),
         );
         let v = check_metadata(Path::new("/r"), &json!({"packages": [bad]}));
         assert_eq!(v.len(), 2);
-        assert_eq!(v[0].file, "crates/certfuzz-target/Cargo.toml");
+        assert_eq!(v[0].file, "crates/certfuzz-adapter/Cargo.toml");
         assert_eq!(v[0].line, None);
         assert!(!v[0].to_string().contains(":1:"));
     }
 
     #[test]
-    fn serde_must_be_optional_in_target() {
+    fn serde_must_be_optional_in_adapter() {
         let bad = pkg(
-            "certfuzz-target",
-            "/r/crates/certfuzz-target/Cargo.toml",
+            "certfuzz-adapter",
+            "/r/crates/certfuzz-adapter/Cargo.toml",
             &json!([{"name": "serde", "kind": null, "optional": false}]),
         );
         let v = check_metadata(Path::new("/r"), &json!({"packages": [bad]}));
@@ -641,15 +641,15 @@ mod tests {
     }
 
     #[test]
-    fn bare_target_crate_identifier_is_a_reference() {
+    fn bare_adapter_crate_identifier_is_a_reference() {
         for src in [
-            "use certfuzz_target as t;\n",
-            "fn f() -> ::certfuzz_target::T { todo!() }\n",
-            "extern crate certfuzz_target;\n",
+            "use certfuzz_adapter as t;\n",
+            "fn f() -> ::certfuzz_adapter::T { todo!() }\n",
+            "extern crate certfuzz_adapter;\n",
         ] {
             assert_eq!(check_source("asn1.rs", &["asn1"], src).len(), 1, "{src}");
         }
-        assert!(check_source("asn1.rs", &["asn1"], "let certfuzz_target_x = 1;").is_empty());
+        assert!(check_source("asn1.rs", &["asn1"], "let certfuzz_adapter_x = 1;").is_empty());
     }
 
     #[test]
@@ -748,13 +748,13 @@ mod tests {
             "pub use pki as p;\n",
             "pub use crate::pki as p;\n",
             "use self::pki as p;\n",
-            "pub use certfuzz_target as t;\n",
-            "use ::certfuzz_target as t;\n",
+            "pub use certfuzz_adapter as t;\n",
+            "use ::certfuzz_adapter as t;\n",
             "use super::super::pki as p;\n",
             "use crate::{asn1, pki as p};\n",
             "use crate::pki::{self as p};\n",
             "use crate::{engine::{self as e}};\n",
-            "use certfuzz_target::{self as t};\n",
+            "use certfuzz_adapter::{self as t};\n",
             "macro_rules! m { () => { use $crate::pki as p; }; }\n",
         ] {
             let v = forbidden(src);
@@ -767,7 +767,7 @@ mod tests {
 
     #[test]
     fn item_reexports_and_plain_module_uses_are_allowed() {
-        let src = "pub use pki::Case;\npub use crate::pki::Case as C;\npub use certfuzz_target::Target as T;\n\
+        let src = "pub use pki::Case;\npub use crate::pki::Case as C;\npub use certfuzz_adapter::Adapter as T;\n\
                    pub use crate::{pki::{Case, Key as K}, asn1};\nuse std::fmt as f;\nuse crate::helper as h;\n\
                    pub use self::pki::{self};\npub mod pki;\n";
         assert!(forbidden(src).is_empty(), "{:?}", forbidden(src));
@@ -802,7 +802,7 @@ mod tests {
     #[test]
     fn extern_crate_rename_is_forbidden() {
         for src in [
-            "extern crate certfuzz_target as t;\n",
+            "extern crate certfuzz_adapter as t;\n",
             "extern crate serde as s;\n",
             "extern crate self as me;\n",
         ] {
@@ -810,7 +810,7 @@ mod tests {
         }
         assert!(forbidden("extern crate serde;\nextern \"C\" { fn f(); }\n").is_empty());
         assert_eq!(
-            check_source("asn1.rs", &["asn1"], "extern crate certfuzz_target;\n").len(),
+            check_source("asn1.rs", &["asn1"], "extern crate certfuzz_adapter;\n").len(),
             1
         );
     }
@@ -833,35 +833,35 @@ mod tests {
     }
 
     #[test]
-    fn renamed_target_dependency_is_rejected() {
+    fn renamed_adapter_dependency_is_rejected() {
         let renamed = pkg(
             "certfuzz",
             "/r/crates/certfuzz/Cargo.toml",
-            &json!([{"name": "certfuzz-target", "kind": null, "rename": "t"}]),
+            &json!([{"name": "certfuzz-adapter", "kind": null, "rename": "t"}]),
         );
         let v = check_metadata(Path::new("/r"), &json!({"packages": [renamed]}));
         assert_eq!(v.len(), 1);
         assert!(
             v[0].message
-                .contains("renames dependency `certfuzz-target`")
+                .contains("renames dependency `certfuzz-adapter`")
         );
 
         let dev = pkg(
             "certfuzz",
             "/r/crates/certfuzz/Cargo.toml",
-            &json!([{"name": "certfuzz-target", "kind": "dev", "rename": "t"}]),
+            &json!([{"name": "certfuzz-adapter", "kind": "dev", "rename": "t"}]),
         );
         assert_eq!(
             check_metadata(Path::new("/r"), &json!({"packages": [dev]})).len(),
             1
         );
 
-        for rename in [json!(null), json!("certfuzz_target")] {
+        for rename in [json!(null), json!("certfuzz_adapter")] {
             let ok = pkg(
                 "certfuzz",
                 "/r/crates/certfuzz/Cargo.toml",
                 &json!([
-                    {"name": "certfuzz-target", "kind": null, "rename": rename},
+                    {"name": "certfuzz-adapter", "kind": null, "rename": rename},
                     {"name": "serde", "kind": null, "rename": "s"},
                 ]),
             );

@@ -11,7 +11,7 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-certfuzz-target = { path = "../../../crates/certfuzz-target" }
+certfuzz-adapter = { path = "../../../crates/certfuzz-adapter" }
 # Exact version: the handshake reports it as a constant, which a test checks
 # against this line.
 x509-cert = { version = "=0.3.1", default-features = false }

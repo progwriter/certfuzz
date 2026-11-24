@@ -5,8 +5,8 @@
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::host::InProcess;
 use certfuzz::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};
-use certfuzz_adapter_x509_cert::X509CertTarget;
-use certfuzz_target::{Outcome, Request, Response, Target, Verdict};
+use certfuzz_adapter::{Adapter, Outcome, Request, Response, Verdict};
+use certfuzz_adapter_x509_cert::X509CertAdapter;
 
 #[test]
 fn parses_a_generated_certificate_through_the_in_process_host() {
@@ -15,9 +15,9 @@ fn parses_a_generated_certificate_through_the_in_process_host() {
     let case = profile
         .generate(&mut TestCase::random(0, Budget::default()), &pool)
         .expect("generates");
-    let mut host = InProcess::new(|| Box::new(X509CertTarget) as Box<dyn Target>)
+    let mut host = InProcess::new(|| Box::new(X509CertAdapter) as Box<dyn Adapter>)
         .expect("the handshake is valid");
-    assert_eq!(host.handshake().name, X509CertTarget.handshake().name);
+    assert_eq!(host.handshake().name, X509CertAdapter.handshake().name);
 
     let outcomes = host.run(&[Request::Parse { der: &case.der }]);
     let [Outcome::Returned(Verdict::Accept(Response::Parsed(_)))] = outcomes.as_slice() else {

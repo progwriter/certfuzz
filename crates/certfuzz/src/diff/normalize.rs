@@ -17,7 +17,7 @@
 //! [`asn1`]: crate::asn1
 
 use crate::asn1::{Limits, Parsed, ParsedNode, parse};
-use certfuzz_target::{Bytes, Field, FieldView, Provenance, Time};
+use certfuzz_adapter::{Bytes, Field, FieldView, Provenance, Time};
 use std::fmt::Write as _;
 
 /// The fields in the order a report lists them.
@@ -147,7 +147,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use certfuzz_target::{Extension, Validity};
+    use certfuzz_adapter::{Extension, Validity};
 
     fn original(der: &[u8]) -> Bytes {
         Bytes {

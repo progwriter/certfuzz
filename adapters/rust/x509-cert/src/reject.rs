@@ -2,7 +2,7 @@
 //! Mapping of the `der` crate's errors to [`Reject`]s. The class is for
 //! grouping only; the detail is the stack's own message.
 
-use certfuzz_target::{Reject, RejectClass};
+use certfuzz_adapter::{Reject, RejectClass};
 use x509_cert::der::{Error, ErrorKind, Tag};
 
 /// The class of a decoding error.

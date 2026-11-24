@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The worker that the tests of `host::process` talk to.
 //!
-//! It speaks the protocol with `certfuzz_target::codec` and does what the
+//! It speaks the protocol with `certfuzz_adapter::codec` and does what the
 //! bytes of each request say: `accept`, `reject`, `abort`, `abort-once`,
 //! `hang`, `alloc`, `garbage`, `wrong-index`, `short`, `extra`, `exit`,
 //! `error`, `big-stderr`, `sigkill` and `alloc-message` (accepts after printing an allocation failure), `core-limit` (prints its core size limit and aborts), `core-limit-report` (rejects with its core size limit as the detail, without aborting), `abort-then-hang` (aborts the first time, hangs the replay), `end-crash` (answers, then aborts instead of ending the batch), `flood` (answers, ends the batch and
@@ -33,8 +33,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
 
-use certfuzz_target::codec::{self, Limits, Message};
-use certfuzz_target::{
+use certfuzz_adapter::codec::{self, Limits, Message};
+use certfuzz_adapter::{
     CONTRACT_VERSION, Capabilities, Capability, Feature, Handshake, Op, Reject, RejectClass,
     Request, Response, SigAlg, Verdict,
 };
@@ -150,9 +150,9 @@ fn flood(state: &Path, out: &mut impl Write) -> ! {
         .append(true)
         .open(state.with_extension("flood"))
         .expect("opens the counter");
-    let view = certfuzz_target::FieldView {
+    let view = certfuzz_adapter::FieldView {
         serial: Some(vec![0; 100_000]),
-        ..certfuzz_target::FieldView::default()
+        ..certfuzz_adapter::FieldView::default()
     };
     loop {
         let verdict = Verdict::Accept(Response::Parsed(Box::new(view.clone())));

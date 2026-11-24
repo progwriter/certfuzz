@@ -7,7 +7,7 @@
 use super::differential::{CaseResult, Observed};
 use crate::engine::Choice;
 use crate::pki::Case;
-use certfuzz_target::{Field, Op, Outcome, Response, Verdict};
+use certfuzz_adapter::{Field, Op, Outcome, Response, Verdict};
 use std::collections::BTreeMap;
 
 /// What a finding is about.

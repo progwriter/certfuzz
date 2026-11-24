@@ -14,24 +14,24 @@ use certfuzz::pki::{
     SignatureAlgorithm, Signer, Violations, assemble, assemble_with, key_indices,
     signature_algorithm,
 };
-use certfuzz_adapter_x509_cert::X509CertTarget;
-use certfuzz_target::{
-    Capabilities, Feature, Field, Op, Provenance, RejectClass, Request, Response, SigAlg, Target,
+use certfuzz_adapter::{
+    Adapter, Capabilities, Feature, Field, Op, Provenance, RejectClass, Request, Response, SigAlg,
     Verdict,
 };
+use certfuzz_adapter_x509_cert::X509CertAdapter;
 use rand_core::SeedableRng as _;
 
 const POOL_SEED: u64 = 1;
 
 fn run(request: Request<'_>) -> Verdict {
     let mut out = Vec::new();
-    X509CertTarget.run(&[request], &mut out);
+    X509CertAdapter.run(&[request], &mut out);
     assert_eq!(out.len(), 1);
     out.remove(0)
 }
 
 fn caps() -> Capabilities {
-    X509CertTarget.handshake().capabilities
+    X509CertAdapter.handshake().capabilities
 }
 
 fn spki_of(signer: &KeySigner) -> Vec<u8> {
@@ -642,7 +642,7 @@ fn mutated_certificates_never_panic() {
     let (case, spki) = conforming(&pool, KeyKind::Ecdsa(Curve::P256), 7);
     let mut rng = Rng::new(0x5eed);
     let mut accepted = 0;
-    let mut target = X509CertTarget;
+    let mut target = X509CertAdapter;
     for _ in 0..4000 {
         let mut der = case.der.clone();
         for _ in 0..=rng.next_u64() % 4 {

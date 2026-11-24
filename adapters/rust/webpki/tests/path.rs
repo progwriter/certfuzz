@@ -19,28 +19,28 @@ use certfuzz::pki::{
     PathCase, PeerName, SigScheme, SignatureAlgorithm, SignedWith, bettertls_cases, resign,
     signature_algorithm,
 };
-use certfuzz_adapter_webpki::{DEPTH_CAP_DETAIL, SIGNATURE_BUDGET_DETAIL, WebpkiTarget};
-use certfuzz_target::{
-    Feature, Outcome, PathContext, RejectClass, Request, Requirement, Response, Target, Verdict,
+use certfuzz_adapter::{
+    Adapter, Feature, Outcome, PathContext, RejectClass, Request, Requirement, Response, Verdict,
 };
+use certfuzz_adapter_webpki::{DEPTH_CAP_DETAIL, SIGNATURE_BUDGET_DETAIL, WebpkiAdapter};
 
 /// `MAX_SUB_CA_COUNT` of webpki's verify_cert.rs.
 const WEBPKI_MAX_INTERMEDIATES: u8 = 6;
 
-type Host = InProcess<fn() -> Box<dyn Target>>;
+type Host = InProcess<fn() -> Box<dyn Adapter>>;
 
 fn host() -> Host {
-    fn build() -> Box<dyn Target> {
-        Box::new(WebpkiTarget)
+    fn build() -> Box<dyn Adapter> {
+        Box::new(WebpkiAdapter)
     }
-    InProcess::new(build as fn() -> Box<dyn Target>).expect("the handshake is valid")
+    InProcess::new(build as fn() -> Box<dyn Adapter>).expect("the handshake is valid")
 }
 
 /// The outcome of `case` asked with `context`, or `None` when the case
 /// needs what webpki does not declare (the harness would not send it).
 fn ask_with(host: &mut Host, case: &PathCase, context: &PathContext) -> Option<Outcome> {
     let mut needs = path_requirements(case);
-    needs.features = certfuzz_target::PathRequirements::new(context, []).features;
+    needs.features = certfuzz_adapter::PathRequirements::new(context, []).features;
     if !host.handshake().capabilities.supports_path(&needs) {
         return None;
     }
@@ -63,7 +63,7 @@ fn ask(host: &mut Host, case: &PathCase) -> Option<Outcome> {
 
 /// The chain of an accepted path, or the reject; anything else (a crash, a
 /// host violation, a request not run) fails the test.
-fn answer(outcome: Option<Outcome>, at: &str) -> Result<Vec<u32>, certfuzz_target::Reject> {
+fn answer(outcome: Option<Outcome>, at: &str) -> Result<Vec<u32>, certfuzz_adapter::Reject> {
     match outcome {
         Some(Outcome::Returned(Verdict::Accept(Response::Path { chain: Some(chain) }))) => {
             Ok(chain)
@@ -334,10 +334,10 @@ fn peer_names_of_the_leaf_match_and_others_do_not() {
         };
         for name in &case.graph.leaf_names {
             let peer = match name {
-                PeerName::Dns(n) => certfuzz_target::PeerName::Dns(n.clone()),
+                PeerName::Dns(n) => certfuzz_adapter::PeerName::Dns(n.clone()),
                 PeerName::Ip(a) => {
                     seen_ip = true;
-                    certfuzz_target::PeerName::Ip(a.clone())
+                    certfuzz_adapter::PeerName::Ip(a.clone())
                 }
             };
             let context = PathContext {
@@ -348,9 +348,9 @@ fn peer_names_of_the_leaf_match_and_others_do_not() {
             assert!(got.is_ok(), "seed {seed} {name:?}: {got:?}");
         }
         for peer in [
-            certfuzz_target::PeerName::Dns(b"other.example.com".to_vec()),
-            certfuzz_target::PeerName::Ip(vec![198, 51, 100, 1]),
-            certfuzz_target::PeerName::Ip(vec![
+            certfuzz_adapter::PeerName::Dns(b"other.example.com".to_vec()),
+            certfuzz_adapter::PeerName::Ip(vec![198, 51, 100, 1]),
+            certfuzz_adapter::PeerName::Ip(vec![
                 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
             ]),
         ] {
@@ -378,9 +378,9 @@ fn purposes_are_checked_against_the_leafs_extended_key_usage() {
     let case = plain(&pool, KeyKind::Ed25519, 1);
     let purposes = [
         None,
-        Some(certfuzz_target::Purpose::ServerAuth),
-        Some(certfuzz_target::Purpose::ClientAuth),
-        Some(certfuzz_target::Purpose::Any),
+        Some(certfuzz_adapter::Purpose::ServerAuth),
+        Some(certfuzz_adapter::Purpose::ClientAuth),
+        Some(certfuzz_adapter::Purpose::Any),
     ];
     for purpose in &purposes {
         let context = PathContext {
@@ -419,7 +419,7 @@ fn purposes_are_checked_against_the_leafs_extended_key_usage() {
             ..PathContext::default()
         };
         let got = answer(ask_with(&mut host, &client_only, &context), "client only");
-        if *purpose == Some(certfuzz_target::Purpose::ServerAuth) {
+        if *purpose == Some(certfuzz_adapter::Purpose::ServerAuth) {
             let Err(reject) = got else {
                 panic!("server authentication accepted");
             };
@@ -773,9 +773,9 @@ fn a_malformed_extended_key_usage_is_rejected_for_every_purpose() {
     case.certs[leaf] = encode(&tree, &EncodeLimits::default()).expect("encodes");
     for purpose in [
         None,
-        Some(certfuzz_target::Purpose::Any),
-        Some(certfuzz_target::Purpose::ServerAuth),
-        Some(certfuzz_target::Purpose::ClientAuth),
+        Some(certfuzz_adapter::Purpose::Any),
+        Some(certfuzz_adapter::Purpose::ServerAuth),
+        Some(certfuzz_adapter::Purpose::ClientAuth),
     ] {
         let context = PathContext {
             time: case.context.time,

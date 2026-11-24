@@ -31,9 +31,9 @@ not a commitment. Nothing here has been released.
 - [x] Violation catalogs for both, with labels citing the rule each breaks
 - [x] Duvet annotations and a CI gate over the pinned specification texts
 
-## Target contract and Rust targets
+## Adapter contract and Rust targets
 
-- [x] Target contract: parse and verify operations, verdicts, field views, declared capabilities
+- [x] Adapter contract: parse and verify operations, verdicts, field views, declared capabilities
 - [x] Adapters for x509-parser, x509-cert (with certfuzz's own verify oracle) and rustls-webpki
 - [x] In-process host and the parse and verify differential, with grouped findings and replay records
 - [x] `certfuzz-rust` command-line runner

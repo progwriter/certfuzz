@@ -4,7 +4,7 @@
 //!
 //! It owns the declaration of what x509-cert and the verifiers can do, the
 //! translation of a parsed certificate into a
-//! [`FieldView`](certfuzz_target::FieldView) and of the stack's errors into
+//! [`FieldView`](certfuzz_adapter::FieldView) and of the stack's errors into
 //! [`Reject`]s. It must not contain anything that decides whether a result is
 //! right: that is the harness's job.
 //!
@@ -21,9 +21,9 @@ mod reject;
 mod verify;
 mod view;
 
-use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, Op, Reject, Request,
-    Response, Target, Verdict,
+use certfuzz_adapter::{
+    Adapter, CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, Op, Reject,
+    Request, Response, Verdict,
 };
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
@@ -41,7 +41,7 @@ the crates certfuzz signs with";
 
 /// The adapter for x509-cert.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct X509CertTarget;
+pub struct X509CertAdapter;
 
 /// The capabilities of the adapter.
 ///
@@ -88,7 +88,7 @@ fn verify(cert: &[u8], issuer_spki: &[u8]) -> Verdict {
     }
 }
 
-impl Target for X509CertTarget {
+impl Adapter for X509CertAdapter {
     fn handshake(&self) -> Handshake {
         Handshake {
             contract_version: CONTRACT_VERSION,
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn declaration_is_valid_and_names_the_stack() {
-        let h = X509CertTarget.handshake();
+        let h = X509CertAdapter.handshake();
         assert_eq!(h.contract_version, CONTRACT_VERSION);
         assert_eq!(h.name, "x509-cert+certfuzz-verify");
         assert!(h.build.contains("blind spot"), "{}", h.build);

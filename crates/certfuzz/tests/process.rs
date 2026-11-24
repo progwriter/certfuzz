@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use certfuzz::host::process::{Process, ProcessLimits, STDERR_TAIL, SpawnError};
-use certfuzz_target::{
+use certfuzz_adapter::{
     Outcome, PathContext, Reject, RejectClass, Request, Response, Verdict, Violation,
 };
 
@@ -480,7 +480,7 @@ fn a_path_request_the_contract_does_not_allow_is_not_run_and_says_why() {
         "{alone:?}"
     );
     let short_ip = PathContext {
-        peer_name: Some(certfuzz_target::PeerName::Ip(vec![10, 0, 0])),
+        peer_name: Some(certfuzz_adapter::PeerName::Ip(vec![10, 0, 0])),
         ..PathContext::default()
     };
     assert_eq!(

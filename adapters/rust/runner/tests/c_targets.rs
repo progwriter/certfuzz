@@ -25,11 +25,11 @@ use certfuzz::pki::{
     SignatureAlgorithm, Signer as _, Violations, assemble, catalog, deviations, key_indices,
     profile_from_config,
 };
-use certfuzz_rust::{ProcessHosted, Unreproduced};
-use certfuzz_target::{
+use certfuzz_adapter::{
     Capabilities, Feature, Field, Op, Outcome, Provenance, RejectClass, Request, Response, SigAlg,
     Verdict,
 };
+use certfuzz_rust::{ProcessHosted, Unreproduced};
 use rand_core::SeedableRng as _;
 
 const POOL_SEED: u64 = 1;
@@ -618,7 +618,7 @@ fn parse_reports_the_readers_view_of_every_key_kind() {
 }
 
 /// The view of the parse of `der` if it is accepted.
-fn view_of(host: &mut Process, der: &[u8]) -> Option<certfuzz_target::FieldView> {
+fn view_of(host: &mut Process, der: &[u8]) -> Option<certfuzz_adapter::FieldView> {
     match parse_of(host, der) {
         Verdict::Accept(Response::Parsed(view)) => Some(*view),
         _ => None,

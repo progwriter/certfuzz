@@ -12,7 +12,7 @@
 
 use crate::reject;
 use crate::tlv::{Tlv, walk};
-use certfuzz_target::{Bytes, FieldView, Provenance, Reject};
+use certfuzz_adapter::{Bytes, FieldView, Provenance, Reject};
 use webpki::EndEntityCert;
 
 /// The whole TLV of `field` in `der`, provided webpki's `reported` bytes are

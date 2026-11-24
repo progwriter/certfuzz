@@ -11,8 +11,8 @@ use certfuzz::diff::{
 };
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Anchor, ChainProfile, Expectation, Extra, KeyPool, PathCase};
+use certfuzz_adapter::{Handshake, Op, Outcome, Reject, RejectClass, Request, Verdict};
 use certfuzz_rust::Hosted;
-use certfuzz_target::{Handshake, Op, Outcome, Reject, RejectClass, Request, Verdict};
 
 const SIGNATURE_BUDGET: &str = "MaximumSignatureChecksExceeded";
 const CALL_BUDGET: &str = "MaximumPathBuildCallsExceeded";

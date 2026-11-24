@@ -11,21 +11,21 @@ use std::collections::BTreeSet;
 
 use super::signing::{extra_hash, signing};
 use crate::pki::{Anchor, ChainContext, EdgeDefect, PathCase, PeerName, PolicyInput, Purpose};
-use certfuzz_target::{Feature, PathRequirements};
+use certfuzz_adapter::{Feature, PathRequirements};
 
-/// The [`certfuzz_target::PathContext`] that asks what `context` describes.
+/// The [`certfuzz_adapter::PathContext`] that asks what `context` describes.
 #[must_use]
-pub fn path_context(context: &ChainContext) -> certfuzz_target::PathContext {
-    certfuzz_target::PathContext {
+pub fn path_context(context: &ChainContext) -> certfuzz_adapter::PathContext {
+    certfuzz_adapter::PathContext {
         time: context.time,
         purpose: context.purpose.map(|purpose| match purpose {
-            Purpose::ServerAuth => certfuzz_target::Purpose::ServerAuth,
-            Purpose::ClientAuth => certfuzz_target::Purpose::ClientAuth,
-            Purpose::Any => certfuzz_target::Purpose::Any,
+            Purpose::ServerAuth => certfuzz_adapter::Purpose::ServerAuth,
+            Purpose::ClientAuth => certfuzz_adapter::Purpose::ClientAuth,
+            Purpose::Any => certfuzz_adapter::Purpose::Any,
         }),
         peer_name: context.peer_name.as_ref().map(|name| match name {
-            PeerName::Dns(name) => certfuzz_target::PeerName::Dns(name.clone()),
-            PeerName::Ip(address) => certfuzz_target::PeerName::Ip(address.clone()),
+            PeerName::Dns(name) => certfuzz_adapter::PeerName::Dns(name.clone()),
+            PeerName::Ip(address) => certfuzz_adapter::PeerName::Ip(address.clone()),
         }),
         max_depth: context.max_depth,
         policy: context.policy.as_ref().map(
@@ -34,7 +34,7 @@ pub fn path_context(context: &ChainContext) -> certfuzz_target::PathContext {
                  explicit,
                  inhibit_any,
                  inhibit_map,
-             }| certfuzz_target::PolicyInput {
+             }| certfuzz_adapter::PolicyInput {
                 initial: initial.clone(),
                 explicit: *explicit,
                 inhibit_any: *inhibit_any,
@@ -134,12 +134,12 @@ mod tests {
         };
         assert_eq!(
             path_context(&context),
-            certfuzz_target::PathContext {
+            certfuzz_adapter::PathContext {
                 time: 1_700_000_000,
-                purpose: Some(certfuzz_target::Purpose::ClientAuth),
-                peer_name: Some(certfuzz_target::PeerName::Ip(vec![192, 0, 2, 1])),
+                purpose: Some(certfuzz_adapter::Purpose::ClientAuth),
+                peer_name: Some(certfuzz_adapter::PeerName::Ip(vec![192, 0, 2, 1])),
                 max_depth: Some(3),
-                policy: Some(certfuzz_target::PolicyInput {
+                policy: Some(certfuzz_adapter::PolicyInput {
                     initial: vec![vec![0x55, 0x1d, 0x20, 0x00]],
                     explicit: true,
                     inhibit_any: false,
@@ -160,14 +160,14 @@ mod tests {
         };
         assert_eq!(
             path_context(&context),
-            certfuzz_target::PathContext {
+            certfuzz_adapter::PathContext {
                 time: -5,
-                ..certfuzz_target::PathContext::default()
+                ..certfuzz_adapter::PathContext::default()
             }
         );
         for (from, to) in [
-            (Purpose::ServerAuth, certfuzz_target::Purpose::ServerAuth),
-            (Purpose::Any, certfuzz_target::Purpose::Any),
+            (Purpose::ServerAuth, certfuzz_adapter::Purpose::ServerAuth),
+            (Purpose::Any, certfuzz_adapter::Purpose::Any),
         ] {
             let context = ChainContext {
                 purpose: Some(from),
@@ -209,7 +209,7 @@ mod tests {
                 needs
                     .edges
                     .iter()
-                    .all(|&(alg, _)| alg == certfuzz_target::SigAlg::Ed25519)
+                    .all(|&(alg, _)| alg == certfuzz_adapter::SigAlg::Ed25519)
             );
             assert_eq!(
                 needs.features,

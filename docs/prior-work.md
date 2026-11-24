@@ -43,7 +43,7 @@ How the Verdict harness protocol works (`verdict-bin/src/harness/common.rs`, [V]
 - `cmd/limbo.rs` runs only server-auth limbo cases that have a DNS peer name, in a crossbeam worker pool, and writes CSV `(id, expected, valid, err_msg)`.
 - `cmd/diff_results.rs` compares two CSVs, using regex "classes" to equate error strings.
 
-This is the same pattern as the target protocol planned for certfuzz, with fewer fields. There is no bucketing and no shrinking.
+This is the same pattern as the adapter protocol planned for certfuzz, with fewer fields. There is no bucketing and no shrinking.
 
 ### A.3 Test suites and corpora (spec-derived, static)
 

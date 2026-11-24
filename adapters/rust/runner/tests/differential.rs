@@ -7,8 +7,8 @@
 use certfuzz::diff::{CaseResult, Finding, Kind, Observed, Report};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
+use certfuzz_adapter::{Op, Outcome, Verdict};
 use certfuzz_rust::differential;
-use certfuzz_target::{Op, Outcome, Verdict};
 
 const WEBPKI: &str = "rustls-webpki";
 const PARSER: &str = "x509-parser";

@@ -1,4 +1,4 @@
-# certfuzz target protocol
+# certfuzz adapter protocol
 
 Status: version 2. This document is normative. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -8,7 +8,7 @@ shim, a Go or Java program, a Rust adapter) and answers requests to parse a cert
 worker's standard input (host to worker) and standard output (worker to host). The worker MUST NOT write anything but
 frames to standard output; standard error is free text for humans.
 
-The Rust implementation is `certfuzz_target::codec`. Where this text and the code disagree, this text is right and the
+The Rust implementation is `certfuzz_adapter::codec`. Where this text and the code disagree, this text is right and the
 code is wrong.
 
 ## 1. Conventions
@@ -146,7 +146,7 @@ The worker MUST stop with ERROR if the version is not the one its preamble annou
 ### 5.2 HANDSHAKE
 
 ```
-u32   contract version     the version of the target contract (1)
+u32   contract version     the version of the adapter contract (1)
 str   name                 the stack under test, e.g. "AWS-LC"
 str   version              the stack's version
 str   build                free-form: features, backend, commit

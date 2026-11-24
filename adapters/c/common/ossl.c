@@ -1110,15 +1110,15 @@ out:
 	path_free(&s);
 }
 
-static certfuzz_target_v1 TARGET = {
-	.abi_version = CERTFUZZ_TARGET_ABI_VERSION,
-	.struct_size = sizeof(certfuzz_target_v1),
+static certfuzz_adapter_v1 ADAPTER = {
+	.abi_version = CERTFUZZ_ADAPTER_ABI_VERSION,
+	.struct_size = sizeof(certfuzz_adapter_v1),
 	.parse = ossl_parse,
 	.verify = ossl_verify,
 	.path = ossl_path,
 };
 
-const certfuzz_target_v1 *certfuzz_target_v1_get(void)
+const certfuzz_adapter_v1 *certfuzz_adapter_v1_get(void)
 {
 	static int started;
 
@@ -1126,7 +1126,7 @@ const certfuzz_target_v1 *certfuzz_target_v1_get(void)
 		started = 1;
 		if (CF_OSSL_LIB.init != NULL)
 			CF_OSSL_LIB.init();
-		TARGET.handshake = CF_OSSL_LIB.handshake;
+		ADAPTER.handshake = CF_OSSL_LIB.handshake;
 	}
-	return &TARGET;
+	return &ADAPTER;
 }

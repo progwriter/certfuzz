@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * The byte-level primitives of the target protocol: a bounds-checked reader
+ * The byte-level primitives of the adapter protocol: a bounds-checked reader
  * and a growable writer. This file owns integer and length-prefix encoding
  * and UTF-8; it must not know any message.
  */

@@ -61,7 +61,7 @@
 //! wraps `host::InProcess` in a type that does): `diff` never depends on the
 //! `host` module.
 //!
-//! Must not contain transports. May use `certfuzz_target`, `engine`,
+//! Must not contain transports. May use `certfuzz_adapter`, `engine`,
 //! `pki`, `asn1` and `io`.
 
 mod differential;
@@ -87,4 +87,4 @@ pub use report::{
 pub use signing::signing;
 
 #[cfg(doc)]
-use certfuzz_target::Op;
+use certfuzz_adapter::Op;

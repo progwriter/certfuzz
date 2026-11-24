@@ -12,7 +12,7 @@ use certfuzz::asn1::{
     encode, node_at_mut, parse,
 };
 use certfuzz::pki::{KeyKind, KeyPool};
-use certfuzz_target::Verdict;
+use certfuzz_adapter::Verdict;
 
 fn tag(class: Class, constructed: bool, number: u32) -> Tag {
     Tag {

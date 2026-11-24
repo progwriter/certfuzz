@@ -16,7 +16,7 @@
 #include <openssl/asn1.h>
 #include <openssl/x509.h>
 
-#include "certfuzz_target.h"
+#include "certfuzz_adapter.h"
 
 typedef struct cf_ossl_lib {
 	const cf_handshake *handshake;

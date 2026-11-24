@@ -2,7 +2,7 @@
 /*
  * The wire ids of spec section 6 that the worker uses and shims never see:
  * message types (6.1), verdict kinds (6.7) and context items (6.11). The
- * ids a shim uses are in certfuzz_target.h. crates/certfuzz/tests/c_header.rs
+ * ids a shim uses are in certfuzz_adapter.h. crates/certfuzz/tests/c_header.rs
  * checks both against the Rust tables, one member per line.
  */
 #ifndef CERTFUZZ_IDS_H

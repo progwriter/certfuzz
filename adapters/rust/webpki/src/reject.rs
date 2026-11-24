@@ -9,7 +9,7 @@
 //! evidence that the version field was the problem.
 
 use crate::tlv;
-use certfuzz_target::{Reject, RejectClass};
+use certfuzz_adapter::{Reject, RejectClass};
 use webpki::{DerTypeId, Error};
 
 /// Whether the bytes after the SPKI start an issuer or subject unique ID.

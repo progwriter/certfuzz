@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use certfuzz::host::process::{Process, ProcessLimits};
-use certfuzz_target::{Outcome, Request};
+use certfuzz_adapter::{Outcome, Request};
 
 fn threads() -> usize {
     std::fs::read_dir("/proc/self/task")

@@ -6,14 +6,14 @@ use certfuzz::engine::{Budget, Choice, TestCase};
 use certfuzz::pki::{
     Case, Curve, KeyKind, KeyPool, KeySigner, Level, Profile, Rfc5280, Signer, Violations,
 };
-use certfuzz_adapter_webpki::WebpkiTarget;
-use certfuzz_target::{Capabilities, Request, Target, Verdict};
+use certfuzz_adapter::{Adapter, Capabilities, Request, Verdict};
+use certfuzz_adapter_webpki::WebpkiAdapter;
 
 pub const POOL_SEED: u64 = 1;
 
 pub fn run(request: Request<'_>) -> Verdict {
     let mut out = Vec::new();
-    WebpkiTarget.run(&[request], &mut out);
+    WebpkiAdapter.run(&[request], &mut out);
     assert_eq!(out.len(), 1);
     out.remove(0)
 }
@@ -23,7 +23,7 @@ pub fn parse(der: &[u8]) -> Verdict {
 }
 
 pub fn caps() -> Capabilities {
-    WebpkiTarget.handshake().capabilities
+    WebpkiAdapter.handshake().capabilities
 }
 
 pub fn spki_of(signer: &KeySigner) -> Vec<u8> {

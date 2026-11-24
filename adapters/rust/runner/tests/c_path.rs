@@ -26,7 +26,7 @@ use certfuzz::pki::{
     EdgeDefect, Expectation, Extension, GeneralName, InvalidReason, KeyKind, KeyPool, PathCase,
     PolicyInformation, Role, Serial, TrustGraph, bettertls_cases,
 };
-use certfuzz_target::{
+use certfuzz_adapter::{
     Feature, Op, Outcome, PathContext, PathRequirements, PeerName, PolicyInput, Purpose, Reject,
     RejectClass, Request, Requirement, Response, SigAlg, Verdict,
 };

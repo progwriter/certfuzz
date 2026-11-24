@@ -31,7 +31,7 @@
 //!   RSA key OID the adapter takes is rsaEncryption, which is what the
 //!   Baseline Requirements allow and what certfuzz generates.
 
-use certfuzz_target::{KeySizes, Reject, RejectClass, SigAlg};
+use certfuzz_adapter::{KeySizes, Reject, RejectClass, SigAlg};
 use x509_cert::Certificate;
 use x509_cert::der::Any;
 use x509_cert::der::asn1::{AnyRef, UintRef};
@@ -53,7 +53,7 @@ const ML_DSA_65: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101
 const ML_DSA_87: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
 const DSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10040.4.1");
 
-/// What the RustCrypto verifiers accept for [`certfuzz_target::Op::Verify`].
+/// What the RustCrypto verifiers accept for [`certfuzz_adapter::Op::Verify`].
 ///
 /// RSA: `rsa::PublicKey::new` takes moduli of 1024 to 8192 bits. RSASSA-PSS
 /// with SHA-512 needs an encoded message of at least 2 * 64 + 2 = 130 octets

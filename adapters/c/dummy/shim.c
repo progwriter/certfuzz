@@ -45,7 +45,7 @@
 #include <sys/prctl.h>
 #endif
 
-#include "certfuzz_target.h"
+#include "certfuzz_adapter.h"
 
 static const cf_sig_alg_entry SIG_ALGS[] = {
 	{ CF_OP_VERIFY, CF_SIG_RSA_PKCS1_SHA256, 1, 2048, 4096 },
@@ -327,9 +327,9 @@ static void dummy_path(cf_sink *sink, const cf_bytes *certs, size_t cert_count, 
 	}
 }
 
-static const certfuzz_target_v1 TARGET = {
-	.abi_version = CERTFUZZ_TARGET_ABI_VERSION,
-	.struct_size = sizeof(certfuzz_target_v1),
+static const certfuzz_adapter_v1 ADAPTER = {
+	.abi_version = CERTFUZZ_ADAPTER_ABI_VERSION,
+	.struct_size = sizeof(certfuzz_adapter_v1),
 	.handshake = &HANDSHAKE,
 	.parse = dummy_parse,
 	.verify = dummy_verify,
@@ -338,29 +338,29 @@ static const certfuzz_target_v1 TARGET = {
 
 /* The table as it was before path was appended: the path pointer is there in
  * memory but beyond struct_size. */
-static const certfuzz_target_v1 OLD_TARGET = {
-	.abi_version = CERTFUZZ_TARGET_ABI_VERSION,
-	.struct_size = CERTFUZZ_TARGET_V1_BASE_SIZE,
+static const certfuzz_adapter_v1 OLD_ADAPTER = {
+	.abi_version = CERTFUZZ_ADAPTER_ABI_VERSION,
+	.struct_size = CERTFUZZ_ADAPTER_V1_BASE_SIZE,
 	.handshake = &OLD_HANDSHAKE,
 	.parse = dummy_parse,
 	.verify = dummy_verify,
 	.path = dummy_path,
 };
 
-static const certfuzz_target_v1 OLD_DECLARING_TARGET = {
-	.abi_version = CERTFUZZ_TARGET_ABI_VERSION,
-	.struct_size = CERTFUZZ_TARGET_V1_BASE_SIZE,
+static const certfuzz_adapter_v1 OLD_DECLARING_ADAPTER = {
+	.abi_version = CERTFUZZ_ADAPTER_ABI_VERSION,
+	.struct_size = CERTFUZZ_ADAPTER_V1_BASE_SIZE,
 	.handshake = &HANDSHAKE,
 	.parse = dummy_parse,
 	.verify = dummy_verify,
 	.path = dummy_path,
 };
 
-const certfuzz_target_v1 *certfuzz_target_v1_get(void)
+const certfuzz_adapter_v1 *certfuzz_adapter_v1_get(void)
 {
 	const char *old = getenv("CF_DUMMY_OLD_ABI");
 
 	if (old == NULL)
-		return &TARGET;
-	return strcmp(old, "declare") == 0 ? &OLD_DECLARING_TARGET : &OLD_TARGET;
+		return &ADAPTER;
+	return strcmp(old, "declare") == 0 ? &OLD_DECLARING_ADAPTER : &OLD_ADAPTER;
 }

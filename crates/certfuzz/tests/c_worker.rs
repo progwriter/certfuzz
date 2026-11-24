@@ -16,8 +16,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use certfuzz::host::process::{Process, ProcessLimits};
-use certfuzz_target::codec::{self, Batch, Hello, Limits, Message};
-use certfuzz_target::{
+use certfuzz_adapter::codec::{self, Batch, Hello, Limits, Message};
+use certfuzz_adapter::{
     BasicConstraints, Bytes, Capabilities, Extension, Feature, Field, FieldView, GeneralName,
     KeySizes, Op, Outcome, PathContext, PeerName, PolicyInput, Provenance, Purpose, Reject,
     RejectClass, Request, Response, SigAlg, Time, Validity, Verdict, Violation,
@@ -764,7 +764,7 @@ fn a_shim_of_the_first_header_may_not_declare_path() {
         frames[2],
         Message::Verdict {
             index: 1,
-            verdict: Verdict::Unsupported(certfuzz_target::Capability {
+            verdict: Verdict::Unsupported(certfuzz_adapter::Capability {
                 op: Op::Path,
                 sig_alg: None,
                 key_bits: None,

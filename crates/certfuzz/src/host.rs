@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Target transports.
+//! Adapter transports.
 //!
-//! Owns implementations of `certfuzz_target::Target` hosts: the in-process
+//! Owns implementations of `certfuzz_adapter::Adapter` hosts: the in-process
 //! host ([`InProcess`]), the subprocess host (`process::Process`, feature
-//! `host-subprocess`), which talks the protocol of `spec/target-protocol.md`
+//! `host-subprocess`), which talks the protocol of `spec/adapter-protocol.md`
 //! to a worker over pipes and isolates crashes, hangs and memory use, and,
 //! later, the shared-memory coverage map. Any `unsafe` lives in small
 //! `ffi`/`shm` submodules.
 //!
 //! The in-process host needs no cargo feature: it has no dependency beyond
-//! `certfuzz_target` and no `unsafe`. The subprocess host has none either,
+//! `certfuzz_adapter` and no `unsafe`. The subprocess host has none either,
 //! apart from `rustix` for the memory limit on Linux.
 //!
 //! Must not contain oracle logic: the checks here are the contract's own
 //! (a verdict the contract forbids), never a comparison between targets. May
-//! use `certfuzz_target` only; `diff` and the shrinker never depend on this
+//! use `certfuzz_adapter` only; `diff` and the shrinker never depend on this
 //! module.
 //!
 //! `catch_unwind` sees only unwinding panics. A target built with
@@ -38,9 +38,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "host-subprocess")]
 pub mod process;
 
-use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, FieldView, Handshake, Op, Outcome,
-    PeerName, Request, Requirement, Response, SigAlg, Target, Verdict, Violation,
+use certfuzz_adapter::{
+    Adapter, CONTRACT_VERSION, Capabilities, Capability, Feature, Field, FieldView, Handshake, Op,
+    Outcome, PeerName, Request, Requirement, Response, SigAlg, Verdict, Violation,
 };
 
 /// Wall-clock time spent by the last [`InProcess::run`].
@@ -64,18 +64,18 @@ pub struct Elapsed {
 /// unknown after an unwind. A factory that panics while rebuilding is
 /// contained too: the requests that needed the instance are crashes, and the
 /// next batch tries the factory again.
-pub struct InProcess<F: FnMut() -> Box<dyn Target>> {
+pub struct InProcess<F: FnMut() -> Box<dyn Adapter>> {
     factory: F,
     /// `None` when the factory panicked while rebuilding, until the next
     /// batch tries again.
-    target: Option<Box<dyn Target>>,
+    target: Option<Box<dyn Adapter>>,
     handshake: Handshake,
     elapsed: Elapsed,
     rebuilds: usize,
     unreproduced: Option<String>,
 }
 
-impl<F: FnMut() -> Box<dyn Target>> InProcess<F> {
+impl<F: FnMut() -> Box<dyn Adapter>> InProcess<F> {
     /// Builds the target and checks its handshake.
     ///
     /// # Errors
@@ -599,7 +599,7 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    use certfuzz_target::{
+    use certfuzz_adapter::{
         Bytes, Feature, InvalidCapabilities, KeySizes, PathContext, PathRequirements, Provenance,
         Reject, RejectClass,
     };
@@ -658,7 +658,7 @@ mod tests {
         }
     }
 
-    impl Target for Dummy {
+    impl Adapter for Dummy {
         fn handshake(&self) -> Handshake {
             Handshake {
                 contract_version: self.version,
@@ -699,15 +699,15 @@ mod tests {
         }
     }
 
-    type TestHost = InProcess<Box<dyn FnMut() -> Box<dyn Target>>>;
+    type TestHost = InProcess<Box<dyn FnMut() -> Box<dyn Adapter>>>;
 
     fn make_host(make: impl Fn() -> Dummy + 'static) -> (TestHost, Rc<Cell<usize>>) {
         let built = Rc::new(Cell::new(0));
         let counter = Rc::clone(&built);
         let host = InProcess::new(Box::new(move || {
             counter.set(counter.get() + 1);
-            Box::new(make()) as Box<dyn Target>
-        }) as Box<dyn FnMut() -> Box<dyn Target>>)
+            Box::new(make()) as Box<dyn Adapter>
+        }) as Box<dyn FnMut() -> Box<dyn Adapter>>)
         .expect("valid target");
         (host, built)
     }
@@ -755,7 +755,7 @@ mod tests {
     #[test]
     fn a_string_panic_payload_is_reported() {
         struct Formatted;
-        impl Target for Formatted {
+        impl Adapter for Formatted {
             fn handshake(&self) -> Handshake {
                 dummy(&[]).handshake()
             }
@@ -763,7 +763,7 @@ mod tests {
                 panic!("bad {}", 7);
             }
         }
-        let mut host = InProcess::new(|| Box::new(Formatted) as Box<dyn Target>).expect("valid");
+        let mut host = InProcess::new(|| Box::new(Formatted) as Box<dyn Adapter>).expect("valid");
         let outcomes = host.run(&[parse(b"x")]);
         let [Outcome::Crash { detail }] = outcomes.as_slice() else {
             panic!("{outcomes:?}");
@@ -776,7 +776,7 @@ mod tests {
         how: fn(),
     }
 
-    impl Target for Panics {
+    impl Adapter for Panics {
         fn handshake(&self) -> Handshake {
             dummy(&[]).handshake()
         }
@@ -787,8 +787,8 @@ mod tests {
 
     fn panicking(how: fn()) -> TestHost {
         InProcess::new(
-            Box::new(move || Box::new(Panics { how }) as Box<dyn Target>)
-                as Box<dyn FnMut() -> Box<dyn Target>>,
+            Box::new(move || Box::new(Panics { how }) as Box<dyn Adapter>)
+                as Box<dyn FnMut() -> Box<dyn Adapter>>,
         )
         .expect("valid")
     }
@@ -826,7 +826,7 @@ mod tests {
     #[test]
     fn a_target_whose_destructor_panics_is_contained_when_it_is_replaced() {
         struct Bomb;
-        impl Target for Bomb {
+        impl Adapter for Bomb {
             fn handshake(&self) -> Handshake {
                 dummy(&[]).handshake()
             }
@@ -839,7 +839,7 @@ mod tests {
                 panic!("drop");
             }
         }
-        let mut host = InProcess::new(|| Box::new(Bomb) as Box<dyn Target>).expect("valid");
+        let mut host = InProcess::new(|| Box::new(Bomb) as Box<dyn Adapter>).expect("valid");
         let outcomes = host.run(&[parse(b"x"), parse(b"y")]);
         assert!(
             outcomes
@@ -863,8 +863,8 @@ mod tests {
             if (2..=5).contains(&counter.get()) {
                 panic!("no target today");
             }
-            Box::new(dummy(&[Field::Serial])) as Box<dyn Target>
-        }) as Box<dyn FnMut() -> Box<dyn Target>>)
+            Box::new(dummy(&[Field::Serial])) as Box<dyn Adapter>
+        }) as Box<dyn FnMut() -> Box<dyn Adapter>>)
         .expect("valid");
         let outcomes = host.run(&[parse(b"a"), parse(PANIC)]);
         assert_eq!(outcomes.len(), 2);
@@ -887,7 +887,7 @@ mod tests {
     fn a_panic_the_replay_does_not_reproduce_is_kept() {
         /// Panics on the second request of a batch, whatever it is.
         struct Stateful;
-        impl Target for Stateful {
+        impl Adapter for Stateful {
             fn handshake(&self) -> Handshake {
                 dummy(&[]).handshake()
             }
@@ -896,7 +896,7 @@ mod tests {
                 out.extend(batch.iter().map(|_| Verdict::Accept(Response::Verified)));
             }
         }
-        let mut host = InProcess::new(|| Box::new(Stateful) as Box<dyn Target>).expect("valid");
+        let mut host = InProcess::new(|| Box::new(Stateful) as Box<dyn Adapter>).expect("valid");
         assert_eq!(host.unreproduced(), None);
         let outcomes = host.run(&[verify(), verify()]);
         assert!(
@@ -956,7 +956,7 @@ mod tests {
     fn invalid_capabilities_are_refused_at_construction() {
         let mut bad = dummy(&[]);
         bad.caps.sig_algs.insert((Op::Parse, SigAlg::Ed25519), None);
-        let err = InProcess::new(move || Box::new(bad.clone()) as Box<dyn Target>)
+        let err = InProcess::new(move || Box::new(bad.clone()) as Box<dyn Adapter>)
             .err()
             .expect("refused");
         assert_eq!(
@@ -971,7 +971,7 @@ mod tests {
             Box::new(Dummy {
                 version: 99,
                 ..dummy(&[])
-            }) as Box<dyn Target>
+            }) as Box<dyn Adapter>
         })
         .err()
         .expect("refused");
@@ -1290,8 +1290,8 @@ mod tests {
             Box::new(Counting {
                 inner: d.clone(),
                 requests: Rc::clone(&seen),
-            }) as Box<dyn Target>
-        }) as Box<dyn FnMut() -> Box<dyn Target>>);
+            }) as Box<dyn Adapter>
+        }) as Box<dyn FnMut() -> Box<dyn Adapter>>);
         let mut host = host.expect("valid target");
         let twice: [&[u8]; 3] = [&[0x30], &[0x31], &[0x30]];
         let request = |certs, leaf, intermediates, anchors| Request::Path {
@@ -1329,11 +1329,11 @@ mod tests {
         assert_eq!(calls.get(), 2);
         // Nor a peer name of the wrong form, which the codec refuses too.
         let ip = PathContext {
-            peer_name: Some(certfuzz_target::PeerName::Ip(vec![192, 0, 2])),
+            peer_name: Some(certfuzz_adapter::PeerName::Ip(vec![192, 0, 2])),
             ..PathContext::default()
         };
         let dns = PathContext {
-            peer_name: Some(certfuzz_target::PeerName::Dns(b"\xff.example".to_vec())),
+            peer_name: Some(certfuzz_adapter::PeerName::Dns(b"\xff.example".to_vec())),
             ..PathContext::default()
         };
         for (context, reason) in [
@@ -1367,7 +1367,7 @@ mod tests {
         requests: Rc<Cell<usize>>,
     }
 
-    impl Target for Counting {
+    impl Adapter for Counting {
         fn handshake(&self) -> Handshake {
             self.inner.handshake()
         }
@@ -1403,14 +1403,14 @@ mod tests {
         let unsupported_path = |feature| unsupported(Op::Path, Some(SigAlg::Ed25519), feature);
         let run = |dummy: Dummy, requirement: Option<Requirement>| {
             let context = PathContext {
-                purpose: Some(certfuzz_target::Purpose::Any),
+                purpose: Some(certfuzz_adapter::Purpose::Any),
                 ..PathContext::default()
             };
             let (mut host, _) = make_host(move || dummy.clone());
             host.run_gated(&[path(&context)], &[requirement]).remove(0)
         };
         let context = PathContext {
-            purpose: Some(certfuzz_target::Purpose::Any),
+            purpose: Some(certfuzz_adapter::Purpose::Any),
             ..PathContext::default()
         };
         let needs = |edges: &[(SigAlg, u32)]| {
@@ -1476,7 +1476,7 @@ mod tests {
     fn a_declaration_with_path_algorithms_but_no_path_op_is_refused() {
         let mut d = path_dummy(false);
         d.caps.ops.remove(&Op::Path);
-        let result = InProcess::new(move || Box::new(d.clone()) as Box<dyn Target>);
+        let result = InProcess::new(move || Box::new(d.clone()) as Box<dyn Adapter>);
         assert!(matches!(
             result,
             Err(Violation::InvalidCapabilities(

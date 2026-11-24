@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * The C ABI between the generic worker (worker/worker.c, which speaks the
- * certfuzz target protocol, spec/target-protocol.md) and a shim, the code
+ * certfuzz adapter protocol, spec/adapter-protocol.md) and a shim, the code
  * that wraps one X.509 stack.
  *
- * A shim exports one symbol, certfuzz_target_v1_get(), which returns a table
+ * A shim exports one symbol, certfuzz_adapter_v1_get(), which returns a table
  * of static data and two or three functions. The worker calls parse(),
  * verify() or path() once per request; the shim answers by calling the sink
  * functions below on the sink it was given, ending with exactly one of
@@ -32,8 +32,8 @@
  * fields with the handshake: a field that is declared and left out, or
  * reported and not declared, is a contract violation that the host reports.
  */
-#ifndef CERTFUZZ_TARGET_H
-#define CERTFUZZ_TARGET_H
+#ifndef CERTFUZZ_ADAPTER_H
+#define CERTFUZZ_ADAPTER_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define CERTFUZZ_TARGET_ABI_VERSION 1u
+#define CERTFUZZ_ADAPTER_ABI_VERSION 1u
 #define CERTFUZZ_CONTRACT_VERSION 1u
 
 typedef enum cf_op {
@@ -217,7 +217,7 @@ typedef struct cf_sink cf_sink;
  * The vtable. A newer ABI appends members and raises struct_size; abi_version
  * changes only for an incompatible change. The worker reads only the members
  * that lie within the struct_size the shim gives, so a shim built against an
- * older header (CERTFUZZ_TARGET_V1_BASE_SIZE octets, without path) still
+ * older header (CERTFUZZ_ADAPTER_V1_BASE_SIZE octets, without path) still
  * works, and must not declare CF_OP_PATH: the worker stops with an error if
  * it does.
  *
@@ -227,9 +227,9 @@ typedef struct cf_sink cf_sink;
  * pointer, so a shim and a worker that disagree on the size would read each
  * other's memory. It needs a new abi_version.
  */
-typedef struct certfuzz_target_v1 {
-	uint32_t abi_version; /* CERTFUZZ_TARGET_ABI_VERSION */
-	uint32_t struct_size; /* sizeof(certfuzz_target_v1) */
+typedef struct certfuzz_adapter_v1 {
+	uint32_t abi_version; /* CERTFUZZ_ADAPTER_ABI_VERSION */
+	uint32_t struct_size; /* sizeof(certfuzz_adapter_v1) */
 	const cf_handshake *handshake;
 	/* Decode a certificate; the input may be followed by trailing bytes. */
 	void (*parse)(cf_sink *sink, const uint8_t *der, size_t len);
@@ -251,12 +251,12 @@ typedef struct certfuzz_target_v1 {
 	void (*path)(cf_sink *sink, const cf_bytes *certs, size_t cert_count, uint32_t leaf,
 		     const uint32_t *intermediates, size_t intermediate_count,
 		     const uint32_t *anchors, size_t anchor_count, const cf_path_context *context);
-} certfuzz_target_v1;
+} certfuzz_adapter_v1;
 
 /* The size of the table before path was appended. */
-#define CERTFUZZ_TARGET_V1_BASE_SIZE offsetof(certfuzz_target_v1, path)
+#define CERTFUZZ_ADAPTER_V1_BASE_SIZE offsetof(certfuzz_adapter_v1, path)
 
-const certfuzz_target_v1 *certfuzz_target_v1_get(void);
+const certfuzz_adapter_v1 *certfuzz_adapter_v1_get(void);
 
 /* ---- Verdicts: call exactly one of these last. ---- */
 

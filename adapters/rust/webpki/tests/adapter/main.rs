@@ -13,8 +13,8 @@ use certfuzz::asn1::{
 };
 use certfuzz::engine::Rng;
 use certfuzz::pki::{Curve, KeyKind, KeyPool};
-use certfuzz_adapter_webpki::WebpkiTarget;
-use certfuzz_target::{Feature, Field, Op, RejectClass, Request, Response, Target, Verdict};
+use certfuzz_adapter::{Adapter, Feature, Field, Op, RejectClass, Request, Response, Verdict};
+use certfuzz_adapter_webpki::WebpkiAdapter;
 
 /// What the reader of `certfuzz::asn1` makes of the declared fields.
 #[derive(Debug, PartialEq)]
@@ -113,8 +113,8 @@ fn parse_accepts_conforming_certificates_of_every_key_kind() {
             assert_eq!(
                 (issuer.provenance, subject.provenance),
                 (
-                    certfuzz_target::Provenance::Original,
-                    certfuzz_target::Provenance::Original
+                    certfuzz_adapter::Provenance::Original,
+                    certfuzz_adapter::Provenance::Original
                 ),
                 "{at}"
             );
@@ -145,7 +145,7 @@ fn edited(edit: impl FnOnce(&mut Node)) -> Vec<u8> {
     encode(&tree, &EncodeLimits::default()).expect("encodes")
 }
 
-fn reject_of(der: &[u8]) -> certfuzz_target::Reject {
+fn reject_of(der: &[u8]) -> certfuzz_adapter::Reject {
     match run_parse(der) {
         Verdict::Reject(reject) => reject,
         other => panic!("not rejected: {other:?}"),
@@ -328,7 +328,7 @@ fn mutated_certificates_never_panic() {
     let (case, _) = conforming(&pool, KeyKind::Ecdsa(Curve::P256), 7);
     let mut rng = Rng::new(0x5eed);
     let mut accepted = 0;
-    let mut target = WebpkiTarget;
+    let mut target = WebpkiAdapter;
     for _ in 0..8000 {
         let mut der = case.der.clone();
         for _ in 0..=rng.next_u64() % 4 {

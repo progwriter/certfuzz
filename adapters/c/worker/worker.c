@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * The generic worker: the framing loop of spec/target-protocol.md around a
+ * The generic worker: the framing loop of spec/adapter-protocol.md around a
  * shim. It owns the stream, the session order and the handshake frame; the
  * answers to requests are built in sink.c and the byte primitives are in
  * wire.c. It must not contain anything specific to an X.509 library.
@@ -23,7 +23,7 @@
 #include <sys/prctl.h>
 #endif
 
-#include "certfuzz_target.h"
+#include "certfuzz_adapter.h"
 #include "ids.h"
 #include "sink.h"
 #include "wire.h"
@@ -56,7 +56,7 @@ struct path_mem {
 };
 
 static struct {
-	const certfuzz_target_v1 *target;
+	const certfuzz_adapter_v1 *target;
 	bool has_path; /* the table has a path function */
 	struct path_mem pm;
 	int in_fd;
@@ -636,12 +636,12 @@ static void on_batch(void)
 
 static void load_target(void)
 {
-	const certfuzz_target_v1 *t = certfuzz_target_v1_get();
+	const certfuzz_adapter_v1 *t = certfuzz_adapter_v1_get();
 
-	if (t == NULL || t->abi_version != CERTFUZZ_TARGET_ABI_VERSION ||
-	    t->struct_size < CERTFUZZ_TARGET_V1_BASE_SIZE || t->handshake == NULL ||
+	if (t == NULL || t->abi_version != CERTFUZZ_ADAPTER_ABI_VERSION ||
+	    t->struct_size < CERTFUZZ_ADAPTER_V1_BASE_SIZE || t->handshake == NULL ||
 	    t->parse == NULL || t->verify == NULL)
-		fatal("shim bug: not a certfuzz target v1");
+		fatal("shim bug: not a certfuzz adapter v1");
 	w.target = t;
 	w.has_path = t->struct_size >= sizeof(*t) && t->path != NULL;
 	if ((t->handshake->ops & CF_BIT(CF_OP_PATH)) != 0 && !w.has_path)

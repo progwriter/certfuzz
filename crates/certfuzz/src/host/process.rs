@@ -2,7 +2,7 @@
 //! The subprocess transport.
 //!
 //! [`Process`] starts a worker, speaks the protocol of
-//! `spec/target-protocol.md` to it over its stdin and stdout, and turns what
+//! `spec/adapter-protocol.md` to it over its stdin and stdout, and turns what
 //! happens to the worker into [`Outcome`]s, with the contract checks of
 //! [`InProcess`](super::InProcess).
 //!
@@ -131,7 +131,7 @@
 //! started for the rest. ERROR from the worker ends its session by the spec
 //! and is reported as a crash.
 //!
-//! Must not contain oracle logic and uses `certfuzz_target` only. No
+//! Must not contain oracle logic and uses `certfuzz_adapter` only. No
 //! `unsafe`: pipes, threads and `Child` are std, and `prlimit` is rustix's
 //! safe wrapper.
 
@@ -143,11 +143,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use certfuzz_target::codec::{
+use certfuzz_adapter::codec::{
     self, Batch, DecodeError, EncodeError, Hello, InvalidLimits, Limits, MIN_PROTOCOL_VERSION,
     Message, MsgType, PROTOCOL_VERSION, ReadError, STDERR_MARKER,
 };
-use certfuzz_target::{
+use certfuzz_adapter::{
     Capability, Feature, Handshake, Op, Outcome, Reject, RejectClass, Request, Response, Verdict,
     Violation,
 };
@@ -1482,11 +1482,11 @@ mod tests {
     #[test]
     fn what_version_2_added_is_found_in_a_declaration() {
         let handshake = |ops: &[Op], features: &[Feature]| {
-            let mut caps = certfuzz_target::Capabilities::default();
+            let mut caps = certfuzz_adapter::Capabilities::default();
             caps.ops.extend(ops.iter().copied());
             caps.features.extend(features.iter().copied());
             Handshake {
-                contract_version: certfuzz_target::CONTRACT_VERSION,
+                contract_version: certfuzz_adapter::CONTRACT_VERSION,
                 name: String::new(),
                 version: String::new(),
                 build: String::new(),

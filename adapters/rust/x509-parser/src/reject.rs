@@ -2,7 +2,7 @@
 //! Mapping of x509-parser's errors to [`Reject`]s. The class is for grouping
 //! only; the detail is the stack's own message.
 
-use certfuzz_target::{Reject, RejectClass};
+use certfuzz_adapter::{Reject, RejectClass};
 use x509_parser::error::X509Error;
 use x509_parser::nom::Err;
 

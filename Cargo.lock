@@ -86,7 +86,7 @@ dependencies = [
 name = "certfuzz"
 version = "0.0.0"
 dependencies = [
- "certfuzz-target",
+ "certfuzz-adapter",
  "criterion",
  "dsa",
  "ed25519-dalek",
@@ -104,7 +104,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "certfuzz-target"
+name = "certfuzz-adapter"
 version = "0.0.0"
 dependencies = [
  "thiserror",

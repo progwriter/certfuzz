@@ -5,7 +5,7 @@
 //! input instead: the input is a valid DER certificate by now, and its
 //! elements are cut out in encoded order.
 
-use certfuzz_target::{
+use certfuzz_adapter::{
     Bytes, Extension, FieldView, Provenance, Reject, RejectClass, Time, Validity,
 };
 use x509_cert::Certificate;

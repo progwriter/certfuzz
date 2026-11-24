@@ -2,7 +2,7 @@
 //! Adapter for the `rustls-webpki` crate, built with its `aws-lc-rs` provider.
 //!
 //! It owns the declaration of what webpki can do, the translation of a parsed
-//! certificate into a [`FieldView`](certfuzz_target::FieldView) and of the
+//! certificate into a [`FieldView`](certfuzz_adapter::FieldView) and of the
 //! crate's errors into [`Reject`]s, and the mapping of a path request to
 //! `EndEntityCert::verify_for_usage` (module `path`). It must not contain
 //! anything that decides whether a result is right: that is the harness's
@@ -19,9 +19,9 @@ pub use path::{
     BUILD_BUDGET_DETAIL, DEPTH_CAP_DETAIL, NAME_CONSTRAINT_BUDGET_DETAIL, SIGNATURE_BUDGET_DETAIL,
 };
 
-use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, KeySizes, Op, Request,
-    Response, Target, Verdict,
+use certfuzz_adapter::{
+    Adapter, CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, KeySizes, Op,
+    Request, Response, Verdict,
 };
 use rustls_pki_types::CertificateDer;
 use webpki::EndEntityCert;
@@ -32,7 +32,7 @@ pub const WEBPKI_VERSION: &str = "0.103.17";
 
 /// The adapter for rustls-webpki.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct WebpkiTarget;
+pub struct WebpkiAdapter;
 
 /// The capabilities of the adapter.
 ///
@@ -94,7 +94,7 @@ fn parse(der: &[u8]) -> Verdict {
     }
 }
 
-impl Target for WebpkiTarget {
+impl Adapter for WebpkiAdapter {
     fn handshake(&self) -> Handshake {
         Handshake {
             contract_version: CONTRACT_VERSION,
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn declaration_is_valid_and_names_the_stack() {
-        let h = WebpkiTarget.handshake();
+        let h = WebpkiAdapter.handshake();
         assert_eq!(h.contract_version, CONTRACT_VERSION);
         assert_eq!(
             (h.name.as_str(), h.build.as_str()),

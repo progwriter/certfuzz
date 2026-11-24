@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "certfuzz_target.h"
+#include "certfuzz_adapter.h"
 #include "wire.h"
 
 #define CF_FIELD_MAX 10

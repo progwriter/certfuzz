@@ -2,16 +2,16 @@
 //! Adapter for the `x509-parser` crate, verifying with `ring`.
 //!
 //! It owns the declaration of what x509-parser can do, the translation of a
-//! parsed certificate into a [`FieldView`](certfuzz_target::FieldView) and of
+//! parsed certificate into a [`FieldView`](certfuzz_adapter::FieldView) and of
 //! the stack's errors into [`Reject`]s. It must not contain anything that
 //! decides whether a result is right: that is the harness's job.
 
 mod reject;
 mod view;
 
-use certfuzz_target::{
-    CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, KeySizes, Op, Reject,
-    RejectClass, Request, Response, SigAlg, Target, Verdict,
+use certfuzz_adapter::{
+    Adapter, CONTRACT_VERSION, Capabilities, Capability, Feature, Field, Handshake, KeySizes, Op,
+    Reject, RejectClass, Request, Response, SigAlg, Verdict,
 };
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
@@ -23,7 +23,7 @@ pub const X509_PARSER_VERSION: &str = "0.18.1";
 
 /// The adapter for x509-parser.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct X509ParserTarget;
+pub struct X509ParserAdapter;
 
 /// What x509-parser and ring support for [`Op::Verify`], from
 /// `x509-parser-0.18.1/src/verify.rs` (the dispatch on the signature
@@ -127,7 +127,7 @@ fn verify(cert: &[u8], issuer_spki: &[u8]) -> Verdict {
     }
 }
 
-impl Target for X509ParserTarget {
+impl Adapter for X509ParserAdapter {
     fn handshake(&self) -> Handshake {
         Handshake {
             contract_version: CONTRACT_VERSION,
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn declaration_is_valid_and_names_the_stack() {
-        let h = X509ParserTarget.handshake();
+        let h = X509ParserAdapter.handshake();
         assert_eq!(h.contract_version, CONTRACT_VERSION);
         assert_eq!((h.name.as_str(), h.build.as_str()), ("x509-parser", "ring"));
         assert_eq!(h.capabilities.validate(), Ok(()));

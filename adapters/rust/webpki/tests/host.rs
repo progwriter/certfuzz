@@ -5,8 +5,8 @@
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::host::InProcess;
 use certfuzz::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};
-use certfuzz_adapter_webpki::WebpkiTarget;
-use certfuzz_target::{Outcome, Request, Response, Target, Verdict};
+use certfuzz_adapter::{Adapter, Outcome, Request, Response, Verdict};
+use certfuzz_adapter_webpki::WebpkiAdapter;
 
 #[test]
 fn parses_a_generated_certificate_through_the_in_process_host() {
@@ -15,9 +15,9 @@ fn parses_a_generated_certificate_through_the_in_process_host() {
     let case = profile
         .generate(&mut TestCase::random(0, Budget::default()), &pool)
         .expect("generates");
-    let mut host = InProcess::new(|| Box::new(WebpkiTarget) as Box<dyn Target>)
+    let mut host = InProcess::new(|| Box::new(WebpkiAdapter) as Box<dyn Adapter>)
         .expect("the handshake is valid");
-    assert_eq!(host.handshake().name, WebpkiTarget.handshake().name);
+    assert_eq!(host.handshake().name, WebpkiAdapter.handshake().name);
 
     let outcomes = host.run(&[Request::Parse { der: &case.der }]);
     let [Outcome::Returned(Verdict::Accept(Response::Parsed(_)))] = outcomes.as_slice() else {

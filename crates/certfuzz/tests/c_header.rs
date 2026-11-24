@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The id enums of the C header (`adapters/c/include/certfuzz_target.h`)
+//! The id enums of the C header (`adapters/c/include/certfuzz_adapter.h`)
 //! and of the worker's own ids (`adapters/c/worker/ids.h`) against the Rust
-//! tables of `certfuzz_target::codec`, which the spec's section 6 pins:
+//! tables of `certfuzz_adapter::codec`, which the spec's section 6 pins:
 //! every id of a table is in the header under its name, and the header has
 //! no other nonzero member with that prefix. Every line that names a
 //! checked prefix must be a plain member `CF_<PREFIX>_<NAME> = <decimal>,`
@@ -11,8 +11,8 @@
 
 use std::fmt::Debug;
 
-use certfuzz_target::codec::{MsgType, STDERR_MARKER, WireId};
-use certfuzz_target::{CONTRACT_VERSION, Feature, Field, Op, Provenance, RejectClass, SigAlg};
+use certfuzz_adapter::codec::{MsgType, STDERR_MARKER, WireId};
+use certfuzz_adapter::{CONTRACT_VERSION, Feature, Field, Op, Provenance, RejectClass, SigAlg};
 
 fn read(relative: &str) -> String {
     let path = format!("{}/../../adapters/c/{relative}", env!("CARGO_MANIFEST_DIR"));
@@ -20,7 +20,7 @@ fn read(relative: &str) -> String {
 }
 
 fn header() -> String {
-    read("include/certfuzz_target.h")
+    read("include/certfuzz_adapter.h")
 }
 
 fn ids_header() -> String {

@@ -23,10 +23,10 @@ use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::host::InProcess;
 use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
-use certfuzz_adapter_webpki::WebpkiTarget;
-use certfuzz_adapter_x509_cert::X509CertTarget;
-use certfuzz_adapter_x509_parser::X509ParserTarget;
-use certfuzz_target::{Handshake, Op, Outcome, Request, Target};
+use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, Request};
+use certfuzz_adapter_webpki::WebpkiAdapter;
+use certfuzz_adapter_x509_cert::X509CertAdapter;
+use certfuzz_adapter_x509_parser::X509ParserAdapter;
 
 mod path;
 
@@ -37,21 +37,21 @@ pub use path::{
 
 /// A factory of one adapter, which the host calls again to rebuild it after
 /// a crash.
-pub type Factory = Box<dyn FnMut() -> Box<dyn Target>>;
+pub type Factory = Box<dyn FnMut() -> Box<dyn Adapter>>;
 
 /// The factories of the adapters built into this binary.
 #[must_use]
 pub fn factories() -> Vec<Factory> {
     vec![
-        Box::new(|| Box::new(WebpkiTarget)),
-        Box::new(|| Box::new(X509ParserTarget)),
-        Box::new(|| Box::new(X509CertTarget)),
+        Box::new(|| Box::new(WebpkiAdapter)),
+        Box::new(|| Box::new(X509ParserAdapter)),
+        Box::new(|| Box::new(X509CertAdapter)),
     ]
 }
 
 /// The adapters built into this binary.
 #[must_use]
-pub fn targets() -> Vec<Box<dyn Target>> {
+pub fn targets() -> Vec<Box<dyn Adapter>> {
     factories().into_iter().map(|mut f| f()).collect()
 }
 
@@ -844,7 +844,7 @@ pub fn render_unreproduced(unreproduced: &Unreproduced) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use certfuzz_target::{CONTRACT_VERSION, Capabilities};
+    use certfuzz_adapter::{CONTRACT_VERSION, Capabilities};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -1013,16 +1013,16 @@ mod tests {
 
     #[test]
     fn a_panic_that_no_replay_reproduces_is_noted_and_rendered() {
-        use certfuzz_target::{Response, Verdict};
+        use certfuzz_adapter::{Response, Verdict};
         /// Panics when it gets two requests at once.
         struct Stateful;
-        impl Target for Stateful {
+        impl Adapter for Stateful {
             fn handshake(&self) -> Handshake {
                 let mut capabilities = Capabilities::default();
                 capabilities.ops.insert(Op::Verify);
                 capabilities
                     .sig_algs
-                    .insert((Op::Verify, certfuzz_target::SigAlg::Ed25519), None);
+                    .insert((Op::Verify, certfuzz_adapter::SigAlg::Ed25519), None);
                 Handshake {
                     capabilities,
                     ..handshake("stateful")

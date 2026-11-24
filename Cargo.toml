@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/certfuzz", "crates/certfuzz-target", "xtask"]
+members = ["crates/certfuzz", "crates/certfuzz-adapter", "xtask"]
 exclude = ["adapters"]
 
 [workspace.package]

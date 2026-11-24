@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The path operation: a [`Request::Path`](certfuzz_target::Request::Path)
+//! The path operation: a [`Request::Path`](certfuzz_adapter::Request::Path)
 //! run through `EndEntityCert::verify_for_usage`, then
 //! `verify_is_valid_for_subject_name` when the context names a peer, as
 //! rustls does for a server certificate.
@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use certfuzz_target::{
+use certfuzz_adapter::{
     Capability, Feature, Op, PathContext, PeerName, Purpose, Reject, RejectClass, Response, SigAlg,
     Verdict,
 };
@@ -428,7 +428,7 @@ mod tests {
             ),
             (
                 PathContext {
-                    policy: Some(certfuzz_target::PolicyInput::default()),
+                    policy: Some(certfuzz_adapter::PolicyInput::default()),
                     ..base.clone()
                 },
                 Feature::PolicyCheck,

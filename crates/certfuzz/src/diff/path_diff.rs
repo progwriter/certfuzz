@@ -24,7 +24,7 @@ use super::path_report::{
 use super::report::is_adapter_reject;
 use crate::engine::{Budget, TestCase};
 use crate::pki::{ChainProfile, Expectation, KeyPool, PathCase, SEARCH_LIMIT};
-use certfuzz_target::{
+use certfuzz_adapter::{
     Capabilities, Capability, Op, Outcome, PathContext, PathRequirements, Request, Requirement,
     Response, Verdict, Violation,
 };
@@ -361,7 +361,7 @@ fn analyze(
 mod tests {
     use super::*;
     use crate::pki::KeyKind;
-    use certfuzz_target::{Feature, Handshake, Reject, RejectClass, SigAlg};
+    use certfuzz_adapter::{Feature, Handshake, Reject, RejectClass, SigAlg};
 
     /// A target that answers every path request with `answer(request)`.
     struct Mock {
@@ -401,7 +401,7 @@ mod tests {
     ) -> Mock {
         Mock {
             handshake: Handshake {
-                contract_version: certfuzz_target::CONTRACT_VERSION,
+                contract_version: certfuzz_adapter::CONTRACT_VERSION,
                 name: name.to_owned(),
                 version: "1".to_owned(),
                 build: String::new(),

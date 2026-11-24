@@ -8,8 +8,8 @@
 use certfuzz::diff::{CaseResult, Differential, Host, Observed};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
+use certfuzz_adapter::{Outcome, RejectClass, Verdict};
 use certfuzz_rust::{Options, Stats, Unreproduced, differential_for, plan};
-use certfuzz_target::{Outcome, RejectClass, Verdict};
 
 const AWS_LC: &str = "aws-lc";
 const OPENSSL: &str = "openssl";

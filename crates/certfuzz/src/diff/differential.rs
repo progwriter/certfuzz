@@ -11,12 +11,12 @@ use super::signing::{extra_hash, signing};
 use crate::asn1::{EncodeLimits, encode};
 use crate::engine::{Budget, TestCase};
 use crate::pki::{Case, KeyKind, KeyPool, Profile, Signer};
-use certfuzz_target::{
+use certfuzz_adapter::{
     Capability, FieldView, Handshake, Op, Outcome, Request, Response, SigAlg, Verdict, Violation,
 };
 use std::collections::BTreeMap;
 
-pub use certfuzz_target::Requirement;
+pub use certfuzz_adapter::Requirement;
 
 /// A target as the differential sees it: a handshake and a batch call with
 /// requirements. `certfuzz::host::InProcess` is not one: `diff` never depends
@@ -311,7 +311,7 @@ fn run_host<H: Host>(
 }
 
 /// What a verification needed that the target did not declare.
-fn missing(caps: &certfuzz_target::Capabilities, alg: SigAlg, bits: u32) -> Capability {
+fn missing(caps: &certfuzz_adapter::Capabilities, alg: SigAlg, bits: u32) -> Capability {
     if !caps.ops.contains(&Op::Verify) {
         return Capability {
             op: Op::Verify,
@@ -485,7 +485,7 @@ mod tests {
     use super::*;
     use crate::diff::GroupKey;
     use crate::pki::{KeyKind, Rfc5280, Violations};
-    use certfuzz_target::{
+    use certfuzz_adapter::{
         CONTRACT_VERSION, Capabilities, Field, KeySizes, Reject, RejectClass, Violation,
     };
     use std::cell::RefCell;

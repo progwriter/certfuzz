@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
-name = "certfuzz-target"
+name = "certfuzz-adapter"
 description = "Adapter contract between certfuzz and the X.509 stacks it tests"
 version.workspace = true
 edition.workspace = true

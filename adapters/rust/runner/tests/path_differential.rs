@@ -14,10 +14,10 @@ use std::collections::BTreeMap;
 use certfuzz::diff::{Differential, Host, Observed, PathKind, PathReport, TargetModel};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{ChainProfile, KeyKind, KeyPool, PathCase, bettertls_cases};
+use certfuzz_adapter::{Outcome, Verdict};
 use certfuzz_rust::{
     Options, Stats, Unreproduced, differential_for, explanation_text, export_path, plan, run_path,
 };
-use certfuzz_target::{Outcome, Verdict};
 
 const POOL_SEED: u64 = 41;
 const CASES: u64 = 300;
@@ -46,7 +46,7 @@ fn differential() -> Differential<Box<dyn Host>> {
     }
     let mut differential = differential_for(&options, &Unreproduced::default(), &Stats::default())
         .expect("the targets start");
-    differential.retain(|h| h.capabilities.ops.contains(&certfuzz_target::Op::Path));
+    differential.retain(|h| h.capabilities.ops.contains(&certfuzz_adapter::Op::Path));
     // Every target that is built is one of the four and has a model; the
     // C libraries are there unless their worker is not built.
     let names = differential.names();

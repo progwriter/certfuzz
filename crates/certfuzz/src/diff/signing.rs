@@ -6,11 +6,11 @@
 //! comparison.
 
 use crate::pki::{Curve, Hash, Level, SigScheme, SignedWith};
-use certfuzz_target::SigAlg;
+use certfuzz_adapter::SigAlg;
 
 /// The [`SigAlg`] a certificate signed with `signed_with` needs a target to
 /// declare, and the key size in bits, as
-/// [`Capabilities::supports`](certfuzz_target::Capabilities::supports) takes
+/// [`Capabilities::supports`](certfuzz_adapter::Capabilities::supports) takes
 /// them.
 ///
 /// This is what the signer did, not what the `AlgorithmIdentifier` says. A

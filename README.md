@@ -3,13 +3,13 @@
 certfuzz is a Rust framework for structure-aware property-based and differential testing of X.509 / PKI
 implementations. It generates certificates, and chains with their validation contexts, from a seed, optionally
 breaks one rule of a profile or of DER on purpose and records which one, feeds the result to several
-implementations through a common target contract, and reports where they disagree, with a replayable record of each
+implementations through a common adapter contract, and reports where they disagree, with a replayable record of each
 case.
 
 ## Status and disclaimers
 
 - **Very experimental.** certfuzz is at version 0.0.0 and has not been released. The Rust APIs, the on-disk formats
-  (choice sequences, replay files), the target protocol and the C ABI change often and without deprecation. Do not
+  (choice sequences, replay files), the adapter protocol and the C ABI change often and without deprecation. Do not
   depend on any of them being stable. The only compatibility statement is the minimum Rust version in `Cargo.toml`
   (`rust-version`).
 - **Largely AI-generated.** Most of the code, tests and documentation were written by AI agents and reviewed by review
@@ -78,18 +78,18 @@ reachability the RFC 5280 rules give it (whether some path from the leaf to an a
 triage, and `ChainGraph::check_path` checks whether a chain a validator returns is such a path. The reachability is
 certfuzz's model of the rules, not a reference validator.
 
-### Target contract
+### Adapter contract
 
-`certfuzz-target` is the contract between certfuzz and an implementation under test, with no dependency on the rest of
+`certfuzz-adapter` is the contract between certfuzz and an implementation under test, with no dependency on the rest of
 certfuzz. It defines the operations (`parse`, `verify` a signature against an issuer key, `path` validation), the
 request, verdict and outcome types, a normalised field view of an accepted parse, and a capability handshake in which
 a target declares the operations, algorithms, key sizes and features it supports, so that "unsupported" is reported as
 such and never confused with "rejected". The contract has three transports:
 
-- an in-process Rust `Target` trait;
+- an in-process Rust `Adapter` trait;
 - a binary wire protocol between the host and a worker process, specified normatively in
-  [spec/target-protocol.md](spec/target-protocol.md) (version 2) and implemented in `certfuzz_target::codec`;
-- a C ABI (`adapters/c/include/certfuzz_target.h`) between a generic C worker, which speaks the wire protocol, and a
+  [spec/adapter-protocol.md](spec/adapter-protocol.md) (version 2) and implemented in `certfuzz_adapter::codec`;
+- a C ABI (`adapters/c/include/certfuzz_adapter.h`) between a generic C worker, which speaks the wire protocol, and a
   small shim for one library.
 
 ### Hosts
@@ -174,9 +174,9 @@ replayable example each. The profiles are `rfc5280`, `br-leaf`, `br-intermediate
 
 ```
 crates/certfuzz          the library: asn1, engine, pki, host, diff; io (planned) and cli (placeholder)
-crates/certfuzz-target   the target contract and the wire protocol codec
+crates/certfuzz-adapter  the adapter contract and the wire protocol codec
 xtask                    cargo xtask: CI, layering checks, Duvet gate, spec and C library fetching, C builds
-spec/target-protocol.md  normative wire protocol specification
+spec/adapter-protocol.md normative wire protocol specification
 adapters/rust            separate workspace: the Rust adapters and the certfuzz-rust runner
 adapters/c               C ABI header, generic C worker, dummy shim, AWS-LC/OpenSSL/BoringSSL shims, probe
 .duvet                   Duvet configuration, pinned specification texts and snapshot
@@ -304,13 +304,13 @@ path-building budgets.
 
 ### C adapters
 
-`adapters/c` holds the C side of the process transport. `include/certfuzz_target.h` is the ABI between the generic
+`adapters/c` holds the C side of the process transport. `include/certfuzz_adapter.h` is the ABI between the generic
 worker (`worker/`: the framing loop in `worker.c`, the verdict encoder behind the sink API in `sink.c`, the byte
 primitives in `wire.c`) and a shim for one library. `dummy/shim.c` is a shim that wraps no library and does what the
 bytes of the request say (accept with a field view, reject, crash, hang, break the sink rules; a path request is
 answered with the chain `[leaf, anchors[0]]`, or, for the leaf `describe`, with a reject that spells out everything
 the worker decoded of it). The table of the ABI ends in the `path` slot, which a shim built against the first header
-lacks (its `struct_size` is `CERTFUZZ_TARGET_V1_BASE_SIZE`): the worker accepts such a shim and stops with an error if
+lacks (its `struct_size` is `CERTFUZZ_ADAPTER_V1_BASE_SIZE`): the worker accepts such a shim and stops with an error if
 it declares the path operation anyway.
 
 `aws-lc/`, `openssl/` and `boringssl/` each hold a `shim.c`, the declaration of one library (name, version, the
@@ -353,10 +353,10 @@ AKIs that name a decoy counted, the rest asserted; `--nocapture` prints the numb
 item, the anchor checks, issuer matching by key identifier, BetterTLS's explicit path-building cases (none accepted
 that BetterTLS expects to fail) and the effect of the order of the intermediates. All three skip what is not built.
 
-### Target protocol
+### Adapter protocol
 
-`spec/target-protocol.md` is the normative specification of the wire protocol between the host and a worker process
-(framing, messages, id tables, limits, versioning); `certfuzz_target::codec` implements it, and workers in other
+`spec/adapter-protocol.md` is the normative specification of the wire protocol between the host and a worker process
+(framing, messages, id tables, limits, versioning); `certfuzz_adapter::codec` implements it, and workers in other
 languages are to be written from the text. Its tests pin every id and golden byte vector, so a change to the format
 shows up as a failing test and needs a new protocol version. Version 2 adds the path operation (`Request::Path`: a
 pool of certificates, the leaf, intermediates and anchors as indices, and a validation context of a time and optional

@@ -114,7 +114,7 @@ dependencies = [
 name = "certfuzz"
 version = "0.0.0"
 dependencies = [
- "certfuzz-target",
+ "certfuzz-adapter",
  "dsa",
  "ed25519-dalek",
  "ml-dsa",
@@ -131,11 +131,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "certfuzz-adapter"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "certfuzz-adapter-webpki"
 version = "0.0.0"
 dependencies = [
  "certfuzz",
- "certfuzz-target",
+ "certfuzz-adapter",
  "rustls-pki-types",
  "rustls-webpki",
 ]
@@ -145,7 +152,7 @@ name = "certfuzz-adapter-x509-cert"
 version = "0.0.0"
 dependencies = [
  "certfuzz",
- "certfuzz-target",
+ "certfuzz-adapter",
  "dsa",
  "ed25519-dalek",
  "ml-dsa",
@@ -164,7 +171,7 @@ name = "certfuzz-adapter-x509-parser"
 version = "0.0.0"
 dependencies = [
  "certfuzz",
- "certfuzz-target",
+ "certfuzz-adapter",
  "x509-parser",
 ]
 
@@ -173,19 +180,12 @@ name = "certfuzz-rust"
 version = "0.0.0"
 dependencies = [
  "certfuzz",
+ "certfuzz-adapter",
  "certfuzz-adapter-webpki",
  "certfuzz-adapter-x509-cert",
  "certfuzz-adapter-x509-parser",
- "certfuzz-target",
  "rand_core",
  "sha2",
-]
-
-[[package]]
-name = "certfuzz-target"
-version = "0.0.0"
-dependencies = [
- "thiserror",
 ]
 
 [[package]]

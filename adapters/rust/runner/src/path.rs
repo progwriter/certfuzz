@@ -19,7 +19,7 @@ use certfuzz::pki::{
     BETTERTLS, CHAIN, ChainContext, ChainProfile, Expectation, KeyKind, KeyPool, PathCase,
     PeerName, Purpose, bettertls_case_from_config, bettertls_cases,
 };
-use certfuzz_target::Op;
+use certfuzz_adapter::Op;
 
 use crate::{Options, Stats, Unreproduced, choices_text, cut, differential_for, read_replay};
 

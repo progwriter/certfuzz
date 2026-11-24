@@ -152,14 +152,14 @@ impl Request<'_> {
 
 /// An X.509 stack under test.
 ///
-/// The trait is object-safe. The harness calls [`handshake`](Target::handshake)
-/// once, then [`run`](Target::run) with batches of requests. It never sends a
+/// The trait is object-safe. The harness calls [`handshake`](Adapter::handshake)
+/// once, then [`run`](Adapter::run) with batches of requests. It never sends a
 /// request outside the declared [`Capabilities`](crate::Capabilities), so
 /// returning [`Verdict::Unsupported`] for a declared request is a contract
 /// violation. Adapters return [`Verdict`]s only; crashes and contract
 /// violations are recorded by the harness as [`Outcome`](crate::Outcome)s.
 /// Elapsed time is not part of the contract: it belongs to the host's report.
-pub trait Target {
+pub trait Adapter {
     /// Describe the target and what it can do.
     fn handshake(&self) -> Handshake;
 
@@ -177,7 +177,7 @@ mod tests {
 
     struct Dummy;
 
-    impl Target for Dummy {
+    impl Adapter for Dummy {
         fn handshake(&self) -> Handshake {
             Handshake {
                 contract_version: CONTRACT_VERSION,
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn target_is_object_safe_and_fills_one_verdict_per_request() {
-        let mut target: Box<dyn Target> = Box::new(Dummy);
+        let mut target: Box<dyn Adapter> = Box::new(Dummy);
         assert_eq!(target.handshake().contract_version, 1);
         let batch = [
             Request::Parse { der: &[] },

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The wire codec of the process transport.
 //!
-//! The format is specified in `spec/target-protocol.md`, which is normative;
+//! The format is specified in `spec/adapter-protocol.md`, which is normative;
 //! this module is the Rust implementation, and workers in other languages
 //! are written from the text. A stream starts with a
 //! preamble in each direction, then carries frames: a `u32` little-endian

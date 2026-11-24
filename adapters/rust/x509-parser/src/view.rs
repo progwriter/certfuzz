@@ -6,7 +6,7 @@
 //! anything left inside a SEQUENCE after its last element, so a slice can be
 //! shorter than the TLV it came from.
 
-use certfuzz_target::{
+use certfuzz_adapter::{
     Bytes, Extension, FieldView, Provenance, Reject, RejectClass, Time, Validity,
 };
 use x509_parser::asn1_rs::{FromDer as _, Header};
