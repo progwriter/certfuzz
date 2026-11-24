@@ -11,11 +11,11 @@
 //! case can have several, so an accepted chain is not compared with it: it
 //! must be a valid path of the graph (`ChainGraph::check_path`: issued in
 //! order by name and key, every rule of the search kept), and one that is
-//! not is a finding of its own ([`PathKind::InvalidChain`]). The host has
+//! not is a finding of its own ([`PathKind::InvalidChain`]). The driver has
 //! already checked that it starts at the leaf, ends at an anchor and passes
 //! only offered intermediates.
 
-use super::differential::{Differential, Host, Observed, violation_name};
+use super::differential::{Differential, Driver, Observed, violation_name};
 use super::path::{path_context, path_requirements};
 use super::path_model::{Explanation, PathClass, TargetModel};
 use super::path_report::{
@@ -31,7 +31,7 @@ use certfuzz_adapter::{
 
 const BATCH: u64 = 32;
 
-impl<H: Host> Differential<H> {
+impl<D: Driver> Differential<D> {
     /// Generates `count` chains of `profile`, the first of seed
     /// `first_seed` and the others of the seeds after it, with keys of
     /// `pool`, and runs them through every target that declares
@@ -85,9 +85,9 @@ impl<H: Host> Differential<H> {
             .collect();
         let mut per_target = Vec::new();
         let mut models = Vec::new();
-        for host in self.hosts_mut() {
-            models.push(TargetModel::of(host.handshake()));
-            per_target.push(run_host(host, cases, &pools, &contexts, &needs));
+        for driver in self.drivers_mut() {
+            models.push(TargetModel::of(driver.handshake()));
+            per_target.push(run_driver(driver, cases, &pools, &contexts, &needs));
         }
         let names = self.names();
         let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
@@ -109,14 +109,14 @@ impl<H: Host> Differential<H> {
     }
 }
 
-fn run_host<H: Host>(
-    host: &mut H,
+fn run_driver<D: Driver>(
+    driver: &mut D,
     cases: &[PathCase],
     pools: &[Vec<&[u8]>],
     contexts: &[PathContext],
     needs: &[PathRequirements],
 ) -> Vec<Observed> {
-    let caps = host.handshake().capabilities.clone();
+    let caps = driver.handshake().capabilities.clone();
     let mut results: Vec<Option<Observed>> = vec![None; cases.len()];
     let mut batch = Vec::new();
     let mut requirements = Vec::new();
@@ -142,7 +142,7 @@ fn run_host<H: Host>(
     let mut outcomes = if batch.is_empty() {
         Vec::new()
     } else {
-        host.run_gated(&batch, &requirements)
+        driver.run_gated(&batch, &requirements)
     };
     if outcomes.len() != slots.len() {
         let violation = Violation::WrongVerdictCount {
@@ -370,7 +370,7 @@ mod tests {
         sent: usize,
     }
 
-    impl Host for Mock {
+    impl Driver for Mock {
         fn handshake(&self) -> &Handshake {
             &self.handshake
         }
@@ -721,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_that_returns_too_few_outcomes_violates_for_every_case() {
+    fn a_driver_that_returns_too_few_outcomes_violates_for_every_case() {
         let pool = KeyPool::new(41);
         let profile = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
         let cases: Vec<PathCase> = (0..200)
@@ -734,7 +734,7 @@ mod tests {
             .take(3)
             .collect();
         struct Short(Handshake);
-        impl Host for Short {
+        impl Driver for Short {
             fn handshake(&self) -> &Handshake {
                 &self.0
             }

@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use certfuzz::diff::{Differential, Host, Observed, PathKind, PathReport, TargetModel};
+use certfuzz::diff::{Differential, Driver, Observed, PathKind, PathReport, TargetModel};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{ChainProfile, KeyKind, KeyPool, PathCase, bettertls_cases};
 use certfuzz_adapter::{Outcome, Verdict};
@@ -38,7 +38,7 @@ const PATH_TARGETS: [&str; 4] = ["rustls-webpki", "aws-lc", "openssl", "boringss
 
 /// The differential over every target with path validation; the C
 /// libraries whose worker is not built are left out with a note.
-fn differential() -> Differential<Box<dyn Host>> {
+fn differential() -> Differential<Box<dyn Driver>> {
     let options = options();
     let plan = plan(&options).expect("a plan");
     for note in &plan.skipped {
@@ -75,7 +75,10 @@ struct Model {
     wrong: Vec<String>,
 }
 
-fn run(differential: &mut Differential<Box<dyn Host>>, cases: &[PathCase]) -> (PathReport, Model) {
+fn run(
+    differential: &mut Differential<Box<dyn Driver>>,
+    cases: &[PathCase],
+) -> (PathReport, Model) {
     let models: Vec<(String, TargetModel)> = differential
         .handshakes()
         .iter()

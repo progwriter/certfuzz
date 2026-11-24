@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The generic C worker (`adapters/c/worker`) with the dummy shim, through
-//! `host::process` and over raw streams, against the Rust codec.
+//! `driver::subprocess` and over raw streams, against the Rust codec.
 //!
 //! The worker is built by `cargo xtask build-c-adapters` (a step of
 //! `cargo xtask ci`) in a plain and in an AddressSanitizer + UBSan variant.
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use certfuzz::host::process::{Process, ProcessLimits};
+use certfuzz::driver::{Subprocess, SubprocessLimits};
 use certfuzz_adapter::codec::{self, Batch, Hello, Limits, Message};
 use certfuzz_adapter::{
     BasicConstraints, Bytes, Capabilities, Extension, Feature, Field, FieldView, GeneralName,
@@ -63,15 +63,15 @@ fn command(path: &PathBuf) -> Command {
     cmd
 }
 
-fn limits() -> ProcessLimits {
-    ProcessLimits {
+fn limits() -> SubprocessLimits {
+    SubprocessLimits {
         request_timeout: GENEROUS,
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     }
 }
 
-fn host(path: &PathBuf) -> Process {
-    Process::spawn(command(path), limits()).expect("the worker starts")
+fn driver(path: &PathBuf) -> Subprocess {
+    Subprocess::spawn(command(path), limits()).expect("the worker starts")
 }
 
 /// Runs `test` once for each built variant.
@@ -151,8 +151,8 @@ fn crash_detail(outcome: &Outcome) -> &str {
 #[test]
 fn the_handshake_is_the_static_declaration_of_the_shim() {
     each_variant(|path| {
-        let host = host(path);
-        let h = host.handshake();
+        let driver = driver(path);
+        let h = driver.handshake();
         assert_eq!((h.name.as_str(), h.version.as_str()), ("dummy", "0"));
         assert_eq!(h.build, "certfuzz C worker test shim");
         let caps: &Capabilities = &h.capabilities;
@@ -213,23 +213,23 @@ fn views_round_trip_through_the_c_encoder_and_the_rust_decoder() {
             &long,
         ];
         let batch: Vec<Request<'_>> = inputs.iter().map(|d| parse(d)).collect();
-        let mut host = host(path);
-        let outcomes = host.run(&batch);
+        let mut driver = driver(path);
+        let outcomes = driver.run(&batch);
         let expected: Vec<Outcome> = inputs.iter().map(|d| accepted(expected_view(d))).collect();
         assert_eq!(outcomes, expected);
-        assert_eq!(host.restarts(), 0);
+        assert_eq!(driver.restarts(), 0);
     });
 }
 
 #[test]
 fn rejects_unsupported_and_verifies_are_decoded() {
     each_variant(|path| {
-        let mut host = host(path);
+        let mut driver = driver(path);
         let verify = |cert| Request::Verify {
             cert,
             issuer_spki: b"\x30\x00",
         };
-        let outcomes = host.run(&[
+        let outcomes = driver.run(&[
             parse(b"reject"),
             parse(b"reject-binary"),
             verify(b"fine"),
@@ -269,15 +269,15 @@ fn rejects_unsupported_and_verifies_are_decoded() {
             outcomes[5],
             Outcome::Returned(Verdict::Accept(Response::Verified))
         );
-        assert_eq!(host.restarts(), 0);
+        assert_eq!(driver.restarts(), 0);
     });
 }
 
 #[test]
-fn a_field_the_shim_leaves_out_is_the_hosts_violation() {
+fn a_field_the_shim_leaves_out_is_the_drivers_violation() {
     each_variant(|path| {
-        let mut host = host(path);
-        let outcomes = host.run(&[parse(b"missing-serial"), parse(b"x")]);
+        let mut driver = driver(path);
+        let outcomes = driver.run(&[parse(b"missing-serial"), parse(b"x")]);
         assert_eq!(
             outcomes[0],
             Outcome::Violation(Violation::FieldViewMismatch(Field::Serial))
@@ -289,11 +289,11 @@ fn a_field_the_shim_leaves_out_is_the_hosts_violation() {
 #[test]
 fn text_printed_by_the_shim_does_not_reach_the_stream() {
     each_variant(|path| {
-        let mut host = host(path);
-        let outcomes = host.run(&[parse(b"stdout-noise"), parse(b"x")]);
+        let mut driver = driver(path);
+        let outcomes = driver.run(&[parse(b"stdout-noise"), parse(b"x")]);
         assert_eq!(outcomes[0], accepted(expected_view(b"stdout-noise")));
         assert_eq!(outcomes[1], accepted(expected_view(b"x")));
-        assert_eq!(host.restarts(), 0);
+        assert_eq!(driver.restarts(), 0);
     });
 }
 
@@ -304,13 +304,13 @@ fn a_large_batch_is_answered_in_order() {
             .map(|i| i.to_le_bytes()[..=(i % 3) as usize].to_vec())
             .collect();
         let batch: Vec<Request<'_>> = inputs.iter().map(|d| parse(d)).collect();
-        let mut host = host(path);
-        let outcomes = host.run(&batch);
+        let mut driver = driver(path);
+        let outcomes = driver.run(&batch);
         assert_eq!(outcomes.len(), batch.len());
         for (d, outcome) in inputs.iter().zip(&outcomes) {
             assert_eq!(outcome, &accepted(expected_view(d)));
         }
-        assert_eq!(host.restarts(), 0);
+        assert_eq!(driver.restarts(), 0);
     });
 }
 
@@ -318,12 +318,12 @@ fn a_large_batch_is_answered_in_order() {
 fn a_verdict_that_does_not_fit_max_frame_is_an_error_not_a_truncation() {
     each_variant(|path| {
         let big = vec![7_u8; 20_000];
-        let limits = ProcessLimits {
+        let limits = SubprocessLimits {
             max_frame: 1 << 16,
             ..limits()
         };
-        let mut host = Process::spawn(command(path), limits).expect("starts");
-        let outcomes = host.run(&[parse(b"x"), parse(&big), parse(b"y")]);
+        let mut driver = Subprocess::spawn(command(path), limits).expect("starts");
+        let outcomes = driver.run(&[parse(b"x"), parse(&big), parse(b"y")]);
         assert_eq!(outcomes[0], accepted(expected_view(b"x")));
         assert!(
             crash_detail(&outcomes[1]).contains("does not fit max_frame"),
@@ -337,15 +337,15 @@ fn a_verdict_that_does_not_fit_max_frame_is_an_error_not_a_truncation() {
 #[test]
 fn a_crash_is_replayed_alone_and_stands_when_it_repeats() {
     each_variant(|path| {
-        let mut host = host(path);
-        let outcomes = host.run(&[parse(b"x"), parse(b"abort"), parse(b"y")]);
+        let mut driver = driver(path);
+        let outcomes = driver.run(&[parse(b"x"), parse(b"abort"), parse(b"y")]);
         assert_eq!(outcomes[0], accepted(expected_view(b"x")));
         assert_eq!(outcomes[2], accepted(expected_view(b"y")));
         let detail = crash_detail(&outcomes[1]);
         assert!(detail.contains("SIGABRT"), "{detail}");
         assert!(detail.contains("stderr: boom"), "{detail}");
-        assert_eq!(host.restarts(), 2);
-        assert!(host.unreproduced().is_none());
+        assert_eq!(driver.restarts(), 2);
+        assert!(driver.unreproduced().is_none());
     });
 }
 
@@ -353,8 +353,8 @@ fn a_crash_is_replayed_alone_and_stands_when_it_repeats() {
 fn a_segfault_and_a_silent_exit_are_crashes() {
     // The sanitizers handle SIGSEGV themselves, so only the plain build.
     if let Some(path) = binary("plain") {
-        let mut host = host(&path);
-        let outcomes = host.run(&[parse(b"segv"), parse(b"exit"), parse(b"x")]);
+        let mut driver = driver(&path);
+        let outcomes = driver.run(&[parse(b"segv"), parse(b"exit"), parse(b"x")]);
         assert!(
             crash_detail(&outcomes[0]).contains("SIGSEGV"),
             "{:?}",
@@ -373,12 +373,12 @@ fn a_segfault_and_a_silent_exit_are_crashes() {
 fn the_worker_makes_itself_not_dumpable_unless_core_dumps_are_on() {
     each_variant(|path| {
         let dumpable = |core_dumps: bool| {
-            let limits = ProcessLimits {
+            let limits = SubprocessLimits {
                 core_dumps,
                 ..limits()
             };
-            let mut host = Process::spawn(command(path), limits).expect("the worker starts");
-            match host.run(&[parse(b"dumpable")]).remove(0) {
+            let mut driver = Subprocess::spawn(command(path), limits).expect("the worker starts");
+            match driver.run(&[parse(b"dumpable")]).remove(0) {
                 Outcome::Returned(Verdict::Reject(Reject { detail, .. })) => detail,
                 other => panic!("{other:?}"),
             }
@@ -391,12 +391,12 @@ fn the_worker_makes_itself_not_dumpable_unless_core_dumps_are_on() {
 #[test]
 fn a_hang_is_a_timeout_and_the_rest_runs_on_a_new_worker() {
     each_variant(|path| {
-        let limits = ProcessLimits {
+        let limits = SubprocessLimits {
             request_timeout: TIMEOUT,
-            ..ProcessLimits::default()
+            ..SubprocessLimits::default()
         };
-        let mut host = Process::spawn(command(path), limits).expect("the worker starts");
-        let outcomes = host.run(&[parse(b"x"), parse(b"hang"), parse(b"y")]);
+        let mut driver = Subprocess::spawn(command(path), limits).expect("the worker starts");
+        let outcomes = driver.run(&[parse(b"x"), parse(b"hang"), parse(b"y")]);
         assert_eq!(outcomes[0], accepted(expected_view(b"x")));
         assert!(
             matches!(outcomes[1], Outcome::Timeout { .. }),
@@ -404,15 +404,15 @@ fn a_hang_is_a_timeout_and_the_rest_runs_on_a_new_worker() {
             outcomes[1]
         );
         assert_eq!(outcomes[2], accepted(expected_view(b"y")));
-        assert_eq!(host.restarts(), 1);
+        assert_eq!(driver.restarts(), 1);
     });
 }
 
 #[test]
 fn a_shim_that_breaks_the_sink_rules_gets_an_error_frame() {
     each_variant(|path| {
-        let mut host = host(path);
-        let outcomes = host.run(&[
+        let mut driver = driver(path);
+        let outcomes = driver.run(&[
             parse(b"no-verdict"),
             parse(b"twice"),
             parse(b"bad-tag"),
@@ -438,9 +438,9 @@ fn a_shim_that_breaks_the_sink_rules_gets_an_error_frame() {
 #[test]
 fn close_says_bye_and_the_worker_leaves_cleanly() {
     each_variant(|path| {
-        let mut host = host(path);
-        host.run(&[parse(b"x")]);
-        let status = host.close().expect("a worker was running");
+        let mut driver = driver(path);
+        driver.run(&[parse(b"x")]);
+        let status = driver.close().expect("a worker was running");
         assert!(status.success(), "{status}");
     });
 }
@@ -530,11 +530,11 @@ fn path_requests_round_trip_through_the_c_decoder_and_the_shim() {
     }
     each_variant(|path| {
         let mut r = Xorshift(0x2545_f491_4f6c_dd1d);
-        let mut host = host(path);
+        let mut driver = driver(path);
         for round in 0..200 {
             let pool = 1 + r.below(5);
             let leaf = r.index(pool);
-            // The host does not send a pool with two equal certificates, so
+            // The driver does not send a pool with two equal certificates, so
             // each starts with its index.
             let mut certs: Vec<Vec<u8>> = (0..pool)
                 .map(|i| [vec![u8::try_from(i).unwrap()], r.bytes(12)].concat())
@@ -587,19 +587,19 @@ fn path_requests_round_trip_through_the_c_decoder_and_the_shim() {
             };
             let expected = describe(&slices, leaf, &intermediates, &anchors, &context);
             assert_eq!(
-                host.run(&[request]),
+                driver.run(&[request]),
                 [path_reject(expected)],
                 "round {round}"
             );
         }
-        assert_eq!(host.restarts(), 0);
+        assert_eq!(driver.restarts(), 0);
     });
 }
 
 #[test]
 fn a_path_is_answered_with_a_chain_or_the_ways_a_shim_can_fail() {
     each_variant(|path| {
-        let mut host = host(path);
+        let mut driver = driver(path);
         let context = bare_context();
         // A macro, so that the pool lives as long as the statement.
         macro_rules! path_of {
@@ -615,7 +615,7 @@ fn a_path_is_answered_with_a_chain_or_the_ways_a_shim_can_fail() {
         }
         let chain =
             |c: Option<Vec<u32>>| Outcome::Returned(Verdict::Accept(Response::Path { chain: c }));
-        let outcomes = host.run(&[
+        let outcomes = driver.run(&[
             path_of!(b"fine", &[0]),
             path_of!(b"fine", &[]),
             path_of!(b"reject", &[0]),
@@ -638,8 +638,8 @@ fn a_path_is_answered_with_a_chain_or_the_ways_a_shim_can_fail() {
                 detail: "rejected".to_owned()
             }))
         );
-        // The shim declares ReportsChain, so what the host checks is the
-        // chain, whose breaches the host reports.
+        // The shim declares ReportsChain, so what the driver checks is the
+        // chain, whose breaches the driver reports.
         assert_eq!(
             outcomes[3],
             Outcome::Violation(Violation::BadChain(
@@ -656,14 +656,14 @@ fn a_path_is_answered_with_a_chain_or_the_ways_a_shim_can_fail() {
             Outcome::Violation(Violation::UnsupportedButDeclared)
         );
         assert_eq!(outcomes[6], chain(Some(vec![1, 0])));
-        assert_eq!(host.restarts(), 0);
+        assert_eq!(driver.restarts(), 0);
     });
 }
 
 #[test]
 fn a_shim_that_breaks_the_rules_of_a_path_gets_an_error_frame() {
     each_variant(|path| {
-        let mut host = host(path);
+        let mut driver = driver(path);
         let context = bare_context();
         macro_rules! path_of {
             ($leaf_cert:expr) => {
@@ -676,7 +676,7 @@ fn a_shim_that_breaks_the_rules_of_a_path_gets_an_error_frame() {
                 }
             };
         }
-        let outcomes = host.run(&[
+        let outcomes = driver.run(&[
             path_of!(b"no-verdict"),
             path_of!(b"twice"),
             path_of!(b"fine"),
@@ -698,7 +698,7 @@ fn a_shim_that_breaks_the_rules_of_a_path_gets_an_error_frame() {
         );
         // cf_accept is not how a path is answered, and cf_path_ok is not how
         // anything else is.
-        let outcomes = host.run(&[parse(b"fine"), path_of!(b"fine")]);
+        let outcomes = driver.run(&[parse(b"fine"), path_of!(b"fine")]);
         assert!(matches!(outcomes[0], Outcome::Returned(_)));
     });
 }
@@ -783,11 +783,11 @@ enum End {
     Clean,
     /// The worker stops with an ERROR frame.
     Error,
-    /// The host's ERROR: the worker stops without answering.
+    /// The driver's ERROR: the worker stops without answering.
     Silent,
 }
 
-/// What the spec obliges a worker to do with a stream from the host.
+/// What the spec obliges a worker to do with a stream from the driver.
 #[derive(Debug, PartialEq)]
 struct Model {
     end: End,
@@ -1177,11 +1177,11 @@ fn crafted_violations_of_the_session_are_errors() {
         ("preamble only", codec::encode_preamble().to_vec()),
         ("bad magic", b"CFZ2\x01\x00".to_vec()),
         (
-            "host version 0",
+            "driver version 0",
             [&b"CFZ1\x00\x00"[..], &hello_bytes].concat(),
         ),
         (
-            "host version 9",
+            "driver version 9",
             [&b"CFZ1\x09\x00"[..], &hello_bytes].concat(),
         ),
         (
@@ -1193,10 +1193,10 @@ fn crafted_violations_of_the_session_are_errors() {
             [&codec::encode_preamble()[..], &frame(7, &[])].concat(),
         ),
         ("a second HELLO", with_hello(&hello_bytes)),
-        ("BATCH_END from the host", with_hello(&frame(5, &[]))),
-        ("VERDICT from the host", with_hello(&frame(4, &[0; 5]))),
+        ("BATCH_END from the driver", with_hello(&frame(5, &[]))),
+        ("VERDICT from the driver", with_hello(&frame(4, &[0; 5]))),
         ("BYE with a payload", with_hello(&frame(7, &[0]))),
-        ("ERROR from the host", with_hello(&frame(6, b"nope"))),
+        ("ERROR from the driver", with_hello(&frame(6, b"nope"))),
         ("ERROR that is not UTF-8", with_hello(&frame(6, &[0xff]))),
         ("unknown message type", with_hello(&frame(8, &[]))),
         ("type 0", with_hello(&frame(0, &[]))),

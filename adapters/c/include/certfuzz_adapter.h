@@ -30,7 +30,7 @@
  * name tag above 30, no verdict at all) are a bug of the
  * shim: the worker sends ERROR and exits. The worker does not compare the
  * fields with the handshake: a field that is declared and left out, or
- * reported and not declared, is a contract violation that the host reports.
+ * reported and not declared, is a contract violation that the driver reports.
  */
 #ifndef CERTFUZZ_ADAPTER_H
 #define CERTFUZZ_ADAPTER_H
@@ -239,7 +239,7 @@ typedef struct certfuzz_adapter_v1 {
 	/*
 	 * Build and validate a chain from the certificate certs[leaf] to a trust
 	 * anchor (spec 5.7). certs is the pool of cert_count certificates, in the
-	 * order the host gave them. The three index lists hold indices into it
+	 * order the driver gave them. The three index lists hold indices into it
 	 * (all below cert_count): the intermediates offered, in order, and the
 	 * trust anchors, in order; a list that is empty may be NULL. context is
 	 * never NULL. Answer with
@@ -268,7 +268,7 @@ void cf_accept(cf_sink *sink);
 /* A path was built and validated (answers a path request only). chain is the
  * chain the target built, as len indices into the pool of the request, from the
  * leaf to the anchor: the first is the leaf, and every one is below the
- * pool's size, which the host checks. A target that declares
+ * pool's size, which the driver checks. A target that declares
  * CF_FEATURE_REPORTS_CHAIN passes it always; one that does not passes NULL
  * (with len 0). */
 void cf_path_ok(cf_sink *sink, const uint32_t *chain, size_t len);

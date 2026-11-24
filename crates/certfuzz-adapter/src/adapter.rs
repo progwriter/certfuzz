@@ -121,7 +121,7 @@ pub enum Request<'a> {
     /// `certs.len()` and the peer name is well formed
     /// ([`PeerName::validate`]), which the codec checks, and no two
     /// certificates of the pool are equal, so that a target maps a certificate it chose back to
-    /// one index; the hosts run neither kind of request and report it as not
+    /// one index; the drivers run neither kind of request and report it as not
     /// run.
     Path {
         /// The pool: every certificate DER of the case.
@@ -158,7 +158,7 @@ impl Request<'_> {
 /// returning [`Verdict::Unsupported`] for a declared request is a contract
 /// violation. Adapters return [`Verdict`]s only; crashes and contract
 /// violations are recorded by the harness as [`Outcome`](crate::Outcome)s.
-/// Elapsed time is not part of the contract: it belongs to the host's report.
+/// Elapsed time is not part of the contract: it belongs to the driver's report.
 pub trait Adapter {
     /// Describe the target and what it can do.
     fn handshake(&self) -> Handshake;
@@ -166,7 +166,7 @@ pub trait Adapter {
     /// Answer every request of `batch`, in order, by appending exactly
     /// `batch.len()` verdicts to `out`. The vector is not cleared first. If
     /// the call panics, what `out` holds beyond its original length is
-    /// unspecified and the host truncates it.
+    /// unspecified and the driver truncates it.
     fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>);
 }
 

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use certfuzz::host::process::{Process, ProcessLimits};
+use certfuzz::driver::{Subprocess, SubprocessLimits};
 use certfuzz_adapter::{Outcome, Request};
 
 fn threads() -> usize {
@@ -66,31 +66,31 @@ fn killing_or_closing_a_worker_kills_the_helpers_it_started_and_ends_every_threa
     let dir = std::env::temp_dir().join(format!("cf-group-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("creates a directory");
     let base = threads();
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         request_timeout: Duration::from_millis(300),
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     };
 
     // A hang: the worker is killed after the deadline.
     let pidfile = dir.join("timeout.pid");
-    let mut host = Process::spawn(wrapped(&pidfile), limits).expect("starts");
-    let outcomes = host.run(&[Request::Parse { der: b"hang" }]);
+    let mut driver = Subprocess::spawn(wrapped(&pidfile), limits).expect("starts");
+    let outcomes = driver.run(&[Request::Parse { der: b"hang" }]);
     assert!(
         matches!(outcomes[0], Outcome::Timeout { .. }),
         "{outcomes:?}"
     );
     let helper = helper_pid(&pidfile);
     wait_until("the helper after a timeout", || gone(helper));
-    drop(host);
+    drop(driver);
     wait_until("the threads after a timeout", || threads() == base);
 
     // A clean end: the worker leaves after BYE, its helper must not stay.
     let pidfile = dir.join("close.pid");
-    let mut host = Process::spawn(wrapped(&pidfile), limits).expect("starts");
-    host.run(&[Request::Parse { der: b"accept" }]);
+    let mut driver = Subprocess::spawn(wrapped(&pidfile), limits).expect("starts");
+    driver.run(&[Request::Parse { der: b"accept" }]);
     let helper = helper_pid(&pidfile);
     assert!(!gone(helper), "the helper runs while the worker does");
-    assert!(host.close().expect("a worker was running").success());
+    assert!(driver.close().expect("a worker was running").success());
     wait_until("the helper after close", || gone(helper));
     wait_until("the threads after close", || threads() == base);
 

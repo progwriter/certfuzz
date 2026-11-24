@@ -29,7 +29,7 @@ cast_possible_wrap = "warn"
 manual_let_else = "warn"
 semicolon_if_nothing_returned = "warn"
 
-# The panic strategy must stay `unwind`: the host contains a panic in an
+# The panic strategy must stay `unwind`: the driver contains a panic in an
 # adapter and reports it as a crash outcome. `cargo xtask adapters` rejects
 # `panic = "abort"` in any profile of either workspace; no profile is set here.
 

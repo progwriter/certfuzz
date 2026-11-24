@@ -87,15 +87,15 @@ a target declares the operations, algorithms, key sizes and features it supports
 such and never confused with "rejected". The contract has three transports:
 
 - an in-process Rust `Adapter` trait;
-- a binary wire protocol between the host and a worker process, specified normatively in
+- a binary wire protocol between the driver and a worker process, specified normatively in
   [spec/adapter-protocol.md](spec/adapter-protocol.md) (version 2) and implemented in `certfuzz_adapter::codec`;
 - a C ABI (`adapters/c/include/certfuzz_adapter.h`) between a generic C worker, which speaks the wire protocol, and a
   small shim for one library.
 
-### Hosts
+### Drivers
 
-`certfuzz::host` runs targets. The in-process host contains unwinding panics. The subprocess host (feature
-`host-subprocess`) starts a worker in its own process group, applies a deadline to each verdict, captures crashes with
+`certfuzz::driver` runs targets. The in-process driver contains unwinding panics. The subprocess driver (feature
+`driver-subprocess`) starts a worker in its own process group, applies a deadline to each verdict, captures crashes with
 the exit status and the end of stderr and replays them on a fresh worker, limits the worker's address space on Linux,
 and reports any break of the protocol as a contract violation, separately from the target's verdicts.
 
@@ -173,7 +173,7 @@ replayable example each. The profiles are `rfc5280`, `br-leaf`, `br-intermediate
 ## Workspace layout
 
 ```
-crates/certfuzz          the library: asn1, engine, pki, host, diff; io (planned) and cli (placeholder)
+crates/certfuzz          the library: asn1, engine, pki, driver, diff; io (planned) and cli (placeholder)
 crates/certfuzz-adapter  the adapter contract and the wire protocol codec
 xtask                    cargo xtask: CI, layering checks, Duvet gate, spec and C library fetching, C builds
 spec/adapter-protocol.md normative wire protocol specification
@@ -184,8 +184,8 @@ docs/prior-work.md       the survey of prior work the design is based on
 ```
 
 The modules of `crates/certfuzz` form a DAG that `cargo xtask check-layers` enforces: `asn1` and `engine` use no other
-module, `pki` uses both, `host` uses only the contract, `diff` uses the contract, `engine`, `pki`, `asn1` and `io`, and
-`cli` may use everything.
+module, `pki` uses both, `driver` uses only the contract, `diff` uses the contract, `engine`, `pki`, `asn1` and `io`,
+and `cli` may use everything.
 
 ## Development
 
@@ -342,10 +342,10 @@ about 2 minutes; warm: under a second).
 -std=c11`) into `target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan)
 variant; `ci` runs it as the `c-adapters` step before the tests.
 
-`crates/certfuzz/tests/c_worker.rs` (feature `host-subprocess`) runs the dummy worker through `host::process`, feeds
-the sanitized worker every truncation and single-octet mutation of a session, and compares what it does with the Rust
-codec's reading of the same bytes. `adapters/rust/runner/tests/c_targets.rs` runs the worker of each built library
-through `host::process` on certificates of every key kind (field view against `certfuzz::asn1`, every declared
+`crates/certfuzz/tests/c_worker.rs` (feature `driver-subprocess`) runs the dummy worker through `driver::subprocess`,
+feeds the sanitized worker every truncation and single-octet mutation of a session, and compares what it does with the
+Rust codec's reading of the same bytes. `adapters/rust/runner/tests/c_targets.rs` runs the worker of each built library
+through `driver::subprocess` on certificates of every key kind (field view against `certfuzz::asn1`, every declared
 algorithm and RSA size bound, trailing data, a set of known behaviours of the libraries, and a mutation loop whose
 length `CERTFUZZ_C_MUTATIONS` raises). `adapters/rust/runner/tests/c_path.rs` runs their path operation the same way
 on chain cases: the declaration, 1000 generated chains against the generator's expectation (greedy issuer choices and
@@ -355,22 +355,22 @@ that BetterTLS expects to fail) and the effect of the order of the intermediates
 
 ### Adapter protocol
 
-`spec/adapter-protocol.md` is the normative specification of the wire protocol between the host and a worker process
+`spec/adapter-protocol.md` is the normative specification of the wire protocol between the driver and a worker process
 (framing, messages, id tables, limits, versioning); `certfuzz_adapter::codec` implements it, and workers in other
 languages are to be written from the text. Its tests pin every id and golden byte vector, so a change to the format
 shows up as a failing test and needs a new protocol version. Version 2 adds the path operation (`Request::Path`: a
 pool of certificates, the leaf, intermediates and anchors as indices, and a validation context of a time and optional
-purpose, peer name, depth and policy inputs); the host speaks 1 and 2, never sends a path to a worker of version 1
+purpose, peer name, depth and policy inputs); the driver speaks 1 and 2, never sends a path to a worker of version 1
 (`NotRun`) and refuses a version 1 handshake that declares one. `PathRequirements::new` computes what a path request
 needs: the features its context asks for, and the algorithms of the edges, which the caller passes.
 
-`certfuzz::host::process::Process` (feature `host-subprocess`) is the host side. It starts a worker over pipes in its
+`certfuzz::driver::Subprocess` (feature `driver-subprocess`) is the driver side. It starts a worker over pipes in its
 own process group (killing a worker kills what it started, also when the worker has died and a helper holds its
 output; a helper that calls `setsid()` or double-forks leaves the group and escapes the kill) and applies a deadline
 to each verdict (`Outcome::Timeout`, which carries the configured deadline; the worker is killed and replaced). It
 reports a crash with the exit status and the end of stderr (`Outcome::Crash`, replayed alone on a new worker and kept
 in `unreproduced()` if the replay does not crash), limits the worker's address space on Linux with `prlimit`
-(`memory_bytes`; an abort whose own stderr mentions an allocation failure, or a SIGKILL the host did not send, is
+(`memory_bytes`; an abort whose own stderr mentions an allocation failure, or a SIGKILL the driver did not send, is
 `Outcome::Resource`; a request's own stderr is what follows the stderr marker a worker writes before each frame, spec
 section 9) and its core dumps (off unless `core_dumps`: `RLIMIT_CORE` 0 and the last argument `--no-core-dumps`, on
 which the worker makes itself not dumpable, since a `core_pattern` that pipes to systemd-coredump ignores
@@ -378,9 +378,9 @@ which the worker makes itself not dumpable, since a `core_pattern` that pipes to
 version 1 session, a verdict that uses what version 2 added as a `Violation`. A worker that cannot be restarted, more
 than `max_restarts` restarts in one run, a request that does not fit `max_frame`, a path request on a version 1
 session and a path request the contract does not allow (an index outside its pool, two equal certificates in it, an
-invalid peer name; the in-process host refuses the same) give `Outcome::NotRun`, a problem of the host or its caller
+invalid peer name; the in-process driver refuses the same) give `Outcome::NotRun`, a problem of the driver or its caller
 that reports count and never group. The feature also builds `cf-test-worker`
-(`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/process.rs`.
+(`crates/certfuzz/tests/bin/worker.rs`), the misbehaving worker of `tests/subprocess.rs`.
 
 ### Spec traceability
 

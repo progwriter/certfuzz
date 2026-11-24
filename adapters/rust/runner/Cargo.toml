@@ -2,7 +2,7 @@
 
 [package]
 name = "certfuzz-rust"
-description = "Runner binary that hosts the Rust stack adapters"
+description = "Runner binary that drives the Rust stack adapters"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,7 +24,7 @@ certfuzz = { path = "../../../crates/certfuzz", default-features = false, featur
     "ml-dsa",
     "dsa",
     "weak-crypto",
-    "host-subprocess",
+    "driver-subprocess",
 ] }
 
 [dev-dependencies]

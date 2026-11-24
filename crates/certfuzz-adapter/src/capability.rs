@@ -141,7 +141,7 @@ impl SigAlg {
 pub struct KeySizes {
     /// The smallest key size for which the target verifies a valid
     /// signature, in bits. It is not a policy minimum: a signature does not
-    /// fit in a smaller modulus, so for the keys a host makes the two
+    /// fit in a smaller modulus, so for the keys a driver makes the two
     /// coincide.
     pub min_bits: u32,
     /// The largest key size accepted, in bits.
@@ -338,7 +338,7 @@ impl PathRequirements {
 }
 
 /// What a request needs from a target, as far as the request alone does not
-/// tell: the host uses it to find out whether an `Unsupported` answer to the
+/// tell: the driver uses it to find out whether an `Unsupported` answer to the
 /// request breaks the declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Requirement {

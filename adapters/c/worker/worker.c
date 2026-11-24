@@ -5,7 +5,7 @@
  * answers to requests are built in sink.c and the byte primitives are in
  * wire.c. It must not contain anything specific to an X.509 library.
  *
- * Every length and count read from the host is checked against the limits
+ * Every length and count read from the driver is checked against the limits
  * and the octets that remain before it is used, a BATCH is validated whole
  * before its first request runs, and the payload buffer grows with the octets
  * that arrive, not with the length a header claims.
@@ -86,8 +86,8 @@ static bool write_all(const uint8_t *p, size_t n)
 
 /* Writes the stderr marker of the next frame (spec section 9): whatever
  * the shim or its library wrote to stdout (which is stderr here) or stderr
- * goes out first, so the host can tell which request wrote it. A failed
- * write is not fatal: the host then falls back to a guess. */
+ * goes out first, so the driver can tell which request wrote it. A failed
+ * write is not fatal: the driver then falls back to a guess. */
 static void stderr_marker(void)
 {
 	static const uint8_t marker[] = CF_STDERR_MARKER;
@@ -243,9 +243,9 @@ static void read_preamble(void)
 		fatal("bad magic in the preamble");
 	version = (unsigned)pre[4] | (unsigned)pre[5] << 8;
 	/* The worker implements version 2 only: it answers with it, and stops
-	 * if the host's newest is older. */
+	 * if the driver's newest is older. */
 	if (version < PROTOCOL_VERSION)
-		fatal("the host speaks no protocol version this worker implements");
+		fatal("the driver speaks no protocol version this worker implements");
 }
 
 static void on_hello(void)
@@ -649,8 +649,8 @@ static void load_target(void)
 }
 
 /*
- * The host passes --no-core-dumps when a crash must not dump core (spec
- * section 9). RLIMIT_CORE, which the host sets as well, does not stop a
+ * The driver passes --no-core-dumps when a crash must not dump core (spec
+ * section 9). RLIMIT_CORE, which the driver sets as well, does not stop a
  * core_pattern that pipes to a helper (systemd-coredump), and the crash is
  * seen only once the helper has read the dump; a process that is not
  * dumpable is not dumped. Every other argument is ignored: a shim never
@@ -681,7 +681,7 @@ int main(int argc, char **argv)
 
 	/*
 	 * Whatever the shim or its library prints must not become a frame, and
-	 * whatever it reads must not be the host's frames: the stream moves to
+	 * whatever it reads must not be the driver's frames: the stream moves to
 	 * private descriptors that a process started by the shim does not
 	 * inherit, and descriptors 0 and 1 become /dev/null and stderr.
 	 */
@@ -721,7 +721,7 @@ int main(int argc, char **argv)
 		case CF_MSG_ERROR:
 			if (!utf8_valid(w.in.p, w.in.len))
 				fatal("the text of ERROR is not UTF-8");
-			fputs("certfuzz-worker: the host sent ERROR: ", stderr);
+			fputs("certfuzz-worker: the driver sent ERROR: ", stderr);
 			if (w.in.len > 0)
 				fwrite(w.in.p, 1, w.in.len, stderr);
 			fputc('\n', stderr);

@@ -6,7 +6,7 @@
 //!
 //! This module owns the answer types. It must not contain request or
 //! capability declarations, which it only refers to, and no checking logic:
-//! the host decides when an answer is a violation.
+//! the driver decides when an answer is a violation.
 
 use std::time::Duration;
 
@@ -82,7 +82,7 @@ pub enum Verdict {
     Unsupported(Capability),
 }
 
-/// A breach of the contract, found by the host.
+/// A breach of the contract, found by the driver.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Violation {
     /// The target answered `Unsupported` to a request inside its declaration.
@@ -146,33 +146,33 @@ pub enum Outcome {
         /// The panic message, signal or exit status.
         detail: String,
     },
-    /// The target did not answer within the deadline of the host, which
+    /// The target did not answer within the deadline of the driver, which
     /// killed it.
     Timeout {
-        /// The deadline the host was configured with. Not the time it
+        /// The deadline the driver was configured with. Not the time it
         /// measured: a wall-clock reading would make equal runs differ
         /// (AGENTS.md 4.1), and a finding is keyed by what was configured.
         deadline: Duration,
     },
-    /// The target ran out of a resource the host limits (memory) and was
+    /// The target ran out of a resource the driver limits (memory) and was
     /// stopped by it. Only a transport that limits resources reports it, by a
     /// heuristic its documentation states; a kill of this kind that the
     /// heuristic misses is a [`Crash`](Outcome::Crash).
     Resource {
-        /// What the host observed: the signal or exit status and the end of
+        /// What the driver observed: the signal or exit status and the end of
         /// the standard error.
         detail: String,
     },
     /// The target broke the contract.
     Violation(Violation),
-    /// The host did not run the request: a replacement worker could not be
+    /// The driver did not run the request: a replacement worker could not be
     /// started, the request does not fit the frame limit of the
     /// configuration, or it is a path request the contract does not allow
     /// (an index outside its pool, two equal certificates in it). This is a
-    /// problem of the host, its configuration or its caller, not a finding
+    /// problem of the driver, its configuration or its caller, not a finding
     /// about the target: reports count it and never group it.
     NotRun {
-        /// What stopped the host.
+        /// What stopped the driver.
         reason: String,
     },
 }

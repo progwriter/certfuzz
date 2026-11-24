@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The C shims for AWS-LC, OpenSSL and BoringSSL (`adapters/c`) through
-//! `host::process`, against certificates made by certfuzz's `pki`.
+//! `driver::subprocess`, against certificates made by certfuzz's `pki`.
 //!
 //! The workers are built by `cargo xtask build-c-adapters` into
 //! `target/c/<lib>/plain/certfuzz-worker`; a library that is not built is
@@ -17,8 +17,8 @@ use certfuzz::asn1::{
     Tag, TagForm, encode, node_at_mut, parse,
 };
 use certfuzz::diff::{ADAPTER_DETAIL_PREFIX, Differential};
+use certfuzz::driver::{Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, Choice, Generator, Rng, TestCase};
-use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::generate::tbs_parts;
 use certfuzz::pki::{
     Case, Curve, Hash, KeyKind, KeyPool, KeySigner, Level, Profile, Rfc5280, RsaSigner, SeedRng,
@@ -29,7 +29,7 @@ use certfuzz_adapter::{
     Capabilities, Feature, Field, Op, Outcome, Provenance, RejectClass, Request, Response, SigAlg,
     Verdict,
 };
-use certfuzz_rust::{ProcessHosted, Unreproduced};
+use certfuzz_rust::{SubprocessDriver, Unreproduced};
 use rand_core::SeedableRng as _;
 
 const POOL_SEED: u64 = 1;
@@ -51,29 +51,29 @@ fn worker(lib: &str) -> Option<PathBuf> {
     }
 }
 
-fn limits() -> ProcessLimits {
-    ProcessLimits {
+fn limits() -> SubprocessLimits {
+    SubprocessLimits {
         request_timeout: Duration::from_secs(30),
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     }
 }
 
 /// A started worker of `lib`.
-fn host(lib: &str) -> Option<Process> {
+fn driver(lib: &str) -> Option<Subprocess> {
     let path = worker(lib)?;
-    Some(Process::spawn(Command::new(path), limits()).expect("the worker starts"))
+    Some(Subprocess::spawn(Command::new(path), limits()).expect("the worker starts"))
 }
 
-fn each_lib(mut test: impl FnMut(&str, &mut Process)) {
+fn each_lib(mut test: impl FnMut(&str, &mut Subprocess)) {
     for lib in LIBS {
-        if let Some(mut host) = host(lib) {
-            test(lib, &mut host);
+        if let Some(mut driver) = driver(lib) {
+            test(lib, &mut driver);
         }
     }
 }
 
-fn run1(host: &mut Process, request: Request<'_>) -> Outcome {
-    host.run(&[request]).remove(0)
+fn run1(driver: &mut Subprocess, request: Request<'_>) -> Outcome {
+    driver.run(&[request]).remove(0)
 }
 
 fn verdict(outcome: Outcome) -> Verdict {
@@ -83,20 +83,20 @@ fn verdict(outcome: Outcome) -> Verdict {
     }
 }
 
-fn parse_of(host: &mut Process, der: &[u8]) -> Verdict {
-    verdict(run1(host, Request::Parse { der }))
+fn parse_of(driver: &mut Subprocess, der: &[u8]) -> Verdict {
+    verdict(run1(driver, Request::Parse { der }))
 }
 
-fn verify_of(host: &mut Process, cert: &[u8], issuer_spki: &[u8]) -> Verdict {
-    verdict(run1(host, Request::Verify { cert, issuer_spki }))
+fn verify_of(driver: &mut Subprocess, cert: &[u8], issuer_spki: &[u8]) -> Verdict {
+    verdict(run1(driver, Request::Verify { cert, issuer_spki }))
 }
 
 fn accepted(v: &Verdict) -> bool {
     matches!(v, Verdict::Accept(_))
 }
 
-fn caps(host: &Process) -> &Capabilities {
-    &host.handshake().capabilities
+fn caps(driver: &Subprocess) -> &Capabilities {
+    &driver.handshake().capabilities
 }
 
 fn spki_of(signer: &KeySigner) -> Vec<u8> {
@@ -521,8 +521,8 @@ fn undeclared(lib: &str) -> &'static [SigAlg] {
 
 #[test]
 fn the_declarations_are_valid_and_name_the_library() {
-    each_lib(|lib, host| {
-        let h = host.handshake();
+    each_lib(|lib, driver| {
+        let h = driver.handshake();
         let version = match lib {
             "aws-lc" => "5.15.0",
             "openssl" => "3.5.9",
@@ -530,7 +530,7 @@ fn the_declarations_are_valid_and_name_the_library() {
         };
         assert_eq!((h.name.as_str(), h.version.as_str()), (lib, version));
         assert!(h.build.starts_with("plain, "), "{}", h.build);
-        let c = caps(host);
+        let c = caps(driver);
         assert_eq!(c.validate(), Ok(()), "{lib}");
         assert_eq!(
             c.ops.iter().copied().collect::<Vec<_>>(),
@@ -566,12 +566,12 @@ fn the_declarations_are_valid_and_name_the_library() {
 #[test]
 fn parse_reports_the_readers_view_of_every_key_kind() {
     let pool = KeyPool::new(POOL_SEED);
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for kind in kinds() {
             for seed in 0..seeds(kind) {
                 let (case, _) = conforming(&pool, kind, seed);
                 let at = format!("{lib} {kind:?} seed {seed}");
-                let Verdict::Accept(Response::Parsed(view)) = parse_of(host, &case.der) else {
+                let Verdict::Accept(Response::Parsed(view)) = parse_of(driver, &case.der) else {
                     panic!("{at}: not accepted");
                 };
                 let want = expected(&case.der);
@@ -618,8 +618,8 @@ fn parse_reports_the_readers_view_of_every_key_kind() {
 }
 
 /// The view of the parse of `der` if it is accepted.
-fn view_of(host: &mut Process, der: &[u8]) -> Option<certfuzz_adapter::FieldView> {
-    match parse_of(host, der) {
+fn view_of(driver: &mut Subprocess, der: &[u8]) -> Option<certfuzz_adapter::FieldView> {
+    match parse_of(driver, der) {
         Verdict::Accept(Response::Parsed(view)) => Some(*view),
         _ => None,
     }
@@ -627,7 +627,7 @@ fn view_of(host: &mut Process, der: &[u8]) -> Option<certfuzz_adapter::FieldView
 
 #[test]
 fn serials_are_reported_as_their_content_octets_whatever_the_sign() {
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for content in [
             vec![0x05],
             vec![0x00],
@@ -640,7 +640,7 @@ fn serials_are_reported_as_their_content_octets_whatever_the_sign() {
             vec![0x80; 25],
         ] {
             let der = edited(|c| at(c, &[0, 1]).body = Body::Primitive(content.clone()));
-            let view = view_of(host, &der).unwrap_or_else(|| panic!("{lib}: {content:02x?}"));
+            let view = view_of(driver, &der).unwrap_or_else(|| panic!("{lib}: {content:02x?}"));
             assert_eq!(view.serial.as_deref(), Some(content.as_slice()), "{lib}");
         }
     });
@@ -648,7 +648,7 @@ fn serials_are_reported_as_their_content_octets_whatever_the_sign() {
 
 #[test]
 fn extensions_keep_their_order_duplicates_and_critical_flags() {
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let base = edited(|_| {});
         let want = expected(&base).extensions;
         let doubled = edited(|c| {
@@ -656,7 +656,7 @@ fn extensions_keep_their_order_duplicates_and_critical_flags() {
             let copy = list[1].clone();
             list.insert(1, copy);
         });
-        let view = view_of(host, &doubled).expect("accepted");
+        let view = view_of(driver, &doubled).expect("accepted");
         let got: Vec<_> = view
             .extensions
             .expect("extensions")
@@ -668,7 +668,7 @@ fn extensions_keep_their_order_duplicates_and_critical_flags() {
         assert_eq!(got, with_copy, "{lib}");
         let empty = edited(|c| children(c, &[0, 7, 0]).clear());
         assert_eq!(
-            view_of(host, &empty).expect("accepted").extensions,
+            view_of(driver, &empty).expect("accepted").extensions,
             Some(vec![]),
             "{lib}"
         );
@@ -682,14 +682,14 @@ fn extensions_keep_their_order_duplicates_and_critical_flags() {
                 ext.insert(1, boolean);
             }
         });
-        let view = view_of(host, &one).expect("accepted");
+        let view = view_of(driver, &one).expect("accepted");
         assert!(view.extensions.expect("extensions")[0].critical, "{lib}");
     });
 }
 
 #[test]
 fn times_are_read_as_the_library_reads_them() {
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for (text, number) in [
             (&b"500101000000Z"[..], 23),
             (b"491231235959Z", 23),
@@ -704,7 +704,7 @@ fn times_are_read_as_the_library_reads_them() {
                     Body::Primitive(text.to_vec()),
                 );
             });
-            let view = view_of(host, &der).unwrap_or_else(|| panic!("{lib}: {text:?}"));
+            let view = view_of(driver, &der).unwrap_or_else(|| panic!("{lib}: {text:?}"));
             let validity = view.validity.expect("validity");
             assert_eq!(validity.not_before.unix, unix(text), "{lib} {text:?}");
             let mut tlv = vec![
@@ -735,9 +735,9 @@ fn names_are_the_bytes_of_the_input_even_when_they_are_not_der() {
             edited(|c| at(c, &[0, 3]).encoding.tag_form = TagForm::HighForm { padding: 0 }),
         ),
     ];
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for (name, der) in &variants {
-            let Some(view) = view_of(host, der) else {
+            let Some(view) = view_of(driver, der) else {
                 eprintln!("{lib}: rejects {name}");
                 continue;
             };
@@ -759,11 +759,11 @@ fn names_are_the_bytes_of_the_input_even_when_they_are_not_der() {
 fn trailing_data_is_rejected_for_parse_and_verify() {
     let pool = KeyPool::new(POOL_SEED);
     let (case, spki) = conforming(&pool, KeyKind::Ed25519, 1);
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let mut der = case.der.clone();
-        assert!(accepted(&parse_of(host, &der)));
+        assert!(accepted(&parse_of(driver, &der)));
         der.push(0);
-        for v in [parse_of(host, &der), verify_of(host, &der, &spki)] {
+        for v in [parse_of(driver, &der), verify_of(driver, &der, &spki)] {
             let Verdict::Reject(reject) = v else {
                 panic!("{lib}: accepted trailing data");
             };
@@ -779,7 +779,7 @@ fn trailing_data_is_rejected_for_parse_and_verify() {
         }
         let mut padded = spki.clone();
         padded.push(0);
-        let Verdict::Reject(reject) = verify_of(host, &case.der, &padded) else {
+        let Verdict::Reject(reject) = verify_of(driver, &case.der, &padded) else {
             panic!("{lib}: accepted trailing data after the SPKI");
         };
         assert_eq!(reject.class, RejectClass::Encoding, "{lib}");
@@ -793,7 +793,7 @@ fn trailing_data_is_rejected_for_parse_and_verify() {
 
 #[test]
 fn garbage_is_rejected_with_a_class_and_the_librarys_text() {
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for der in [
             &b""[..],
             &[0x30],
@@ -801,7 +801,7 @@ fn garbage_is_rejected_with_a_class_and_the_librarys_text() {
             &[0xff; 40],
             &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff],
         ] {
-            let Verdict::Reject(reject) = parse_of(host, der) else {
+            let Verdict::Reject(reject) = parse_of(driver, der) else {
                 panic!("{lib}: accepted {der:?}");
             };
             assert!(!reject.detail.is_empty(), "{lib}");
@@ -810,7 +810,7 @@ fn garbage_is_rejected_with_a_class_and_the_librarys_text() {
                 "{lib}: {reject:?}"
             );
         }
-        let Verdict::Reject(reject) = parse_of(host, &[0x30, 0x00]) else {
+        let Verdict::Reject(reject) = parse_of(driver, &[0x30, 0x00]) else {
             panic!("{lib}");
         };
         // The text is the library's own.
@@ -893,14 +893,14 @@ fn recipes_cover_every_algorithm() {
 #[test]
 fn verify_accepts_every_declared_algorithm_and_only_those() {
     let pool = KeyPool::new(POOL_SEED);
-    each_lib(|lib, host| {
-        let c = caps(host).clone();
+    each_lib(|lib, driver| {
+        let c = caps(driver).clone();
         for (alg, kinds, algorithm) in recipes() {
             for kind in kinds {
                 let bits = key_bits(kind);
                 let at = format!("{lib} {alg:?} {kind:?}");
                 let (der, spki) = signed(&pool, kind, algorithm, 3);
-                let got = verify_of(host, &der, &spki);
+                let got = verify_of(driver, &der, &spki);
                 if !c.supports(Op::Verify, alg, bits) {
                     assert!(undeclared(lib).contains(&alg), "{at}: undeclared size");
                     let Verdict::Reject(reject) = got else {
@@ -919,7 +919,7 @@ fn verify_accepts_every_declared_algorithm_and_only_those() {
                     .map(|i| spki_of(pool.signer(kind, i).expect("a key")))
                     .find(|s| *s != spki)
                     .expect("a different key");
-                let Verdict::Reject(reject) = verify_of(host, &der, &other) else {
+                let Verdict::Reject(reject) = verify_of(driver, &der, &other) else {
                     panic!("{at}: accepted under the wrong key");
                 };
                 assert_eq!(
@@ -969,8 +969,8 @@ fn the_declared_rsa_minimums_are_exact() {
             SignatureAlgorithm::RsaPss(Hash::Sha512),
         ),
     ];
-    each_lib(|lib, host| {
-        let c = caps(host).clone();
+    each_lib(|lib, driver| {
+        let c = caps(driver).clone();
         for (alg, algorithm) in algorithms {
             let Some(Some(sizes)) = c.sig_algs.get(&(Op::Verify, alg)) else {
                 continue;
@@ -979,12 +979,12 @@ fn the_declared_rsa_minimums_are_exact() {
             let (der, spki) = rsa_certificate(min, algorithm)
                 .unwrap_or_else(|| panic!("{lib} {alg:?}: no signature at {min} bits"));
             assert_eq!(
-                verify_of(host, &der, &spki),
+                verify_of(driver, &der, &spki),
                 Verdict::Accept(Response::Verified),
                 "{lib} {alg:?} at {min}"
             );
             if let Some((der, spki)) = rsa_certificate(min - 1, algorithm) {
-                let v = verify_of(host, &der, &spki);
+                let v = verify_of(driver, &der, &spki);
                 assert!(!accepted(&v), "{lib} {alg:?} verified at {}", min - 1);
             }
         }
@@ -1049,9 +1049,9 @@ fn fake_modulus(bits: usize) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn the_rsa_modulus_limit_is_16384_bits() {
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let (der, spki) = fake_modulus(16384);
-        let Verdict::Reject(at_limit) = verify_of(host, &der, &spki) else {
+        let Verdict::Reject(at_limit) = verify_of(driver, &der, &spki) else {
             panic!("{lib}: a made-up signature verified");
         };
         assert_eq!(
@@ -1061,7 +1061,7 @@ fn the_rsa_modulus_limit_is_16384_bits() {
             at_limit.detail
         );
         let (der, spki) = fake_modulus(16385);
-        let Verdict::Reject(over) = verify_of(host, &der, &spki) else {
+        let Verdict::Reject(over) = verify_of(driver, &der, &spki) else {
             panic!("{lib}: a made-up signature verified");
         };
         assert_eq!(over.class, RejectClass::Algorithm, "{lib}: {}", over.detail);
@@ -1083,9 +1083,9 @@ fn the_rsa_modulus_limit_is_16384_bits() {
 fn an_8192_bit_key_verifies() {
     let (der, spki) =
         rsa_certificate(8192, SignatureAlgorithm::RsaPkcs1(Hash::Sha256)).expect("signs");
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         assert_eq!(
-            verify_of(host, &der, &spki),
+            verify_of(driver, &der, &spki),
             Verdict::Accept(Response::Verified),
             "{lib}"
         );
@@ -1116,7 +1116,7 @@ fn mutated_certificates_do_not_crash_the_libraries() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1500);
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let mut rng = Rng::new(0x5eed);
         let mut batch = Vec::new();
         for (base, spki) in &bases {
@@ -1151,7 +1151,7 @@ fn mutated_certificates_do_not_crash_the_libraries() {
                 ]
             })
             .collect();
-        let outcomes = host.run(&requests);
+        let outcomes = driver.run(&requests);
         let mut accepted_count = 0;
         for (request, outcome) in requests.iter().zip(&outcomes) {
             match outcome {
@@ -1175,7 +1175,7 @@ fn mutated_certificates_do_not_crash_the_libraries() {
                 }
             }
         }
-        assert_eq!(host.restarts(), 0, "{lib}");
+        assert_eq!(driver.restarts(), 0, "{lib}");
         eprintln!(
             "{lib}: accepted {accepted_count} of {} mutated requests",
             requests.len()
@@ -1187,12 +1187,12 @@ fn mutated_certificates_do_not_crash_the_libraries() {
 
 /// `behaviour<TAB>variant<TAB>outcome` of every library, in the order of
 /// [`cases`]: the table of `docs/design/findings.md`.
-fn x_table(lib: &str, host: &mut Process) -> String {
+fn x_table(lib: &str, driver: &mut Subprocess) -> String {
     let _ = lib;
     cases()
         .into_iter()
         .map(|(id, variant, der)| {
-            let text = match parse_of(host, &der) {
+            let text = match parse_of(driver, &der) {
                 Verdict::Accept(_) => "accept".to_owned(),
                 Verdict::Reject(r) => format!("reject {:?}", r.class),
                 other => panic!("{other:?}"),
@@ -1205,13 +1205,13 @@ fn x_table(lib: &str, host: &mut Process) -> String {
 #[test]
 #[ignore = "prints the tables pinned below"]
 fn print_x_tables() {
-    each_lib(|lib, host| eprintln!("=={lib}\n{}", x_table(lib, host)));
+    each_lib(|lib, driver| eprintln!("=={lib}\n{}", x_table(lib, driver)));
 }
 
 #[test]
 fn x_behaviours_through_the_c_libraries() {
-    each_lib(|lib, host| {
-        let got = x_table(lib, host);
+    each_lib(|lib, driver| {
+        let got = x_table(lib, driver);
         let want = match lib {
             "aws-lc" => X_AWS_LC,
             "openssl" => X_OPENSSL,
@@ -1320,17 +1320,17 @@ X10	TBS signature differs from the outer signatureAlgorithm	accept
 
 /// The differential over the C workers that are built: the verify outcomes of
 /// forced catalog entries.
-fn c_differential() -> (Vec<String>, Differential<ProcessHosted>) {
+fn c_differential() -> (Vec<String>, Differential<SubprocessDriver>) {
     let unreproduced = Unreproduced::default();
     let mut names = Vec::new();
-    let mut hosts = Vec::new();
+    let mut drivers = Vec::new();
     for lib in LIBS {
-        if let Some(host) = host(lib) {
+        if let Some(driver) = driver(lib) {
             names.push(lib.to_owned());
-            hosts.push(ProcessHosted::new(host, &unreproduced));
+            drivers.push(SubprocessDriver::new(driver, &unreproduced));
         }
     }
-    (names, Differential::new(hosts))
+    (names, Differential::new(drivers))
 }
 
 fn entry_index(label: &str) -> usize {
@@ -1443,14 +1443,14 @@ fn a_high_form_version_from_the_generator_is_not_a_shim_reject() {
         is(version, Class::ContextSpecific, 0) && parsed.tlv_bytes(version)[0] == 0xbf
     };
     let mut hit = false;
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for seed in 1..=400 {
             let Ok(case) = profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
             else {
                 continue;
             };
             let high = high_version(&case.der);
-            if let Verdict::Reject(reject) = parse_of(host, &case.der) {
+            if let Verdict::Reject(reject) = parse_of(driver, &case.der) {
                 assert!(
                     !reject.detail.starts_with("shim:"),
                     "{lib}: seed {seed}: {}",
@@ -1568,9 +1568,9 @@ fn the_spki_and_the_times_are_the_octets_of_the_input_when_they_are_not_der() {
     ];
     let mut accepting = std::collections::BTreeMap::new();
     let mut openssl_accepted = Vec::new();
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for (name, der) in &variants {
-            let view = match parse_of(host, der) {
+            let view = match parse_of(driver, der) {
                 Verdict::Accept(Response::Parsed(view)) => *view,
                 // A reject is the library's to give; one of the shim's is a
                 // part that it could not find.

@@ -56,10 +56,10 @@
 //! A verdict of `x509-cert+certfuzz-verify` for [`Op::Verify`] is certfuzz's
 //! own policy, not the stack's, and its name says so.
 //!
-//! The differential drives targets through [`Host`], which `diff` defines
+//! The differential drives targets through [`Driver`], which `diff` defines
 //! and the code that runs the targets implements (the runner of the adapters
-//! wraps `host::InProcess` in a type that does): `diff` never depends on the
-//! `host` module.
+//! wraps `driver::InProcess` in a type that does): `diff` never depends on the
+//! `driver` module.
 //!
 //! Must not contain transports. May use `certfuzz_adapter`, `engine`,
 //! `pki`, `asn1` and `io`.
@@ -73,7 +73,7 @@ mod path_report;
 mod report;
 mod signing;
 
-pub use differential::{CaseResult, Differential, Host, Observed, Requirement, TargetResult};
+pub use differential::{CaseResult, Differential, Driver, Observed, Requirement, TargetResult};
 pub use path::{exercised_features, path_context, path_requirements};
 pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};
 pub use path_report::{

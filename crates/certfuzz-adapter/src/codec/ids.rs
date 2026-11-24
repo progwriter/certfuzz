@@ -46,19 +46,19 @@ macro_rules! wire_ids {
 /// The type of a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsgType {
-    /// Host to worker: the protocol version and the limits.
+    /// Driver to worker: the protocol version and the limits.
     Hello,
-    /// Worker to host: the target's declaration.
+    /// Worker to driver: the target's declaration.
     Handshake,
-    /// Host to worker: requests to answer.
+    /// Driver to worker: requests to answer.
     Batch,
-    /// Worker to host: the answer to one request.
+    /// Worker to driver: the answer to one request.
     Verdict,
-    /// Worker to host: every request of the batch is answered.
+    /// Worker to driver: every request of the batch is answered.
     BatchEnd,
     /// Either direction: a fatal error as text.
     Error,
-    /// Host to worker: end of the session.
+    /// Driver to worker: end of the session.
     Bye,
 }
 

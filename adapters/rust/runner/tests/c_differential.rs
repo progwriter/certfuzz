@@ -5,7 +5,7 @@
 //! adapters. Skipped when the C workers are not built.
 #![cfg(target_os = "linux")]
 
-use certfuzz::diff::{CaseResult, Differential, Host, Observed};
+use certfuzz::diff::{CaseResult, Differential, Driver, Observed};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
 use certfuzz_adapter::{Outcome, RejectClass, Verdict};
@@ -85,7 +85,7 @@ fn answers(
         .filter(|case| case.labels.iter().any(|(p, l)| l.id == label && at(&p.0)))
         .collect();
     assert!(!made.is_empty(), "{id}: no case has {label} at the node");
-    let mut differential: Differential<Box<dyn Host>> =
+    let mut differential: Differential<Box<dyn Driver>> =
         differential_for(options, &Unreproduced::default(), &Stats::default()).expect("starts");
     let results: Vec<CaseResult> = differential.run_cases(&pool, &made);
     let mut found: Vec<Vec<(String, Said, Said)>> = Vec::new();

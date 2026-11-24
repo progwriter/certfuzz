@@ -4,8 +4,8 @@
 //! Rust stack adapters and the C workers.
 //!
 //! Owns the list of registered targets, the adapters from
-//! `certfuzz::host::InProcess` and `certfuzz::host::process::Process` to
-//! `certfuzz::diff::Host`, the command line and the text report of the
+//! `certfuzz::driver::InProcess` and `certfuzz::driver::Subprocess` to
+//! `certfuzz::diff::Driver`, the command line and the text report of the
 //! parse and verify differential. Wiring this into `certfuzz::cli::run`
 //! waits for that function to exist; the adapters are added to
 //! [`targets`] as they land.
@@ -18,10 +18,10 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use certfuzz::diff::{Differential, Group, GroupKey, Host, Kind, Report, Requirement};
+use certfuzz::diff::{Differential, Driver, Group, GroupKey, Kind, Report, Requirement};
+use certfuzz::driver::InProcess;
+use certfuzz::driver::{Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
-use certfuzz::host::InProcess;
-use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
 use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, Request};
 use certfuzz_adapter_webpki::WebpkiAdapter;
@@ -35,7 +35,7 @@ pub use path::{
     is_path_profile, path_source, render_path, render_path_stats, replay_path_case, run_path,
 };
 
-/// A factory of one adapter, which the host calls again to rebuild it after
+/// A factory of one adapter, which the driver calls again to rebuild it after
 /// a crash.
 pub type Factory = Box<dyn FnMut() -> Box<dyn Adapter>>;
 
@@ -61,15 +61,15 @@ pub fn targets() -> Vec<Box<dyn Adapter>> {
 /// is the only trace of them.
 pub type Unreproduced = Rc<RefCell<BTreeMap<String, (u64, String)>>>;
 
-/// An in-process host seen as a `diff::Host`.
-pub struct Hosted {
-    host: InProcess<Factory>,
+/// An in-process driver seen as a `diff::Driver`.
+pub struct InProcessDriver {
+    driver: InProcess<Factory>,
     unreproduced: Unreproduced,
 }
 
-impl Host for Hosted {
+impl Driver for InProcessDriver {
     fn handshake(&self) -> &Handshake {
-        self.host.handshake()
+        self.driver.handshake()
     }
 
     fn run_gated(
@@ -77,9 +77,9 @@ impl Host for Hosted {
         batch: &[Request<'_>],
         requirements: &[Option<Requirement>],
     ) -> Vec<Outcome> {
-        let outcomes = self.host.run_gated(batch, requirements);
-        if let Some(detail) = self.host.unreproduced() {
-            let name = self.host.handshake().name.clone();
+        let outcomes = self.driver.run_gated(batch, requirements);
+        if let Some(detail) = self.driver.unreproduced() {
+            let name = self.driver.handshake().name.clone();
             let mut notes = self.unreproduced.borrow_mut();
             let entry = notes.entry(name).or_insert_with(|| (0, detail.to_owned()));
             entry.0 += 1;
@@ -88,28 +88,28 @@ impl Host for Hosted {
     }
 }
 
-/// A worker process seen as a `diff::Host`. The crashes of the worker that a
+/// A worker process seen as a `diff::Driver`. The crashes of the worker that a
 /// replay did not reproduce are noted in `unreproduced`, under the name of
-/// the worker, like those of [`Hosted`].
-pub struct ProcessHosted {
-    host: Process,
+/// the worker, like those of [`InProcessDriver`].
+pub struct SubprocessDriver {
+    driver: Subprocess,
     unreproduced: Unreproduced,
 }
 
-impl ProcessHosted {
+impl SubprocessDriver {
     /// Wraps a started worker.
     #[must_use]
-    pub fn new(host: Process, unreproduced: &Unreproduced) -> Self {
-        ProcessHosted {
-            host,
+    pub fn new(driver: Subprocess, unreproduced: &Unreproduced) -> Self {
+        SubprocessDriver {
+            driver,
             unreproduced: Rc::clone(unreproduced),
         }
     }
 }
 
-impl Host for ProcessHosted {
+impl Driver for SubprocessDriver {
     fn handshake(&self) -> &Handshake {
-        self.host.handshake()
+        self.driver.handshake()
     }
 
     fn run_gated(
@@ -117,9 +117,9 @@ impl Host for ProcessHosted {
         batch: &[Request<'_>],
         requirements: &[Option<Requirement>],
     ) -> Vec<Outcome> {
-        let outcomes = self.host.run_gated(batch, requirements);
-        if let Some(detail) = self.host.unreproduced() {
-            let name = self.host.handshake().name.clone();
+        let outcomes = self.driver.run_gated(batch, requirements);
+        if let Some(detail) = self.driver.unreproduced() {
+            let name = self.driver.handshake().name.clone();
             let mut notes = self.unreproduced.borrow_mut();
             let entry = notes.entry(name).or_insert_with(|| (0, detail.to_owned()));
             entry.0 += 1;
@@ -134,27 +134,29 @@ impl Host for ProcessHosted {
 ///
 /// The description of the contract violation of the first adapter whose
 /// handshake is refused.
-pub fn differential() -> Result<Differential<Hosted>, String> {
+pub fn differential() -> Result<Differential<InProcessDriver>, String> {
     differential_noting(&Unreproduced::default())
 }
 
-/// Like [`differential`], and the hosts note in `unreproduced` the panics
+/// Like [`differential`], and the drivers note in `unreproduced` the panics
 /// that their replays did not reproduce.
 ///
 /// # Errors
 ///
 /// As [`differential`].
-pub fn differential_noting(unreproduced: &Unreproduced) -> Result<Differential<Hosted>, String> {
-    rust_hosts(unreproduced).map(Differential::new)
+pub fn differential_noting(
+    unreproduced: &Unreproduced,
+) -> Result<Differential<InProcessDriver>, String> {
+    rust_drivers(unreproduced).map(Differential::new)
 }
 
-fn rust_hosts(unreproduced: &Unreproduced) -> Result<Vec<Hosted>, String> {
+fn rust_drivers(unreproduced: &Unreproduced) -> Result<Vec<InProcessDriver>, String> {
     factories()
         .into_iter()
         .map(|f| {
             InProcess::new(f)
-                .map(|host| Hosted {
-                    host,
+                .map(|driver| InProcessDriver {
+                    driver,
                     unreproduced: Rc::clone(unreproduced),
                 })
                 .map_err(|violation| format!("handshake refused: {violation}"))
@@ -223,10 +225,10 @@ pub fn plan(options: &Options) -> Result<Plan, String> {
     Ok(plan)
 }
 
-/// What a host did over a run, by target: the batches it was given, the
+/// What a driver did over a run, by target: the batches it was given, the
 /// requests in them and the time it took to answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HostStats {
+pub struct DriverStats {
     /// How many `run_gated` calls.
     pub batches: u64,
     /// How many requests in them.
@@ -235,16 +237,16 @@ pub struct HostStats {
     pub time: Duration,
 }
 
-/// The [`HostStats`] of every target of a run.
-pub type Stats = Rc<RefCell<BTreeMap<String, HostStats>>>;
+/// The [`DriverStats`] of every target of a run.
+pub type Stats = Rc<RefCell<BTreeMap<String, DriverStats>>>;
 
-/// A host that adds its batches to a [`Stats`].
+/// A driver that adds its batches to a [`Stats`].
 struct Measured {
-    inner: Box<dyn Host>,
+    inner: Box<dyn Driver>,
     stats: Stats,
 }
 
-impl Host for Measured {
+impl Driver for Measured {
     fn handshake(&self) -> &Handshake {
         self.inner.handshake()
     }
@@ -269,18 +271,18 @@ impl Host for Measured {
 }
 
 /// The limits the options give a C worker.
-fn process_limits(options: &Options) -> ProcessLimits {
-    ProcessLimits {
+fn subprocess_limits(options: &Options) -> SubprocessLimits {
+    SubprocessLimits {
         request_timeout: Duration::from_secs(options.request_timeout_secs),
         memory_bytes: (options.memory_mib > 0)
             .then_some(options.memory_mib.saturating_mul(1 << 20)),
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     }
 }
 
 /// The differential over the targets of [`plan`]: the Rust adapters, then
 /// the C workers, each C worker started with the limits of the options.
-/// The hosts note unreproduced crashes in `unreproduced` and their batches
+/// The drivers note unreproduced crashes in `unreproduced` and their batches
 /// in `stats`.
 ///
 /// # Errors
@@ -291,32 +293,32 @@ pub fn differential_for(
     options: &Options,
     unreproduced: &Unreproduced,
     stats: &Stats,
-) -> Result<Differential<Box<dyn Host>>, String> {
+) -> Result<Differential<Box<dyn Driver>>, String> {
     let plan = plan(options)?;
-    let measured = |inner: Box<dyn Host>| -> Box<dyn Host> {
+    let measured = |inner: Box<dyn Driver>| -> Box<dyn Driver> {
         Box::new(Measured {
             inner,
             stats: Rc::clone(stats),
         })
     };
-    let mut hosts: Vec<Box<dyn Host>> = Vec::new();
+    let mut drivers: Vec<Box<dyn Driver>> = Vec::new();
     if plan.rust {
-        for host in rust_hosts(unreproduced)? {
-            hosts.push(measured(Box::new(host)));
+        for driver in rust_drivers(unreproduced)? {
+            drivers.push(measured(Box::new(driver)));
         }
     }
     for (lib, path) in &plan.c {
-        let process = Process::spawn(Command::new(path), process_limits(options))
+        let process = Subprocess::spawn(Command::new(path), subprocess_limits(options))
             .map_err(|e| format!("{lib}: {}: {e}", path.display()))?;
-        hosts.push(measured(Box::new(ProcessHosted::new(
+        drivers.push(measured(Box::new(SubprocessDriver::new(
             process,
             unreproduced,
         ))));
     }
-    if hosts.is_empty() {
+    if drivers.is_empty() {
         return Err("--targets selects no target that can run".to_owned());
     }
-    Ok(Differential::new(hosts))
+    Ok(Differential::new(drivers))
 }
 
 /// One line per handshake: name, version, contract version and build.
@@ -902,10 +904,10 @@ mod tests {
             (o.request_timeout_secs, o.memory_mib, o.stats),
             (2, 0, true)
         );
-        assert_eq!(process_limits(&o).memory_bytes, None);
+        assert_eq!(subprocess_limits(&o).memory_bytes, None);
         let d = Options::default();
         assert_eq!((d.request_timeout_secs, d.memory_mib), (5, 1024));
-        assert_eq!(process_limits(&d).memory_bytes, Some(1 << 30));
+        assert_eq!(subprocess_limits(&d).memory_bytes, Some(1 << 30));
         for bad in [
             &["--targets", "rust,go"][..],
             &["--targets", ""],
@@ -1035,8 +1037,8 @@ mod tests {
         }
         let unreproduced = Unreproduced::default();
         let factory: Factory = Box::new(|| Box::new(Stateful));
-        let mut hosted = Hosted {
-            host: InProcess::new(factory).expect("valid"),
+        let mut driver = InProcessDriver {
+            driver: InProcess::new(factory).expect("valid"),
             unreproduced: Rc::clone(&unreproduced),
         };
         assert_eq!(render_unreproduced(&unreproduced), "");
@@ -1044,7 +1046,7 @@ mod tests {
             cert: b"x",
             issuer_spki: b"y",
         };
-        let outcomes = hosted.run_gated(&[verify, verify], &[None, None]);
+        let outcomes = driver.run_gated(&[verify, verify], &[None, None]);
         assert!(outcomes.iter().all(|o| matches!(o, Outcome::Returned(_))));
         let text = render_unreproduced(&unreproduced);
         assert!(text.contains("stateful: 1 batches"), "{text}");

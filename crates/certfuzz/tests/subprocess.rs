@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use certfuzz::host::process::{Process, ProcessLimits, STDERR_TAIL, SpawnError};
+use certfuzz::driver::{STDERR_TAIL, SpawnError, Subprocess, SubprocessLimits};
 use certfuzz_adapter::{
     Outcome, PathContext, Reject, RejectClass, Request, Response, Verdict, Violation,
 };
@@ -18,7 +18,7 @@ const TIMEOUT: Duration = Duration::from_millis(400);
 
 /// The deadline of every other test. A crash is seen when the worker's
 /// output closes, which can be late under load: these tests are about what
-/// the host does with an answer or a crash, not about its timing.
+/// the driver does with an answer or a crash, not about its timing.
 const GENEROUS: Duration = Duration::from_secs(20);
 
 fn worker(args: &[&str]) -> Command {
@@ -27,25 +27,25 @@ fn worker(args: &[&str]) -> Command {
     cmd
 }
 
-fn limits() -> ProcessLimits {
-    ProcessLimits {
+fn limits() -> SubprocessLimits {
+    SubprocessLimits {
         request_timeout: GENEROUS,
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     }
 }
 
 /// The limits of a test that waits for a hang: the deadline is short, so
 /// that the test is quick, and long enough that a crash before the hang is
 /// seen in time (the worker is started with `--no-core-dumps`).
-fn hang_limits() -> ProcessLimits {
-    ProcessLimits {
+fn hang_limits() -> SubprocessLimits {
+    SubprocessLimits {
         request_timeout: TIMEOUT,
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     }
 }
 
-fn host(args: &[&str]) -> Process {
-    Process::spawn(worker(args), limits()).expect("the worker starts")
+fn driver(args: &[&str]) -> Subprocess {
+    Subprocess::spawn(worker(args), limits()).expect("the worker starts")
 }
 
 fn parse(der: &'static [u8]) -> Request<'static> {
@@ -90,9 +90,9 @@ impl Drop for State {
 
 #[test]
 fn answers_are_returned_in_order() {
-    let mut host = host(&[]);
-    assert_eq!(host.handshake().name, "worker");
-    let outcomes = host.run(&[parse(b"accept"), parse(b"reject"), parse(b"accept")]);
+    let mut driver = driver(&[]);
+    assert_eq!(driver.handshake().name, "worker");
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"reject"), parse(b"accept")]);
     assert!(matches!(
         outcomes[..],
         [
@@ -101,17 +101,17 @@ fn answers_are_returned_in_order() {
             Outcome::Returned(Verdict::Accept(_))
         ]
     ));
-    assert_eq!(host.restarts(), 0);
-    assert!(host.run(&[]).is_empty());
+    assert_eq!(driver.restarts(), 0);
+    assert!(driver.run(&[]).is_empty());
 }
 
 #[test]
 fn a_batch_larger_than_max_batch_is_split() {
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         max_batch: 2,
         ..limits()
     };
-    let mut host = Process::spawn(worker(&[]), limits).expect("starts");
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
     let batch = [
         parse(b"accept"),
         parse(b"reject"),
@@ -119,7 +119,7 @@ fn a_batch_larger_than_max_batch_is_split() {
         parse(b"abort"),
         parse(b"accept"),
     ];
-    let outcomes = host.run(&batch);
+    let outcomes = driver.run(&batch);
     assert_eq!(outcomes.len(), 5);
     assert!(returned(&outcomes[2]) && returned(&outcomes[4]));
     assert!(crash_detail(&outcomes[3]).contains("boom"));
@@ -127,9 +127,9 @@ fn a_batch_larger_than_max_batch_is_split() {
 
 #[test]
 fn spawn_refuses_what_it_cannot_use() {
-    let missing = Process::spawn(Command::new("/nonexistent/worker"), limits());
+    let missing = Subprocess::spawn(Command::new("/nonexistent/worker"), limits());
     assert!(matches!(missing, Err(SpawnError::Io(_))));
-    let version = Process::spawn(worker(&["--contract-version", "99"]), limits());
+    let version = Subprocess::spawn(worker(&["--contract-version", "99"]), limits());
     assert!(matches!(
         version,
         Err(SpawnError::Violation(Violation::HandshakeVersion {
@@ -137,20 +137,20 @@ fn spawn_refuses_what_it_cannot_use() {
             ..
         }))
     ));
-    let small = ProcessLimits {
+    let small = SubprocessLimits {
         max_frame: 10,
         ..limits()
     };
     assert!(matches!(
-        Process::spawn(worker(&[]), small),
+        Subprocess::spawn(worker(&[]), small),
         Err(SpawnError::Limits(_))
     ));
 }
 
 #[test]
-fn a_worker_of_a_version_the_host_does_not_implement_is_refused() {
+fn a_worker_of_a_version_the_driver_does_not_implement_is_refused() {
     for version in ["0", "3"] {
-        let refused = Process::spawn(worker(&["--preamble-version", version]), limits());
+        let refused = Subprocess::spawn(worker(&["--preamble-version", version]), limits());
         assert!(
             matches!(
                 &refused,
@@ -164,9 +164,9 @@ fn a_worker_of_a_version_the_host_does_not_implement_is_refused() {
 
 #[test]
 fn a_hang_is_a_timeout_and_the_rest_runs_on_a_new_worker() {
-    let mut host = Process::spawn(worker(&[]), hang_limits()).expect("starts");
+    let mut driver = Subprocess::spawn(worker(&[]), hang_limits()).expect("starts");
     let start = Instant::now();
-    let outcomes = host.run(&[
+    let outcomes = driver.run(&[
         parse(b"accept"),
         parse(b"hang"),
         parse(b"accept"),
@@ -176,40 +176,40 @@ fn a_hang_is_a_timeout_and_the_rest_runs_on_a_new_worker() {
     assert_eq!(outcomes[1], Outcome::Timeout { deadline: TIMEOUT });
     assert!(start.elapsed() >= TIMEOUT);
     assert!(returned(&outcomes[2]) && returned(&outcomes[3]));
-    assert_eq!(host.restarts(), 1);
-    assert!(host.unreproduced().is_none());
+    assert_eq!(driver.restarts(), 1);
+    assert!(driver.unreproduced().is_none());
     assert!(start.elapsed() < TIMEOUT * 6);
 }
 
 #[test]
 fn a_crash_is_replayed_alone_and_stands_when_it_repeats() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"accept"), parse(b"abort"), parse(b"accept")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"abort"), parse(b"accept")]);
     assert!(returned(&outcomes[0]) && returned(&outcomes[2]));
     let detail = crash_detail(&outcomes[1]);
     assert!(detail.contains("SIGABRT"), "{detail}");
     assert!(detail.contains("stderr: boom"), "{detail}");
     // One worker after the crash, one for the replay's crash.
-    assert_eq!(host.restarts(), 2);
-    assert!(host.unreproduced().is_none());
+    assert_eq!(driver.restarts(), 2);
+    assert!(driver.unreproduced().is_none());
 }
 
 #[test]
 fn a_crash_that_the_replay_does_not_reproduce_is_unreproduced() {
     let state = State::new("once");
-    let mut host = host(&["--state", state.arg()]);
-    let outcomes = host.run(&[parse(b"accept"), parse(b"abort-once"), parse(b"accept")]);
+    let mut driver = driver(&["--state", state.arg()]);
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"abort-once"), parse(b"accept")]);
     assert!(outcomes.iter().all(returned), "{outcomes:?}");
-    let note = host.unreproduced().expect("kept");
+    let note = driver.unreproduced().expect("kept");
     assert!(note.contains("boom once"), "{note}");
-    host.run(&[parse(b"accept")]);
-    assert!(host.unreproduced().is_none());
+    driver.run(&[parse(b"accept")]);
+    assert!(driver.unreproduced().is_none());
 }
 
 #[test]
 fn an_exit_and_an_error_message_are_crashes() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"exit"), parse(b"error"), parse(b"accept")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"exit"), parse(b"error"), parse(b"accept")]);
     assert!(crash_detail(&outcomes[0]).contains("exit status: 0"));
     assert!(crash_detail(&outcomes[1]).contains("worker gave up"));
     assert!(returned(&outcomes[2]));
@@ -217,8 +217,8 @@ fn an_exit_and_an_error_message_are_crashes() {
 
 #[test]
 fn stderr_is_kept_bounded() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"big-stderr")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"big-stderr")]);
     let detail = crash_detail(&outcomes[0]);
     assert!(detail.ends_with("END"), "{detail}");
     assert!(detail.len() < STDERR_TAIL + 200, "{}", detail.len());
@@ -226,13 +226,13 @@ fn stderr_is_kept_bounded() {
 
 #[test]
 fn unbounded_allocation_under_a_memory_limit_is_a_resource_kill() {
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         memory_bytes: Some(256 << 20),
         request_timeout: Duration::from_secs(10),
         ..limits()
     };
-    let mut host = Process::spawn(worker(&[]), limits).expect("starts");
-    let outcomes = host.run(&[parse(b"alloc"), parse(b"accept")]);
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
+    let outcomes = driver.run(&[parse(b"alloc"), parse(b"accept")]);
     let Outcome::Resource { detail } = &outcomes[0] else {
         panic!("{:?}", outcomes[0]);
     };
@@ -242,19 +242,19 @@ fn unbounded_allocation_under_a_memory_limit_is_a_resource_kill() {
 
 #[test]
 fn an_abort_without_an_allocation_message_is_a_crash_under_a_limit() {
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         memory_bytes: Some(64 << 20),
         ..limits()
     };
-    let mut host = Process::spawn(worker(&[]), limits).expect("starts");
-    let outcomes = host.run(&[parse(b"abort")]);
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
+    let outcomes = driver.run(&[parse(b"abort")]);
     assert!(crash_detail(&outcomes[0]).contains("boom"));
 }
 
 #[test]
-fn a_sigkill_that_the_host_did_not_send_is_a_resource_kill() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"sigkill"), parse(b"accept")]);
+fn a_sigkill_that_the_driver_did_not_send_is_a_resource_kill() {
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"sigkill"), parse(b"accept")]);
     assert!(
         matches!(outcomes[0], Outcome::Resource { .. }),
         "{outcomes:?}"
@@ -264,21 +264,21 @@ fn a_sigkill_that_the_host_did_not_send_is_a_resource_kill() {
 
 #[test]
 fn a_frame_that_does_not_decode_is_a_violation() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"accept"), parse(b"garbage"), parse(b"accept")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"garbage"), parse(b"accept")]);
     assert!(returned(&outcomes[0]) && returned(&outcomes[2]));
     assert!(
         matches!(&outcomes[1], Outcome::Violation(Violation::Protocol(m)) if m.contains("unknown")),
         "{:?}",
         outcomes[1]
     );
-    assert_eq!(host.restarts(), 1);
+    assert_eq!(driver.restarts(), 1);
 }
 
 #[test]
 fn a_wrong_verdict_index_is_a_violation() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"accept"), parse(b"wrong-index"), parse(b"accept")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"wrong-index"), parse(b"accept")]);
     assert!(returned(&outcomes[0]) && returned(&outcomes[2]));
     assert!(
         matches!(&outcomes[1], Outcome::Violation(Violation::Protocol(m)) if m.contains("index 2, expected 1")),
@@ -289,33 +289,33 @@ fn a_wrong_verdict_index_is_a_violation() {
 
 #[test]
 fn a_wrong_number_of_verdicts_is_a_violation_of_the_batch() {
-    let mut host = host(&[]);
-    let short = host.run(&[parse(b"accept"), parse(b"short"), parse(b"accept")]);
+    let mut driver = driver(&[]);
+    let short = driver.run(&[parse(b"accept"), parse(b"short"), parse(b"accept")]);
     let expected = Outcome::Violation(Violation::WrongVerdictCount {
         expected: 3,
         got: 1,
     });
     assert_eq!(short, [expected.clone(), expected.clone(), expected]);
     // A worker that ends the batch early is not trusted with the next one.
-    assert_eq!(host.restarts(), 0);
-    let extra = host.run(&[parse(b"accept"), parse(b"extra")]);
+    assert_eq!(driver.restarts(), 0);
+    let extra = driver.run(&[parse(b"accept"), parse(b"extra")]);
     let expected = Outcome::Violation(Violation::WrongVerdictCount {
         expected: 2,
         got: 3,
     });
     assert_eq!(extra, [expected.clone(), expected]);
-    assert!(returned(&host.run(&[parse(b"accept")])[0]));
-    assert_eq!(host.restarts(), 2);
+    assert!(returned(&driver.run(&[parse(b"accept")])[0]));
+    assert_eq!(driver.restarts(), 2);
 }
 
 #[test]
-fn the_contract_checks_of_the_in_process_host_apply() {
-    let mut host = host(&[]);
+fn the_contract_checks_of_the_in_process_driver_apply() {
+    let mut driver = driver(&[]);
     let verify = Request::Verify {
         cert: b"accept",
         issuer_spki: b"",
     };
-    let outcomes = host.run(&[verify]);
+    let outcomes = driver.run(&[verify]);
     assert_eq!(outcomes, [Outcome::Violation(Violation::WrongResponseKind)]);
 }
 
@@ -335,7 +335,7 @@ fn path_chain(chain: Option<Vec<u32>>) -> Outcome {
 
 #[test]
 fn a_path_request_goes_through_the_protocol_and_its_answer_is_checked() {
-    let mut host = host(&["--path"]);
+    let mut driver = driver(&["--path"]);
     let context = PathContext {
         time: 7,
         ..PathContext::default()
@@ -343,7 +343,7 @@ fn a_path_request_goes_through_the_protocol_and_its_answer_is_checked() {
     let pool: [&[u8]; 2] = [b"root", b"accept"];
     let bad: [&[u8]; 2] = [b"root", b"bad-chain"];
     let none: [&[u8]; 2] = [b"root", b"no-chain"];
-    let outcomes = host.run(&[
+    let outcomes = driver.run(&[
         parse(b"accept"),
         path(&pool, &context),
         path(&bad, &context),
@@ -362,15 +362,15 @@ fn a_path_request_goes_through_the_protocol_and_its_answer_is_checked() {
             "missing although ReportsChain is declared"
         ))
     );
-    assert_eq!(host.restarts(), 0);
+    assert_eq!(driver.restarts(), 0);
 }
 
 #[test]
 fn a_worker_of_version_1_is_spoken_to_in_version_1_and_never_sent_a_path() {
-    let mut host = host(&["--preamble-version", "1"]);
+    let mut driver = driver(&["--preamble-version", "1"]);
     let context = PathContext::default();
     let pool: [&[u8]; 2] = [b"root", b"accept"];
-    let outcomes = host.run(&[
+    let outcomes = driver.run(&[
         parse(b"accept"),
         path(&pool, &context),
         path(&pool, &context),
@@ -384,10 +384,10 @@ fn a_worker_of_version_1_is_spoken_to_in_version_1_and_never_sent_a_path() {
         );
     }
     // The worker is not at fault and is not replaced.
-    assert_eq!(host.restarts(), 0);
-    assert!(returned(&host.run(&[parse(b"accept")])[0]));
+    assert_eq!(driver.restarts(), 0);
+    assert!(returned(&driver.run(&[parse(b"accept")])[0]));
     // A path alone as the whole batch is not sent either.
-    let alone = host.run(&[path(&pool, &context)]);
+    let alone = driver.run(&[path(&pool, &context)]);
     assert!(matches!(alone[0], Outcome::NotRun { .. }));
 }
 
@@ -402,8 +402,8 @@ fn a_worker_of_version_1_that_answers_with_what_version_2_added_breaks_the_proto
         ),
         (b"path-ok", "a PathOk verdict"),
     ] {
-        let mut host = host(&["--preamble-version", "1"]);
-        let outcomes = host.run(&[
+        let mut driver = driver(&["--preamble-version", "1"]);
+        let outcomes = driver.run(&[
             parse(b"accept"),
             Request::Parse { der: bytes },
             parse(b"accept"),
@@ -423,8 +423,8 @@ fn a_worker_of_version_1_that_answers_with_what_version_2_added_breaks_the_proto
         );
     }
     // In version 2 the same answers are verdicts, which the contract checks.
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"reject-path"), parse(b"path-ok")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"reject-path"), parse(b"path-ok")]);
     assert_eq!(
         outcomes,
         [
@@ -435,12 +435,12 @@ fn a_worker_of_version_1_that_answers_with_what_version_2_added_breaks_the_proto
             Outcome::Violation(Violation::WrongResponseKind),
         ]
     );
-    assert_eq!(host.restarts(), 0);
+    assert_eq!(driver.restarts(), 0);
 }
 
 #[test]
 fn a_path_request_the_contract_does_not_allow_is_not_run_and_says_why() {
-    let mut host = host(&["--path"]);
+    let mut driver = driver(&["--path"]);
     let context = PathContext::default();
     let pool: [&[u8]; 2] = [b"root", b"accept"];
     let twice: [&[u8]; 3] = [b"root", b"accept", b"root"];
@@ -451,7 +451,7 @@ fn a_path_request_the_contract_does_not_allow_is_not_run_and_says_why() {
         anchors: &[0],
         context: &context,
     };
-    let outcomes = host.run(&[
+    let outcomes = driver.run(&[
         parse(b"accept"),
         outside,
         path(&twice, &context),
@@ -472,9 +472,9 @@ fn a_path_request_the_contract_does_not_allow_is_not_run_and_says_why() {
         }
     );
     assert_eq!(outcomes[3], path_chain(Some(vec![1, 0])));
-    // The host is at fault, not the worker, which is not replaced.
-    assert_eq!(host.restarts(), 0);
-    let alone = host.run(&[outside]);
+    // The driver is at fault, not the worker, which is not replaced.
+    assert_eq!(driver.restarts(), 0);
+    let alone = driver.run(&[outside]);
     assert!(
         matches!(&alone[0], Outcome::NotRun { reason } if !reason.contains("max_frame")),
         "{alone:?}"
@@ -484,7 +484,7 @@ fn a_path_request_the_contract_does_not_allow_is_not_run_and_says_why() {
         ..PathContext::default()
     };
     assert_eq!(
-        host.run(&[path(&pool, &short_ip)]),
+        driver.run(&[path(&pool, &short_ip)]),
         [Outcome::NotRun {
             reason: "invalid peer name: an IP peer name of 3 octets, not 4 or 16".to_owned()
         }]
@@ -493,7 +493,7 @@ fn a_path_request_the_contract_does_not_allow_is_not_run_and_says_why() {
 
 #[test]
 fn a_worker_of_version_1_that_declares_path_is_refused() {
-    let refused = Process::spawn(worker(&["--preamble-version", "1", "--path"]), limits());
+    let refused = Subprocess::spawn(worker(&["--preamble-version", "1", "--path"]), limits());
     assert!(
         matches!(
             &refused,
@@ -504,59 +504,59 @@ fn a_worker_of_version_1_that_declares_path_is_refused() {
         refused.map(|_| ())
     );
     // The same declaration is fine in version 2.
-    assert!(Process::spawn(worker(&["--path"]), limits()).is_ok());
+    assert!(Subprocess::spawn(worker(&["--path"]), limits()).is_ok());
 }
 
 #[test]
 fn a_restarted_worker_that_declares_another_handshake_is_a_violation() {
     let state = State::new("vary");
-    let mut host = host(&["--state", state.arg(), "--vary"]);
-    assert_eq!(host.handshake().name, "worker-1");
-    let outcomes = host.run(&[parse(b"abort"), parse(b"accept")]);
+    let mut driver = driver(&["--state", state.arg(), "--vary"]);
+    assert_eq!(driver.handshake().name, "worker-1");
+    let outcomes = driver.run(&[parse(b"abort"), parse(b"accept")]);
     assert!(crash_detail(&outcomes[0]).contains("boom"));
     assert_eq!(outcomes[1], Outcome::Violation(Violation::HandshakeChanged));
 }
 
 #[test]
 fn close_says_bye_and_the_worker_leaves_cleanly() {
-    let host = host(&[]);
+    let driver = driver(&[]);
     let start = Instant::now();
-    let status = host.close().expect("a worker was running");
+    let status = driver.close().expect("a worker was running");
     assert!(status.success(), "{status}");
     assert!(start.elapsed() < Duration::from_millis(300));
 }
 
 #[test]
 fn a_worker_that_ignores_bye_is_killed() {
-    let mut host = host(&["--ignore-bye"]);
-    assert!(returned(&host.run(&[parse(b"accept")])[0]));
+    let mut driver = driver(&["--ignore-bye"]);
+    assert!(returned(&driver.run(&[parse(b"accept")])[0]));
     let start = Instant::now();
-    let status = host.close().expect("a worker was running");
+    let status = driver.close().expect("a worker was running");
     assert!(!status.success());
     assert!(start.elapsed() < Duration::from_secs(3));
 }
 
 #[test]
-fn dropping_the_host_does_not_hang() {
-    let mut host = host(&[]);
-    host.run(&[parse(b"accept")]);
+fn dropping_the_driver_does_not_hang() {
+    let mut driver = driver(&[]);
+    driver.run(&[parse(b"accept")]);
     let start = Instant::now();
-    drop(host);
+    drop(driver);
     assert!(start.elapsed() < Duration::from_millis(300));
 }
 
 #[test]
-fn a_worker_that_floods_the_host_costs_it_a_bounded_number_of_frames() {
+fn a_worker_that_floods_the_driver_costs_it_a_bounded_number_of_frames() {
     let state = State::new("flood");
-    let mut host = host(&["--state", state.arg()]);
-    assert!(returned(&host.run(&[parse(b"flood")])[0]));
+    let mut driver = driver(&["--state", state.arg()]);
+    assert!(returned(&driver.run(&[parse(b"flood")])[0]));
     std::thread::sleep(Duration::from_millis(500));
     // Each frame is 100 KB. A reader that queues what it decodes lets the
-    // worker send dozens before the pipe fills; the host must stop reading
+    // worker send dozens before the pipe fills; the driver must stop reading
     // at the first frame nobody asked for.
     let sent = std::fs::metadata(state.0.with_extension("flood")).map_or(0, |m| m.len());
     assert!(sent <= 4, "the worker got {sent} frames through");
-    let outcomes = host.run(&[parse(b"accept"), parse(b"accept")]);
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"accept")]);
     assert!(
         matches!(&outcomes[0], Outcome::Violation(Violation::Protocol(m)) if m.contains("none was expected")),
         "{:?}",
@@ -568,8 +568,8 @@ fn a_worker_that_floods_the_host_costs_it_a_bounded_number_of_frames() {
 #[test]
 fn requests_that_cannot_run_because_the_restart_fails_are_not_run() {
     let state = State::new("restart");
-    let mut host = host(&["--state", state.arg(), "--fail-from-launch", "2"]);
-    let outcomes = host.run(&[
+    let mut driver = driver(&["--state", state.arg(), "--fail-from-launch", "2"]);
+    let outcomes = driver.run(&[
         parse(b"accept"),
         parse(b"abort"),
         parse(b"accept"),
@@ -587,13 +587,13 @@ fn requests_that_cannot_run_because_the_restart_fails_are_not_run() {
 
 #[test]
 fn a_request_that_does_not_fit_max_frame_is_a_configuration_problem() {
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         max_frame: 1 << 16,
         ..limits()
     };
-    let mut host = Process::spawn(worker(&[]), limits).expect("starts");
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
     let big = vec![0_u8; 70_000];
-    let outcomes = host.run(&[
+    let outcomes = driver.run(&[
         parse(b"accept"),
         Request::Parse { der: &big },
         parse(b"accept"),
@@ -613,20 +613,20 @@ fn core_limits(line: &str) -> Vec<&str> {
 
 #[test]
 fn a_worker_cannot_dump_core_unless_asked() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"core-limit")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"core-limit")]);
     let detail = crash_detail(&outcomes[0]);
     let line = detail.split("stderr: ").nth(1).expect("the limit line");
     assert_eq!(core_limits(line), ["0", "0"], "{line}");
 
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         core_dumps: true,
         ..limits()
     };
     // Asked without aborting: this worker is dumpable, and an abort would
     // hand a real core to the system's core handler (systemd-coredump).
-    let mut host = Process::spawn(worker(&[]), limits).expect("starts");
-    let line = match host.run(&[parse(b"core-limit-report")]).remove(0) {
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
+    let line = match driver.run(&[parse(b"core-limit-report")]).remove(0) {
         Outcome::Returned(Verdict::Reject(Reject { detail, .. })) => detail,
         other => panic!("{other:?}"),
     };
@@ -645,12 +645,12 @@ fn a_worker_cannot_dump_core_unless_asked() {
 #[test]
 fn a_worker_is_told_to_make_itself_not_dumpable_unless_core_dumps_are_on() {
     let dumpable = |core_dumps: bool| {
-        let limits = ProcessLimits {
+        let limits = SubprocessLimits {
             core_dumps,
             ..limits()
         };
-        let mut host = Process::spawn(worker(&[]), limits).expect("starts");
-        match host.run(&[parse(b"dumpable")]).remove(0) {
+        let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
+        match driver.run(&[parse(b"dumpable")]).remove(0) {
             Outcome::Returned(Verdict::Reject(Reject { detail, .. })) => detail,
             other => panic!("{other:?}"),
         }
@@ -662,43 +662,43 @@ fn a_worker_is_told_to_make_itself_not_dumpable_unless_core_dumps_are_on() {
 #[test]
 fn a_replay_that_hangs_leaves_the_crash_standing() {
     let state = State::new("hang-replay");
-    let mut host =
-        Process::spawn(worker(&["--state", state.arg()]), hang_limits()).expect("starts");
-    let outcomes = host.run(&[parse(b"abort-then-hang"), parse(b"accept")]);
+    let mut driver =
+        Subprocess::spawn(worker(&["--state", state.arg()]), hang_limits()).expect("starts");
+    let outcomes = driver.run(&[parse(b"abort-then-hang"), parse(b"accept")]);
     assert!(
         crash_detail(&outcomes[0]).contains("boom first"),
         "{:?}",
         outcomes[0]
     );
     assert!(returned(&outcomes[1]));
-    assert!(host.unreproduced().is_none());
+    assert!(driver.unreproduced().is_none());
 }
 
 #[test]
 fn a_crash_after_the_last_verdict_keeps_the_verdicts_and_is_kept_as_a_note() {
-    let mut host = host(&[]);
-    let outcomes = host.run(&[parse(b"accept"), parse(b"end-crash")]);
+    let mut driver = driver(&[]);
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"end-crash")]);
     assert!(outcomes.iter().all(returned), "{outcomes:?}");
-    let note = host.unreproduced().expect("the crash is kept");
+    let note = driver.unreproduced().expect("the crash is kept");
     assert!(
         note.contains("after its last verdict") && note.contains("boom after"),
         "{note}"
     );
-    assert!(returned(&host.run(&[parse(b"accept")])[0]));
-    assert!(host.unreproduced().is_none());
+    assert!(returned(&driver.run(&[parse(b"accept")])[0]));
+    assert!(driver.unreproduced().is_none());
 }
 
 #[test]
 fn a_worker_that_dies_on_every_request_is_restarted_a_bounded_number_of_times() {
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         max_restarts: 4,
         ..limits()
     };
-    let mut host = Process::spawn(worker(&[]), limits).expect("starts");
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
     let batch = vec![parse(b"abort"); 10];
-    let outcomes = host.run(&batch);
+    let outcomes = driver.run(&batch);
     assert_eq!(outcomes.len(), 10);
-    assert_eq!(host.restarts(), 4);
+    assert_eq!(driver.restarts(), 4);
     let crashes = outcomes
         .iter()
         .filter(|o| matches!(o, Outcome::Crash { .. }))
@@ -709,17 +709,17 @@ fn a_worker_that_dies_on_every_request_is_restarted_a_bounded_number_of_times() 
     };
     assert!(reason.contains("restarted 4 times"), "{reason}");
     // The budget is per run: the next one starts afresh.
-    assert!(returned(&host.run(&[parse(b"accept")])[0]));
+    assert!(returned(&driver.run(&[parse(b"accept")])[0]));
 }
 
 /// A worker of version 2 that writes no stderr markers is served with the
-/// old guess: the host gives up waiting for markers after the HANDSHAKE
+/// old guess: the driver gives up waiting for markers after the HANDSHAKE
 /// instead of waiting for one at every frame, and its stderr tail is whole.
 #[test]
 fn a_worker_without_stderr_markers_is_not_waited_for_at_every_frame() {
-    let mut host = Process::spawn(worker(&["--no-stderr-markers"]), limits()).expect("starts");
+    let mut driver = Subprocess::spawn(worker(&["--no-stderr-markers"]), limits()).expect("starts");
     let start = Instant::now();
-    let outcomes = host.run(&vec![parse(b"accept"); 40]);
+    let outcomes = driver.run(&vec![parse(b"accept"); 40]);
     assert!(outcomes.iter().all(returned), "{outcomes:?}");
     // 41 frames, so at least 20 s if each waited for its marker.
     assert!(
@@ -727,7 +727,7 @@ fn a_worker_without_stderr_markers_is_not_waited_for_at_every_frame() {
         "{:?}",
         start.elapsed()
     );
-    let outcomes = host.run(&[parse(b"big-stderr")]);
+    let outcomes = driver.run(&[parse(b"big-stderr")]);
     assert!(
         crash_detail(&outcomes[0]).ends_with("END"),
         "{:?}",
@@ -738,17 +738,17 @@ fn a_worker_without_stderr_markers_is_not_waited_for_at_every_frame() {
 /// Spec section 9: the stderr markers make the attribution exact. The
 /// worker prints the message of `alloc-message` and answers at once, and
 /// aborts on `abort` right after its verdict, so the order in which the
-/// host reads the two pipes decides nothing (before the markers, this test
+/// driver reads the two pipes decides nothing (before the markers, this test
 /// failed under load: the message of the next request was read before the
-/// host marked the end of the previous one).
+/// driver marked the end of the previous one).
 #[test]
 fn an_allocation_message_of_an_earlier_request_does_not_make_a_later_abort_a_resource_kill() {
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         memory_bytes: Some(256 << 20),
         ..limits()
     };
-    let mut host = Process::spawn(worker(&[]), limits).expect("starts");
-    let outcomes = host.run(&[parse(b"alloc-message"), parse(b"abort")]);
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
+    let outcomes = driver.run(&[parse(b"alloc-message"), parse(b"abort")]);
     assert!(returned(&outcomes[0]));
     // The message is still in the tail the crash detail shows.
     assert!(
@@ -757,7 +757,7 @@ fn an_allocation_message_of_an_earlier_request_does_not_make_a_later_abort_a_res
         outcomes[1]
     );
     // And a message of the request that crashes still is a resource kill.
-    let outcomes = host.run(&[parse(b"accept"), parse(b"alloc")]);
+    let outcomes = driver.run(&[parse(b"accept"), parse(b"alloc")]);
     assert!(
         matches!(outcomes[1], Outcome::Resource { .. }),
         "{:?}",
@@ -772,16 +772,16 @@ fn a_worker_that_dies_while_a_helper_holds_its_output_is_a_crash_not_a_timeout()
     let mut cmd = Command::new("sh");
     cmd.args(["-c", "sleep 600 & exec \"$@\"", "sh"])
         .arg(env!("CARGO_BIN_EXE_cf-test-worker"));
-    let limits = ProcessLimits {
+    let limits = SubprocessLimits {
         // Far longer than the test, so that only the crash can end the wait.
         request_timeout: Duration::from_secs(30),
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     };
-    let mut host = Process::spawn(cmd, limits).expect("the worker starts");
+    let mut driver = Subprocess::spawn(cmd, limits).expect("the worker starts");
     let started = Instant::now();
-    let outcomes = host.run(&[parse(b"abort")]);
+    let outcomes = driver.run(&[parse(b"abort")]);
     assert!(started.elapsed() < Duration::from_secs(10), "{outcomes:?}");
     assert!(crash_detail(&outcomes[0]).contains("SIGABRT"));
-    assert_eq!(host.restarts(), 1, "the replay ran on a second worker");
-    assert!(host.unreproduced().is_none());
+    assert_eq!(driver.restarts(), 1, "the replay ran on a second worker");
+    assert!(driver.unreproduced().is_none());
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The webpki adapter's path operation against chains made by certfuzz's
-//! `pki`, run through the in-process host so that its checks (the refusals,
+//! `pki`, run through the in-process driver so that its checks (the refusals,
 //! the chain rule, `UnsupportedButDeclared`) apply to every answer.
 //!
 //! The reachability label of a case is an intent, not a gate; where webpki
@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 
 use certfuzz::asn1::{Body, EncodeLimits, Limits, Node, encode, parse};
 use certfuzz::diff::{path_context, path_requirements};
+use certfuzz::driver::InProcess;
 use certfuzz::engine::{Budget, TestCase};
-use certfuzz::host::InProcess;
 use certfuzz::pki::Signer as _;
 use certfuzz::pki::{
     ChainContext, ChainProfile, Curve, EdgeDefect, Expectation, Hash, KeyKind, KeyPool, Level,
@@ -27,9 +27,9 @@ use certfuzz_adapter_webpki::{DEPTH_CAP_DETAIL, SIGNATURE_BUDGET_DETAIL, WebpkiA
 /// `MAX_SUB_CA_COUNT` of webpki's verify_cert.rs.
 const WEBPKI_MAX_INTERMEDIATES: u8 = 6;
 
-type Host = InProcess<fn() -> Box<dyn Adapter>>;
+type Driver = InProcess<fn() -> Box<dyn Adapter>>;
 
-fn host() -> Host {
+fn driver() -> Driver {
     fn build() -> Box<dyn Adapter> {
         Box::new(WebpkiAdapter)
     }
@@ -38,10 +38,10 @@ fn host() -> Host {
 
 /// The outcome of `case` asked with `context`, or `None` when the case
 /// needs what webpki does not declare (the harness would not send it).
-fn ask_with(host: &mut Host, case: &PathCase, context: &PathContext) -> Option<Outcome> {
+fn ask_with(driver: &mut Driver, case: &PathCase, context: &PathContext) -> Option<Outcome> {
     let mut needs = path_requirements(case);
     needs.features = certfuzz_adapter::PathRequirements::new(context, []).features;
-    if !host.handshake().capabilities.supports_path(&needs) {
+    if !driver.handshake().capabilities.supports_path(&needs) {
         return None;
     }
     let certs: Vec<&[u8]> = case.certs.iter().map(Vec::as_slice).collect();
@@ -52,17 +52,17 @@ fn ask_with(host: &mut Host, case: &PathCase, context: &PathContext) -> Option<O
         anchors: &case.anchors,
         context,
     };
-    let mut outcomes = host.run_gated(&[request], &[Some(Requirement::Path(needs))]);
+    let mut outcomes = driver.run_gated(&[request], &[Some(Requirement::Path(needs))]);
     assert_eq!(outcomes.len(), 1);
     outcomes.pop()
 }
 
-fn ask(host: &mut Host, case: &PathCase) -> Option<Outcome> {
-    ask_with(host, case, &path_context(&case.context))
+fn ask(driver: &mut Driver, case: &PathCase) -> Option<Outcome> {
+    ask_with(driver, case, &path_context(&case.context))
 }
 
 /// The chain of an accepted path, or the reject; anything else (a crash, a
-/// host violation, a request not run) fails the test.
+/// driver violation, a request not run) fails the test.
 fn answer(outcome: Option<Outcome>, at: &str) -> Result<Vec<u32>, certfuzz_adapter::Reject> {
     match outcome {
         Some(Outcome::Returned(Verdict::Accept(Response::Path { chain: Some(chain) }))) => {
@@ -95,7 +95,7 @@ fn ambiguous(case: &PathCase) -> bool {
 }
 
 /// Whether each certificate of `chain` (pool indices) is issued by the
-/// subject of the next one: same name and same key. The host checks that a
+/// subject of the next one: same name and same key. The driver checks that a
 /// chain is made of the offered certificates; this checks that the adapter
 /// mapped webpki's choice back to the right ones, among namesakes too.
 fn issued_in_order(case: &PathCase, chain: &[u32]) -> bool {
@@ -141,7 +141,7 @@ struct Tally {
 
 /// Generated chains: the answer agrees with the reachability label except
 /// where a known webpki behaviour explains it, every accepted chain passes
-/// the host's chain check, and with the pool lists reversed webpki answers
+/// the driver's chain check, and with the pool lists reversed webpki answers
 /// the same (it backtracks, so the order does not decide).
 #[test]
 fn generated_chains_agree_with_the_reachability_label() {
@@ -154,7 +154,7 @@ fn generated_chains_agree_with_the_reachability_label() {
             .with_defects_max(defects)
             .with_extras_max(extras)
     });
-    let mut host = host();
+    let mut driver = driver();
     let mut tally = Tally::default();
     let mut per_label: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
     // Cases with a certificate of two candidate issuers that webpki should
@@ -168,7 +168,7 @@ fn generated_chains_agree_with_the_reachability_label() {
         let original = profile
             .generate(&mut TestCase::random(seed, Budget::default()), &pool)
             .expect("generates");
-        if ask(&mut host, &original).is_none() {
+        if ask(&mut driver, &original).is_none() {
             tally.gated += 1;
         }
         tally.no_context_feature += usize::from(path_requirements(&original).features.is_empty());
@@ -194,12 +194,12 @@ fn generated_chains_agree_with_the_reachability_label() {
             tally.search_limit += 1;
             continue;
         }
-        let got = answer(ask(&mut host, &case), &at);
+        let got = answer(ask(&mut driver, &case), &at);
 
         let mut reversed = case.clone();
         reversed.intermediates.reverse();
         reversed.anchors.reverse();
-        let again = answer(ask(&mut host, &reversed), &at);
+        let again = answer(ask(&mut driver, &reversed), &at);
         assert_eq!(got.is_ok(), again.is_ok(), "{at}: {got:?} vs {again:?}");
 
         if let Err(labels) = &expected
@@ -307,18 +307,18 @@ fn plain(pool: &KeyPool, kind: KeyKind, depth: usize) -> PathCase {
 #[test]
 fn the_reported_chain_runs_from_the_leaf_through_the_intermediates_to_the_anchor() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let case = plain(&pool, KeyKind::Ed25519, 2);
     let Expectation::Reachable(want) = case.expected.clone() else {
         panic!("a plain chain is reachable");
     };
-    assert_eq!(answer(ask(&mut host, &case), "plain"), Ok(want));
+    assert_eq!(answer(ask(&mut driver, &case), "plain"), Ok(want));
 }
 
 #[test]
 fn peer_names_of_the_leaf_match_and_others_do_not() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let profile = ChainProfile::new(vec![KeyKind::Ed25519])
         .expect("kinds")
         .with_defects_max(0)
@@ -344,7 +344,7 @@ fn peer_names_of_the_leaf_match_and_others_do_not() {
                 peer_name: Some(peer),
                 ..base.clone()
             };
-            let got = answer(ask_with(&mut host, &case, &context), "match");
+            let got = answer(ask_with(&mut driver, &case, &context), "match");
             assert!(got.is_ok(), "seed {seed} {name:?}: {got:?}");
         }
         for peer in [
@@ -358,7 +358,7 @@ fn peer_names_of_the_leaf_match_and_others_do_not() {
                 peer_name: Some(peer.clone()),
                 ..base.clone()
             };
-            let got = answer(ask_with(&mut host, &case, &context), "mismatch");
+            let got = answer(ask_with(&mut driver, &case, &context), "mismatch");
             let Err(reject) = got else {
                 panic!("seed {seed} {peer:?}: accepted");
             };
@@ -374,7 +374,7 @@ fn peer_names_of_the_leaf_match_and_others_do_not() {
 #[test]
 fn purposes_are_checked_against_the_leafs_extended_key_usage() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let case = plain(&pool, KeyKind::Ed25519, 1);
     let purposes = [
         None,
@@ -388,7 +388,7 @@ fn purposes_are_checked_against_the_leafs_extended_key_usage() {
             purpose: purpose.clone(),
             ..PathContext::default()
         };
-        let got = answer(ask_with(&mut host, &case, &context), "plain");
+        let got = answer(ask_with(&mut driver, &case, &context), "plain");
         assert!(got.is_ok(), "{purpose:?}: {got:?}");
     }
 
@@ -418,7 +418,7 @@ fn purposes_are_checked_against_the_leafs_extended_key_usage() {
             purpose: purpose.clone(),
             ..PathContext::default()
         };
-        let got = answer(ask_with(&mut host, &client_only, &context), "client only");
+        let got = answer(ask_with(&mut driver, &client_only, &context), "client only");
         if *purpose == Some(certfuzz_adapter::Purpose::ServerAuth) {
             let Err(reject) = got else {
                 panic!("server authentication accepted");
@@ -433,13 +433,13 @@ fn purposes_are_checked_against_the_leafs_extended_key_usage() {
 #[test]
 fn a_time_before_the_epoch_is_rejected_by_the_shim() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let case = plain(&pool, KeyKind::Ed25519, 0);
     let context = PathContext {
         time: -1,
         ..PathContext::default()
     };
-    let Err(reject) = answer(ask_with(&mut host, &case, &context), "negative") else {
+    let Err(reject) = answer(ask_with(&mut driver, &case, &context), "negative") else {
         panic!("accepted");
     };
     assert_eq!(reject.class, RejectClass::Time);
@@ -452,7 +452,7 @@ fn a_time_before_the_epoch_is_rejected_by_the_shim() {
 #[test]
 fn the_bettertls_explicit_cases_are_answered_as_bettertls_expects() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let mut count = 0;
     for kind in [
         KeyKind::Ed25519,
@@ -461,7 +461,7 @@ fn the_bettertls_explicit_cases_are_answered_as_bettertls_expects() {
     ] {
         for (case, reason, built) in bettertls_cases(&pool, kind).expect("builds") {
             let at = format!("{case:?} {reason:?} {kind:?}");
-            let got = answer(ask(&mut host, &built), &at);
+            let got = answer(ask(&mut driver, &built), &at);
             assert_eq!(got.is_err(), case.expect_failure, "{at}: {got:?}");
             if let Ok(chain) = got {
                 assert_eq!(chain.first(), Some(&built.leaf), "{at}");
@@ -480,7 +480,7 @@ fn the_bettertls_explicit_cases_are_answered_as_bettertls_expects() {
 #[test]
 fn an_issuing_ca_is_an_anchor_whether_or_not_it_is_also_offered() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let case = plain(&pool, KeyKind::Ed25519, 2);
     let Expectation::Reachable(path) = &case.expected else {
         panic!("a plain chain is reachable");
@@ -489,10 +489,11 @@ fn an_issuing_ca_is_an_anchor_whether_or_not_it_is_also_offered() {
 
     let mut both = case.clone();
     both.anchors.push(issuer);
-    let got = answer(ask(&mut host, &both), "both");
+    let got = answer(ask(&mut driver, &both), "both");
     assert_eq!(got, Ok(vec![case.leaf, issuer]));
     assert!(
-        host.handshake()
+        driver
+            .handshake()
             .capabilities
             .has(Feature::AnchorOfferedAsIntermediate)
     );
@@ -500,9 +501,9 @@ fn an_issuing_ca_is_an_anchor_whether_or_not_it_is_also_offered() {
     let mut anchor_only = both;
     anchor_only.intermediates.retain(|&at| at != issuer);
     anchor_only.anchors = vec![issuer];
-    let got = answer(ask(&mut host, &anchor_only), "anchor only");
+    let got = answer(ask(&mut driver, &anchor_only), "anchor only");
     assert_eq!(got, Ok(vec![case.leaf, issuer]));
-    assert!(host.handshake().capabilities.has(Feature::CaCertAsAnchor));
+    assert!(driver.handshake().capabilities.has(Feature::CaCertAsAnchor));
 }
 
 /// Two candidate issuers of one name, the first in the pool with another
@@ -510,7 +511,7 @@ fn an_issuing_ca_is_an_anchor_whether_or_not_it_is_also_offered() {
 #[test]
 fn a_decoy_issuer_first_in_the_pool_does_not_stop_the_path() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let profile = ChainProfile::new(vec![KeyKind::Ed25519])
         .expect("kinds")
         .with_defects_max(0)
@@ -535,10 +536,10 @@ fn a_decoy_issuer_first_in_the_pool_does_not_stop_the_path() {
             continue;
         }
         let at = format!("seed {seed}");
-        let forward = answer(ask(&mut host, &case), &at);
+        let forward = answer(ask(&mut driver, &case), &at);
         let mut reversed = case.clone();
         reversed.intermediates.reverse();
-        let backward = answer(ask(&mut host, &reversed), &at);
+        let backward = answer(ask(&mut driver, &reversed), &at);
         assert!(
             forward.is_ok() && backward.is_ok(),
             "{at}: {forward:?} {backward:?}"
@@ -561,7 +562,7 @@ fn children(node: &mut Node) -> &mut Vec<Node> {
 #[test]
 fn a_leaf_signed_with_rsa_pss_is_verified() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let kind = KeyKind::Rsa(2048);
     let base = plain(&pool, kind, 0);
     let root = base.graph.edges[base.graph.anchors[0].edge()].subject;
@@ -590,7 +591,7 @@ fn a_leaf_signed_with_rsa_pss_is_verified() {
             scheme: SigScheme::RsaPss(hash),
             bits: 2048,
         };
-        let got = answer(ask(&mut host, &case), &format!("{hash:?}"));
+        let got = answer(ask(&mut driver, &case), &format!("{hash:?}"));
         assert_eq!(got, Ok(vec![base.leaf, base.anchors[0]]), "{hash:?}");
 
         // The same leaf with a signature by another key is a bad signature,
@@ -605,7 +606,7 @@ fn a_leaf_signed_with_rsa_pss_is_verified() {
             .with_algorithm(algorithm);
         resign(&mut tree, 2, &other).expect("signs");
         wrong.certs[leaf] = encode(&tree, &EncodeLimits::default()).expect("encodes");
-        let Err(reject) = answer(ask(&mut host, &wrong), "wrong key") else {
+        let Err(reject) = answer(ask(&mut driver, &wrong), "wrong key") else {
             panic!("{hash:?}: a wrong signature accepted");
         };
         assert_eq!(reject.class, RejectClass::Signature, "{reject:?}");
@@ -617,10 +618,10 @@ fn a_leaf_signed_with_rsa_pss_is_verified() {
 #[test]
 fn chains_with_undeclared_keys_are_not_sent() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     for kind in [KeyKind::Rsa(1024), KeyKind::Dsa] {
         let case = plain(&pool, kind, 0);
-        assert!(ask(&mut host, &case).is_none(), "{kind:?}");
+        assert!(ask(&mut driver, &case).is_none(), "{kind:?}");
     }
 }
 
@@ -629,7 +630,7 @@ fn chains_with_undeclared_keys_are_not_sent() {
 #[test]
 fn an_unreadable_anchor_is_skipped() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let mut case = plain(&pool, KeyKind::Ed25519, 1);
     let Expectation::Reachable(want) = case.expected.clone() else {
         panic!("a plain chain is reachable");
@@ -638,7 +639,7 @@ fn an_unreadable_anchor_is_skipped() {
     case.certs.push(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
     case.requirements.push(case.requirements[0]);
     case.anchors.insert(0, garbage);
-    assert_eq!(answer(ask(&mut host, &case), "garbage first"), Ok(want));
+    assert_eq!(answer(ask(&mut driver, &case), "garbage first"), Ok(want));
 }
 
 /// Spec 5.7: an intermediate webpki cannot decode (garbage, or a
@@ -649,7 +650,7 @@ fn an_unreadable_anchor_is_skipped() {
 #[test]
 fn certificates_that_do_not_decode_are_left_out_but_the_leaf() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let case = plain(&pool, KeyKind::Ed25519, 1);
     let Expectation::Reachable(want) = case.expected.clone() else {
         panic!("a plain chain is reachable");
@@ -663,25 +664,28 @@ fn certificates_that_do_not_decode_are_left_out_but_the_leaf() {
         with.certs.push(bad.clone());
         with.requirements.push(with.requirements[0]);
         with.intermediates.insert(0, at);
-        assert_eq!(answer(ask(&mut host, &with), "valid"), Ok(want.clone()));
+        assert_eq!(answer(ask(&mut driver, &with), "valid"), Ok(want.clone()));
         let mut without = with.clone();
         without.intermediates.retain(|&i| i == at);
         let mut alone = case.clone();
         alone.intermediates.clear();
-        let want_reject = answer(ask(&mut host, &alone), "no issuer").expect_err("no issuer");
+        let want_reject = answer(ask(&mut driver, &alone), "no issuer").expect_err("no issuer");
         assert_eq!(
-            answer(ask(&mut host, &without), "undecodable only"),
+            answer(ask(&mut driver, &without), "undecodable only"),
             Err(want_reject),
             "{bad:02x?}"
         );
         let mut anchor = with.clone();
         anchor.intermediates.remove(0);
         anchor.anchors.insert(0, at);
-        assert_eq!(answer(ask(&mut host, &anchor), "anchor"), Ok(want.clone()));
+        assert_eq!(
+            answer(ask(&mut driver, &anchor), "anchor"),
+            Ok(want.clone())
+        );
         let mut leaf = with;
         leaf.intermediates.remove(0);
         leaf.leaf = at;
-        let reject = answer(ask(&mut host, &leaf), "leaf").expect_err("an undecodable leaf");
+        let reject = answer(ask(&mut driver, &leaf), "leaf").expect_err("an undecodable leaf");
         assert_eq!(reject.class, RejectClass::Encoding, "{reject:?}");
     }
 }
@@ -691,7 +695,7 @@ fn certificates_that_do_not_decode_are_left_out_but_the_leaf() {
 #[test]
 fn a_chain_over_the_depth_cap_is_rejected_naming_the_cap() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let profile = ChainProfile::new(vec![KeyKind::Ed25519])
         .expect("kinds")
         .with_depth_max(8)
@@ -708,7 +712,7 @@ fn a_chain_over_the_depth_cap_is_rejected_naming_the_cap() {
         if !matches!(case.expected, Expectation::Reachable(_)) {
             continue;
         }
-        let got = answer(ask(&mut host, &case), &format!("seed {seed}"));
+        let got = answer(ask(&mut driver, &case), &format!("seed {seed}"));
         if depth <= usize::from(WEBPKI_MAX_INTERMEDIATES) {
             assert!(got.is_ok(), "seed {seed}, depth {depth}: {got:?}");
         } else {
@@ -734,7 +738,7 @@ fn a_chain_over_the_depth_cap_is_rejected_naming_the_cap() {
 #[test]
 fn a_malformed_extended_key_usage_is_rejected_for_every_purpose() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let profile = ChainProfile::new(vec![KeyKind::Ed25519])
         .expect("kinds")
         .with_defects_max(1)
@@ -782,7 +786,7 @@ fn a_malformed_extended_key_usage_is_rejected_for_every_purpose() {
             purpose: purpose.clone(),
             ..PathContext::default()
         };
-        let Err(reject) = answer(ask_with(&mut host, &case, &context), "malformed") else {
+        let Err(reject) = answer(ask_with(&mut driver, &case, &context), "malformed") else {
             panic!("{purpose:?}: accepted");
         };
         assert_eq!(
@@ -801,7 +805,7 @@ fn a_malformed_extended_key_usage_is_rejected_for_every_purpose() {
 #[test]
 fn the_signature_budget_lets_the_pool_order_decide() {
     let pool = KeyPool::new(1);
-    let mut host = host();
+    let mut driver = driver();
     let mut case = plain(&pool, KeyKind::Ed25519, 0);
     let root = usize::try_from(case.anchors[0]).expect("an index");
     let tree = parse(&case.certs[root], Limits::default())
@@ -837,7 +841,7 @@ fn the_signature_budget_lets_the_pool_order_decide() {
 
     let mut first = case.clone();
     first.anchors = decoys.iter().copied().chain([case.anchors[0]]).collect();
-    let Err(reject) = answer(ask(&mut host, &first), "decoys first") else {
+    let Err(reject) = answer(ask(&mut driver, &first), "decoys first") else {
         panic!("accepted past the budget");
     };
     assert_eq!(
@@ -847,6 +851,6 @@ fn the_signature_budget_lets_the_pool_order_decide() {
 
     let mut last = case.clone();
     last.anchors = [case.anchors[0]].into_iter().chain(decoys).collect();
-    let got = answer(ask(&mut host, &last), "decoys last");
+    let got = answer(ask(&mut driver, &last), "decoys last");
     assert_eq!(got, Ok(vec![case.leaf, case.anchors[0]]));
 }

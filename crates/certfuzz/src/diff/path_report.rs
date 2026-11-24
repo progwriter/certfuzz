@@ -32,7 +32,7 @@ pub enum PathKind {
     Crash,
     /// A target did not answer in time and was killed.
     Timeout,
-    /// A target was stopped by a resource limit of the host.
+    /// A target was stopped by a resource limit of the driver.
     Resource,
     /// A target broke the contract; the text names the kind of violation.
     Violation(String),

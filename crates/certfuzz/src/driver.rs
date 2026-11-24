@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Adapter transports.
+//! Drivers: the transports that run an adapter.
 //!
-//! Owns implementations of `certfuzz_adapter::Adapter` hosts: the in-process
-//! host ([`InProcess`]), the subprocess host (`process::Process`, feature
-//! `host-subprocess`), which talks the protocol of `spec/adapter-protocol.md`
-//! to a worker over pipes and isolates crashes, hangs and memory use, and,
-//! later, the shared-memory coverage map. Any `unsafe` lives in small
-//! `ffi`/`shm` submodules.
+//! Owns the drivers of `certfuzz_adapter::Adapter` implementations: the
+//! in-process driver ([`InProcess`]), the subprocess driver (`Subprocess`,
+//! feature `driver-subprocess`, in `subprocess`), which talks the protocol
+//! of `spec/adapter-protocol.md` to a worker over pipes and isolates crashes,
+//! hangs and memory use, and, later, the shared-memory coverage map. Any
+//! `unsafe` lives in small `ffi`/`shm` submodules.
 //!
-//! The in-process host needs no cargo feature: it has no dependency beyond
-//! `certfuzz_adapter` and no `unsafe`. The subprocess host has none either,
+//! The in-process driver needs no cargo feature: it has no dependency beyond
+//! `certfuzz_adapter` and no `unsafe`. The subprocess driver has none either,
 //! apart from `rustix` for the memory limit on Linux.
 //!
 //! Must not contain oracle logic: the checks here are the contract's own
@@ -18,12 +18,12 @@
 //! module.
 //!
 //! `catch_unwind` sees only unwinding panics. A target built with
-//! `panic = "abort"` kills the whole process, which the in-process host
+//! `panic = "abort"` kills the whole process, which the in-process driver
 //! cannot detect or contain; `cargo xtask adapters` rejects that setting and
 //! the M5 worker is the isolation for everything else (aborts, hangs,
 //! memory faults). The same goes for a panic that starts while another one
 //! unwinds (a destructor that panics during the unwind): Rust aborts the
-//! process there, with or without `panic = "abort"`, and no host in the
+//! process there, with or without `panic = "abort"`, and no driver in the
 //! process can see it. The destructor of the instance that panicked and the
 //! payload of the panic are dropped inside the containment, so a panic of
 //! theirs after the unwind is contained.
@@ -35,8 +35,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "host-subprocess")]
-pub mod process;
+#[cfg(feature = "driver-subprocess")]
+pub mod subprocess;
+#[cfg(feature = "driver-subprocess")]
+pub use subprocess::{NO_CORE_DUMPS, STDERR_TAIL, SpawnError, Subprocess, SubprocessLimits};
 
 use certfuzz_adapter::{
     Adapter, CONTRACT_VERSION, Capabilities, Capability, Feature, Field, FieldView, Handshake, Op,
@@ -166,7 +168,7 @@ impl<F: FnMut() -> Box<dyn Adapter>> InProcess<F> {
     }
 
     /// Runs the requests the contract allows and reports the others as
-    /// [`Outcome::NotRun`], as the process host does: the target never sees
+    /// [`Outcome::NotRun`], as the process driver does: the target never sees
     /// a path request with an index outside its pool or with two equal
     /// certificates.
     fn run_with(
@@ -359,7 +361,7 @@ static HOOK: Once = Once::new();
 /// Installs, once per process, a panic hook that stays quiet and notes the
 /// location of a panic of a thread that is inside [`contained`], and passes
 /// every other panic to the hook that was set before it. The hook is global,
-/// but what it changes is a flag of the panicking thread, so hosts of
+/// but what it changes is a flag of the panicking thread, so drivers of
 /// different threads do not wait for each other and a panic of an unrelated
 /// thread is printed as usual. A hook that something else sets afterwards
 /// replaces this one: panics are then printed again, but still contained.
@@ -538,10 +540,10 @@ fn chain_breach(
     }
 }
 
-/// Why the host does not run `request`, if it does not: a path request with
+/// Why the driver does not run `request`, if it does not: a path request with
 /// an index outside its pool, a peer name of the wrong form, or two equal
 /// certificates in its pool (spec 1, 5.3 and 5.7). The codec refuses the
-/// first two; the third is a rule of the host, so that a target can map a
+/// first two; the third is a rule of the driver, so that a target can map a
 /// certificate it chose back to one index, and the codec, which gives every
 /// message one encoding, does not check it.
 pub(crate) fn refusal(request: &Request<'_>) -> Option<String> {
@@ -587,7 +589,7 @@ fn unsupported_but_declared(
         (Op::Parse, _) => caps.supports(Op::Parse, SigAlg::Ed25519, 0),
         (Op::Verify, Some(&Requirement::Verify(alg, bits))) => caps.supports(Op::Verify, alg, bits),
         (Op::Path, Some(Requirement::Path(needs))) => caps.supports_path(needs),
-        // Without the requirement the host cannot tell.
+        // Without the requirement the driver cannot tell.
         _ => false,
     };
     let feature_declared = capability.feature.is_some_and(|f| caps.has(f));
@@ -699,17 +701,17 @@ mod tests {
         }
     }
 
-    type TestHost = InProcess<Box<dyn FnMut() -> Box<dyn Adapter>>>;
+    type TestDriver = InProcess<Box<dyn FnMut() -> Box<dyn Adapter>>>;
 
-    fn make_host(make: impl Fn() -> Dummy + 'static) -> (TestHost, Rc<Cell<usize>>) {
+    fn make_driver(make: impl Fn() -> Dummy + 'static) -> (TestDriver, Rc<Cell<usize>>) {
         let built = Rc::new(Cell::new(0));
         let counter = Rc::clone(&built);
-        let host = InProcess::new(Box::new(move || {
+        let driver = InProcess::new(Box::new(move || {
             counter.set(counter.get() + 1);
             Box::new(make()) as Box<dyn Adapter>
         }) as Box<dyn FnMut() -> Box<dyn Adapter>>)
         .expect("valid target");
-        (host, built)
+        (driver, built)
     }
 
     fn parse(der: &[u8]) -> Request<'_> {
@@ -725,10 +727,10 @@ mod tests {
 
     #[test]
     fn a_panicking_request_is_a_crash_and_the_rest_return() {
-        let (mut host, built) = make_host(|| dummy(&[Field::Serial]));
+        let (mut driver, built) = make_driver(|| dummy(&[Field::Serial]));
         assert_eq!(built.get(), 1);
         let batch = [parse(b"a"), parse(PANIC), parse(b"b"), parse(PANIC)];
-        let outcomes = host.run(&batch);
+        let outcomes = driver.run(&batch);
         assert_eq!(outcomes.len(), 4);
         assert!(matches!(outcomes[0], Outcome::Returned(Verdict::Accept(_))));
         let Outcome::Crash { detail } = &outcomes[1] else {
@@ -736,19 +738,19 @@ mod tests {
         };
         assert!(detail.starts_with("boom at "), "{detail}");
         assert!(
-            detail.contains("host.rs:"),
+            detail.contains("driver.rs:"),
             "the location is kept: {detail}"
         );
         assert!(matches!(outcomes[2], Outcome::Returned(Verdict::Accept(_))));
         assert!(matches!(outcomes[3], Outcome::Crash { .. }));
         // One rebuild to start the replay and one per crashed request.
-        assert_eq!(host.rebuilds(), 3);
+        assert_eq!(driver.rebuilds(), 3);
         assert_eq!(built.get(), 4);
-        assert_eq!(host.elapsed().replay.len(), 4);
+        assert_eq!(driver.elapsed().replay.len(), 4);
         // The instance is usable afterwards, and a clean batch is not replayed.
-        let outcomes = host.run(&[parse(b"a")]);
+        let outcomes = driver.run(&[parse(b"a")]);
         assert!(matches!(outcomes[0], Outcome::Returned(_)));
-        assert!(host.elapsed().replay.is_empty());
+        assert!(driver.elapsed().replay.is_empty());
         assert_eq!(built.get(), 4);
     }
 
@@ -763,8 +765,8 @@ mod tests {
                 panic!("bad {}", 7);
             }
         }
-        let mut host = InProcess::new(|| Box::new(Formatted) as Box<dyn Adapter>).expect("valid");
-        let outcomes = host.run(&[parse(b"x")]);
+        let mut driver = InProcess::new(|| Box::new(Formatted) as Box<dyn Adapter>).expect("valid");
+        let outcomes = driver.run(&[parse(b"x")]);
         let [Outcome::Crash { detail }] = outcomes.as_slice() else {
             panic!("{outcomes:?}");
         };
@@ -785,7 +787,7 @@ mod tests {
         }
     }
 
-    fn panicking(how: fn()) -> TestHost {
+    fn panicking(how: fn()) -> TestDriver {
         InProcess::new(
             Box::new(move || Box::new(Panics { how }) as Box<dyn Adapter>)
                 as Box<dyn FnMut() -> Box<dyn Adapter>>,
@@ -795,8 +797,8 @@ mod tests {
 
     #[test]
     fn a_non_string_panic_payload_is_reported_as_such() {
-        let mut host = panicking(|| std::panic::panic_any(42_u32));
-        let outcomes = host.run(&[parse(b"x")]);
+        let mut driver = panicking(|| std::panic::panic_any(42_u32));
+        let outcomes = driver.run(&[parse(b"x")]);
         let [Outcome::Crash { detail }] = outcomes.as_slice() else {
             panic!("{outcomes:?}");
         };
@@ -816,11 +818,14 @@ mod tests {
                 }
             }
         }
-        let mut host = panicking(|| std::panic::panic_any(Bomb));
-        let outcomes = host.run(&[parse(b"x")]);
+        let mut driver = panicking(|| std::panic::panic_any(Bomb));
+        let outcomes = driver.run(&[parse(b"x")]);
         assert!(matches!(outcomes.as_slice(), [Outcome::Crash { .. }]));
-        // The host still works for the next batch.
-        assert!(matches!(host.run(&[parse(b"y")])[0], Outcome::Crash { .. }));
+        // The driver still works for the next batch.
+        assert!(matches!(
+            driver.run(&[parse(b"y")])[0],
+            Outcome::Crash { .. }
+        ));
     }
 
     #[test]
@@ -839,26 +844,26 @@ mod tests {
                 panic!("drop");
             }
         }
-        let mut host = InProcess::new(|| Box::new(Bomb) as Box<dyn Adapter>).expect("valid");
-        let outcomes = host.run(&[parse(b"x"), parse(b"y")]);
+        let mut driver = InProcess::new(|| Box::new(Bomb) as Box<dyn Adapter>).expect("valid");
+        let outcomes = driver.run(&[parse(b"x"), parse(b"y")]);
         assert!(
             outcomes
                 .iter()
                 .all(|o| matches!(o, Outcome::Crash { detail } if detail.starts_with("run at ")))
         );
-        assert!(host.rebuilds() >= 3);
+        assert!(driver.rebuilds() >= 3);
         // The instance that is current now would panic when the test drops
         // it, outside the containment.
-        std::mem::forget(host);
+        std::mem::forget(driver);
     }
 
     #[test]
     fn a_factory_that_panics_when_rebuilding_is_a_crash_and_is_tried_again() {
         let calls = Rc::new(Cell::new(0));
         let counter = Rc::clone(&calls);
-        let mut host = InProcess::new(Box::new(move || {
+        let mut driver = InProcess::new(Box::new(move || {
             counter.set(counter.get() + 1);
-            // The first call builds the host; the next four, which rebuild
+            // The first call builds the driver; the next four, which rebuild
             // after the crash (three times in the replay), fail.
             if (2..=5).contains(&counter.get()) {
                 panic!("no target today");
@@ -866,9 +871,11 @@ mod tests {
             Box::new(dummy(&[Field::Serial])) as Box<dyn Adapter>
         }) as Box<dyn FnMut() -> Box<dyn Adapter>>)
         .expect("valid");
-        let outcomes = host.run(&[parse(b"a"), parse(PANIC)]);
+        let outcomes = driver.run(&[parse(b"a"), parse(PANIC)]);
         assert_eq!(outcomes.len(), 2);
-        let kept = host.unreproduced().expect("the factory panic is reported");
+        let kept = driver
+            .unreproduced()
+            .expect("the factory panic is reported");
         assert!(kept.contains("during the replay, the factory panicked: no target today"));
         let Outcome::Crash { detail } = &outcomes[0] else {
             panic!("{:?}", outcomes[0]);
@@ -878,9 +885,15 @@ mod tests {
             "{detail}"
         );
         // The next batch tries the factory again, which fails once more.
-        assert!(matches!(host.run(&[parse(b"a")])[0], Outcome::Crash { .. }));
+        assert!(matches!(
+            driver.run(&[parse(b"a")])[0],
+            Outcome::Crash { .. }
+        ));
         // And then it works.
-        assert!(matches!(host.run(&[parse(b"a")])[0], Outcome::Returned(_)));
+        assert!(matches!(
+            driver.run(&[parse(b"a")])[0],
+            Outcome::Returned(_)
+        ));
     }
 
     #[test]
@@ -896,26 +909,26 @@ mod tests {
                 out.extend(batch.iter().map(|_| Verdict::Accept(Response::Verified)));
             }
         }
-        let mut host = InProcess::new(|| Box::new(Stateful) as Box<dyn Adapter>).expect("valid");
-        assert_eq!(host.unreproduced(), None);
-        let outcomes = host.run(&[verify(), verify()]);
+        let mut driver = InProcess::new(|| Box::new(Stateful) as Box<dyn Adapter>).expect("valid");
+        assert_eq!(driver.unreproduced(), None);
+        let outcomes = driver.run(&[verify(), verify()]);
         assert!(
             outcomes
                 .iter()
                 .all(|o| matches!(o, Outcome::Returned(Verdict::Accept(_))))
         );
-        let kept = host.unreproduced().expect("the panic is kept");
+        let kept = driver.unreproduced().expect("the panic is kept");
         assert!(kept.starts_with("needs the earlier requests at "), "{kept}");
         // A clean batch clears it.
-        let _ = host.run(&[verify()]);
-        assert_eq!(host.unreproduced(), None);
+        let _ = driver.run(&[verify()]);
+        assert_eq!(driver.unreproduced(), None);
     }
 
     #[test]
     #[should_panic(expected = "one requirement per request")]
     fn run_gated_needs_a_requirement_for_every_request() {
-        let (mut host, _) = make_host(|| dummy(&[]));
-        let _ = host.run_gated(&[parse(b"a"), parse(b"b")], &[None]);
+        let (mut driver, _) = make_driver(|| dummy(&[]));
+        let _ = driver.run_gated(&[parse(b"a"), parse(b"b")], &[None]);
     }
 
     #[test]
@@ -939,11 +952,11 @@ mod tests {
 
     #[test]
     fn too_few_verdicts_is_a_violation_for_every_request() {
-        let (mut host, built) = make_host(|| Dummy {
+        let (mut driver, built) = make_driver(|| Dummy {
             wrong_count: Some(1),
             ..dummy(&[])
         });
-        let outcomes = host.run(&[parse(b"a"), parse(b"b"), parse(b"c")]);
+        let outcomes = driver.run(&[parse(b"a"), parse(b"b"), parse(b"c")]);
         let want = Outcome::Violation(Violation::WrongVerdictCount {
             expected: 3,
             got: 1,
@@ -986,32 +999,32 @@ mod tests {
 
     #[test]
     fn the_response_kind_must_match_the_request() {
-        let (mut host, _) = make_host(|| Dummy {
+        let (mut driver, _) = make_driver(|| Dummy {
             verdict: Some(Verdict::Accept(Response::Verified)),
             ..dummy(&[])
         });
         assert_eq!(
-            host.run(&[parse(b"a")]),
+            driver.run(&[parse(b"a")]),
             [Outcome::Violation(Violation::WrongResponseKind)]
         );
-        let (mut host, _) = make_host(|| Dummy {
+        let (mut driver, _) = make_driver(|| Dummy {
             verdict: Some(Verdict::Accept(Response::Parsed(Box::default()))),
             ..dummy(&[])
         });
         assert_eq!(
-            host.run(&[verify()]),
+            driver.run(&[verify()]),
             [Outcome::Violation(Violation::WrongResponseKind)]
         );
     }
 
     #[test]
     fn a_declared_field_reported_as_none_is_a_violation() {
-        let (mut host, _) = make_host(|| Dummy {
+        let (mut driver, _) = make_driver(|| Dummy {
             view: FieldView::default(),
             ..dummy(&[Field::Serial])
         });
         assert_eq!(
-            host.run(&[parse(b"a")]),
+            driver.run(&[parse(b"a")]),
             [Outcome::Violation(Violation::FieldViewMismatch(
                 Field::Serial
             ))]
@@ -1020,12 +1033,12 @@ mod tests {
 
     #[test]
     fn an_undeclared_field_reported_as_some_is_a_violation() {
-        let (mut host, _) = make_host(|| Dummy {
+        let (mut driver, _) = make_driver(|| Dummy {
             view: dummy(&[Field::Serial, Field::Issuer]).view,
             ..dummy(&[Field::Serial])
         });
         assert_eq!(
-            host.run(&[parse(b"a")]),
+            driver.run(&[parse(b"a")]),
             [Outcome::Violation(Violation::FieldViewMismatch(
                 Field::Issuer
             ))]
@@ -1034,23 +1047,23 @@ mod tests {
 
     #[test]
     fn a_view_matching_the_declaration_and_rejects_return() {
-        let (mut host, _) = make_host(|| dummy(&[Field::Serial, Field::Issuer]));
+        let (mut driver, _) = make_driver(|| dummy(&[Field::Serial, Field::Issuer]));
         assert!(matches!(
-            host.run(&[parse(b"a")])[0],
+            driver.run(&[parse(b"a")])[0],
             Outcome::Returned(Verdict::Accept(Response::Parsed(_)))
         ));
         let reject = Verdict::Reject(Reject {
             class: RejectClass::Encoding,
             detail: "no".into(),
         });
-        let (mut host, _) = make_host({
+        let (mut driver, _) = make_driver({
             let reject = reject.clone();
             move || Dummy {
                 verdict: Some(reject.clone()),
                 ..dummy(&[Field::Serial])
             }
         });
-        assert_eq!(host.run(&[parse(b"a")]), [Outcome::Returned(reject)]);
+        assert_eq!(driver.run(&[parse(b"a")]), [Outcome::Returned(reject)]);
     }
 
     fn unsupported(op: Op, alg: Option<SigAlg>, feature: Option<Feature>) -> Verdict {
@@ -1064,12 +1077,12 @@ mod tests {
 
     #[test]
     fn unsupported_for_a_declared_parse_is_a_violation() {
-        let (mut host, _) = make_host(|| Dummy {
+        let (mut driver, _) = make_driver(|| Dummy {
             verdict: Some(unsupported(Op::Parse, None, None)),
             ..dummy(&[])
         });
         assert_eq!(
-            host.run(&[parse(b"a")]),
+            driver.run(&[parse(b"a")]),
             [Outcome::Violation(Violation::UnsupportedButDeclared)]
         );
     }
@@ -1080,15 +1093,15 @@ mod tests {
             verdict: Some(unsupported(Op::Verify, Some(SigAlg::RsaPkcs1Sha256), None)),
             ..dummy(&[])
         };
-        let (mut host, _) = make_host(make);
-        // Without a requirement the host cannot tell.
+        let (mut driver, _) = make_driver(make);
+        // Without a requirement the driver cannot tell.
         assert!(matches!(
-            host.run(&[verify()])[0],
+            driver.run(&[verify()])[0],
             Outcome::Returned(Verdict::Unsupported(_))
         ));
         let declared = Some(Requirement::Verify(SigAlg::RsaPkcs1Sha256, 2048));
         assert_eq!(
-            host.run_gated(&[verify()], &[declared]),
+            driver.run_gated(&[verify()], &[declared]),
             [Outcome::Violation(Violation::UnsupportedButDeclared)]
         );
         // Out of the declared key size range, or an undeclared algorithm.
@@ -1097,7 +1110,7 @@ mod tests {
             Some(Requirement::Verify(SigAlg::Ed25519, 256)),
         ] {
             assert!(matches!(
-                host.run_gated(&[verify()], &[undeclared])[0],
+                driver.run_gated(&[verify()], &[undeclared])[0],
                 Outcome::Returned(Verdict::Unsupported(_))
             ));
         }
@@ -1108,34 +1121,37 @@ mod tests {
         let mut declares = dummy(&[]);
         declares.caps.features.insert(Feature::RejectsTrailingData);
         let verdict = unsupported(Op::Parse, None, Some(Feature::RejectsTrailingData));
-        let (mut host, _) = make_host(move || Dummy {
+        let (mut driver, _) = make_driver(move || Dummy {
             verdict: Some(verdict.clone()),
             caps: declares.caps.clone(),
             ..dummy(&[])
         });
-        assert!(matches!(host.run(&[parse(b"a")])[0], Outcome::Violation(_)));
+        assert!(matches!(
+            driver.run(&[parse(b"a")])[0],
+            Outcome::Violation(_)
+        ));
     }
 
     #[test]
     fn unsupported_for_an_undeclared_op_returns() {
-        let (mut host, _) = make_host(|| {
+        let (mut driver, _) = make_driver(|| {
             let mut d = dummy(&[]);
             d.caps.ops.remove(&Op::Parse);
             d.verdict = Some(unsupported(Op::Parse, None, None));
             d
         });
         assert!(matches!(
-            host.run(&[parse(b"a")])[0],
+            driver.run(&[parse(b"a")])[0],
             Outcome::Returned(Verdict::Unsupported(_))
         ));
     }
 
     #[test]
     fn elapsed_covers_the_batch() {
-        let (mut host, _) = make_host(|| dummy(&[]));
-        assert_eq!(host.elapsed(), &Elapsed::default());
-        let _ = host.run(&[parse(b"a")]);
-        assert!(host.elapsed().replay.is_empty());
+        let (mut driver, _) = make_driver(|| dummy(&[]));
+        assert_eq!(driver.elapsed(), &Elapsed::default());
+        let _ = driver.run(&[parse(b"a")]);
+        assert!(driver.elapsed().replay.is_empty());
     }
 
     fn path_dummy(reports_chain: bool) -> Dummy {
@@ -1167,11 +1183,11 @@ mod tests {
 
     fn run_path(dummy: Dummy, verdict: Option<Verdict>) -> Outcome {
         let context = PathContext::default();
-        let (mut host, _) = make_host(move || Dummy {
+        let (mut driver, _) = make_driver(move || Dummy {
             verdict: verdict.clone(),
             ..dummy.clone()
         });
-        host.run(&[path(&context)]).remove(0)
+        driver.run(&[path(&context)]).remove(0)
     }
 
     #[test]
@@ -1200,18 +1216,19 @@ mod tests {
         let context = PathContext::default();
         let verdict = path_chain(Some(chain));
         let d = path_dummy(true);
-        let (mut host, _) = make_host(move || Dummy {
+        let (mut driver, _) = make_driver(move || Dummy {
             verdict: Some(verdict.clone()),
             ..d.clone()
         });
-        host.run(&[Request::Path {
-            certs: &POOL,
-            leaf,
-            intermediates,
-            anchors,
-            context: &context,
-        }])
-        .remove(0)
+        driver
+            .run(&[Request::Path {
+                certs: &POOL,
+                leaf,
+                intermediates,
+                anchors,
+                context: &context,
+            }])
+            .remove(0)
     }
 
     #[test]
@@ -1286,13 +1303,13 @@ mod tests {
         let calls = Rc::new(Cell::new(0));
         let seen = Rc::clone(&calls);
         let d = path_dummy(true);
-        let host = InProcess::new(Box::new(move || {
+        let driver = InProcess::new(Box::new(move || {
             Box::new(Counting {
                 inner: d.clone(),
                 requests: Rc::clone(&seen),
             }) as Box<dyn Adapter>
         }) as Box<dyn FnMut() -> Box<dyn Adapter>>);
-        let mut host = host.expect("valid target");
+        let mut driver = driver.expect("valid target");
         let twice: [&[u8]; 3] = [&[0x30], &[0x31], &[0x30]];
         let request = |certs, leaf, intermediates, anchors| Request::Path {
             certs,
@@ -1301,7 +1318,7 @@ mod tests {
             anchors,
             context: &context,
         };
-        let outcomes = host.run(&[
+        let outcomes = driver.run(&[
             parse(b"a"),
             request(&POOL, 3, &[], &[0]),
             request(&POOL, 1, &[3], &[0]),
@@ -1346,7 +1363,7 @@ mod tests {
                 "invalid peer name: a DNS or email peer name that is not ASCII",
             ),
         ] {
-            let outcomes = host.run(&[Request::Path {
+            let outcomes = driver.run(&[Request::Path {
                 certs: &POOL,
                 leaf: 1,
                 intermediates: &[],
@@ -1356,7 +1373,7 @@ mod tests {
             assert_eq!(outcomes, [not_run(reason)]);
         }
         // A batch of refused requests alone does not reach the target either.
-        let alone = host.run(&[request(&twice, 0, &[], &[1])]);
+        let alone = driver.run(&[request(&twice, 0, &[], &[1])]);
         assert!(matches!(alone[0], Outcome::NotRun { .. }));
         assert_eq!(calls.get(), 2);
     }
@@ -1389,10 +1406,10 @@ mod tests {
         }
         let mut d = path_dummy(true);
         d.verdict = Some(path_chain(Some(vec![1, 0])));
-        let (mut host, _) = make_host(move || d.clone());
+        let (mut driver, _) = make_driver(move || d.clone());
         let context = PathContext::default();
         let batch = [parse(b"a"), verify(), path(&context)];
-        let outcomes = host.run(&batch);
+        let outcomes = driver.run(&batch);
         assert_eq!(outcomes[0], wrong);
         assert_eq!(outcomes[1], wrong);
         assert!(matches!(outcomes[2], Outcome::Returned(_)));
@@ -1406,8 +1423,10 @@ mod tests {
                 purpose: Some(certfuzz_adapter::Purpose::Any),
                 ..PathContext::default()
             };
-            let (mut host, _) = make_host(move || dummy.clone());
-            host.run_gated(&[path(&context)], &[requirement]).remove(0)
+            let (mut driver, _) = make_driver(move || dummy.clone());
+            driver
+                .run_gated(&[path(&context)], &[requirement])
+                .remove(0)
         };
         let context = PathContext {
             purpose: Some(certfuzz_adapter::Purpose::Any),
@@ -1444,7 +1463,7 @@ mod tests {
             run(no_purpose, needs(&[(SigAlg::Ed25519, 256)])),
             Outcome::Returned(Verdict::Unsupported(_))
         ));
-        // Without a requirement the host cannot tell, as for Verify; a
+        // Without a requirement the driver cannot tell, as for Verify; a
         // Verify requirement is not one for a path either.
         assert!(matches!(
             run(declared(), None),

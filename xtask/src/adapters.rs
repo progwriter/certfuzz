@@ -34,9 +34,9 @@ const PROFILE_FILES: &[&str] = &[
 /// so cmake is not required there.
 const C_BUILD_CRATES: &[&str] = &["aws-lc-sys", "ring"];
 
-/// Profiles with `panic = "abort"`, as `profile` names. The host contains an
+/// Profiles with `panic = "abort"`, as `profile` names. The driver contains an
 /// adapter panic and reports it as a crash outcome, which `abort` would turn
-/// into a dead host.
+/// into a dead driver.
 fn abort_profiles(text: &str) -> Result<Vec<String>, String> {
     let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let Some(profiles) = doc.get("profile").and_then(toml::Value::as_table) else {

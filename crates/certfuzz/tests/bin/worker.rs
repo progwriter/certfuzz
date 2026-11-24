@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The worker that the tests of `host::process` talk to.
+//! The worker that the tests of `driver::subprocess` talk to.
 //!
 //! It speaks the protocol with `certfuzz_adapter::codec` and does what the
 //! bytes of each request say: `accept`, `reject`, `abort`, `abort-once`,
@@ -22,7 +22,7 @@
 //! `--ignore-bye`, `--contract-version N` and `--preamble-version N` (the
 //! version it announces), `--path` (it declares the path operation with
 //! Ed25519 and `ReportsChain`), `--no-core-dumps` (it makes itself not
-//! dumpable, as the host asks), `--no-stderr-markers` (it writes no stderr
+//! dumpable, as the driver asks), `--no-stderr-markers` (it writes no stderr
 //! marker before its frames, as a worker that ignores spec section 9). The request `dumpable` is rejected with the
 //! detail `dumpable N`, N its `PR_GET_DUMPABLE` state.
 
@@ -211,11 +211,11 @@ fn main() {
     preamble.extend_from_slice(&args.preamble_version.to_le_bytes());
     out.write_all(&preamble).expect("writes");
     out.flush().expect("flushes");
-    let mut host_preamble = [0; codec::PREAMBLE_LEN];
+    let mut driver_preamble = [0; codec::PREAMBLE_LEN];
     input
-        .read_exact(&mut host_preamble)
+        .read_exact(&mut driver_preamble)
         .expect("reads the preamble");
-    assert!(codec::decode_preamble(host_preamble).expect("magic") >= args.preamble_version);
+    assert!(codec::decode_preamble(driver_preamble).expect("magic") >= args.preamble_version);
     let mut buf = Vec::new();
     let limits = match codec::read_message(&mut input, Limits::DEFAULT, &mut buf) {
         Ok(Some(Message::Hello(hello))) => hello.limits,

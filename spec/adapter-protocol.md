@@ -2,11 +2,11 @@
 
 Status: version 2. This document is normative. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
-The protocol connects the certfuzz host to a worker: a separate process that wraps one X.509 stack (a C library behind a
-shim, a Go or Java program, a Rust adapter) and answers requests to parse a certificate, to verify its signature or
-(version 2) to build and validate a chain. The host and the worker exchange binary frames over two byte streams: the
-worker's standard input (host to worker) and standard output (worker to host). The worker MUST NOT write anything but
-frames to standard output; standard error is free text for humans.
+The protocol connects the certfuzz driver to a worker: a separate process that wraps one X.509 stack (a C library behind
+a shim, a Go or Java program, a Rust adapter) and answers requests to parse a certificate, to verify its signature or
+(version 2) to build and validate a chain. The driver and the worker exchange binary frames over two byte streams: the
+worker's standard input (driver to worker) and standard output (worker to driver). The worker MUST NOT write anything
+but frames to standard output; standard error is free text for humans.
 
 The Rust implementation is `certfuzz_adapter::codec`. Where this text and the code disagree, this text is right and the
 code is wrong.
@@ -50,13 +50,13 @@ offset  size  field
 4       2     protocol version, u16 (this document: 2)
 ```
 
-The host writes its preamble at once; its version is the newest it implements. The worker answers with the version it
-will speak: the newest it implements that is not above the host's. A worker that implements one version writes its
-preamble at once as well; a worker that implements several MUST read the host's preamble first, since the version it
+The driver writes its preamble at once; its version is the newest it implements. The worker answers with the version it
+will speak: the newest it implements that is not above the driver's. A worker that implements one version writes its
+preamble at once as well; a worker that implements several MUST read the driver's preamble first, since the version it
 announces depends on it (section 9). Neither side waits for anything else before it writes. A side that reads a
-preamble whose magic differs MUST stop. A worker that implements no version up to the host's MUST stop. A host that
+preamble whose magic differs MUST stop. A worker that implements no version up to the driver's MUST stop. A driver that
 implements no version equal to the worker's (section 7) MUST stop. Either MAY first send an ERROR frame after its own
-preamble. The host sends its HELLO only after it has read the worker's preamble, and the session is in the version of
+preamble. The driver sends its HELLO only after it has read the worker's preamble, and the session is in the version of
 the worker's preamble.
 
 After the preamble the stream is a sequence of frames, with no padding or alignment.
@@ -84,11 +84,11 @@ allocate or read the payload.
 The defaults apply until the worker has read the HELLO. The HELLO carries the limits that apply to every frame sent
 after it, in both directions, the HANDSHAKE included. A HELLO whose limits are outside the allowed range is an error.
 Both sides check the limits on what they receive and MUST respect them in what they send; a sender that cannot fit a
-message into `max_frame` (for example a VERDICT with a very large field view) MUST send ERROR instead, or, for the host,
-split the work into smaller batches.
+message into `max_frame` (for example a VERDICT with a very large field view) MUST send ERROR instead, or, for the
+driver, split the work into smaller batches.
 
-The host chooses `max_frame` at least as large as its largest request and the largest verdict it expects: a request
-that does not fit is not sent (the host reports it), and a worker whose verdict does not fit sends ERROR. For scale, a
+The driver chooses `max_frame` at least as large as its largest request and the largest verdict it expects: a request
+that does not fit is not sent (the driver reports it), and a worker whose verdict does not fit sends ERROR. For scale, a
 self-signed ML-DSA-87 certificate is 7.6 KB and a Verify request with its issuer SPKI about 10 KB; the minimum of 64 KiB
 leaves room for large field views. The upper bound keeps what one frame costs a peer finite: a decoder allocates several
 times the payload (the buffer that holds it, and the decoded message, in which each small item takes more memory than
@@ -99,36 +99,36 @@ before reading any more.
 
 ## 5. Messages
 
-Direction: H is the host, W the worker. The payload of BATCH_END and BYE is empty.
+Direction: D is the driver, W the worker. The payload of BATCH_END and BYE is empty.
 
 | Id | Name      | Direction | Payload                                          |
 |----|-----------|-----------|--------------------------------------------------|
-| 1  | HELLO     | H to W    | version, limits (5.1)                            |
-| 2  | HANDSHAKE | W to H    | the target's declaration (5.2)                   |
-| 3  | BATCH     | H to W    | requests (5.3)                                   |
-| 4  | VERDICT   | W to H    | the answer to one request (5.4)                  |
-| 5  | BATCH_END | W to H    | empty                                            |
+| 1  | HELLO     | D to W    | version, limits (5.1)                            |
+| 2  | HANDSHAKE | W to D    | the target's declaration (5.2)                   |
+| 3  | BATCH     | D to W    | requests (5.3)                                   |
+| 4  | VERDICT   | W to D    | the answer to one request (5.4)                  |
+| 5  | BATCH_END | W to D    | empty                                            |
 | 6  | ERROR     | either    | UTF-8 text, the whole payload (not length-prefixed) |
-| 7  | BYE       | H to W    | empty                                            |
+| 7  | BYE       | D to W    | empty                                            |
 
 ### 5.0 The session
 
 1. Both sides send their preamble (section 2).
-2. The host sends HELLO. The worker answers with HANDSHAKE, once, as the first frame it sends; it MAY send ERROR
+2. The driver sends HELLO. The worker answers with HANDSHAKE, once, as the first frame it sends; it MAY send ERROR
    instead, as its first frame, if it cannot start (for example, the HELLO is invalid).
-3. The host sends BATCH. The worker answers with exactly one VERDICT per request, in request order, whose `index` is the
-   position of the request in the batch (0 for the first), and then BATCH_END. The host sends the next BATCH only after
-   BATCH_END. A BATCH may be empty (the worker answers BATCH_END alone).
-4. The host sends BYE. The worker exits with status 0 without answering. The worker MUST treat end of input like BYE
+3. The driver sends BATCH. The worker answers with exactly one VERDICT per request, in request order, whose `index` is
+   the position of the request in the batch (0 for the first), and then BATCH_END. The driver sends the next BATCH only
+   after BATCH_END. A BATCH may be empty (the worker answers BATCH_END alone).
+4. The driver sends BYE. The worker exits with status 0 without answering. The worker MUST treat end of input like BYE
    when it comes between two frames; end of input inside a frame (a cut header or payload) is an invalid frame (item 5).
 5. ERROR ends the session: after sending or receiving it a side stops reading and closes its end. A side that
    receives an invalid frame, or an unexpected type for the state of the session (a second HELLO, a BATCH before the
-   HELLO, a VERDICT from the host), SHOULD send ERROR if it is the worker, and MUST stop. A worker that dies without an
-   ERROR is, for the host, a crash.
+   HELLO, a VERDICT from the driver), SHOULD send ERROR if it is the worker, and MUST stop. A worker that dies without
+   an ERROR is, for the driver, a crash.
 6. The text of an ERROR is a `str` like any other: the sender MUST send valid UTF-8 (a worker whose message is not
    converts it as for a Reject detail, section 5.4) and a receiver MUST reject a frame whose text is not.
 
-The host checks the worker's answers: the HANDSHAKE (the contract version of 5.2, and the consistency of the
+The driver checks the worker's answers: the HANDSHAKE (the contract version of 5.2, and the consistency of the
 capabilities), the index and number of VERDICTs, and that a VERDICT kind fits the request: a request for `Parse` is
 answered by Parsed, Reject or Unsupported; for `Verify`, by Verified, Reject or Unsupported; for `Path`, by PathOk,
 Reject or Unsupported. A violation is a defect of the target, not of the protocol, and is reported as such.
@@ -164,7 +164,7 @@ u16 + ids  features        Feature-list (table 6.5)
 ```
 
 The contract version is not the protocol version: it versions the meaning of the declarations and of the verdicts (what
-a field view means, what a capability gates). The host refuses a worker whose contract version it does not implement.
+a field view means, what a capability gates). The driver refuses a worker whose contract version it does not implement.
 
 `ops` are the operations the target performs. Each `sig_algs` entry declares an algorithm the target verifies, for the
 operation of its `op`: `Verify` entries gate a verification, `Path` entries gate a path (every signature along the chain
@@ -172,9 +172,9 @@ must be of a declared algorithm and key size, 5.7); `Parse` has none. `min_bits`
 sizes in bits the target accepts (the RSA modulus or the DSA `p`) and are present only for algorithms whose key size
 varies (RSA and DSA). A `min_bits` is the smallest key size for which the target verifies a valid signature, not a
 policy minimum below which it would reject a key: a signature does not fit in a smaller modulus, so for the keys that a
-host can make the two coincide, and a target that accepts keys smaller than that declares the size at which signatures
+driver can make the two coincide, and a target that accepts keys smaller than that declares the size at which signatures
 begin to fit. `fields` are the fields of table 6.4 that the target reports completely and exactly in every accepted
-parse; `features` are the behaviours it declares. The host validates the semantics (an entry for an operation that is
+parse; `features` are the behaviours it declares. The driver validates the semantics (an entry for an operation that is
 not in `ops`, which for a `Path` entry means the target did not declare the path operation, an entry for `Parse`, sizes
 on an algorithm of fixed size, `min_bits > max_bits`) and refuses an inconsistent declaration; the codec does not.
 
@@ -196,11 +196,11 @@ count requests, each:
                   bytes context        the optional items of the context (5.7), possibly none
 ```
 
-A Path request is in protocol version 2 and later; a host that speaks version 1 never sends one (section 7). The counts
-`n`, `k` and `a` are at most the octets that remain divided by 4. An index that is not below `n` is an error, so a
-worker need not check it again. No two certificates of the pool are equal (5.7); that is a rule of the host, which does
-not send such a request, and not of the decoder. The host never sends a request outside the target's declaration. A
-worker that nevertheless gets one answers Unsupported.
+A Path request is in protocol version 2 and later; a driver that speaks version 1 never sends one (section 7). The
+counts `n`, `k` and `a` are at most the octets that remain divided by 4. An index that is not below `n` is an error, so
+a worker need not check it again. No two certificates of the pool are equal (5.7); that is a rule of the driver, which
+does not send such a request, and not of the decoder. The driver never sends a request outside the target's declaration.
+A worker that nevertheless gets one answers Unsupported.
 
 ### 5.4 VERDICT
 
@@ -221,7 +221,7 @@ u8   kind                  id, table 6.7
 Parsed, Verified and PathOk are the "accept" answers of `Parse`, `Verify` and `Path`. A Reject's `detail` is the stack's
 own message or error name; it is kept verbatim, so a worker whose library produces text that is not UTF-8 MUST convert
 it (for example by replacing invalid octets with U+FFFD). A rejection that the adapter itself makes, not the library (it
-cannot find a part of the input that the library decoded, say), has a detail that starts with `shim:`, and the host
+cannot find a part of the input that the library decoded, say), has a detail that starts with `shim:`, and the driver
 marks it in the report. The class is for grouping only: two stacks that reject with different classes do not diverge.
 
 ### 5.5 The field view
@@ -234,7 +234,7 @@ bytes  value               the encoding of the field, below; it MUST be consumed
 ```
 
 A field that is not reported has no item. A target reports a field only if it declared it in the HANDSHAKE, and then in
-every Parsed verdict; the host checks both. The values below describe what a field contains; where an octet string is
+every Parsed verdict; the driver checks both. The values below describe what a field contains; where an octet string is
 called DER it is a complete TLV and where it is called content octets it has no tag and length.
 
 | Id | Field            | Value                                                                                                  |
@@ -292,16 +292,16 @@ contract.
 ### 5.7 The path operation
 
 A `Path` request asks the target to build a chain from the certificate `certs[leaf]` to a trust anchor and to validate
-it as the target's own rules say, under the context below. The pool `certs` is in the order the host gave; a target that
-takes the first issuer it finds sees that order, so the order is part of the request. `intermediates` are the indices of
-the certificates offered as intermediates, in order, and `anchors` those of the trust anchors, in order. An index may
-occur in both lists and in either more than once. A certificate that is in the pool and in neither list is only in the
-pool.
+it as the target's own rules say, under the context below. The pool `certs` is in the order the driver gave; a target
+that takes the first issuer it finds sees that order, so the order is part of the request. `intermediates` are the
+indices of the certificates offered as intermediates, in order, and `anchors` those of the trust anchors, in order. An
+index may occur in both lists and in either more than once. A certificate that is in the pool and in neither list is
+only in the pool.
 
-No two certificates of the pool are equal octet strings: the host does not send a request whose pool has two (it reports
-the request as not run), so a target that finds a certificate it chose by its bytes maps it back to one index. A target
-that cannot map the anchor or an intermediate it chose back to one index (its library hands back a copy that it cannot
-compare with the pool, say) reports the first index of the pool that matches. A certificate in `intermediates` or
+No two certificates of the pool are equal octet strings: the driver does not send a request whose pool has two (it
+reports the request as not run), so a target that finds a certificate it chose by its bytes maps it back to one index. A
+target that cannot map the anchor or an intermediate it chose back to one index (its library hands back a copy that it
+cannot compare with the pool, say) reports the first index of the pool that matches. A certificate in `intermediates` or
 `anchors` that the target cannot decode or does not accept as a certificate (it has bytes after it, or the library's
 decoder refuses it, for an unsupported critical extension say) is left out, as if it were not offered, and the target
 answers as it would without it; a leaf that it cannot decode is a Reject, of the class of the decoder's error.
@@ -326,18 +326,18 @@ bytes  value               below; it MUST be consumed exactly
 The time is not an item: it is always present, so that no verdict depends on the clock. An item that is absent is a
 check the harness does not ask for. Each item needs a feature (table 6.5): a PeerName the feature of its kind
 (`PeerNameDns`, `PeerNameIp`, `PeerNameEmail`), a Purpose `PurposeCheck` for ServerAuth, ClientAuth and Any and
-`PurposeOid` for Oid, MaxDepth `MaxDepth` and Policy `PolicyCheck`. The host sends a request with an item only to a
+`PurposeOid` for Oid, MaxDepth `MaxDepth` and Policy `PolicyCheck`. The driver sends a request with an item only to a
 target that declares its feature. The other features of the table describe how the target builds and checks a path,
-and the host reads them to know what a divergence means.
+and the driver reads them to know what a divergence means.
 
 A PathOk answer says that the target built and validated a chain. A target that declares `ReportsChain` sends the chain
 it built: `has chain` is 1, and the chain is the indices, in the pool of the request, of its certificates from the leaf
 to the anchor. A target reports the chain up to and including the first anchor it reaches; a target whose library
 builds past an anchor (one that trusts a leaf in its store only after building the chain above it from the
-intermediates, say) reports its chain up to the first anchor in it. The host accepts a chain whose every index is below
-`n`, whose first index is `leaf` and last is in `anchors`, whose indices between those are in `intermediates` (so an
-anchor appears between the ends only if it is also offered as an intermediate), and in which no index occurs twice; a
-chain of one index is a leaf that is itself an anchor. The host also checks that the chain is sent exactly when
+intermediates, say) reports its chain up to the first anchor in it. The driver accepts a chain whose every index is
+below `n`, whose first index is `leaf` and last is in `anchors`, whose indices between those are in `intermediates` (so
+an anchor appears between the ends only if it is also offered as an intermediate), and in which no index occurs twice; a
+chain of one index is a leaf that is itself an anchor. The driver also checks that the chain is sent exactly when
 `ReportsChain` is declared. A target that does not declare it sends `has chain` 0. A rejection is a Reject (class Path,
 or the class of the cause); the target's own message is the detail.
 
@@ -432,7 +432,7 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 21 | AkidIssuerMatching           | the target takes as issuers only certificates whose subject key identifier is the authorityKeyIdentifier          |
 
 Features 2 to 21 are in version 2 and later. Features 2 to 6, 8 and 9 gate the items of a path request (5.7); the
-others describe how the target builds and checks a path, and the host never withholds a request because of them.
+others describe how the target builds and checks a path, and the driver never withholds a request because of them.
 
 The name-constraint features (10 to 14) are per kind of name. A target that does not declare the feature of a kind MAY
 reject a path whose nameConstraints have a subtree of that kind (fail closed) or MAY ignore those subtrees; certfuzz
@@ -504,23 +504,23 @@ may.
 
 ## 7. Versioning
 
-The protocol has one version number, the `u16` in the preamble and the HELLO (2 here), and no minor version. A host
+The protocol has one version number, the `u16` in the preamble and the HELLO (2 here), and no minor version. A driver
 implements a range of versions from MIN_SUPPORTED to CURRENT; they are 1 and 2 in this document, and CURRENT is the
-version the host announces. A worker implements one or more versions and answers with one, the newest not above the
-host's (section 2); the host speaks the worker's version if it is in its range and otherwise reports the worker and does
-not use it. Any change to this document that an implementation of the previous version could not handle raises CURRENT:
-a new message type, a new id in a table, a new item or trailing octets in a payload, a changed layout or limit range.
-Because decoders reject trailing octets and unassigned ids, no extension is invisible to an old peer, and none is
-attempted: an extension is a new protocol version. A host raises MIN_SUPPORTED when it drops a version.
+version the driver announces. A worker implements one or more versions and answers with one, the newest not above the
+driver's (section 2); the driver speaks the worker's version if it is in its range and otherwise reports the worker and
+does not use it. Any change to this document that an implementation of the previous version could not handle raises
+CURRENT: a new message type, a new id in a table, a new item or trailing octets in a payload, a changed layout or limit
+range. Because decoders reject trailing octets and unassigned ids, no extension is invisible to an old peer, and none is
+attempted: an extension is a new protocol version. A driver raises MIN_SUPPORTED when it drops a version.
 
 Version 2 added the path operation: op 3 and its request (5.3), the verdict kind PathOk (5.4), the reject class Path,
-the features 2 to 21, and the tables 6.9 to 6.11. Version 1 has none of them. A host that speaks version 1 with a worker
-(the worker's preamble says 1) MUST NOT send a Path request, MUST refuse a HANDSHAKE that declares the path operation
-or a feature other than RejectsTrailingData, and MUST treat as a protocol violation a VERDICT that uses what version 2
-added (the kind PathOk, the reject class Path, or an Unsupported whose op is Path or whose feature is not
+the features 2 to 21, and the tables 6.9 to 6.11. Version 1 has none of them. A driver that speaks version 1 with a
+worker (the worker's preamble says 1) MUST NOT send a Path request, MUST refuse a HANDSHAKE that declares the path
+operation or a feature other than RejectsTrailingData, and MUST treat as a protocol violation a VERDICT that uses what
+version 2 added (the kind PathOk, the reject class Path, or an Unsupported whose op is Path or whose feature is not
 RejectsTrailingData), since a worker of version 1 cannot know what they mean. The decoders of this document are the same
-for both versions, so the refusal is a check of the host and not of the codec; a worker of version 1 that is run
-against a host of version 2 sees no new id or message. A worker that implements version 2 only stops at a host whose
+for both versions, so the refusal is a check of the driver and not of the codec; a worker of version 1 that is run
+against a driver of version 2 sees no new id or message. A worker that implements version 2 only stops at a driver whose
 preamble says 1.
 
 The serve mode planned for a later milestone (certfuzz serving cases to other tools) is not this protocol: it has its
@@ -642,30 +642,30 @@ VERDICT, request 1, Parsed, with every field:
 
 ## 9. Implementing a worker
 
-The host starts a worker as a command of its configuration, with that command's own arguments. When a crash of the
-worker must not dump core, the host appends the argument `--no-core-dumps`, after the others. A worker MUST accept that
-argument wherever it appears, and when it is given, MUST make itself unable to dump core before it reads the host's
-preamble: on Linux with `prctl(PR_SET_DUMPABLE, 0)`. The host also sets the worker's `RLIMIT_CORE` to 0, but that is not
-enough: where the kernel's `core_pattern` pipes to a helper (systemd-coredump, for one), the kernel hands the helper
-the core whatever `RLIMIT_CORE` says, and the worker's output closes only once the helper has read it, which delays the
-host's view of the crash by a tenth of a second or more per dump. A worker that does not recognise an argument of its
-own command line may ignore it.
+The driver starts a worker as a command of its configuration, with that command's own arguments. When a crash of the
+worker must not dump core, the driver appends the argument `--no-core-dumps`, after the others. A worker MUST accept
+that argument wherever it appears, and when it is given, MUST make itself unable to dump core before it reads the
+driver's preamble: on Linux with `prctl(PR_SET_DUMPABLE, 0)`. The driver also sets the worker's `RLIMIT_CORE` to 0, but
+that is not enough: where the kernel's `core_pattern` pipes to a helper (systemd-coredump, for one), the kernel hands
+the helper the core whatever `RLIMIT_CORE` says, and the worker's output closes only once the helper has read it, which
+delays the driver's view of the crash by a tenth of a second or more per dump. A worker that does not recognise an
+argument of its own command line may ignore it.
 
-A worker is a loop: write the preamble (the newest version you implement that is not above the host's, which you know
-only after reading its preamble; with one version, write yours at once; a worker that implements 2 only stops at a host
-of 1); read and check the host's preamble; read the
+A worker is a loop: write the preamble (the newest version you implement that is not above the driver's, which you know
+only after reading its preamble; with one version, write yours at once; a worker that implements 2 only stops at a
+driver of 1); read and check the driver's preamble; read the
 HELLO; write the HANDSHAKE; then read a frame and answer it until BYE or end of input. Keep one buffer of `max_frame`
 octets at most and read frames into it. Read the 5-octet header first and compare the length with `max_frame` before
 touching the payload. Use the bytes of a request in place; they stay valid until the next read. Build each VERDICT in a
 buffer, check it against `max_frame`, and write it with a single write. Flush standard output after BATCH_END and after
 any ERROR. After a fatal error send ERROR once and exit; do not try to resynchronise a stream.
 
-Standard error is the worker's own, and the host keeps the end of it for crash reports and reads it to tell a crash from
-running out of memory. Standard output and standard error are two pipes, so the order in which the host reads them
-says nothing of the order the worker wrote them in. To tell which request wrote what, a worker of version 2 SHOULD write
-the 10 octets `00 63 65 72 74 66 75 7a 7a 00` (NUL, `certfuzz`, NUL) to standard error immediately before it writes
-each frame (HANDSHAKE, VERDICT, BATCH_END, ERROR), after flushing whatever it or its library has buffered for standard
-output and standard error. Everything on standard error before the marker of a frame was then written before that
-frame, and the host attributes what follows the marker of a request's preceding frame to that request. The host
+Standard error is the worker's own, and the driver keeps the end of it for crash reports and reads it to tell a crash
+from running out of memory. Standard output and standard error are two pipes, so the order in which the driver reads
+them says nothing of the order the worker wrote them in. To tell which request wrote what, a worker of version 2 SHOULD
+write the 10 octets `00 63 65 72 74 66 75 7a 7a 00` (NUL, `certfuzz`, NUL) to standard error immediately before it
+writes each frame (HANDSHAKE, VERDICT, BATCH_END, ERROR), after flushing whatever it or its library has buffered for
+standard output and standard error. Everything on standard error before the marker of a frame was then written before
+that frame, and the driver attributes what follows the marker of a request's preceding frame to that request. The driver
 removes the markers from what it reports. A worker that writes no marker by its HANDSHAKE is served without them, and
-its standard error is attributed by when the host read it, which is a guess.
+its standard error is attributed by when the driver read it, which is a guess.

@@ -6,18 +6,18 @@
 //! the same handshake that answers the other reject.
 
 use certfuzz::diff::{
-    Differential, Explanation, Host, Observed, PathCaseResult, PathClass, PathKind, Requirement,
+    Differential, Driver, Explanation, Observed, PathCaseResult, PathClass, PathKind, Requirement,
     TargetModel,
 };
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Anchor, ChainProfile, Expectation, Extra, KeyPool, PathCase};
 use certfuzz_adapter::{Handshake, Op, Outcome, Reject, RejectClass, Request, Verdict};
-use certfuzz_rust::Hosted;
+use certfuzz_rust::InProcessDriver;
 
 const SIGNATURE_BUDGET: &str = "MaximumSignatureChecksExceeded";
 const CALL_BUDGET: &str = "MaximumPathBuildCallsExceeded";
 
-fn webpki() -> Differential<Hosted> {
+fn webpki() -> Differential<InProcessDriver> {
     let mut differential = certfuzz_rust::differential().expect("the targets start");
     differential.retain(|h| h.capabilities.ops.contains(&Op::Path));
     assert_eq!(differential.names(), ["rustls-webpki"]);
@@ -30,7 +30,7 @@ struct Fake {
     reject: Reject,
 }
 
-impl Host for Fake {
+impl Driver for Fake {
     fn handshake(&self) -> &Handshake {
         &self.handshake
     }
@@ -104,7 +104,7 @@ fn with_anchors(case: &PathCase, anchors: Vec<u32>) -> PathCase {
 
 /// webpki's answer (`None` for an accept) and the findings.
 fn answer(
-    differential: &mut Differential<Hosted>,
+    differential: &mut Differential<InProcessDriver>,
     case: &PathCase,
 ) -> (Option<Reject>, PathCaseResult) {
     let result = differential.run_path_case(case);

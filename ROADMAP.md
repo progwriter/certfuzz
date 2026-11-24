@@ -35,13 +35,13 @@ not a commitment. Nothing here has been released.
 
 - [x] Adapter contract: parse and verify operations, verdicts, field views, declared capabilities
 - [x] Adapters for x509-parser, x509-cert (with certfuzz's own verify oracle) and rustls-webpki
-- [x] In-process host and the parse and verify differential, with grouped findings and replay records
+- [x] In-process driver and the parse and verify differential, with grouped findings and replay records
 - [x] `certfuzz-rust` command-line runner
 
 ## C targets and the process transport
 
 - [x] Normative wire protocol and its Rust codec
-- [x] Subprocess host: deadlines, crash capture and replay, memory limits, contract violations
+- [x] Subprocess driver: deadlines, crash capture and replay, memory limits, contract violations
 - [x] C ABI, generic C worker and a dummy shim for testing the transport
 - [x] AWS-LC, OpenSSL and BoringSSL shims, built from pinned upstream sources, with sanitizer builds
 - [x] C workers in the differential runner

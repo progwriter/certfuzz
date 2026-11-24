@@ -21,7 +21,7 @@ pub enum Kind {
     Crash(Op),
     /// A target did not answer in time and was killed.
     Timeout(Op),
-    /// A target was stopped by a resource limit of the host.
+    /// A target was stopped by a resource limit of the driver.
     Resource(Op),
     /// A target broke the contract on the operation; the text names the
     /// kind of violation, without the numbers of the batch it was in.
@@ -189,7 +189,7 @@ pub struct OpStats {
     pub resource: u64,
     /// Broke the contract.
     pub violation: u64,
-    /// Not run because the host could not (a problem of the host, not a
+    /// Not run because the driver could not (a problem of the driver, not a
     /// finding about the target).
     pub not_run: u64,
 }

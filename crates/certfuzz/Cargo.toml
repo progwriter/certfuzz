@@ -18,7 +18,7 @@ cli = []
 # Ed25519 keys and signatures (RFC 8410) on ed25519-dalek. On by default: it
 # is the cheapest family (13.5 us per signature, a small dependency tree), so
 # a default build can sign. Without it `KeyKind` and `KeySigner` have no
-# variant. Other features (crypto families, host transports, serde) are
+# variant. Other features (crypto families, driver transports, serde) are
 # deferred until the code that uses them lands.
 ed25519 = ["dep:ed25519-dalek"]
 # ECDSA keys and signatures on P-256, P-384 and P-521 (RFC 5480, RFC 6979) on
@@ -31,12 +31,12 @@ ec = ["dep:p256", "dep:p384", "dep:p521", "dep:primeorder"]
 # crate brings a big-integer and a prime-generation stack.
 rsa = ["dep:rsa"]
 
-# The subprocess transport, `host::process`: a worker over pipes with
+# The subprocess transport, `driver::subprocess`: a worker over pipes with
 # deadlines, crash replay and, on Linux, an address-space limit set with
 # `prlimit` (rustix, which is safe code over raw syscalls). Off by default:
 # nothing in the core needs it. It also builds `cf-test-worker`, the worker
 # the tests of the transport talk to.
-host-subprocess = ["dep:rustix"]
+driver-subprocess = ["dep:rustix"]
 
 # Material the Baseline Requirements forbid or that is broken, to build
 # certificates that must be rejected: SHA-1 signatures, RSA keys of 512 and
@@ -61,22 +61,22 @@ required-features = ["cli"]
 [[bin]]
 name = "cf-test-worker"
 path = "tests/bin/worker.rs"
-required-features = ["host-subprocess"]
+required-features = ["driver-subprocess"]
 test = false
 doc = false
 
 [[test]]
-name = "process"
-required-features = ["host-subprocess"]
+name = "subprocess"
+required-features = ["driver-subprocess"]
 
 [[test]]
-name = "process_group"
-required-features = ["host-subprocess"]
+name = "subprocess_group"
+required-features = ["driver-subprocess"]
 
 # Runs the C worker that `cargo xtask build-c-adapters` builds, if it is there.
 [[test]]
 name = "c_worker"
-required-features = ["host-subprocess"]
+required-features = ["driver-subprocess"]
 
 [dependencies]
 thiserror = "2"

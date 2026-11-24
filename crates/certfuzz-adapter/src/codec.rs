@@ -36,29 +36,29 @@ use crate::{Handshake, Verdict};
 /// The first four octets of each direction of a stream.
 pub const MAGIC: [u8; 4] = *b"CFZ1";
 
-/// The newest protocol version this codec implements, and the one the host
+/// The newest protocol version this codec implements, and the one the driver
 /// announces in its preamble. Any change to the format increases it. Version
 /// 2 adds the path operation: [`Op::Path`](crate::Op::Path), its request, the
 /// verdict kind of its answer, and the ids that go with them.
 pub const PROTOCOL_VERSION: u16 = 2;
 
-/// The oldest protocol version the host still speaks. A host speaks the
+/// The oldest protocol version the driver still speaks. A driver speaks the
 /// version in the preamble of the worker if it is from here to
 /// [`PROTOCOL_VERSION`]. The codec does not know which version a session
-/// speaks: a host that speaks version 1 must not send a path request or
+/// speaks: a driver that speaks version 1 must not send a path request or
 /// accept a handshake that declares what version 2 added (spec section 7).
 pub const MIN_PROTOCOL_VERSION: u16 = 1;
 
-/// Whether a host implements the protocol version `version`.
+/// Whether a driver implements the protocol version `version`.
 #[must_use]
 pub fn is_supported_version(version: u16) -> bool {
     (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version)
 }
 
 /// What a worker of version 2 writes to its standard error before each
-/// frame it sends (spec section 9), so that the host can tell which request
+/// frame it sends (spec section 9), so that the driver can tell which request
 /// wrote what there: everything on standard error before the marker of a
-/// frame was written before that frame. The host removes the markers from
+/// frame was written before that frame. The driver removes the markers from
 /// what it reports.
 pub const STDERR_MARKER: [u8; 10] = *b"\0certfuzz\0";
 
@@ -81,7 +81,7 @@ impl Limits {
     /// The smallest `max_frame` a HELLO may set: 64 KiB, which holds the
     /// largest request or verdict of the algorithms known today with room to
     /// spare (a self-signed ML-DSA-87 certificate is 7.6 KB, and a
-    /// verification request with its issuer key about 10 KB). The host
+    /// verification request with its issuer key about 10 KB). The driver
     /// chooses a `max_frame` at least as large as its largest request and
     /// the largest verdict it expects.
     pub const MIN_FRAME: u32 = 1 << 16;
@@ -94,7 +94,7 @@ impl Limits {
     /// The largest `max_batch` a HELLO may set.
     pub const HARD_MAX_BATCH: u32 = 1 << 20;
 
-    /// The limits in force before a HELLO sets others, and the host's
+    /// The limits in force before a HELLO sets others, and the driver's
     /// default.
     pub const DEFAULT: Limits = Limits {
         max_frame: 1 << 24,
@@ -120,7 +120,7 @@ impl Limits {
 /// The payload of a HELLO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hello {
-    /// The protocol version of the host.
+    /// The protocol version of the driver.
     pub protocol_version: u16,
     /// The limits that apply to every frame after the HELLO, both ways.
     pub limits: Limits,
@@ -129,24 +129,24 @@ pub struct Hello {
 /// One message of the protocol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message<'a> {
-    /// Host to worker.
+    /// Driver to worker.
     Hello(Hello),
-    /// Worker to host.
+    /// Worker to driver.
     Handshake(Handshake),
-    /// Host to worker: requests, borrowed from the decoded payload.
+    /// Driver to worker: requests, borrowed from the decoded payload.
     Batch(Batch<'a>),
-    /// Worker to host: the answer to the request at `index` of the batch.
+    /// Worker to driver: the answer to the request at `index` of the batch.
     Verdict {
         /// The position of the request in the batch.
         index: u32,
         /// The answer.
         verdict: Verdict,
     },
-    /// Worker to host.
+    /// Worker to driver.
     BatchEnd,
     /// Either direction: a fatal error.
     Error(String),
-    /// Host to worker.
+    /// Driver to worker.
     Bye,
 }
 

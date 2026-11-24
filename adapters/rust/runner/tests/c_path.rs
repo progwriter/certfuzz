@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The path operation of the C shims for AWS-LC, OpenSSL and BoringSSL
-//! (`adapters/c/common/ossl.c`) through `host::process`, against chain cases
-//! made by certfuzz's `pki`, so that the host's gate and its checks of a
+//! (`adapters/c/common/ossl.c`) through `driver::subprocess`, against chain cases
+//! made by certfuzz's `pki`, so that the driver's gate and its checks of a
 //! chain apply to every answer.
 //!
 //! The workers are built by `cargo xtask build-c-adapters`; a library that is
@@ -18,8 +18,8 @@ use certfuzz::asn1::{
     Body, Class, EncodeLimits, Limits, Node, Path, Tag, encode, node_at_mut, parse,
 };
 use certfuzz::diff::{TargetModel, path_context, path_requirements};
+use certfuzz::driver::{Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, TestCase};
-use certfuzz::host::process::{Process, ProcessLimits};
 use certfuzz::pki::generate::sign_parts;
 use certfuzz::pki::{
     AkiMode, AuthorityKeyIdentifier, BetterTlsCase, CertificatePolicies, ChainProfile, Curve,
@@ -50,19 +50,19 @@ fn worker(lib: &str) -> Option<PathBuf> {
     }
 }
 
-fn host(lib: &str) -> Option<Process> {
-    let limits = ProcessLimits {
+fn driver(lib: &str) -> Option<Subprocess> {
+    let limits = SubprocessLimits {
         request_timeout: Duration::from_secs(30),
-        ..ProcessLimits::default()
+        ..SubprocessLimits::default()
     };
     let path = worker(lib)?;
-    Some(Process::spawn(Command::new(path), limits).expect("the worker starts"))
+    Some(Subprocess::spawn(Command::new(path), limits).expect("the worker starts"))
 }
 
-fn each_lib(mut test: impl FnMut(&'static str, &mut Process)) {
+fn each_lib(mut test: impl FnMut(&'static str, &mut Subprocess)) {
     for lib in LIBS {
-        if let Some(mut host) = host(lib) {
-            test(lib, &mut host);
+        if let Some(mut driver) = driver(lib) {
+            test(lib, &mut driver);
         }
     }
 }
@@ -72,7 +72,7 @@ fn each_lib(mut test: impl FnMut(&'static str, &mut Process)) {
 enum Answer {
     Accepted(Vec<u32>),
     Rejected(Reject),
-    /// The host did not send it: the request needs what the target does not
+    /// The driver did not send it: the request needs what the target does not
     /// declare.
     Gated,
 }
@@ -110,9 +110,14 @@ impl Pool {
     }
 }
 
-/// The answer of `host` to `pool` in `context`, signed as `case` says,
-/// through the host's gate and checks.
-fn ask_pool(host: &mut Process, case: &PathCase, pool: &Pool, context: &PathContext) -> Answer {
+/// The answer of `driver` to `pool` in `context`, signed as `case` says,
+/// through the driver's gate and checks.
+fn ask_pool(
+    driver: &mut Subprocess,
+    case: &PathCase,
+    pool: &Pool,
+    context: &PathContext,
+) -> Answer {
     let certs: Vec<&[u8]> = pool.certs.iter().map(Vec::as_slice).collect();
     let request = Request::Path {
         certs: &certs,
@@ -122,10 +127,10 @@ fn ask_pool(host: &mut Process, case: &PathCase, pool: &Pool, context: &PathCont
         context,
     };
     let needs = PathRequirements::new(context, path_requirements(case).edges);
-    if !host.handshake().capabilities.supports_path(&needs) {
+    if !driver.handshake().capabilities.supports_path(&needs) {
         return Answer::Gated;
     }
-    let outcome = host
+    let outcome = driver
         .run_gated(&[request], &[Some(Requirement::Path(needs))])
         .remove(0);
     match outcome {
@@ -140,12 +145,12 @@ fn ask_pool(host: &mut Process, case: &PathCase, pool: &Pool, context: &PathCont
     }
 }
 
-fn ask_in(host: &mut Process, case: &PathCase, context: &PathContext) -> Answer {
-    ask_pool(host, case, &Pool::of(case), context)
+fn ask_in(driver: &mut Subprocess, case: &PathCase, context: &PathContext) -> Answer {
+    ask_pool(driver, case, &Pool::of(case), context)
 }
 
-fn ask(host: &mut Process, case: &PathCase) -> Answer {
-    ask_in(host, case, &path_context(&case.context))
+fn ask(driver: &mut Subprocess, case: &PathCase) -> Answer {
+    ask_in(driver, case, &path_context(&case.context))
 }
 
 fn profile() -> ChainProfile {
@@ -238,8 +243,8 @@ fn path_features(lib: &str) -> BTreeSet<Feature> {
 
 #[test]
 fn the_path_declaration_follows_each_librarys_source() {
-    each_lib(|lib, host| {
-        let h = host.handshake();
+    each_lib(|lib, driver| {
+        let h = driver.handshake();
         assert!(h.build.contains("PARTIAL_CHAIN"), "{}", h.build);
         assert_eq!(
             h.build.contains("X509_STRICT"),
@@ -290,10 +295,10 @@ fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
         .map(|seed| generate(&profile, &pool, seed))
         .collect();
     let mut out = BTreeMap::new();
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let mut t = Tally::default();
         for case in &generated {
-            let answer = ask(host, case);
+            let answer = ask(driver, case);
             assert_ne!(answer, Answer::Gated, "{lib}: {case:?}");
             t.cases += 1;
             let greedy = ambiguous(case);
@@ -401,11 +406,11 @@ fn each_enforced_defect_is_rejected_with_its_class() {
             break;
         }
     }
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for defect in EdgeDefect::ALL {
             let id = defect.label().id;
             let case = found.get(id).unwrap_or_else(|| panic!("no case of {id}"));
-            let answer = ask(host, case);
+            let answer = ask(driver, case);
             eprintln!("{lib} {id}: {answer:?}");
             if defect == EdgeDefect::CaNoKeyUsage {
                 assert!(reachable(case).is_some(), "{id}");
@@ -441,7 +446,7 @@ fn with(case: &PathCase, edit: impl FnOnce(&mut PathContext)) -> PathContext {
 #[test]
 fn peer_names_are_matched_against_the_subject_alt_name_only() {
     let case = plain_case(1);
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for (name, accepted) in [
             (PeerName::Dns(b"leaf.example.com".to_vec()), true),
             (PeerName::Dns(b"LEAF.example.COM".to_vec()), true),
@@ -460,7 +465,7 @@ fn peer_names_are_matched_against_the_subject_alt_name_only() {
             (PeerName::Email(b"leaf@example.com\0".to_vec()), false),
         ] {
             let context = with(&case, |c| c.peer_name = Some(name.clone()));
-            let answer = ask_in(host, &case, &context);
+            let answer = ask_in(driver, &case, &context);
             let shim = match &name {
                 PeerName::Dns(n) | PeerName::Email(n) => n.is_empty() || n.contains(&0),
                 PeerName::Ip(_) => false,
@@ -497,7 +502,7 @@ fn purposes_check_the_extended_key_usage() {
                     == 1
         })
         .expect("a leaf for client authentication only");
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for (case, purpose, accepted) in [
             (&plain, Purpose::ServerAuth, true),
             (&plain, Purpose::ClientAuth, true),
@@ -507,7 +512,7 @@ fn purposes_check_the_extended_key_usage() {
             (&client_only, Purpose::Any, true),
         ] {
             let context = with(case, |c| c.purpose = Some(purpose.clone()));
-            let answer = ask_in(host, case, &context);
+            let answer = ask_in(driver, case, &context);
             if accepted {
                 assert!(answer.accepted(), "{lib} {purpose:?}: {answer:?}");
             } else {
@@ -521,7 +526,7 @@ fn purposes_check_the_extended_key_usage() {
         let oid = with(&plain, |c| {
             c.purpose = Some(Purpose::Oid(vec![0x2b, 0x06, 0x01]));
         });
-        assert_eq!(ask_in(host, &plain, &oid), Answer::Gated, "{lib}");
+        assert_eq!(ask_in(driver, &plain, &oid), Answer::Gated, "{lib}");
     });
 }
 
@@ -532,7 +537,7 @@ fn max_depth_counts_the_intermediates() {
     let case = plain_case(2);
     let intermediates = reachable(&case).expect("a path").len() - 2;
     let depth = u8::try_from(intermediates).expect("small");
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for (max_depth, accepted) in [
             (depth, true),
             (depth + 1, true),
@@ -540,7 +545,7 @@ fn max_depth_counts_the_intermediates() {
             (0, false),
         ] {
             let context = with(&case, |c| c.max_depth = Some(max_depth));
-            let answer = ask_in(host, &case, &context);
+            let answer = ask_in(driver, &case, &context);
             if accepted {
                 assert!(answer.accepted(), "{lib} {max_depth}: {answer:?}");
             } else {
@@ -556,7 +561,7 @@ fn max_depth_counts_the_intermediates() {
 fn an_explicit_policy_rejects_a_chain_without_policies() {
     let case = plain_case(1);
     let private = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x02];
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for (policy, accepted) in [
             (PolicyInput::default(), true),
             (
@@ -585,7 +590,7 @@ fn an_explicit_policy_rejects_a_chain_without_policies() {
             ),
         ] {
             let context = with(&case, |c| c.policy = Some(policy.clone()));
-            let answer = ask_in(host, &case, &context);
+            let answer = ask_in(driver, &case, &context);
             if accepted {
                 assert!(answer.accepted(), "{lib} {policy:?}: {answer:?}");
             } else {
@@ -599,7 +604,7 @@ fn an_explicit_policy_rejects_a_chain_without_policies() {
                 ..PolicyInput::default()
             });
         });
-        match ask_in(host, &case, &bad) {
+        match ask_in(driver, &case, &bad) {
             Answer::Rejected(r) => assert!(r.detail.starts_with("shim:"), "{lib}: {r:?}"),
             other => panic!("{lib}: {other:?}"),
         }
@@ -617,7 +622,7 @@ fn a_policy_oid_too_long_for_the_shim_is_its_reject() {
             ..PolicyInput::default()
         });
     });
-    each_lib(|lib, host| match ask_in(host, &case, &long) {
+    each_lib(|lib, driver| match ask_in(driver, &case, &long) {
         Answer::Rejected(r) => {
             assert_eq!(r.class, RejectClass::Other, "{lib}: {r:?}");
             assert!(
@@ -651,8 +656,8 @@ fn an_inconsistent_signature_algorithm_is_openssls_policy_reject() {
         ));
     });
     let context = path_context(&case.context);
-    each_lib(|lib, host| {
-        let answer = ask_pool(host, &case, &pool, &context);
+    each_lib(|lib, driver| {
+        let answer = ask_pool(driver, &case, &pool, &context);
         eprintln!("{lib}: {answer:?}");
         match lib {
             "openssl" => {
@@ -758,14 +763,14 @@ fn an_issuer_the_authority_key_identifier_does_not_name_is_not_taken() {
     let wrong_serial = with_leaf_aki(&case, Some(&other_serial));
     let issuer_serial = with_leaf_aki(&case, Some(&right));
     let absent = with_leaf_aki(&case, None);
-    each_lib(|lib, host| {
-        assert_eq!(ask(host, &case), Answer::Accepted(path.clone()), "{lib}");
+    each_lib(|lib, driver| {
+        assert_eq!(ask(driver, &case), Answer::Accepted(path.clone()), "{lib}");
         for wrong in [&wrong_key, &wrong_serial] {
-            let answer = ask(host, wrong);
+            let answer = ask(driver, wrong);
             assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
         }
         for by_name in [&issuer_serial, &absent] {
-            let answer = ask(host, by_name);
+            let answer = ask(driver, by_name);
             if lib == "openssl" {
                 assert_eq!(
                     answer.class(),
@@ -798,10 +803,10 @@ fn a_certificate_whose_aki_names_a_decoy_is_never_chained_to_its_real_issuer() {
         let edge = case.graph.pool[usize::try_from(at).expect("an index")];
         matches!(case.graph.edges[edge].aki, AkiMode::Wrong(_))
     };
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let (mut accepted, mut through_victim, mut rejected) = (0, 0, 0);
         for case in &cases {
-            let answer = ask(host, case);
+            let answer = ask(driver, case);
             if let Answer::Accepted(chain) = &answer {
                 // An anchor ends the chain, so its own AKI is not matched.
                 let issued = chain.split_last().map_or(&[][..], |(_, below)| below);
@@ -849,15 +854,15 @@ fn a_required_explicit_policy_binds_boringssl_without_a_policy_item() {
     let constraints = Extension::raw(&[2, 5, 29, 36], true, vec![0x30, 0x03, 0x80, 0x01, 0x00]);
     let case = with_extension(&plain_case(1), &constraints, |role| role == Role::Ca);
     let policy = with(&case, |c| c.policy = Some(PolicyInput::default()));
-    each_lib(|lib, host| {
-        let bare = ask(host, &case);
+    each_lib(|lib, driver| {
+        let bare = ask(driver, &case);
         eprintln!("{lib}: {bare:?}");
         if lib == "boringssl" {
             assert_eq!(bare.class(), Some(RejectClass::Path), "{bare:?}");
         } else {
             assert!(bare.accepted(), "{lib}: {bare:?}");
         }
-        let asked = ask_in(host, &case, &policy);
+        let asked = ask_in(driver, &case, &policy);
         assert_eq!(asked.class(), Some(RejectClass::Path), "{lib}: {asked:?}");
     });
 }
@@ -869,8 +874,8 @@ fn a_required_explicit_policy_binds_boringssl_without_a_policy_item() {
 fn an_empty_initial_policy_set_is_any_policy() {
     let case = with_policy(&plain_case(1), PRIVATE_POLICY);
     let other = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x03];
-    each_lib(|lib, host| {
-        assert!(ask(host, &case).accepted(), "{lib}");
+    each_lib(|lib, driver| {
+        assert!(ask(driver, &case).accepted(), "{lib}");
         for (initial, accepted) in [
             (Vec::new(), true),
             (vec![PRIVATE_POLICY_OID.to_vec()], true),
@@ -883,7 +888,7 @@ fn an_empty_initial_policy_set_is_any_policy() {
                     ..PolicyInput::default()
                 });
             });
-            let answer = ask_in(host, &case, &context);
+            let answer = ask_in(driver, &case, &context);
             if accepted {
                 assert!(answer.accepted(), "{lib} {initial:?}: {answer:?}");
             } else {
@@ -905,9 +910,9 @@ fn times_before_the_validity_and_the_epoch_are_time_errors() {
         .map(|e| e.validity.0)
         .min()
         .expect("edges");
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         for time in [first - 1, -86_400, i64::from(i32::MIN) - 1] {
-            let answer = ask_in(host, &case, &with(&case, |c| c.time = time));
+            let answer = ask_in(driver, &case, &with(&case, |c| c.time = time));
             match answer {
                 Answer::Rejected(r) => {
                     assert_eq!(r.class, RejectClass::Time, "{lib} {time}: {r:?}");
@@ -993,11 +998,11 @@ fn an_anchor_is_checked_for_its_validity_and_basic_constraints() {
         );
     });
     let context = path_context(&case.context);
-    each_lib(|lib, host| {
-        assert!(ask(host, &case).accepted(), "{lib}");
-        let answer = ask_pool(host, &case, &expired, &context);
+    each_lib(|lib, driver| {
+        assert!(ask(driver, &case).accepted(), "{lib}");
+        let answer = ask_pool(driver, &case, &expired, &context);
         assert_eq!(answer.class(), Some(RejectClass::Time), "{lib}: {answer:?}");
-        let answer = ask_pool(host, &case, &not_ca, &context);
+        let answer = ask_pool(driver, &case, &not_ca, &context);
         assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
     });
 }
@@ -1026,19 +1031,19 @@ fn anchors_end_the_chain_wherever_they_are_offered() {
         anchors: vec![leaf],
         ..Pool::of(&case)
     };
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         assert_eq!(
-            ask_pool(host, &case, &ca_as_anchor, &context),
+            ask_pool(driver, &case, &ca_as_anchor, &context),
             Answer::Accepted(vec![leaf, ca]),
             "{lib}"
         );
         assert_eq!(
-            ask_pool(host, &case, &offered, &context),
+            ask_pool(driver, &case, &offered, &context),
             Answer::Accepted(path.clone()),
             "{lib}"
         );
         assert_eq!(
-            ask_pool(host, &case, &leaf_anchor, &context),
+            ask_pool(driver, &case, &leaf_anchor, &context),
             Answer::Accepted(vec![leaf]),
             "{lib}"
         );
@@ -1085,11 +1090,11 @@ fn bettertls_answer(
 fn the_bettertls_explicit_cases_are_answered_as_each_library_builds() {
     let pool = KeyPool::new(POOL_SEED);
     let cases = bettertls_cases(&pool, KeyKind::Ed25519).expect("builds");
-    each_lib(|lib, host| {
-        let model = TargetModel::of(host.handshake());
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
         for (case, reason, built) in &cases {
             let at = format!("{lib} {case:?} {reason:?}");
-            let answer = ask(host, built);
+            let answer = ask(driver, built);
             let want = bettertls_answer(lib, case, *reason);
             assert_eq!(model.predicts_accept(built), Some(want.is_some()), "{at}");
             match (&answer, want) {
@@ -1134,13 +1139,13 @@ fn the_order_of_the_intermediates_decides_a_greedy_choice() {
         })
         .collect();
     assert!(decoys.len() > 10, "{}", decoys.len());
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let mut flips = 0;
         for case in &decoys {
-            let given = ask(host, case);
+            let given = ask(driver, case);
             let mut reversed = Pool::of(case);
             reversed.intermediates.reverse();
-            let other = ask_pool(host, case, &reversed, &path_context(&case.context));
+            let other = ask_pool(driver, case, &reversed, &path_context(&case.context));
             flips += usize::from(given.accepted() != other.accepted());
         }
         eprintln!("{lib}: {flips} of {} decoy cases flip", decoys.len());
@@ -1176,24 +1181,24 @@ fn certificates_that_do_not_decode_are_left_out_but_the_leaf() {
     garbage_leaf.certs[usize::try_from(case.leaf).expect("an index")] = garbage.clone();
     let mut unused = Pool::of(&case);
     unused.certs.push(vec![0xff]);
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         assert_eq!(
-            ask_pool(host, &case, &beside, &context),
+            ask_pool(driver, &case, &beside, &context),
             Answer::Accepted(path.clone()),
             "{lib}"
         );
         for pool in [&garbage_ca, &trailing_ca] {
-            let answer = ask_pool(host, &case, pool, &context);
+            let answer = ask_pool(driver, &case, pool, &context);
             assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
         }
-        let answer = ask_pool(host, &case, &garbage_leaf, &context);
+        let answer = ask_pool(driver, &case, &garbage_leaf, &context);
         assert_eq!(
             answer.class(),
             Some(RejectClass::Encoding),
             "{lib}: {answer:?}"
         );
         assert_eq!(
-            ask_pool(host, &case, &unused, &context),
+            ask_pool(driver, &case, &unused, &context),
             Answer::Accepted(path.clone()),
             "{lib}"
         );
@@ -1201,7 +1206,7 @@ fn certificates_that_do_not_decode_are_left_out_but_the_leaf() {
 }
 
 /// Mutated certificates in generated pools: every answer is a verdict the
-/// host accepts (no crash, hang or violation). `CERTFUZZ_C_PATH_MUTATIONS`
+/// driver accepts (no crash, hang or violation). `CERTFUZZ_C_PATH_MUTATIONS`
 /// raises the number of pools per library.
 #[test]
 fn mutated_pools_do_not_crash_the_libraries() {
@@ -1237,17 +1242,17 @@ fn mutated_pools_do_not_crash_the_libraries() {
                 _ => cert[i] = u8::try_from(next() % 256).expect("a byte"),
             }
         }
-        // The host refuses a pool with two equal certificates.
+        // The driver refuses a pool with two equal certificates.
         let distinct: BTreeSet<&Vec<u8>> = p.certs.iter().collect();
         if distinct.len() == p.certs.len() {
             mutated.push((case, p));
         }
     }
-    each_lib(|lib, host| {
+    each_lib(|lib, driver| {
         let mut accepted = 0;
         for (case, p) in &mutated {
             accepted +=
-                usize::from(ask_pool(host, case, p, &path_context(&case.context)).accepted());
+                usize::from(ask_pool(driver, case, p, &path_context(&case.context)).accepted());
         }
         eprintln!(
             "{lib}: {accepted} of {} mutated pools accepted",

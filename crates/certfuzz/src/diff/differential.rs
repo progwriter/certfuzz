@@ -19,10 +19,10 @@ use std::collections::BTreeMap;
 pub use certfuzz_adapter::Requirement;
 
 /// A target as the differential sees it: a handshake and a batch call with
-/// requirements. `certfuzz::host::InProcess` is not one: `diff` never depends
-/// on `host`, so the code that runs the targets (the runner of the adapters)
+/// requirements. `certfuzz::driver::InProcess` is not one: `diff` never depends
+/// on `driver`, so the code that runs the targets (the runner of the adapters)
 /// wraps it in a type that implements this trait.
-pub trait Host {
+pub trait Driver {
     /// The handshake taken when the target was set up.
     fn handshake(&self) -> &Handshake;
 
@@ -36,7 +36,7 @@ pub trait Host {
     ) -> Vec<Outcome>;
 }
 
-impl Host for Box<dyn Host> {
+impl Driver for Box<dyn Driver> {
     fn handshake(&self) -> &Handshake {
         (**self).handshake()
     }
@@ -82,8 +82,8 @@ pub struct CaseResult {
 }
 
 /// Runs generated cases through several targets and compares what they do.
-pub struct Differential<H: Host> {
-    hosts: Vec<H>,
+pub struct Differential<D: Driver> {
+    drivers: Vec<D>,
     spkis: BTreeMap<(u64, KeyKind, u8), Option<Vec<u8>>>,
 }
 
@@ -98,37 +98,37 @@ struct Verification {
 
 const BATCH: u64 = 32;
 
-impl<H: Host> Differential<H> {
-    /// A differential over `hosts`. Their order is the order of the results.
+impl<D: Driver> Differential<D> {
+    /// A differential over `drivers`. Their order is the order of the results.
     #[must_use]
-    pub fn new(hosts: Vec<H>) -> Self {
+    pub fn new(drivers: Vec<D>) -> Self {
         Self {
-            hosts,
+            drivers,
             spkis: BTreeMap::new(),
         }
     }
 
-    /// The hosts, in order, for the path differential.
-    pub(super) fn hosts_mut(&mut self) -> &mut [H] {
-        &mut self.hosts
+    /// The drivers, in order, for the path differential.
+    pub(super) fn drivers_mut(&mut self) -> &mut [D] {
+        &mut self.drivers
     }
 
     /// Keeps the targets whose handshake `keep` accepts, in order: for the
     /// path differential, those that declare the path operation.
     pub fn retain(&mut self, keep: impl Fn(&Handshake) -> bool) {
-        self.hosts.retain(|h| keep(h.handshake()));
+        self.drivers.retain(|h| keep(h.handshake()));
     }
 
     /// The handshakes of the targets, in order.
     #[must_use]
     pub fn handshakes(&self) -> Vec<Handshake> {
-        self.hosts.iter().map(|h| h.handshake().clone()).collect()
+        self.drivers.iter().map(|h| h.handshake().clone()).collect()
     }
 
     /// The handshake names of the targets, in order.
     #[must_use]
     pub fn names(&self) -> Vec<String> {
-        self.hosts
+        self.drivers
             .iter()
             .map(|h| h.handshake().name.clone())
             .collect()
@@ -180,9 +180,9 @@ impl<H: Host> Differential<H> {
             .iter()
             .map(|case| self.verification(pool, case))
             .collect();
-        let mut per_target: Vec<Vec<TargetResult>> = Vec::with_capacity(self.hosts.len());
-        for host in &mut self.hosts {
-            per_target.push(run_host(host, cases, &verifications));
+        let mut per_target: Vec<Vec<TargetResult>> = Vec::with_capacity(self.drivers.len());
+        for driver in &mut self.drivers {
+            per_target.push(run_driver(driver, cases, &verifications));
         }
         let names = self.names();
         let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
@@ -243,12 +243,12 @@ enum Slot {
     Verify(usize),
 }
 
-fn run_host<H: Host>(
-    host: &mut H,
+fn run_driver<D: Driver>(
+    driver: &mut D,
     cases: &[Case],
     verifications: &[Option<Verification>],
 ) -> Vec<TargetResult> {
-    let handshake = host.handshake().clone();
+    let handshake = driver.handshake().clone();
     let caps = &handshake.capabilities;
     let mut results: Vec<TargetResult> = cases
         .iter()
@@ -290,7 +290,7 @@ fn run_host<H: Host>(
             results[i].verify = Some(Observed::Skipped(missing(caps, alg, bits)));
         }
     }
-    let mut outcomes = host.run_gated(&batch, &requirements);
+    let mut outcomes = driver.run_gated(&batch, &requirements);
     if outcomes.len() != slots.len() {
         let violation = Violation::WrongVerdictCount {
             expected: slots.len(),
@@ -411,7 +411,7 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
                 Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => accepting.push((i, o)),
                 Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => rejecting.push((i, o)),
                 // Not findings: a skipped or unsupported request, and one that
-                // the host could not run.
+                // the driver could not run.
                 Observed::Ran(
                     Outcome::Returned(Verdict::Unsupported(_)) | Outcome::NotRun { .. },
                 )
@@ -532,7 +532,7 @@ mod tests {
         }
     }
 
-    impl Host for Mock {
+    impl Driver for Mock {
         fn handshake(&self) -> &Handshake {
             &self.handshake
         }
@@ -592,14 +592,14 @@ mod tests {
         (pool, case)
     }
 
-    fn run(hosts: Vec<Mock>, violations: Violations) -> (CaseResult, Case) {
+    fn run(drivers: Vec<Mock>, violations: Violations) -> (CaseResult, Case) {
         let (pool, case) = setup(violations);
-        let result = Differential::new(hosts).run_case(&pool, &case);
+        let result = Differential::new(drivers).run_case(&pool, &case);
         (result, case)
     }
 
     #[test]
-    fn a_host_that_returns_the_wrong_number_of_outcomes_violates_for_every_request() {
+    fn a_driver_that_returns_the_wrong_number_of_outcomes_violates_for_every_request() {
         let mut short = mock("short", caps(Some(SigAlg::Ed25519)), accept_all);
         short.short_by = 1;
         let ok = mock("ok", caps(Some(SigAlg::Ed25519)), accept_all);
@@ -726,11 +726,11 @@ mod tests {
 
     #[test]
     fn agreement_is_no_finding() {
-        let hosts = vec![
+        let drivers = vec![
             mock("a", caps(None), |_| reject()),
             mock("b", caps(None), |_| reject()),
         ];
-        assert!(run(hosts, Violations::Never).0.findings.is_empty());
+        assert!(run(drivers, Violations::Never).0.findings.is_empty());
     }
 
     #[test]
@@ -880,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_the_host_did_not_run_is_counted_and_is_no_finding_and_no_split() {
+    fn a_request_the_driver_did_not_run_is_counted_and_is_no_finding_and_no_split() {
         let a = mock("a", caps(None), |_| Outcome::NotRun {
             reason: "no worker".into(),
         });
@@ -951,15 +951,15 @@ mod tests {
         let pool = KeyPool::new(9);
         let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Entry(0));
         let split = |extra: bool| {
-            let mut hosts = vec![
+            let mut drivers = vec![
                 mock("a", caps(None), |_| accept(FieldView::default())),
                 mock("b", caps(None), |_| reject()),
             ];
             if extra {
-                hosts.push(mock("c", caps(Some(SigAlg::Ed25519)), |_| reject()));
-                hosts[2].handshake.capabilities.ops.remove(&Op::Parse);
+                drivers.push(mock("c", caps(Some(SigAlg::Ed25519)), |_| reject()));
+                drivers[2].handshake.capabilities.ops.remove(&Op::Parse);
             }
-            Differential::new(hosts).run_profile(&profile, &pool, 0, 6)
+            Differential::new(drivers).run_profile(&profile, &pool, 0, 6)
         };
         let keys = |report: &Report| -> Vec<GroupKey> { report.groups.keys().cloned().collect() };
         let (small, large) = (split(false), split(true));

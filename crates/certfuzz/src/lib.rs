@@ -11,11 +11,11 @@
 //! ```text
 //! asn1                  (no other certfuzz module)
 //! engine                (no other certfuzz module)
-//! pki   -> asn1, engine
-//! host  -> certfuzz_adapter
-//! io    -> pki, engine
-//! diff  -> certfuzz_adapter, engine, pki, asn1, io
-//! cli   -> everything
+//! pki    -> asn1, engine
+//! driver -> certfuzz_adapter
+//! io     -> pki, engine
+//! diff   -> certfuzz_adapter, engine, pki, asn1, io
+//! cli    -> everything
 //! ```
 //!
 //! Code under test never appears in this crate's dependency graph; stacks
@@ -27,7 +27,7 @@ pub mod asn1;
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod diff;
+pub mod driver;
 pub mod engine;
-pub mod host;
 pub mod io;
 pub mod pki;

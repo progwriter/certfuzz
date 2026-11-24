@@ -1,39 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The subprocess transport.
 //!
-//! [`Process`] starts a worker, speaks the protocol of
+//! [`Subprocess`] starts a worker, speaks the protocol of
 //! `spec/adapter-protocol.md` to it over its stdin and stdout, and turns what
 //! happens to the worker into [`Outcome`]s, with the contract checks of
 //! [`InProcess`](super::InProcess).
 //!
 //! # Threads
 //!
-//! Each worker has three helper threads, so that the host never blocks on a
+//! Each worker has three helper threads, so that the driver never blocks on a
 //! worker that does not read or write: a writer (frames go through a
 //! channel), a reader that decodes frames and hands them over through a
 //! rendezvous channel, and a reader of stderr that keeps the last
-//! [`STDERR_TAIL`] octets. The host waits for each verdict with
+//! [`STDERR_TAIL`] octets. The driver waits for each verdict with
 //! `recv_timeout`. The threads end when the worker's pipes close, which
 //! killing the worker does.
 //!
-//! The reader decodes one frame at a time and holds it until the host takes
-//! it, so a worker that floods the host is held back by its pipe, and at most
-//! one frame is in memory besides the read buffer. The host also tells the
+//! The reader decodes one frame at a time and holds it until the driver takes
+//! it, so a worker that floods the driver is held back by its pipe, and at most
+//! one frame is in memory besides the read buffer. The driver also tells the
 //! reader when it expects frames (after a HELLO or a BATCH, until the
 //! HANDSHAKE or BATCH_END arrives); a frame at any other time is a protocol
-//! violation, reported when the host next waits for the worker, and the
+//! violation, reported when the driver next waits for the worker, and the
 //! reader stops.
 //!
 //! # Versions
 //!
-//! The host announces [`PROTOCOL_VERSION`] and speaks the version of the
+//! The driver announces [`PROTOCOL_VERSION`] and speaks the version of the
 //! worker's preamble if it is from [`MIN_PROTOCOL_VERSION`] to that; the HELLO
 //! is sent after the worker's preamble is read and names that version. Another
 //! version is a [`Violation::Protocol`] at spawn.
 //!
 //! Version 1 has no path operation (version 2 added it, with its request, its
 //! verdict and the features that go with it). On a session of version 1 the
-//! host sends no [`Request::Path`]: the request is [`Outcome::NotRun`], the
+//! driver sends no [`Request::Path`]: the request is [`Outcome::NotRun`], the
 //! requests before it still run, and a handshake that declares the path
 //! operation or a feature version 1 does not have is a
 //! [`Violation::Protocol`] at spawn. So is, for the request it answers, a
@@ -43,7 +43,7 @@
 //!
 //! # Deadlines
 //!
-//! [`ProcessLimits::request_timeout`] bounds the wait for the HANDSHAKE and,
+//! [`SubprocessLimits::request_timeout`] bounds the wait for the HANDSHAKE and,
 //! in a batch, the wait for each VERDICT counted from the end of the previous
 //! one (or the sending of the BATCH). When it passes, the worker is killed
 //! and the request being processed is [`Outcome::Timeout`], which carries the
@@ -58,7 +58,7 @@
 //! started again, its handshake must equal the first ([`Violation::HandshakeChanged`]
 //! otherwise) and the request is replayed alone. If it crashes again the
 //! crash stands; if it does not, the replay's outcome is reported and the
-//! crash is kept in [`Process::unreproduced`], as [`InProcess`](super::InProcess)
+//! crash is kept in [`Subprocess::unreproduced`], as [`InProcess`](super::InProcess)
 //! does. The remaining requests then run on the new worker.
 //!
 //! # Process groups
@@ -66,7 +66,7 @@
 //! A worker is started as the leader of its own process group, and killing or
 //! reaping it kills the group, so a wrapper script or a worker that starts
 //! helpers leaves nothing behind that holds the pipes open (which would also
-//! keep the helper threads alive). While it waits for a verdict the host also
+//! keep the helper threads alive). While it waits for a verdict the driver also
 //! looks at the worker, so a helper that keeps the pipe open does not turn
 //! the worker's death into a timeout: once the worker has exited the group
 //! is killed, which closes the pipe. A helper that leaves the group
@@ -78,12 +78,12 @@
 //!
 //! With `memory_bytes`, the address-space limit (`RLIMIT_AS`) of the worker is
 //! set with `prlimit` right after it starts, before the HELLO is sent. Unless
-//! [`ProcessLimits::core_dumps`] is set, so is `RLIMIT_CORE`, to 0, and the
+//! [`SubprocessLimits::core_dumps`] is set, so is `RLIMIT_CORE`, to 0, and the
 //! worker is told with [`NO_CORE_DUMPS`] to make itself not dumpable, which
 //! a pipe `core_pattern` needs (it ignores `RLIMIT_CORE`). A
 //! crash is reported as [`Outcome::Resource`] instead of `Crash` when
 //!
-//! - the worker was killed by SIGKILL without the host sending it (the
+//! - the worker was killed by SIGKILL without the driver sending it (the
 //!   kernel's out-of-memory killer, a cgroup limit), with or without
 //!   `memory_bytes`; or
 //! - `memory_bytes` is set and its stderr mentions an allocation failure
@@ -93,7 +93,7 @@
 //! Only what the worker wrote to stderr for the request counts, so a message
 //! printed for an earlier request cannot turn a later plain abort into a
 //! resource kill, nor one printed for the request be missed. Stdout and
-//! stderr are two pipes read by two threads, so the order in which the host
+//! stderr are two pipes read by two threads, so the order in which the driver
 //! sees a verdict and stderr octets says nothing of the order the worker
 //! wrote them in; a worker of version 2 writes [`STDERR_MARKER`] to stderr
 //! before each frame (spec section 9), and the stderr reader records where
@@ -101,7 +101,7 @@
 //! the worker's last frame before it (its HANDSHAKE, the previous VERDICT or
 //! BATCH_END). The markers are removed from the tail. For a worker of version
 //! 1, or one of version 2 that writes no markers (none arrives within
-//! `STDERR_WAIT` of its HANDSHAKE), the host falls back to marking the octets
+//! `STDERR_WAIT` of its HANDSHAKE), the driver falls back to marking the octets
 //! read when it takes the previous verdict or sends the BATCH: output still in
 //! the pipe then counts to the next request, and output of the next request
 //! read before then to the previous one.
@@ -118,8 +118,8 @@
 //! are [`Outcome::NotRun`]. So is a request that does not fit `max_frame` even
 //! alone, a path request on a session of protocol version 1, and a path
 //! request the contract does not allow (an index outside its pool, two equal
-//! certificates in it; the in-process host refuses the same). Those are
-//! problems of the host, its configuration or its caller, which reports count
+//! certificates in it; the in-process driver refuses the same). Those are
+//! problems of the driver, its configuration or its caller, which reports count
 //! and never group. A replacement that breaks the protocol or declares another
 //! handshake is still a [`Violation`]: the target is at fault.
 //!
@@ -161,7 +161,7 @@ pub const STDERR_TAIL: usize = 1024;
 /// before it is killed.
 const GRACE: Duration = Duration::from_millis(500);
 
-/// How often the host looks at the worker itself while it waits for a frame.
+/// How often the driver looks at the worker itself while it waits for a frame.
 const POLL: Duration = Duration::from_millis(10);
 
 /// How long to wait for the end of stderr after the worker is gone.
@@ -177,9 +177,9 @@ const ALLOCATION_FAILURES: [&str; 6] = [
     "allocation failed",
 ];
 
-/// The limits of a [`Process`].
+/// The limits of a [`Subprocess`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProcessLimits {
+pub struct SubprocessLimits {
     /// The longest wait for the handshake and for each verdict.
     pub request_timeout: Duration,
     /// The address-space limit of the worker in bytes, or `None`. Linux only.
@@ -205,9 +205,9 @@ pub struct ProcessLimits {
     pub max_batch: u32,
 }
 
-impl Default for ProcessLimits {
+impl Default for SubprocessLimits {
     fn default() -> Self {
-        ProcessLimits {
+        SubprocessLimits {
             request_timeout: Duration::from_secs(10),
             memory_bytes: None,
             core_dumps: false,
@@ -218,7 +218,7 @@ impl Default for ProcessLimits {
     }
 }
 
-impl ProcessLimits {
+impl SubprocessLimits {
     fn wire(&self) -> Limits {
         Limits {
             max_frame: self.max_frame,
@@ -248,9 +248,9 @@ pub enum SpawnError {
     Violation(#[from] Violation),
 }
 
-/// What the reader thread of a worker tells the host.
+/// What the reader thread of a worker tells the driver.
 enum Event {
-    /// The worker's preamble, with a version the host implements.
+    /// The worker's preamble, with a version the driver implements.
     Preamble(u16),
     Message(Incoming),
     /// The output ended or failed: the worker is gone or going.
@@ -268,7 +268,7 @@ enum Incoming {
     },
     BatchEnd,
     Error(String),
-    /// A message only the host may send.
+    /// A message only the driver may send.
     Other(MsgType),
 }
 
@@ -278,7 +278,7 @@ struct Session {
     /// Frames for the writer thread; `None` after BYE.
     frames: Option<Sender<Vec<u8>>>,
     events: Receiver<Event>,
-    /// Whether the host waits for frames; the reader checks it.
+    /// Whether the driver waits for frames; the reader checks it.
     expecting: Arc<AtomicBool>,
     /// The end of the worker's stderr and how many octets it wrote in all,
     /// sent when the stream ends.
@@ -291,7 +291,7 @@ struct Session {
     /// How many frames the worker has sent: the number of the marker of
     /// the next one.
     frames_seen: u64,
-    /// Whether the worker writes markers, as far as the host knows.
+    /// Whether the worker writes markers, as far as the driver knows.
     markers: Markers,
     /// Where the stderr of the next request starts: after the marker of
     /// the worker's last frame.
@@ -304,7 +304,7 @@ struct Session {
     version: u16,
 }
 
-/// What the host knows of a worker's stderr markers.
+/// What the driver knows of a worker's stderr markers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Markers {
     /// None has been asked for yet.
@@ -318,7 +318,7 @@ enum Markers {
 /// How a worker ended.
 struct Exit {
     status: Option<ExitStatus>,
-    /// The host had to kill it.
+    /// The driver had to kill it.
     killed: bool,
     /// The end of stderr.
     stderr: String,
@@ -413,7 +413,7 @@ impl Session {
         self.reap_since(0)
     }
 
-    /// How much stderr the worker has written, as far as the host has read
+    /// How much stderr the worker has written, as far as the driver has read
     /// it.
     fn stderr_read(&self) -> u64 {
         self.stderr_total.load(Ordering::SeqCst)
@@ -532,18 +532,18 @@ struct Exchange {
     /// if its replay does not reproduce it.
     replayable: Option<String>,
     /// How the worker ended after its last verdict without ending the batch:
-    /// no request carries it, so it is kept in [`Process::unreproduced`].
+    /// no request carries it, so it is kept in [`Subprocess::unreproduced`].
     note: Option<String>,
 }
 
-/// A worker process that speaks the protocol, as a host of a target.
+/// A worker process that speaks the protocol, as a driver of a target.
 ///
 /// A crash or a hang of the worker is an [`Outcome`], not an error: the worker
 /// is replaced and the run goes on. The handshake taken at
-/// [`spawn`](Process::spawn) is the one every later worker must declare.
-pub struct Process {
+/// [`spawn`](Subprocess::spawn) is the one every later worker must declare.
+pub struct Subprocess {
     cmd: Command,
-    limits: ProcessLimits,
+    limits: SubprocessLimits,
     handshake: Handshake,
     session: Option<Session>,
     restarts: usize,
@@ -552,11 +552,11 @@ pub struct Process {
     unreproduced: Option<String>,
 }
 
-impl Process {
+impl Subprocess {
     /// Starts the worker and takes its handshake.
     ///
     /// `cmd` is started again, as it is, for every replacement; its stdio is
-    /// set here, and without [`ProcessLimits::core_dumps`] it gets the last
+    /// set here, and without [`SubprocessLimits::core_dumps`] it gets the last
     /// argument [`NO_CORE_DUMPS`].
     ///
     /// # Errors
@@ -565,13 +565,13 @@ impl Process {
     /// worker dies or stays silent before its handshake, or the handshake
     /// names another contract version, declares inconsistent capabilities or
     /// breaks the protocol.
-    pub fn spawn(mut cmd: Command, limits: ProcessLimits) -> Result<Self, SpawnError> {
+    pub fn spawn(mut cmd: Command, limits: SubprocessLimits) -> Result<Self, SpawnError> {
         limits.wire().validate()?;
         if !limits.core_dumps {
             cmd.arg(NO_CORE_DUMPS);
         }
         let (session, handshake) = start(&mut cmd, &limits)?;
-        Ok(Process {
+        Ok(Subprocess {
             cmd,
             limits,
             handshake,
@@ -633,7 +633,7 @@ impl Process {
 
     /// Sends BYE and waits briefly for the worker to leave, killing it if it
     /// does not. Returns its exit status, or `None` when there was no worker
-    /// or it could not be waited for. Dropping the host does the same.
+    /// or it could not be waited for. Dropping the driver does the same.
     pub fn close(mut self) -> Option<ExitStatus> {
         self.session.take()?.shutdown()
     }
@@ -749,7 +749,7 @@ impl Process {
     }
 }
 
-impl Drop for Process {
+impl Drop for Subprocess {
     fn drop(&mut self) {
         if let Some(mut session) = self.session.take() {
             session.shutdown();
@@ -757,18 +757,18 @@ impl Drop for Process {
     }
 }
 
-fn max_batch(limits: &ProcessLimits) -> usize {
+fn max_batch(limits: &SubprocessLimits) -> usize {
     usize::try_from(limits.max_batch).unwrap_or(usize::MAX)
 }
 
 /// The argument a worker is started with, last, when it must not dump core
-/// ([`ProcessLimits::core_dumps`] off): it makes itself not dumpable
+/// ([`SubprocessLimits::core_dumps`] off): it makes itself not dumpable
 /// (`prctl(PR_SET_DUMPABLE, 0)` on Linux) before anything else (spec
 /// section 9).
 pub const NO_CORE_DUMPS: &str = "--no-core-dumps";
 
 /// Starts a worker, sets its limits and reads its handshake.
-fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshake), SpawnError> {
+fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Handshake), SpawnError> {
     if limits.memory_bytes.is_some() && !cfg!(target_os = "linux") {
         return Err(SpawnError::MemoryLimitUnsupported);
     }
@@ -829,7 +829,7 @@ fn start(cmd: &mut Command, limits: &ProcessLimits) -> Result<(Session, Handshak
     let mut session = session;
     let deadline = Instant::now() + limits.request_timeout;
     session.send(codec::encode_preamble().to_vec());
-    // The host speaks the version of the worker's preamble, which the reader
+    // The driver speaks the version of the worker's preamble, which the reader
     // has checked to be one it implements; the HELLO names it.
     let version = match session.preamble(deadline) {
         Ok(version) => version,
@@ -1042,7 +1042,7 @@ fn read_events(
             )),
             Ok(Some(message)) => {
                 // The frames that end an exchange: the HANDSHAKE, BATCH_END
-                // and ERROR. The flag drops before the host can see them, so
+                // and ERROR. The flag drops before the driver can see them, so
                 // that its next request cannot be cleared by this store.
                 if matches!(
                     message,
@@ -1157,7 +1157,7 @@ impl MarkerScan {
 }
 
 /// How an exit status reads, without the "(core dumped)" that `ExitStatus`
-/// appends when the kernel set `WCOREDUMP`. The host sets `RLIMIT_CORE` to 0,
+/// appends when the kernel set `WCOREDUMP`. The driver sets `RLIMIT_CORE` to 0,
 /// and a `core_pattern` that pipes to a collector (systemd-coredump) still
 /// sets the flag then, so the suffix does not tell that a core was written
 /// and would make the same crash read differently on different hosts.
@@ -1224,7 +1224,7 @@ fn detail_of(outcome: &Outcome) -> String {
 fn exchange(
     session: &mut Session,
     handshake: &Handshake,
-    limits: &ProcessLimits,
+    limits: &SubprocessLimits,
     batch: &[Request<'_>],
     requirements: &[Option<Requirement>],
 ) -> Exchange {

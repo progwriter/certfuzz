@@ -5,7 +5,7 @@
 //! context, which a decoded frame has to own: the wire holds them as
 //! length-prefixed items, not as slices of the type the request needs. A
 //! [`Batch`] owns what a decoded path request borrows and lends it back as
-//! [`Request`]s, so the same type serves the host that encodes a batch and
+//! [`Request`]s, so the same type serves the driver that encodes a batch and
 //! the worker that decodes one.
 //!
 //! This module owns that storage only. It must not contain the byte layout,

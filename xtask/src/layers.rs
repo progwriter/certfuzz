@@ -18,12 +18,20 @@ const MODULE_RULES: &[(&str, &[&str])] = &[
     ("asn1", &[]),
     ("engine", &[]),
     ("pki", &["asn1", "engine"]),
-    ("host", &[ADAPTER_CRATE]),
+    ("driver", &[ADAPTER_CRATE]),
     ("io", &["pki", "engine"]),
     ("diff", &["asn1", "engine", "pki", "io", ADAPTER_CRATE]),
     (
         "cli",
-        &["asn1", "engine", "pki", "host", "io", "diff", ADAPTER_CRATE],
+        &[
+            "asn1",
+            "engine",
+            "pki",
+            "driver",
+            "io",
+            "diff",
+            ADAPTER_CRATE,
+        ],
     ),
 ];
 
@@ -511,7 +519,7 @@ mod tests {
 
     #[test]
     fn inline_path_reference_is_scanned() {
-        let src = "fn f() -> crate::host::Worker { todo!() }";
+        let src = "fn f() -> crate::driver::Worker { todo!() }";
         assert_eq!(check_source("io.rs", &["io"], src).len(), 1);
     }
 
@@ -544,7 +552,7 @@ mod tests {
     #[test]
     fn adapter_crate_edges() {
         let src = "use certfuzz_adapter::Adapter;\n";
-        assert!(check_source("host.rs", &["host"], src).is_empty());
+        assert!(check_source("driver.rs", &["driver"], src).is_empty());
         assert_eq!(check_source("asn1.rs", &["asn1"], src).len(), 1);
     }
 

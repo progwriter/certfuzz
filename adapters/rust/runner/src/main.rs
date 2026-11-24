@@ -118,9 +118,9 @@ fn listed(options: &Options) -> Result<String, String> {
         handshakes.extend(targets().iter().map(|t| t.handshake()));
     }
     for (lib, path) in &plan.c {
-        let process = certfuzz::host::process::Process::spawn(
+        let process = certfuzz::driver::Subprocess::spawn(
             std::process::Command::new(path),
-            certfuzz::host::process::ProcessLimits::default(),
+            certfuzz::driver::SubprocessLimits::default(),
         )
         .map_err(|e| format!("{lib}: {e}"))?;
         handshakes.push(process.handshake().clone());
