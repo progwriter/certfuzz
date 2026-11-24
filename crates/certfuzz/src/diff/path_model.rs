@@ -474,7 +474,7 @@ impl TargetModel {
                     reasons: Vec::new(),
                 };
             }
-            Some(SearchEnd::Budget(_) | SearchEnd::Exhausted) => false,
+            Some(SearchEnd::Budget(_) | SearchEnd::Exhausted | SearchEnd::LeafUndecodable) => false,
             Some(SearchEnd::Found) => case
                 .context
                 .peer_name
@@ -488,7 +488,7 @@ impl TargetModel {
         let mut causes = Vec::new();
         if accept != expected && matches!(end, Some(SearchEnd::Budget(_))) {
             causes.push(PathClass::Budget);
-        } else if accept != expected {
+        } else if accept != expected && end != Some(SearchEnd::LeafUndecodable) {
             if let Some(blind) = &blind
                 && reach(blind, &case.context) != expected
             {
@@ -519,6 +519,7 @@ impl TargetModel {
                 texts: budget.error(),
             }],
             Some(SearchEnd::Found) => label_reasons(PEER_NAME_MISMATCH),
+            Some(SearchEnd::LeafUndecodable) => vec![Reason::class(RejectClass::Encoding)],
             _ => {
                 let mut reasons: Vec<Reason> = search
                     .rules
@@ -881,6 +882,9 @@ enum SearchEnd {
     /// The bound of the name-constraint comparisons reached their budget,
     /// so whether it runs out is not known.
     ComparisonsUnbounded,
+    /// The leaf has a subjectAltName or nameConstraints that cannot be
+    /// read, so webpki does not decode it (BadDer).
+    LeafUndecodable,
 }
 
 /// What webpki 0.103.17's path search (verify_cert.rs `build_chain_inner`)
@@ -919,6 +923,13 @@ struct WebpkiSearch {
 /// order the request gives them.
 fn webpki_search(case: &PathCase) -> WebpkiSearch {
     let graph = &case.graph;
+    let decodable = |edge: usize| {
+        graph.edges.get(edge).is_some_and(|e| {
+            e.subject_alt_name_count().is_some() && e.name_constraint_subtree_count().is_some()
+        })
+    };
+    // The adapter leaves out an anchor or intermediate webpki cannot
+    // decode, so the search never sees it.
     let edges = |list: &[u32]| -> Vec<usize> {
         list.iter()
             .filter_map(|&at| {
@@ -926,6 +937,7 @@ fn webpki_search(case: &PathCase) -> WebpkiSearch {
                     .ok()
                     .and_then(|at| graph.pool.get(at).copied())
             })
+            .filter(|&edge| decodable(edge))
             .collect()
     };
     let walk = Walk {
@@ -942,7 +954,11 @@ fn webpki_search(case: &PathCase) -> WebpkiSearch {
         rules: BTreeSet::new(),
         capped: false,
     };
-    search.end = walk.from(&mut vec![graph.leaf], 0, &mut search);
+    search.end = if decodable(graph.leaf) {
+        walk.from(&mut vec![graph.leaf], 0, &mut search)
+    } else {
+        SearchEnd::LeafUndecodable
+    };
     search
 }
 
@@ -1048,19 +1064,17 @@ impl Walk<'_> {
         // certificate's to the ones below it.
         let mut bound: u64 = 0;
         for (below, &holder) in path.iter().chain([&anchor]).enumerate().skip(1) {
-            let Some(subtrees) = self
+            // webpki_search left out the certificates whose counts
+            // cannot be read.
+            let subtrees = self
                 .edge(holder)
                 .and_then(crate::pki::Edge::name_constraint_subtree_count)
-            else {
-                return SearchEnd::ComparisonsUnbounded;
-            };
+                .unwrap_or(0);
             for &certificate in path.iter().take(below) {
-                let Some(names) = self
+                let names = self
                     .edge(certificate)
                     .and_then(crate::pki::Edge::subject_alt_name_count)
-                else {
-                    return SearchEnd::ComparisonsUnbounded;
-                };
+                    .unwrap_or(0);
                 let cost = u64::try_from(subtrees.saturating_mul(names.saturating_add(1)))
                     .unwrap_or(u64::MAX);
                 bound = bound.saturating_add(cost);
@@ -1968,6 +1982,51 @@ mod tests {
             webpki().explain_verdict(&many, None),
             expected(&[PathClass::ModelUndetermined(Undetermined::ComparisonBudget)])
         );
+    }
+
+    /// A certificate whose subjectAltName or nameConstraints cannot be
+    /// read is one webpki does not decode: the adapter leaves out such an
+    /// anchor or intermediate, so the leaf has no issuer (UnknownIssuer),
+    /// and refuses such a leaf with a decode error. Neither is the
+    /// comparison budget.
+    #[test]
+    fn a_certificate_with_an_unreadable_name_extension_is_not_decoded() {
+        use crate::pki::Extension;
+        let case = short();
+        let root = case.graph.anchors[0].edge();
+        let ca = (0..case.graph.edges.len())
+            .find(|&e| e != case.graph.leaf && !case.graph.is_anchor(e))
+            .expect("the CA");
+        let unknown = rejected(RejectClass::Path, "UnknownIssuer");
+        let bad_der = rejected(RejectClass::Encoding, "BadDer");
+        for (edge, id, reject, other) in [
+            (root, oid::NAME_CONSTRAINTS, &unknown, &bad_der),
+            (ca, oid::SUBJECT_ALT_NAME, &unknown, &bad_der),
+            (case.graph.leaf, oid::NAME_CONSTRAINTS, &bad_der, &unknown),
+        ] {
+            let mut broken = case.clone();
+            let certificate = &mut broken.graph.edges[edge];
+            assert_eq!(
+                certificate.name_constraint_subtree_count(),
+                Some(0),
+                "{id:?}"
+            );
+            certificate.parts.tbs.extensions.push(
+                Extension::new(id, false, crate::asn1::null())
+                    .to_node()
+                    .expect("encodes"),
+            );
+            assert!(
+                certificate.subject_alt_name_count().is_none()
+                    || certificate.name_constraint_subtree_count().is_none(),
+                "{id:?}"
+            );
+            let search = webpki_search(&broken);
+            assert_ne!(search.end, SearchEnd::ComparisonsUnbounded, "{id:?}");
+            assert_eq!(webpki().predicts_accept(&broken), Some(false), "{id:?}");
+            assert!(!webpki().contradicts(&broken, Some(reject)), "{id:?}");
+            assert!(webpki().contradicts(&broken, Some(other)), "{id:?}");
+        }
     }
 
     /// Without a budget that runs out, webpki's search accepts exactly
