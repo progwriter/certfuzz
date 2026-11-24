@@ -55,17 +55,8 @@ fn cargo_env(name: &str, args: &[&str], env: &[(&'static str, &'static str)]) ->
     }
 }
 
-fn succeeds(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 fn has_nextest() -> bool {
-    succeeds("cargo", &["nextest", "--version"])
+    crate::succeeds("cargo", &["nextest", "--version"])
 }
 
 fn test_steps(nextest: bool) -> Vec<Step> {
@@ -195,7 +186,7 @@ fn missing_tool_hint(step: &Step) -> Option<String> {
         return None;
     };
     if args.first().map(String::as_str) == Some("deny")
-        && !succeeds("cargo", &["deny", "--version"])
+        && !crate::succeeds("cargo", &["deny", "--version"])
     {
         return Some("cargo-deny is not installed; run `cargo install --locked cargo-deny`".into());
     }

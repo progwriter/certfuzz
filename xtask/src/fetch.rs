@@ -141,26 +141,6 @@ pub fn to_duvet_markdown(title: &str, text: &str) -> String {
     out
 }
 
-fn download(url: &str, to: &Path) -> Result<(), String> {
-    let status = Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--output",
-        ])
-        .arg(to)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("curl failed for {url} ({status})"))
-    }
-}
-
 const PYPDF_SCRIPT: &str = "import sys\nfrom pypdf import PdfReader\nprint('\\n'.join((p.extract_text() or '') for p in PdfReader(sys.argv[1]).pages))\n";
 const PYPDF_VERSION_SCRIPT: &str = "import pypdf\nprint(pypdf.__version__)\n";
 
@@ -306,7 +286,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         let have = pdf.is_file() && specs::sha256_file(&pdf).is_ok_and(|h| h == spec.sha256);
         if !have {
             let part = dir.join(format!("{}.pdf.part", spec.id));
-            download(spec.url, &part)?;
+            specs::download(spec.url, &part)?;
             let got = specs::sha256_file(&part)?;
             if got != spec.sha256 {
                 let _ = fs::remove_file(&part);

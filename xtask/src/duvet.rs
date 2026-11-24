@@ -56,12 +56,7 @@ fn report_args(config: &str, ci: bool) -> Vec<String> {
 }
 
 fn installed() -> bool {
-    Command::new("duvet")
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    crate::succeeds("duvet", &["--help"])
 }
 
 /// Version of `duvet` in `cargo install --list` output (`duvet v0.4.3:`).

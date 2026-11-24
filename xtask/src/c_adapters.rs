@@ -36,12 +36,7 @@ const TOOLS: &[(&str, &str)] = &[
 ];
 
 fn works(program: &str, flag: &str) -> bool {
-    Command::new(program)
-        .arg(flag)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    crate::succeeds(program, &[flag])
 }
 
 /// The tools of `TOOLS` that `present` does not find.

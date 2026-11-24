@@ -8,7 +8,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::Outcome;
 
@@ -119,15 +119,6 @@ fn check_panic_strategy(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn succeeds(program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 /// Why the C build prerequisites are missing, when the lockfile needs them.
 fn missing_c_toolchain(lock: &str, have_cc: bool) -> Option<String> {
     let needed = C_BUILD_CRATES
@@ -216,11 +207,11 @@ fn run_with(root: &Path, target_dir: Option<&Path>) -> Result<Outcome, String> {
         ));
     }
     let lock = fs::read_to_string(root.join(LOCKFILE)).map_err(|e| format!("{LOCKFILE}: {e}"))?;
-    if let Some(reason) = missing_c_toolchain(&lock, succeeds("cc", &["--version"])) {
+    if let Some(reason) = missing_c_toolchain(&lock, crate::succeeds("cc", &["--version"])) {
         eprintln!("warning: adapters checks skipped: {reason}");
         return Ok(Outcome::Skipped(reason));
     }
-    if !succeeds("cargo", &["deny", "--version"]) {
+    if !crate::succeeds("cargo", &["deny", "--version"]) {
         return Err("cargo-deny is not installed; run `cargo install --locked cargo-deny`".into());
     }
     for (name, args) in cargo_steps() {

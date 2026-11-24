@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Pinned specification files: `sha256sum`-format manifests and hashing.
+//! Pinned downloads: `sha256sum`-format manifests, hashing and fetching.
 //!
-//! Hashing shells out because the repository does not take a hash
-//! dependency for build automation.
+//! Hashing and downloading shell out because the repository takes no hash
+//! or HTTP dependency for build automation.
 
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+/// Downloads `url` to `to` with curl.
+pub fn download(url: &str, to: &Path) -> Result<(), String> {
+    let status = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--output",
+        ])
+        .arg(to)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("curl failed for {url} ({status})"))
+    }
+}
 
 /// Hex SHA-256 of a file, from `sha256sum` or, where that is missing,
 /// `shasum -a 256`.

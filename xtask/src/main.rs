@@ -27,6 +27,17 @@ pub(crate) fn exec_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether `program` with `args` runs and exits successfully, its output
+/// discarded.
+pub(crate) fn succeeds(program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 const IMPLEMENTED: &[(&str, &str)] = &[
     ("check-layers", "verify module and crate dependency rules"),
     ("release-check", "pre-release gates"),

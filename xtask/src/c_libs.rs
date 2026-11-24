@@ -129,26 +129,6 @@ pub fn is_fetched(root: &Path, lib: &Library) -> bool {
         .is_ok_and(|s| s.trim() == lib.sha256)
 }
 
-fn download(url: &str, to: &Path) -> Result<(), String> {
-    let status = Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--output",
-        ])
-        .arg(to)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("curl failed for {url} ({status})"))
-    }
-}
-
 fn extract(lib: &Library, root: &Path) -> Result<(), String> {
     let dir = lib.source_dir(root);
     let part = dir.with_extension("part");
@@ -189,7 +169,7 @@ fn fetch_one(lib: &Library, root: &Path) -> Result<(), String> {
         println!("fetch-c-libs: downloading {}", lib.url);
         let part = tarball.with_extension("gz.part");
         fs::create_dir_all(root.join(SRC_DIR)).map_err(|e| e.to_string())?;
-        download(&lib.url, &part)?;
+        specs::download(&lib.url, &part)?;
         if let Err(e) = verify(&part, &lib.sha256) {
             let _ = fs::remove_file(&part);
             return Err(e);

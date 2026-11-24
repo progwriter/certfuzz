@@ -181,6 +181,7 @@ pub fn scan_text(file: &str, text: &str) -> (Vec<Annotation>, Vec<String>) {
     (found, problems)
 }
 
+/// Appends the `.rs` files under `dir` to `out`, in name order, depth first.
 pub fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?

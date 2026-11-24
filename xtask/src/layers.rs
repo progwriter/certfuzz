@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
@@ -319,24 +319,10 @@ pub fn check_source(display_path: &str, module_path: &[&str], src: &str) -> Vec<
         .collect()
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(fs::DirEntry::path);
-    for e in entries {
-        let p = e.path();
-        if p.is_dir() {
-            rust_files(&p, out)?;
-        } else if p.extension().is_some_and(|x| x == "rs") {
-            out.push(p);
-        }
-    }
-    Ok(())
-}
-
 fn check_modules(root: &Path) -> Result<Vec<Violation>, String> {
     let src_dir = root.join("crates/certfuzz/src");
     let mut files = Vec::new();
-    rust_files(&src_dir, &mut files).map_err(|e| format!("{}: {e}", src_dir.display()))?;
+    crate::annotations::rust_files(&src_dir, &mut files)?;
     let mut violations = Vec::new();
     let mut reported = BTreeSet::new();
     for file in files {
