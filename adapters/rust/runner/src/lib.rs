@@ -3,12 +3,11 @@
 //! differential of chain profiles and BetterTLS cases (`path`), over the
 //! Rust stack adapters and the C workers.
 //!
-//! Owns the list of registered targets, the adapters from
-//! `certfuzz::driver::InProcess` and `certfuzz::driver::Subprocess` to
-//! `certfuzz::diff::Driver`, the command line and the text report of the
-//! parse and verify differential. Wiring this into `certfuzz::cli::run`
-//! waits for that function to exist; the adapters are added to
-//! [`targets`] as they land.
+//! Owns the list of registered adapters ([`targets`]), the wrappers that
+//! make `certfuzz::driver::InProcess` and `certfuzz::driver::Subprocess`
+//! implement `certfuzz::diff::Driver`, the command line and the text report
+//! of the parse and verify differential. Wiring this into `certfuzz::cli::run`
+//! waits for that function to exist.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

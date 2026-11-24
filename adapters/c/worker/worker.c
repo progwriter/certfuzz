@@ -56,7 +56,7 @@ struct path_mem {
 };
 
 static struct {
-	const certfuzz_adapter_v1 *target;
+	const certfuzz_adapter_v1 *adapter;
 	bool has_path; /* the table has a path function */
 	struct path_mem pm;
 	int in_fd;
@@ -324,7 +324,7 @@ static void put_sig_algs(const cf_handshake *h)
 
 static void send_handshake(void)
 {
-	const cf_handshake *h = w.target->handshake;
+	const cf_handshake *h = w.adapter->handshake;
 
 	start_out_frame();
 	wb_u32(&w.out, h->contract_version);
@@ -578,15 +578,15 @@ static void answer(const request *q, uint32_t index)
 	char msg[160];
 
 	sink_begin(&w.sink, q->op, index);
-	if ((w.target->handshake->ops & CF_BIT(q->op)) == 0)
+	if ((w.adapter->handshake->ops & CF_BIT(q->op)) == 0)
 		cf_unsupported(&w.sink, 0, NULL, 0);
 	else if (q->op == CF_OP_PARSE)
-		w.target->parse(&w.sink, q->a, q->a_len);
+		w.adapter->parse(&w.sink, q->a, q->a_len);
 	else if (q->op == CF_OP_VERIFY)
-		w.target->verify(&w.sink, q->a, q->a_len, q->b, q->b_len);
+		w.adapter->verify(&w.sink, q->a, q->a_len, q->b, q->b_len);
 	else
-		w.target->path(&w.sink, w.pm.certs, q->cert_count, q->leaf, w.pm.intermediates,
-			       q->intermediate_count, w.pm.anchors, q->anchor_count, &q->ctx);
+		w.adapter->path(&w.sink, w.pm.certs, q->cert_count, q->leaf, w.pm.intermediates,
+			        q->intermediate_count, w.pm.anchors, q->anchor_count, &q->ctx);
 	if (w.sink.misuse == NULL && !w.sink.done)
 		w.sink.misuse = "the shim returned without a verdict";
 	if (w.sink.misuse != NULL) {
@@ -634,7 +634,7 @@ static void on_batch(void)
 	send_out_frame(CF_MSG_BATCH_END);
 }
 
-static void load_target(void)
+static void load_adapter(void)
 {
 	const certfuzz_adapter_v1 *t = certfuzz_adapter_v1_get();
 
@@ -642,7 +642,7 @@ static void load_target(void)
 	    t->struct_size < CERTFUZZ_ADAPTER_V1_BASE_SIZE || t->handshake == NULL ||
 	    t->parse == NULL || t->verify == NULL)
 		fatal("shim bug: not a certfuzz adapter v1");
-	w.target = t;
+	w.adapter = t;
 	w.has_path = t->struct_size >= sizeof(*t) && t->path != NULL;
 	if ((t->handshake->ops & CF_BIT(CF_OP_PATH)) != 0 && !w.has_path)
 		fatal("shim bug: the handshake declares Path but the table has no path function");
@@ -701,7 +701,7 @@ int main(int argc, char **argv)
 	if (w.out.failed || !write_all(w.out.p, w.out.len))
 		return 1;
 
-	load_target();
+	load_adapter();
 	read_preamble();
 	while (read_frame(&type, first)) {
 		switch (type) {

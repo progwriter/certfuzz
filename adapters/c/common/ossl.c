@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * The target of the OpenSSL-API libraries; see ossl.h.
+ * The adapter of the OpenSSL-API libraries; see ossl.h.
  *
  * Parse is d2i_X509 with the consumed length checked (the libraries stop at
  * the end of the first certificate and leave the rest), and the field view
@@ -575,7 +575,7 @@ static int report_view(cf_sink *sink, X509 *x, const uint8_t *input, size_t inpu
 	return 1;
 }
 
-/* ---- The target ---- */
+/* ---- Parse and verify ---- */
 
 static void ossl_parse(cf_sink *sink, const uint8_t *der, size_t len)
 {

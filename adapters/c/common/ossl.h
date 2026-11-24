@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * What the shims of the OpenSSL-API libraries (AWS-LC, OpenSSL, BoringSSL)
- * share. ossl.c implements the target (parse and verify on top of d2i_X509,
+ * share. ossl.c implements the adapter (parse and verify on top of d2i_X509,
  * X509_verify and the X509 accessors, path on top of X509_verify_cert); a
  * shim, <lib>/shim.c, supplies what differs between the libraries: the
  * declaration, the conversion of a time, the validation time and flags of a
