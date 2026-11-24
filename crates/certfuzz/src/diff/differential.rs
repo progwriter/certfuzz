@@ -96,7 +96,34 @@ struct Verification {
     issuer_spki: Vec<u8>,
 }
 
-const BATCH: u64 = 32;
+/// Generates `count` cases with `generate`, the first from seed
+/// `first_seed` and the others from the seeds after it, and passes them
+/// to `run` in batches. Returns how many seeds `generate` produced no
+/// case for.
+pub(super) fn in_batches<C>(
+    first_seed: u64,
+    count: u64,
+    mut generate: impl FnMut(&mut TestCase) -> Option<C>,
+    mut run: impl FnMut(&[C]),
+) -> u64 {
+    const BATCH: u64 = 32;
+    let mut ungenerated = 0;
+    let mut next = 0;
+    while next < count {
+        let upto = (next + BATCH).min(count);
+        let mut cases = Vec::new();
+        for i in next..upto {
+            let mut tc = TestCase::random(first_seed.wrapping_add(i), Budget::default());
+            match generate(&mut tc) {
+                Some(case) => cases.push(case),
+                None => ungenerated += 1,
+            }
+        }
+        run(&cases);
+        next = upto;
+    }
+    ungenerated
+}
 
 impl<D: Driver> Differential<D> {
     /// A differential over `drivers`. Their order is the order of the results.
@@ -146,22 +173,17 @@ impl<D: Driver> Differential<D> {
         count: u64,
     ) -> Report {
         let mut report = Report::new(&self.names());
-        let mut next = 0;
-        while next < count {
-            let upto = (next + BATCH).min(count);
-            let mut cases = Vec::new();
-            for i in next..upto {
-                let mut tc = TestCase::random(first_seed.wrapping_add(i), Budget::default());
-                match profile.generate(&mut tc, pool) {
-                    Ok(case) => cases.push(case),
-                    Err(_) => report.ungenerated += 1,
+        let ungenerated = in_batches(
+            first_seed,
+            count,
+            |tc| profile.generate(tc, pool).ok(),
+            |cases| {
+                for result in self.run_cases(pool, cases) {
+                    report.add(&result);
                 }
-            }
-            for result in self.run_cases(pool, &cases) {
-                report.add(&result);
-            }
-            next = upto;
-        }
+            },
+        );
+        report.ungenerated = ungenerated;
         report
     }
 
@@ -383,40 +405,27 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
         };
         let (mut accepting, mut rejecting) = (Vec::new(), Vec::new());
         for &(i, o) in &observed {
-            match o {
-                Observed::Ran(Outcome::Crash { .. }) => findings.push(Finding::new(
-                    case,
-                    Kind::Crash(op),
-                    vec![report(i, o)],
-                    vec![0],
-                )),
-                Observed::Ran(Outcome::Timeout { .. }) => findings.push(Finding::new(
-                    case,
-                    Kind::Timeout(op),
-                    vec![report(i, o)],
-                    vec![0],
-                )),
-                Observed::Ran(Outcome::Resource { .. }) => findings.push(Finding::new(
-                    case,
-                    Kind::Resource(op),
-                    vec![report(i, o)],
-                    vec![0],
-                )),
-                Observed::Ran(Outcome::Violation(v)) => findings.push(Finding::new(
-                    case,
-                    Kind::Violation(op, violation_name(v)),
-                    vec![report(i, o)],
-                    vec![0],
-                )),
-                Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => accepting.push((i, o)),
-                Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => rejecting.push((i, o)),
+            let kind = match o {
+                Observed::Ran(Outcome::Crash { .. }) => Kind::Crash(op),
+                Observed::Ran(Outcome::Timeout { .. }) => Kind::Timeout(op),
+                Observed::Ran(Outcome::Resource { .. }) => Kind::Resource(op),
+                Observed::Ran(Outcome::Violation(v)) => Kind::Violation(op, violation_name(v)),
+                Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => {
+                    accepting.push((i, o));
+                    continue;
+                }
+                Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => {
+                    rejecting.push((i, o));
+                    continue;
+                }
                 // Not findings: a skipped or unsupported request, and one that
                 // the driver could not run.
                 Observed::Ran(
                     Outcome::Returned(Verdict::Unsupported(_)) | Outcome::NotRun { .. },
                 )
-                | Observed::Skipped(_) => {}
-            }
+                | Observed::Skipped(_) => continue,
+            };
+            findings.push(Finding::new(case, kind, vec![report(i, o)], vec![0]));
         }
         if !accepting.is_empty() && !rejecting.is_empty() {
             let mut reports = Vec::new();

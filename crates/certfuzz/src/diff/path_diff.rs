@@ -15,21 +15,18 @@
 //! already checked that it starts at the leaf, ends at an anchor and passes
 //! only offered intermediates.
 
-use super::differential::{Differential, Driver, Observed, violation_name};
+use super::differential::{Differential, Driver, Observed, in_batches, violation_name};
 use super::path::{path_context, path_requirements};
 use super::path_model::{Explanation, PathClass, TargetModel};
 use super::path_report::{
     PathCaseResult, PathFinding, PathKind, PathReport, PathTargetReport, PathTargetResult,
 };
 use super::report::is_adapter_reject;
-use crate::engine::{Budget, TestCase};
 use crate::pki::{ChainProfile, Expectation, KeyPool, PathCase, SEARCH_LIMIT};
 use certfuzz_adapter::{
     Capabilities, Capability, Op, Outcome, PathContext, PathRequirements, Request, Requirement,
     Response, Verdict, Violation,
 };
-
-const BATCH: u64 = 32;
 
 impl<D: Driver> Differential<D> {
     /// Generates `count` chains of `profile`, the first of seed
@@ -45,22 +42,17 @@ impl<D: Driver> Differential<D> {
         count: u64,
     ) -> PathReport {
         let mut report = PathReport::new(&self.names());
-        let mut next = 0;
-        while next < count {
-            let upto = (next + BATCH).min(count);
-            let mut cases = Vec::new();
-            for i in next..upto {
-                let mut tc = TestCase::random(first_seed.wrapping_add(i), Budget::default());
-                match profile.generate(&mut tc, pool) {
-                    Ok(case) => cases.push(case),
-                    Err(_) => report.ungenerated += 1,
+        let ungenerated = in_batches(
+            first_seed,
+            count,
+            |tc| profile.generate(tc, pool).ok(),
+            |cases| {
+                for result in self.run_path_cases(cases) {
+                    report.add(&result);
                 }
-            }
-            for result in self.run_path_cases(&cases) {
-                report.add(&result);
-            }
-            next = upto;
-        }
+            },
+        );
+        report.ungenerated = ungenerated;
         report
     }
 
@@ -360,6 +352,7 @@ fn analyze(
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
     use super::*;
+    use crate::engine::{Budget, TestCase};
     use crate::pki::KeyKind;
     use certfuzz_adapter::{Feature, Handshake, Reject, RejectClass, SigAlg};
 
