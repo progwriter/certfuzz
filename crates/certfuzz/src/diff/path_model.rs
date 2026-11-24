@@ -93,7 +93,7 @@ pub enum Undetermined {
     /// The leaf is an anchor, and the library builds and checks above it
     /// before it trusts it (AWS-LC, OpenSSL; findings P1).
     LeafIsAnchor,
-    /// The bound of webpki's name-constraint comparisons reaches their
+    /// The bound of webpki's name-constraint comparisons exceeds their
     /// budget, so whether its search runs out of it is not known.
     ComparisonBudget,
 }
@@ -253,7 +253,9 @@ pub struct TargetModel {
     strict: bool,
     policy_always: bool,
     depth_cap: Option<u8>,
-    budgets: bool,
+    /// The target is webpki, whose search, budgets and error ranking
+    /// [`WebpkiSearch`] models.
+    webpki: bool,
     key_cert_sign_in_match: bool,
     key_type_in_match: bool,
     trusts_leaf_anchor: bool,
@@ -351,7 +353,7 @@ impl TargetModel {
                 .build
                 .contains("policy constraints always enforced"),
             depth_cap: (name == WEBPKI).then_some(WEBPKI_MAX_INTERMEDIATES),
-            budgets: name == WEBPKI,
+            webpki: name == WEBPKI,
             key_cert_sign_in_match: matches!(name, "aws-lc" | "boringssl"),
             key_type_in_match: name == "openssl",
             trusts_leaf_anchor: name == "boringssl",
@@ -448,9 +450,10 @@ impl TargetModel {
     }
 
     /// The reachability with keyUsage ignored (when the target does not
-    /// check it) and the depth capped (when the target has a cap); for
-    /// webpki, the verdict of its search ([`WebpkiSearch`]), which also
-    /// runs out of its budgets.
+    /// check it) and the depth capped (when the target has a cap), and a
+    /// reject for any rule that leaves no path; for webpki, the verdict and
+    /// the errors of its search ([`WebpkiSearch`]), which also runs out of
+    /// its budgets.
     fn backtracking(&self, case: &PathCase, expected: bool) -> Prediction {
         let blind = (!self.key_usage).then(|| {
             let mut graph = case.graph.clone();
@@ -464,8 +467,8 @@ impl TargetModel {
             ..case.context.clone()
         });
         let reach = |graph: &ChainGraph, context: &ChainContext| graph.reachable(context).is_ok();
-        let search = webpki_search(case);
-        let end = self.budgets.then_some(search.end);
+        let search = self.webpki.then(|| webpki_search(case));
+        let end = search.as_ref().map(|s| s.end);
         let accept = match end {
             Some(SearchEnd::ComparisonsUnbounded) => {
                 return Prediction {
@@ -501,36 +504,50 @@ impl TargetModel {
             }
             if causes.is_empty() {
                 // Only both together change the answer.
-                causes.extend(blind.map(|_| PathClass::KeyUsageIgnored));
-                causes.extend(capped.map(|_| PathClass::DepthCap));
+                causes.extend(blind.as_ref().map(|_| PathClass::KeyUsageIgnored));
+                causes.extend(capped.as_ref().map(|_| PathClass::DepthCap));
             }
         }
-        // A budget error is returned as it is. A path found fails only for
-        // the peer name. Otherwise webpki reports the most specific error
-        // of all the branches it tried and ranks its cap
-        // (MaximumPathDepthExceeded, Path) below every rule, so a reject
-        // may be the error of a shorter branch: any rule a branch broke,
-        // or the cap a branch reached. UnknownIssuer ranks below every
-        // other error, so it is reported only when no branch failed but
-        // for want of an issuer.
-        let reasons = match end {
-            Some(SearchEnd::Budget(budget)) => vec![Reason {
-                class: RejectClass::Path,
-                texts: budget.error(),
-            }],
-            Some(SearchEnd::Found) => label_reasons(PEER_NAME_MISMATCH),
-            Some(SearchEnd::LeafUndecodable) => vec![Reason::class(RejectClass::Encoding)],
-            _ => {
-                let mut reasons: Vec<Reason> = search
-                    .rules
-                    .iter()
-                    .flat_map(|id| label_reasons(id))
-                    .collect();
-                if search.capped || search.rules.is_empty() {
-                    reasons.push(Reason::class(RejectClass::Path));
+        // Another backtracking builder may report any rule that leaves no
+        // path, or no issuer. webpki returns a budget error as it is, and
+        // a path it found fails only for the peer name. Otherwise it
+        // reports the most specific error of all the branches it tried and
+        // ranks its cap (MaximumPathDepthExceeded, Path) below every rule,
+        // so a reject may be the error of a shorter branch: any rule a
+        // branch broke, or the cap a branch reached. UnknownIssuer ranks
+        // below every other error, so it is reported only when no branch
+        // failed but for want of an issuer.
+        let reasons = match &search {
+            None => {
+                let mut reasons = vec![Reason::class(RejectClass::Path)];
+                if let Err(labels) = blind
+                    .as_ref()
+                    .unwrap_or(&case.graph)
+                    .reachable(capped.as_ref().unwrap_or(&case.context))
+                {
+                    reasons.extend(labels.iter().flat_map(|l| label_reasons(l.id)));
                 }
                 reasons
             }
+            Some(search) => match search.end {
+                SearchEnd::Budget(budget) => vec![Reason {
+                    class: RejectClass::Path,
+                    texts: budget.error(),
+                }],
+                SearchEnd::Found => label_reasons(PEER_NAME_MISMATCH),
+                SearchEnd::LeafUndecodable => vec![Reason::class(RejectClass::Encoding)],
+                SearchEnd::Exhausted | SearchEnd::ComparisonsUnbounded => {
+                    let mut reasons: Vec<Reason> = search
+                        .rules
+                        .iter()
+                        .flat_map(|id| label_reasons(id))
+                        .collect();
+                    if search.capped || search.rules.is_empty() {
+                        reasons.push(Reason::class(RejectClass::Path));
+                    }
+                    reasons
+                }
+            },
         };
         Prediction {
             accept: Some(accept),
@@ -879,7 +896,7 @@ enum SearchEnd {
     Exhausted,
     /// This budget ran out.
     Budget(WebpkiBudget),
-    /// The bound of the name-constraint comparisons reached their budget,
+    /// The bound of the name-constraint comparisons exceeds their budget,
     /// so whether it runs out is not known.
     ComparisonsUnbounded,
     /// The leaf has a subjectAltName or nameConstraints that cannot be
@@ -1858,6 +1875,27 @@ mod tests {
         );
     }
 
+    /// The errors of webpki's search are webpki's: another backtracking
+    /// builder that checks keyUsage may refuse a CA without keyCertSign
+    /// for its keyUsage, which webpki ignores.
+    #[test]
+    fn another_backtracking_builder_has_the_reasons_of_the_rules() {
+        let case = find(2, 1, 0, |c| {
+            matches!(&c.expected, Expectation::Unreachable(l)
+                if l.len() == 1 && l[0].id == NO_KEY_CERT_SIGN)
+                && c.context.peer_name.is_none()
+        });
+        let backtracking = TargetModel::of(&handshake(
+            "other",
+            "",
+            &[Feature::BacktrackingPathBuilder, Feature::KeyUsageCheck],
+        ));
+        assert_eq!(backtracking.predicts_accept(&case), Some(false));
+        let usage = rejected(RejectClass::Usage, "keyCertSign");
+        assert!(!backtracking.contradicts(&case, Some(&usage)));
+        assert!(backtracking.contradicts(&case, Some(&rejected(RejectClass::Time, "expired"))));
+    }
+
     /// Each push of an intermediate costs a call, the one past six
     /// intermediates too, and the leaf's own none; a branch stops at its
     /// first certificate that fails on its own.
@@ -1875,7 +1913,6 @@ mod tests {
         );
         // Without anchors, each copy of each CA is tried under each copy
         // of the one below: 3 + 3*2 + 3*2*2 calls for three levels.
-        let mut copied = short();
         let three = find(3, 0, 0, |c| {
             matches!(&c.expected, Expectation::Reachable(p) if p.len() == 5)
                 && c.context.peer_name.is_none()
@@ -1883,7 +1920,7 @@ mod tests {
         let Expectation::Reachable(path) = three.expected.clone() else {
             unreachable!("reachable");
         };
-        copied.clone_from(&three);
+        let mut copied = three.clone();
         copied.anchors.clear();
         copied.intermediates = [3, 2, 2]
             .iter()
@@ -1934,7 +1971,7 @@ mod tests {
 
     /// Name constraints cost a comparison per subtree for each name of
     /// each certificate below their holder, as a bound; a bound that
-    /// reaches the budget leaves the model undetermined.
+    /// exceeds the budget leaves the model undetermined.
     #[test]
     fn name_constraint_comparisons_are_bounded() {
         use crate::pki::{GeneralName, GeneralSubtree, NameConstraints};
