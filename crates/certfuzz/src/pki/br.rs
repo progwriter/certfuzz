@@ -59,7 +59,7 @@ use super::serial::Serial;
 use super::signer::Signer;
 use super::time::{Time, Validity};
 use super::{Tbs, ViolationError};
-use crate::asn1::{EncodeLimits, Label, Node, encode};
+use crate::asn1::{Label, Node};
 use crate::engine::{Generator, Stop, TestCase, booleans, integers, vec};
 
 /// The profile id of [`BrRoot`].
@@ -967,10 +967,6 @@ impl BrLeaf {
 }
 
 /// The DER of `node`, for the comparisons of the violations.
-pub(super) fn der(node: &Node) -> Option<Vec<u8>> {
-    encode(node, &EncodeLimits::default()).ok()
-}
-
 #[cfg(all(
     test,
     feature = "ed25519",
@@ -989,6 +985,7 @@ mod tests {
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
     use crate::pki::br_rules::{BR_LABELS, BR_NOT_CHECKED, br_level};
     use crate::pki::encoding::has_encoding_deviation;
+    use crate::pki::tbs_view::der;
     use crate::pki::testing::{facts, python_loads, python_runs};
     use crate::pki::{Curve, Rfc5280, Serial};
 

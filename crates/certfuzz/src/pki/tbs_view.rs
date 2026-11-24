@@ -14,7 +14,10 @@
 
 use super::alt_name::context;
 use super::oid;
-use crate::asn1::{Body, Class, Limits, Node, StringKind, UniversalKind, oid as oid_node, parse};
+use crate::asn1::{
+    Body, Class, EncodeLimits, Limits, Node, StringKind, UniversalKind, encode, oid as oid_node,
+    parse,
+};
 
 /// The index of the subject and the `[3]` extensions wrapper among the
 /// children of the TBSCertificate SEQUENCE `tbs`; the wrapper only if there
@@ -67,6 +70,12 @@ pub(super) fn extensions_mut(tbs: &mut Node) -> Option<&mut Vec<Node>> {
         return None;
     };
     Some(extensions)
+}
+
+/// The encoding of `node` under the default limits, `None` when it cannot
+/// be encoded; for comparing nodes by their bytes.
+pub(super) fn der(node: &Node) -> Option<Vec<u8>> {
+    encode(node, &EncodeLimits::default()).ok()
 }
 
 /// Whether the SEQUENCE child `index` of `tbs` (a Name) has no RDN.

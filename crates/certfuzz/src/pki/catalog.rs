@@ -49,14 +49,11 @@ use super::policies::{
 };
 use super::serial::SerialViolation;
 use super::signer::{KeySigner, SignedWith, Signer};
-use super::tbs_view::{basic_constraints, extension_flags};
+use super::tbs_view::{basic_constraints, der, extension_flags};
 use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
 use super::{name_constraints as nc, policies, serial, time};
-use crate::asn1::{
-    Body, CivilTime, EncodeLimits, Label, Node, Path, encode, octet_string, oid as oid_node,
-    sequence,
-};
+use crate::asn1::{Body, CivilTime, Label, Node, Path, octet_string, oid as oid_node, sequence};
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers, map, weighted};
 
 /// The part of a certificate a violation is in.
@@ -257,7 +254,6 @@ impl CatalogEntry {
 /// changed it from the one of the key, which is the one a verifier should
 /// be given.
 pub(super) fn issuer_spki_override(signer: &KeySigner, parts: &CertParts) -> Option<Vec<u8>> {
-    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
     let changed = der(&parts.issuer_spki) != der(&signer.subject_public_key_info());
     changed.then(|| der(&parts.issuer_spki)).flatten()
 }
@@ -408,7 +404,6 @@ fn ca(parts: &mut CertParts, path_len: Option<u64>, critical: bool) -> Result<()
 /// Whether the parts are self-signed: the names of the subject and of the
 /// issuer are equal, and so are their keys (RFC 5280 6.1).
 fn self_signed(parts: &CertParts) -> bool {
-    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
     der(&parts.tbs.subject) == der(&parts.tbs.issuer)
         && same_public_key(&parts.tbs.spki, &parts.issuer_spki)
 }
@@ -497,7 +492,6 @@ fn fraction_nanos(tc: &mut TestCase) -> Result<u32, ViolationError> {
 /// An algorithm identifier that is not `current`.
 fn another_algorithm(current: &Node) -> Node {
     let ed25519 = sequence(vec![oid_node(oid::ED25519)]);
-    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
     if der(current) == der(&ed25519) {
         sequence(vec![oid_node(oid::ECDSA_WITH_SHA256)])
     } else {
@@ -515,7 +509,6 @@ fn other_key_algorithm(spki: &Node) -> Result<Node, ViolationError> {
     let [algorithm, key] = fields.as_slice() else {
         return Err(ViolationError::NotApplicable);
     };
-    let der = |node: &Node| encode(node, &EncodeLimits::default()).ok();
     let rsa = public_key_algorithm(PublicKeyAlgorithm::Rsa);
     let mut other = if der(algorithm) == der(&rsa) {
         public_key_algorithm(PublicKeyAlgorithm::Ecdsa(super::Curve::P256))
@@ -1366,7 +1359,7 @@ mod tests {
                     entry.label.id,
                     labels.iter().map(|(_, l)| l.id).collect::<Vec<_>>()
                 );
-                let der = encode(&certificate, &EncodeLimits::default()).expect("encodes");
+                let der = der(&certificate).expect("encodes");
                 parse(&der, Limits::default()).expect("parses");
             }
             assert!(

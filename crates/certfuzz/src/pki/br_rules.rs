@@ -35,14 +35,11 @@ use super::algorithm::{
 use super::alt_name::context;
 use super::oid::{self, Arcs};
 use super::tbs_view::{
-    Decoded, basic_constraints, extension_list, find_extension, is_v3, key_usage, string_octets,
-    value_root,
+    Decoded, basic_constraints, der, extension_list, find_extension, is_v3, key_usage,
+    string_octets, value_root,
 };
 use super::{KeyUsage, Time};
-use crate::asn1::{
-    Body, CivilTime, Class, EncodeLimits, Label, LabelKind, Node, Visibility, encode,
-    oid as oid_node,
-};
+use crate::asn1::{Body, CivilTime, Class, Label, LabelKind, Node, Visibility, oid as oid_node};
 
 /// How strong the keyword of a Baseline Requirements rule is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1165,10 +1162,6 @@ pub fn br_level(id: &str) -> Option<BrLevel> {
 }
 
 const DAY: i64 = 86_400;
-
-fn der(node: &Node) -> Option<Vec<u8>> {
-    encode(node, &EncodeLimits::default()).ok()
-}
 
 fn arcs_der(arcs: Arcs) -> Vec<u8> {
     contents(&oid_node(arcs)).to_vec()

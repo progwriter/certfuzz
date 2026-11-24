@@ -12,14 +12,14 @@ use super::certificate::{
     ALGORITHM_MISMATCH, CRITICAL_FALSE_EXPLICIT, EXTENSION_DUPLICATE, NOT_V3_WITH_EXTENSIONS,
     UNIQUE_ID_PRESENT, UNIQUE_ID_V1, V1_EXPLICIT, same_algorithm,
 };
-use super::tbs_view::{extension_list, fields};
+use super::tbs_view::{der, extension_list, fields};
 use super::{
     ViolationError, label_aki_without_key_id, label_ca_not_critical, label_cert_sign_without_ca,
     label_missing_aki, label_missing_san, label_missing_ski_in_ca,
     label_name_constraints_in_end_entity, label_noncritical_san,
     label_pathlen_without_key_cert_sign,
 };
-use crate::asn1::{Body, Class, EncodeLimits, Label, Node, collect_labels, encode};
+use crate::asn1::{Body, Class, Label, Node, collect_labels};
 
 /// The rules of [`label_certificate_rules`], each the function of the same
 /// name that decides from the tree.
@@ -112,10 +112,6 @@ fn strip_labels(node: &mut Node) {
             strip_labels(child);
         }
     }
-}
-
-fn der(node: &Node) -> Option<Vec<u8>> {
-    encode(node, &EncodeLimits::default()).ok()
 }
 
 fn integer_contents(node: &Node) -> Option<&[u8]> {
@@ -236,7 +232,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::asn1::{Limits, parse};
+    use crate::asn1::{EncodeLimits, Limits, encode, parse};
     use crate::engine::{Budget, Generator, TestCase};
     use crate::pki::Extension;
     use crate::pki::catalog;

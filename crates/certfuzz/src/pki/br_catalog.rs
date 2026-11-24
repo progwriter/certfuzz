@@ -37,7 +37,7 @@ use super::profile::KeyPair;
 use super::serial::{Serial, SerialViolation};
 #[cfg(any(feature = "ed25519", feature = "rsa"))]
 use super::signer::Signer;
-use super::tbs_view::{Decoded, find_extension, key_usage};
+use super::tbs_view::{Decoded, der, find_extension, key_usage};
 use super::{ViolationError, algorithm};
 use crate::asn1::{Body, Label, Node, integer_bytes};
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers};
@@ -224,7 +224,7 @@ fn another_allowed_algorithm(current: &Node) -> Node {
     let ecdsa = algorithm::signature_algorithm(algorithm::SignatureAlgorithm::Ecdsa(
         algorithm::Curve::P256,
     ));
-    if super::br::der(current) == super::br::der(&ecdsa) {
+    if der(current) == der(&ecdsa) {
         algorithm::signature_algorithm(algorithm::SignatureAlgorithm::RsaPkcs1(
             algorithm::Hash::Sha256,
         ))
