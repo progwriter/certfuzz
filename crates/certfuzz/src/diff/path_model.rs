@@ -509,7 +509,10 @@ impl TargetModel {
         // the peer name. Otherwise webpki reports the most specific error
         // of all the branches it tried and ranks its cap
         // (MaximumPathDepthExceeded, Path) below every rule, so a reject
-        // may be the error of a shorter branch: any rule a branch broke.
+        // may be the error of a shorter branch: any rule a branch broke,
+        // or the cap a branch reached. UnknownIssuer ranks below every
+        // other error, so it is reported only when no branch failed but
+        // for want of an issuer.
         let reasons = match end {
             Some(SearchEnd::Budget(budget)) => vec![Reason {
                 class: RejectClass::Path,
@@ -517,9 +520,13 @@ impl TargetModel {
             }],
             Some(SearchEnd::Found) => label_reasons(PEER_NAME_MISMATCH),
             _ => {
-                let mut reasons = vec![Reason::class(RejectClass::Path)];
-                for id in search.rules {
-                    reasons.extend(label_reasons(id));
+                let mut reasons: Vec<Reason> = search
+                    .rules
+                    .iter()
+                    .flat_map(|id| label_reasons(id))
+                    .collect();
+                if search.capped || search.rules.is_empty() {
+                    reasons.push(Reason::class(RejectClass::Path));
                 }
                 reasons
             }
@@ -904,6 +911,8 @@ struct WebpkiSearch {
     /// The ids of the rules the branches it tried broke: the errors it may
     /// report, since it reports the most specific error of all of them.
     rules: BTreeSet<&'static str>,
+    /// Whether a branch reached the cap of six intermediates.
+    capped: bool,
 }
 
 /// [`WebpkiSearch`] of `case`, over its anchors and intermediates in the
@@ -931,6 +940,7 @@ fn webpki_search(case: &PathCase) -> WebpkiSearch {
         calls: 0,
         comparisons: 0,
         rules: BTreeSet::new(),
+        capped: false,
     };
     search.end = walk.from(&mut vec![graph.leaf], 0, &mut search);
     search
@@ -1005,6 +1015,7 @@ impl Walk<'_> {
             search.calls += 1;
             // webpki's push fails past MAX_SUB_CA_COUNT, after the call.
             if path.len() > usize::from(WEBPKI_MAX_INTERMEDIATES) {
+                search.capped = true;
                 continue;
             }
             path.push(next);
@@ -1878,6 +1889,33 @@ mod tests {
         let search = webpki_search(&expired);
         assert_eq!((search.calls, search.signatures), (0, 0));
         assert!(search.rules.contains("pki.chain.expired"));
+    }
+
+    /// webpki reports UnknownIssuer only when no branch failed otherwise,
+    /// since it ranks it below every other error: a search whose only
+    /// failure is an expired leaf reports CertExpired, and one that finds
+    /// no issuer of the leaf's name reports UnknownIssuer.
+    #[test]
+    fn unknown_issuer_is_a_reason_only_when_no_branch_failed_otherwise() {
+        let unknown = rejected(RejectClass::Path, "UnknownIssuer");
+        let expired_reject = rejected(RejectClass::Time, "CertExpired { .. }");
+        let mut expired = short();
+        let leaf = expired.graph.leaf;
+        let time = expired.context.time;
+        expired.graph.edges[leaf].validity = (time - 2, time - 1);
+        let search = webpki_search(&expired);
+        assert_eq!(search.end, SearchEnd::Exhausted);
+        assert!(!search.capped);
+        assert!(webpki().contradicts(&expired, Some(&unknown)));
+        assert!(!webpki().contradicts(&expired, Some(&expired_reject)));
+        let mut orphan = short();
+        orphan.anchors.clear();
+        orphan.intermediates.clear();
+        let search = webpki_search(&orphan);
+        assert_eq!(search.end, SearchEnd::Exhausted);
+        assert!(search.rules.is_empty());
+        assert!(!webpki().contradicts(&orphan, Some(&unknown)));
+        assert!(webpki().contradicts(&orphan, Some(&expired_reject)));
     }
 
     /// Name constraints cost a comparison per subtree for each name of
