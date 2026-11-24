@@ -1781,6 +1781,30 @@ mod tests {
         );
     }
 
+    /// The case of the review that the bound over every branch explained:
+    /// 108 signature checks over all its branches, where webpki's search
+    /// finds the path after 46.
+    #[test]
+    fn the_reviews_fake_budget_reject_is_unexplained() {
+        let profile =
+            ChainProfile::from_config("chain;depth-max=8;defects-max=6;extras-max=6;kinds=ed25519")
+                .expect("a profile");
+        let case = profile
+            .generate(
+                &mut TestCase::random(1209, Budget::default()),
+                &KeyPool::new(41),
+            )
+            .expect("generates");
+        assert_eq!(webpki().predicts_accept(&case), Some(true));
+        let search = webpki_search(&case);
+        assert_eq!(search.end, SearchEnd::Found);
+        assert!(search.signatures <= 100, "{}", search.signatures);
+        assert_eq!(
+            webpki().explain_verdict(&case, Some(&rejected(RejectClass::Path, SIGNATURE_BUDGET))),
+            Explanation::Unexplained
+        );
+    }
+
     /// A budget that runs out on a case without a valid path is the
     /// expected reject, though webpki would accept it with budget left
     /// (it ignores the missing keyCertSign): the model predicts the reject.
