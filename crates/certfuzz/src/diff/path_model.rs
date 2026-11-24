@@ -1102,11 +1102,16 @@ impl Walk<'_> {
 /// Whether a requireExplicitPolicy of a certificate of `chain` (edges,
 /// anchor last) takes effect within it while no policy is asserted by
 /// every certificate below the anchor, so that the path fails with
-/// explicit_policy 0 and an empty valid_policy_tree (RFC 5280 6.1.4 (h),
-/// (i), 6.1.5 (a), (g)). A requireExplicitPolicy of SkipCerts n takes
-/// effect when at least n certificates follow it towards the leaf
-/// (self-issued certificates, which do not count, are not modelled).
-/// anyPolicy matches every policy; no certificate maps policies.
+/// explicit_policy 0 and an empty valid_policy_tree (RFC 5280 6.1.5 (g)).
+/// A requireExplicitPolicy of SkipCerts n on a CA sets explicit_policy to
+/// n if it is lower (6.1.4 (i)(1)), and each certificate that follows it
+/// decrements it, the intermediates in 6.1.4 (h) and the leaf in the
+/// wrap-up (6.1.5 (a)), so it takes effect when at least n certificates
+/// follow it towards the leaf; on the leaf, 0 takes effect in the wrap-up
+/// (6.1.5 (b)). Self-issued certificates, which do not decrement it
+/// (6.1.4 (h)), are not modelled. anyPolicy matches every policy, as it
+/// does while inhibit_anyPolicy is above 0 (6.1.3 (d)(2)): no certificate
+/// carries inhibitAnyPolicy, and none maps policies.
 fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize]) -> bool {
     let below_anchor = &chain[..chain.len().saturating_sub(1)];
     let required = below_anchor.iter().enumerate().any(|(below, &edge)| {

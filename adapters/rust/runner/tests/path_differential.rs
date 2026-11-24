@@ -33,11 +33,11 @@ fn options() -> Options {
     }
 }
 
-/// The differential over every target; the C libraries whose worker is
-/// not built are left out with a note.
 /// The four targets with path validation, each with a model of its own.
 const PATH_TARGETS: [&str; 4] = ["rustls-webpki", "aws-lc", "openssl", "boringssl"];
 
+/// The differential over every target with path validation; the C
+/// libraries whose worker is not built are left out with a note.
 fn differential() -> Differential<Box<dyn Host>> {
     let options = options();
     let plan = plan(&options).expect("a plan");

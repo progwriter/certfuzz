@@ -247,7 +247,10 @@ cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
 
 Options:
 
-- `--profile rfc5280|br-leaf|br-intermediate|br-root`, `--kind KEY_KIND`, `--seed N`, `--cases N`.
+- `--profile rfc5280|br-leaf|br-intermediate|br-root`, `--kind KEY_KIND`, `--seed N`, `--cases N`. Case `i` is drawn
+  from seed `N + i` and the key pool from seed `N`, so runs with nearby seeds draw the same choices for the cases they
+  share (only the keys differ): give separate runs seed bases at least `--cases` apart. The path profiles below seed
+  the same way.
 - `--violations never|random|entry=N`. With `random`, a third of the cases are conforming, a third carry one violation
   of the profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS
   before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
