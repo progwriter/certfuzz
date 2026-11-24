@@ -36,7 +36,7 @@ commit.
 
 - Edition 2024; the MSRV is `rust-version` in the workspace manifest; the dev toolchain is pinned in
   `rust-toolchain.toml`. [enforced: msrv]
-- Errors: `thiserror` in library crates (`certfuzz`, `certfuzz-target`); `anyhow` is allowed only in the CLI binary.
+- Errors: `thiserror` in library crates (`certfuzz`, `certfuzz-adapter`); `anyhow` is allowed only in the CLI binary.
   `xtask` returns `Result<_, String>`. Error messages are lowercase, have no trailing period, and start with
   `path:line:` when they refer to a source location. [review]
 - Library code does not panic on malformed input: parsers and readers return errors, bound recursion depth and sizes,
@@ -53,7 +53,7 @@ commit.
   scoped `#[expect(unsafe_code, reason = "...")]`, and every new `unsafe` block needs explicit maintainer sign-off.
   [review]
 - Public items of the library crates have doc comments. [enforced: doc + clippy — `#![warn(missing_docs)]` in
-  `certfuzz` and `certfuzz-target`] Module docs state what the module owns and what it must not contain. [review]
+  `certfuzz` and `certfuzz-adapter`] Module docs state what the module owns and what it must not contain. [review]
 - Comments explain *why*, not *what*. Keep existing comments accurate when you change the code they describe. [review]
 - No placeholder workarounds. Do not add a dependency, feature, module or trait before the code that uses it exists,
   and never silence a warning to make a placeholder compile (e.g. `use some_crate as _;`). [review]
@@ -70,10 +70,10 @@ commit.
 - check-layers guards against accidental layering violations, not deliberate evasion (macro-built paths, `include!`,
   aliases of `crate`/`super`, raw identifiers and root re-exports can still hide an edge; review catches those). It
   forbids, in every file of `crates/certfuzz` (including `lib.rs`): a
-  `use`/`pub use` that renames a layered module or `certfuzz_target` (`pub use pki as p;`; re-exporting items such as
+  `use`/`pub use` that renames a layered module or `certfuzz_adapter` (`pub use pki as p;`; re-exporting items such as
   `pub use pki::Case;` is allowed), `extern crate … as …`, and `#[path = "…"]` modules. A Cargo rename of the
-  `certfuzz-target` dependency (`foo = { package = "certfuzz-target", … }`) is forbidden too. [enforced: check-layers]
-- `certfuzz-target` has no certfuzz dependencies; its non-dev dependencies are limited to `thiserror` and optional
+  `certfuzz-adapter` dependency (`foo = { package = "certfuzz-adapter", … }`) is forbidden too. [enforced: check-layers]
+- `certfuzz-adapter` has no certfuzz dependencies; its non-dev dependencies are limited to `thiserror` and optional
   `serde`. [enforced: check-layers]
 - No crate under `crates/` has a path dependency into `adapters/`. [enforced: check-layers]
 - Code under test (other X.509/ASN.1 implementations, TLS stacks, crypto libraries used as targets) lives only under
@@ -177,7 +177,7 @@ cargo xtask release-check # also scans for patterns from an untracked local .rel
 |---|---|
 | rustfmt; SPDX header on `.rs`; MSRV build (never installs a toolchain); docs build; `Cargo.lock` in sync (`--locked`) | SPDX on `.toml`; no per-file copyright; Markdown style |
 | clippy: cast lints (including `cast_possible_wrap`), `unsafe_code`, `undocumented_unsafe_blocks`, `missing_docs` (library crates) | error style; no panics on input; no `todo!()`; no printing; `#[expect]` over `#[allow]`; `ffi`/`shm` placement and sign-off |
-| check-layers: module edges, unknown modules, module/crate `use` aliases, `extern crate` renames, `#[path]` modules, renamed or non-allowlisted `certfuzz-target` dependencies, no path deps into `adapters/` | no placeholders; no hand-rolled parsers; comments explain why |
+| check-layers: module edges, unknown modules, module/crate `use` aliases, `extern crate` renames, `#[path]` modules, renamed or non-allowlisted `certfuzz-adapter` dependencies, no path deps into `adapters/` | no placeholders; no hand-rolled parsers; comments explain why |
 | deny: listed bans and wrappers (including the RustCrypto PKI codecs), license allowlist, sources, advisories | dependency justification; `[workspace.dependencies]` policy |
 | release-check: forbidden patterns (with the local patterns file) | determinism; encoding and signing order; test and checker rules |
 | adapters: fmt, clippy `-D warnings`, tests and deny (`adapters/rust/deny.toml`) on `adapters/rust`, all `--locked` except fmt (which resolves nothing); `panic = "abort"` in no profile and no `build`/`target.*` rustflags of either workspace; SKIP when the C compiler that aws-lc-sys or ring needs is missing | adapters workspace members have `publish = false` and a licence |
