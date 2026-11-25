@@ -5,10 +5,11 @@
 //! Owns the entities and edges of a chain, the [`PathCase`] with what a
 //! validator should answer, and the generator: a straight chain from a root
 //! to a leaf as a topology, edited by graph extras (`chain_extra`), then
-//! defects placed on it, then the certificates built (minimal ones here, or
-//! from the Baseline Requirements parts of `br`) and signed. It must not
-//! contain the context types ([`ChainContext`] and what it holds, which
-//! `chain_context` owns), the graph extras, the reachability search
+//! defects and certificate violations placed on it, then the certificates
+//! built (minimal ones here, or from the Baseline Requirements parts of
+//! `br`) and signed. It must not contain the context types ([`ChainContext`]
+//! and what it holds, which `chain_context` owns), the graph extras, which
+//! violations go where (`chain_violation`), the reachability search
 //! (`chain_reach`) or anything that talks to a target.
 
 use super::ViolationError;
@@ -31,6 +32,10 @@ use super::chain_extra::{
     AKI_MISMATCH, AKI_NAMES_DECOY, AMBIGUOUS_ISSUER, DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra,
     draw_extras,
 };
+use super::chain_violation::{
+    CertViolation, Effect, Field, Site, TBS_ENCODING_DEVIATION, apply_to_parts, defect_fields,
+    draw_violations, sign_with, tbs_has_deviation, validity_seconds,
+};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, sign_parts_node};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
@@ -41,7 +46,7 @@ use super::oid;
 use super::profile::{ConfigError, signing_times};
 use super::serial::Serial;
 use super::signer::{SignedWith, Signer};
-use super::tbs_view::policy_ids;
+use super::tbs_view::{find_extension, path_len_constraint, policy_ids};
 use super::time::{Time, Validity};
 use crate::asn1::{EncodeLimits, Label, Node, collect_labels, encode, sequence};
 use crate::engine::{Choice, Generator, Stop, TestCase, booleans, integers, vec};
@@ -126,12 +131,28 @@ pub struct Edge {
     /// The policyIdentifiers of its certificatePolicies, as OID contents
     /// octets; empty without the extension.
     pub policies: Vec<Vec<u8>>,
-    /// The defects applied to the certificate, in the order applied.
+    /// The defects applied to the certificate, in the order applied, and
+    /// those its violations imply ([`CertViolation`]).
     pub defects: Vec<EdgeDefect>,
     /// The extras that added or changed the certificate.
     pub extras: Vec<Extra>,
+    /// The single-certificate violations applied to the certificate, in the
+    /// order applied; empty unless the profile draws them
+    /// ([`ChainProfile::with_violations_max`]).
+    pub violations: Vec<CertViolation>,
     /// The labels of the signed certificate's tree; empty until signed.
     pub labels: Vec<Label>,
+}
+
+impl Edge {
+    /// Whether the signature verifies with the key of whoever made it:
+    /// not when a violation broke it after signing, which counts as an
+    /// [`EdgeDefect::BadSignature`] (a bad signature drawn as a defect is
+    /// made with a key no entity owns instead).
+    pub fn signature_intact(&self) -> bool {
+        !self.defects.contains(&EdgeDefect::BadSignature)
+            || self.parts.issuer_index == BAD_SIGNATURE_KEY
+    }
 }
 
 /// A trust anchor.
@@ -290,6 +311,7 @@ pub struct ChainProfile {
     depth_max: u8,
     defects_max: u8,
     extras_max: u8,
+    violations_max: u8,
     edges: EdgeProfile,
 }
 
@@ -309,6 +331,7 @@ impl ChainProfile {
             depth_max: DEFAULT_DEPTH_MAX,
             defects_max: DEFAULT_DEFECTS_MAX,
             extras_max: DEFAULT_EXTRAS_MAX,
+            violations_max: 0,
             edges: EdgeProfile::Minimal,
         })
     }
@@ -361,6 +384,31 @@ impl ChainProfile {
         Self { extras_max, ..self }
     }
 
+    /// The same profile with at most `violations_max` single-certificate
+    /// violations ([`CertViolation`]: entries of the
+    /// [`catalog`](super::catalog) and encoding deviations), each on a
+    /// certificate below the anchors; 0, the default, draws none and leaves
+    /// the cases as they were.
+    ///
+    /// A violation goes only where the generator knows what it does to path
+    /// validation: one that breaks a rule of RFC 5280 section 6 (an
+    /// intermediate without keyCertSign, a signature that does not verify)
+    /// adds the [`EdgeDefect`] of that rule to the edge, so the expectation
+    /// follows; one that changes the names, the validity, the
+    /// pathLenConstraint or the authorityKeyIdentifier is read back from the
+    /// certificate; any other (a rule of the profile that section 6 does
+    /// not check, and every encoding deviation the signature covers) is
+    /// labelled and changes no expectation. A certificate whose signature
+    /// covers an encoding deviation in its TBSCertificate is labelled
+    /// `pki.chain.tbs-encoding-deviation`.
+    #[must_use]
+    pub fn with_violations_max(self, violations_max: u8) -> Self {
+        Self {
+            violations_max,
+            ..self
+        }
+    }
+
     /// The profile that `config` ([`ChainProfile::config`]) describes.
     ///
     /// # Errors
@@ -390,6 +438,14 @@ impl ChainProfile {
             value("extras-max")?,
             value("kinds")?,
         );
+        // Written only when not 0, so that 0 has one spelling.
+        let violations_max: u8 = match fields.next() {
+            None => 0,
+            Some(field) => match field.strip_prefix("violations-max=").map(str::parse) {
+                Some(Ok(max)) if max > 0 => max,
+                _ => return Err(malformed()),
+            },
+        };
         if fields.next().is_some() {
             return Err(malformed());
         }
@@ -421,20 +477,26 @@ impl ChainProfile {
         Ok(profile
             .with_depth_max(depth_max)
             .with_defects_max(defects_max)
-            .with_extras_max(extras_max))
+            .with_extras_max(extras_max)
+            .with_violations_max(violations_max))
     }
 
     /// Everything [`ChainProfile::generate`] depends on besides the case and
     /// the key pool: `chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b`,
-    /// with `profile=br;` after `chain;` for [`EdgeProfile::Br`].
+    /// with `profile=br;` after `chain;` for [`EdgeProfile::Br`] and
+    /// `;violations-max=V` at the end when V is not 0.
     pub fn config(&self) -> String {
         let kinds: Vec<String> = self.kinds.iter().map(|k| k.config_name()).collect();
         let profile = match self.edges {
             EdgeProfile::Minimal => "",
             EdgeProfile::Br => "profile=br;",
         };
+        let violations = match self.violations_max {
+            0 => String::new(),
+            max => format!(";violations-max={max}"),
+        };
         format!(
-            "{CHAIN};{profile}depth-max={};defects-max={};extras-max={};kinds={}",
+            "{CHAIN};{profile}depth-max={};defects-max={};extras-max={};kinds={}{violations}",
             self.depth_max,
             self.defects_max,
             self.extras_max,
@@ -444,8 +506,9 @@ impl ChainProfile {
 
     /// A chain drawn from `tc`: a depth and the key kind of each entity, the
     /// graph extras, the leaf's names, the edge defects, a validation
-    /// context, the order of the pool, then every certificate with its
-    /// defects applied, signed last.
+    /// context, the order of the pool, the certificate violations (if the
+    /// profile has them), then every certificate with its defects and
+    /// violations applied, signed last.
     ///
     /// # Errors
     ///
@@ -502,12 +565,34 @@ impl ChainProfile {
             context.peer_name = Some(mismatching(context.peer_name.as_ref()));
         }
         let order = draw_order(tc, topology.links.len())?;
+        // No draw at all without violations, so such cases are unchanged.
+        let violations = if self.violations_max == 0 {
+            Vec::new()
+        } else {
+            let issuers = topology
+                .links
+                .iter()
+                .map(|link| entity_ref(&topology.entities, link.issuer, tc).map(|e| e.key.0))
+                .collect::<Result<Vec<_>, _>>()?;
+            let site = Site {
+                context: &context,
+                leaf_has_ip: names.iter().any(|n| matches!(n, PeerName::Ip(_))),
+            };
+            draw_violations(
+                tc,
+                usize::from(self.violations_max),
+                &topology.placements(),
+                &issuers,
+                &site,
+            )?
+        };
         let graph = build_graph(
             tc,
             pool,
             topology,
             &Build {
                 defects: &defects,
+                violations: &violations,
                 validity,
                 names,
                 time: context.time,
@@ -660,6 +745,8 @@ impl Topology {
 pub(super) struct Build<'a> {
     /// The defects, as `(link, defect)`.
     pub(super) defects: &'a [(usize, EdgeDefect)],
+    /// The certificate violations, as `(link, violation)`.
+    pub(super) violations: &'a [(usize, CertViolation)],
     /// `notBefore` and `notAfter` of every minimal certificate a defect does
     /// not change.
     pub(super) validity: (i64, i64),
@@ -675,8 +762,8 @@ pub(super) struct Build<'a> {
     pub(super) signing: Time,
 }
 
-/// The certificate of every link of `topology`, with its defects applied,
-/// not yet signed.
+/// The certificate of every link of `topology`, with its defects and the
+/// violations applied before signing, not yet signed.
 pub(super) fn build_graph(
     tc: &mut TestCase,
     pool: &KeyPool,
@@ -782,17 +869,31 @@ pub(super) fn build_graph(
                 .map_err(|_| tc.reject())?,
             },
         }
+        let mut aki = link.aki;
+        let violations = match placements.get(at) {
+            Some(placement) => apply_violations(
+                build.violations,
+                at,
+                placement,
+                &mut parts,
+                &mut edge_build,
+                &mut aki,
+                tc,
+            )?,
+            None => Vec::new(),
+        };
         let policies = policy_ids(&parts.tbs.extensions);
         edges.push(Edge {
             issuer: link.issuer,
             subject: link.subject,
             parts,
-            aki: link.aki,
+            aki,
             validity: edge_build.validity,
             path_len: edge_build.path_len,
             policies,
             defects: edge_build.applied,
             extras: link.extras.clone(),
+            violations,
             labels: Vec::new(),
         });
     }
@@ -805,6 +906,58 @@ pub(super) fn build_graph(
         leaf_names: build.names.clone(),
         pool: build.order.clone(),
     })
+}
+
+/// Applies the violations of `link` (placed `at`) in `violations` that go
+/// before signing to `parts` and returns those applied, the ones to apply
+/// after signing included: a violation that changes a field a defect, the
+/// authorityKeyIdentifier mode or an earlier violation changed is left out.
+/// The defects they imply join `edge.applied`, and what the model reads
+/// from the certificate (validity, pathLenConstraint, whether there is an
+/// authorityKeyIdentifier) is read back.
+fn apply_violations(
+    violations: &[(usize, CertViolation)],
+    link: usize,
+    at: &Placement,
+    parts: &mut CertParts,
+    edge: &mut EdgeBuild,
+    aki: &mut AkiMode,
+    tc: &mut TestCase,
+) -> Result<Vec<CertViolation>, Stop> {
+    let mut touched: Vec<Field> = edge
+        .applied
+        .iter()
+        .flat_map(|&d| defect_fields(d).iter().copied())
+        .collect();
+    if *aki != AkiMode::Match {
+        touched.push(Field::AuthorityKeyId);
+    }
+    let before = touched.len();
+    let mut applied = Vec::new();
+    for &(_, violation) in violations.iter().filter(|(l, _)| *l == link) {
+        let Some(effect) = apply_to_parts(violation, at, parts, &mut touched, tc)? else {
+            continue;
+        };
+        if let Effect::Implies(defect) = effect
+            && !edge.applied.contains(&defect)
+        {
+            edge.applied.push(defect);
+        }
+        applied.push(violation);
+    }
+    let changed = touched.get(before..).unwrap_or_default();
+    if changed.contains(&Field::Validity) {
+        edge.validity = validity_seconds(&parts.tbs.validity).ok_or_else(|| tc.reject())?;
+    }
+    if changed.contains(&Field::BasicConstraints) {
+        edge.path_len = path_len_constraint(&parts.tbs.extensions);
+    }
+    if changed.contains(&Field::AuthorityKeyId)
+        && find_extension(&parts.tbs.extensions, oid::AUTHORITY_KEY_IDENTIFIER).is_none()
+    {
+        *aki = AkiMode::Absent;
+    }
+    Ok(applied)
 }
 
 /// Signs every certificate of `graph` and makes the case of it, with
@@ -828,11 +981,33 @@ pub(super) fn sign_graph(
             .ok_or_else(|| tc.reject())?
             .key
             .0;
-        let (certificate, _) = sign_parts_node(tc, pool, issuer_kind, &edge.parts)?;
-        let der = encode(&certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
+        let signer = pool
+            .signer(issuer_kind, edge.parts.issuer_index)
+            .map_err(|_| tc.reject())?;
+        let after = edge.violations.iter().copied().find(|v| v.after_parts());
+        let (certificate, trailing, extra, signed_with) = match after {
+            None => {
+                let (certificate, _) = sign_parts_node(tc, pool, issuer_kind, &edge.parts)?;
+                (certificate, Vec::new(), Vec::new(), signer.signed_with())
+            }
+            Some(violation) => {
+                let (built, bad) = sign_with(violation, tc, pool, issuer_kind, &edge.parts)?;
+                if bad && !edge.defects.contains(&EdgeDefect::BadSignature) {
+                    edge.defects.push(EdgeDefect::BadSignature);
+                }
+                let mut extra = built.labels;
+                if !bad && tbs_has_deviation(&built.certificate) {
+                    extra.push(TBS_ENCODING_DEVIATION);
+                }
+                (built.certificate, built.trailing, extra, built.signed_with)
+            }
+        };
+        let mut der = encode(&certificate, &EncodeLimits::default()).map_err(|_| tc.reject())?;
+        der.extend_from_slice(&trailing);
         edge.labels = collect_labels(&certificate)
             .into_iter()
             .map(|(_, label)| label)
+            .chain(extra)
             .collect();
         if profile == EdgeProfile::Br {
             let role = graph.entities.get(edge.subject).map(|e| e.role);
@@ -856,10 +1031,7 @@ pub(super) fn sign_graph(
             edge.labels.push(AKI_NAMES_DECOY);
         }
         edge.labels.extend(ambiguous.then_some(AMBIGUOUS_ISSUER));
-        let signer = pool
-            .signer(issuer_kind, edge.parts.issuer_index)
-            .map_err(|_| tc.reject())?;
-        signed.push((der, signer.signed_with()));
+        signed.push((der, signed_with));
     }
     let mut context_labels: Vec<Label> = graph
         .edges

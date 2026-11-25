@@ -202,7 +202,8 @@ impl ChainGraph {
     /// What stops the step from the certificate of `child` to the one of
     /// `parent` as its issuer: a name that is not the parent's subject
     /// (6.1.3 (a)(4)), or a signature the parent's key does not verify
-    /// (6.1.3 (a)(1)), which is the case of a same-name decoy.
+    /// (6.1.3 (a)(1)), which is the case of a same-name decoy and of a
+    /// certificate whose signature a violation broke.
     fn step_blocks(&self, child: usize, parent: usize) -> Vec<Label> {
         let (Some(child), Some(parent)) = (self.edges.get(child), self.edges.get(parent)) else {
             return Vec::new();
@@ -216,7 +217,7 @@ impl ChainGraph {
             .get(child.issuer)
             .map(|issuer| (issuer.key.0, child.parts.issuer_index));
         let parent_key = self.entities.get(parent.subject).map(|subject| subject.key);
-        if signed_by.is_none() || signed_by != parent_key {
+        if signed_by.is_none() || signed_by != parent_key || !child.signature_intact() {
             blocks.push(BAD_SIGNATURE);
         }
         blocks

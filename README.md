@@ -290,7 +290,10 @@ generation run `cargo test -p certfuzz --all-features --test parity -- --ignored
 `--profile chain`, `br-chain` (Baseline Requirements certificates) or `bettertls` (the 36 BetterTLS explicit
 path-building cases; `--cases` is not used), each with `--kind` for every key, or a chain configuration such as
 `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256` (`chain;profile=br;...` for BR certificates),
-runs the path differential instead, over the targets that declare the path operation (the others are left out):
+runs the path differential instead, over the targets that declare the path operation (the others are left out). A
+trailing `;violations-max=V` also puts up to V single-certificate violations (catalog entries and encoding deviations)
+on the certificates below the anchors: one that breaks a rule of RFC 5280 section 6 counts as the edge defect of that
+rule, any other is labelled and leaves the expectation as it was.
 
 ```
 cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
@@ -306,21 +309,22 @@ signatures over the DER re-encoding of each TBS, its count against a MaxDepth an
 The unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake
 name, whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell
 says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint comparisons,
-which the model bounds rather than counts, may run out, a BC search past the 262144 calls the model walks, or a stale
-signature over a TBS whose deviation BC's re-encoding may not undo). The webpki model follows webpki's search in its
-order and counts its signature checks and path-building calls exactly; the BC model (`path_model::bc`) follows BC's
-depth-first search over every name match, which ends a branch at the first anchor that verifies it. A reject is
-explained only for a reason its model gives (the class, and the library's text where the model knows it). The
-model-mismatch section lists the verdicts that agree with the expectation but not with the target's model: the other
-verdict, or a reject for a reason the model does not give; each is a finding about the model. `--stats` adds each
-target's accept, reject and gated counts and its findings by kind and class; `--der-out DIR` writes for each example a
-replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the
-anchors, the context, the expectation, each certificate's labels and each target's answer); `--replay FILE` replays a
-chain from its configuration and choices and a BetterTLS case from its configuration alone. The test
-`adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles (`CERTFUZZ_PATH_CASES`
-sets the number) and the BetterTLS cases through webpki, the C libraries and the BouncyCastle flavours and fails on any
-unexplained divergence and on any model mismatch; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop
-at and just short of webpki's signature and path-building budgets.
+which the model bounds rather than counts, may run out, a BC search past the 262144 calls the model walks, a stale
+signature over a TBS whose deviation BC's re-encoding may not undo, or a reject of a case whose certificates carry
+violations the library may enforce). The webpki model follows webpki's search in its order and counts its signature
+checks and path-building calls exactly; the BC model (`path_model::bc`) follows BC's depth-first search over every name
+match, which ends a branch at the first anchor that verifies it. A reject is explained only for a reason its model gives
+(the class, and the library's text where the model knows it). The model-mismatch section lists the verdicts that agree
+with the expectation but not with the target's model: the other verdict, or a reject for a reason the model does not
+give; each is a finding about the model. `--stats` adds each target's accept, reject and gated counts and its findings
+by kind and class; `--der-out DIR` writes for each example a replay file, every certificate of the pool (`NNN.K.der`)
+and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the anchors, the context, the expectation, each
+certificate's labels and each target's answer); `--replay FILE` replays a chain from its configuration and choices and a
+BetterTLS case from its configuration alone. The test `adapters/rust/runner/tests/path_differential.rs` runs a few
+hundred chains of three profiles (`CERTFUZZ_PATH_CASES` sets the number) and the BetterTLS cases through webpki, the C
+libraries and the BouncyCastle flavours and fails on any unexplained divergence and on any model mismatch;
+`adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's signature and
+path-building budgets.
 
 ### C adapters
 

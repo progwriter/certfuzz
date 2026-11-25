@@ -57,17 +57,20 @@ pub(super) const TRAILING_DATA: Label = Label {
 };
 
 /// The labels defined here, which no entry of a catalog carries.
-#[cfg(test)]
 pub(super) const LABELS: &[Label] = &[TRAILING_ELEMENT, EXTENSIONS_EMPTY, TRAILING_DATA];
 
-/// Whether a case has an encoding deviation: a label of the `asn1` layer or
-/// one defined here. `check` decides rules from the tree that the reader
-/// finds in the bytes, and a deviation can change what the reader finds.
+/// Whether `label` is one of an encoding deviation: of the `asn1` layer or
+/// defined here.
+pub(super) fn is_deviation(label: &Label) -> bool {
+    label.id.starts_with("asn1.") || LABELS.contains(label)
+}
+
+/// Whether a case has an encoding deviation ([`is_deviation`]). `check`
+/// decides rules from the tree that the reader finds in the bytes, and a
+/// deviation can change what the reader finds.
 #[cfg(all(test, feature = "ed25519"))]
 pub(super) fn has_encoding_deviation(labels: &[(Path, Label)]) -> bool {
-    labels
-        .iter()
-        .any(|(_, l)| l.id.starts_with("asn1.") || LABELS.contains(l))
+    labels.iter().any(|(_, l)| is_deviation(l))
 }
 
 /// Where a deviation would be applied.
@@ -345,7 +348,8 @@ fn nodes(root: &Node) -> Vec<(Path, usize)> {
 }
 
 /// The node and the deviation a case picks in `root`: first the deviation,
-/// among those that apply to some node (`only` restricts them to one), so
+/// among those that apply to some node (`only` restricts them to one, and
+/// those whose id is in `except` are left out), so
 /// that the kinds that apply to few nodes, like a BOOLEAN, are drawn as
 /// often as the framing ones that apply to all; then whether to look at the
 /// top two levels (the TBS fields, the three parts of the Certificate) or at
@@ -355,6 +359,7 @@ fn pick(
     root: &Node,
     after_signing: bool,
     only: Option<usize>,
+    except: &[&str],
 ) -> Result<(Path, usize), Stop> {
     let all = nodes(root);
     let applies = |kind: usize, path: &Path| {
@@ -368,6 +373,7 @@ fn pick(
     };
     let kinds: Vec<usize> = (0..DEVIATIONS.len())
         .filter(|kind| only.is_none_or(|o| o == *kind))
+        .filter(|kind| !except.contains(&DEVIATIONS[*kind].id))
         .filter(|kind| all.iter().any(|(path, _)| applies(*kind, path)))
         .collect();
     let last = u64::try_from(kinds.len().saturating_sub(1)).map_err(|_| Stop::Invalid)?;
@@ -429,6 +435,32 @@ pub fn build(
     parts: &CertParts,
     only: Option<usize>,
 ) -> Result<Built, Stop> {
+    build_with(tc, pool, issuer_kind, parts, only, &[])
+}
+
+/// Like [`build`] with any deviation but those whose id is in `except`.
+///
+/// # Errors
+///
+/// As [`build`].
+pub(super) fn build_except(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    issuer_kind: KeyKind,
+    parts: &CertParts,
+    except: &[&str],
+) -> Result<Built, Stop> {
+    build_with(tc, pool, issuer_kind, parts, None, except)
+}
+
+fn build_with(
+    tc: &mut TestCase,
+    pool: &KeyPool,
+    issuer_kind: KeyKind,
+    parts: &CertParts,
+    only: Option<usize>,
+    except: &[&str],
+) -> Result<Built, Stop> {
     let stop = |tc: &mut TestCase, error: ViolationError| match error {
         ViolationError::Draw(stop) => stop,
         _ => tc.reject(),
@@ -440,7 +472,7 @@ pub fn build(
     let mut trailing = Vec::new();
     let certificate = if after_signing {
         let (mut certificate, signature_index) = sign_parts_node(tc, pool, issuer_kind, parts)?;
-        let (path, which) = pick(tc, &certificate, true, only)?;
+        let (path, which) = pick(tc, &certificate, true, only, except)?;
         let deviation = DEVIATIONS.get(which).ok_or_else(|| tc.reject())?;
         if path.0.is_empty() {
             trailing = apply(deviation, &mut certificate, tc).map_err(|e| stop(tc, e))?;
@@ -455,7 +487,7 @@ pub fn build(
         certificate
     } else {
         let mut tbs = parts.tbs_node();
-        let (path, which) = pick(tc, &tbs, false, only)?;
+        let (path, which) = pick(tc, &tbs, false, only, except)?;
         let deviation = DEVIATIONS.get(which).ok_or_else(|| tc.reject())?;
         let target = node_at_mut(&mut tbs, &path).ok_or_else(|| tc.reject())?;
         apply(deviation, target, tc).map_err(|e| stop(tc, e))?;
@@ -669,7 +701,7 @@ mod tests {
             };
             let at_root = (deviation.applies)(&tbs, site);
             let mut tc = TestCase::random(2, Budget::default());
-            if let Ok((path, _)) = pick(&mut tc, &tbs, false, Some(index)) {
+            if let Ok((path, _)) = pick(&mut tc, &tbs, false, Some(index), &[]) {
                 let target = node_at(&tbs, &path).expect("a node");
                 let site = Site {
                     after_signing: false,

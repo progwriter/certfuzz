@@ -312,3 +312,81 @@ fn openssl_finds_a_path_through_br_chains_where_the_generator_expects_one() {
     );
     assert!(agreed > 100, "{agreed}");
 }
+
+/// A certificate violation that breaks a rule of path validation (a CA
+/// certificate whose keyUsage is empty, so without keyCertSign; a signature
+/// left stale) makes the generator expect no path, and OpenSSL finds none;
+/// the same chains with the violation dropped verify.
+#[test]
+#[ignore = "runs the openssl command once per case"]
+fn openssl_rejects_a_chain_whose_violation_breaks_path_validation() {
+    use certfuzz::pki::{CertViolation, Expectation, catalog};
+    let dir = std::env::temp_dir().join(format!("certfuzz-openssl-cv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("creates the directory");
+    let pool = KeyPool::new(41);
+    let base = ChainProfile::new(vec![KeyKind::Ed25519])
+        .expect("kinds")
+        .with_defects_max(0)
+        .with_extras_max(0);
+    let profile = base.clone().with_violations_max(1);
+    let entry = |id: &str| {
+        CertViolation::Entry(
+            catalog()
+                .iter()
+                .position(|e| e.label.id == id)
+                .expect("an entry"),
+        )
+    };
+    let enforced = [entry("pki.key-usage.empty"), entry("pki.signature.stale")];
+    let mut checked = [0; 2];
+    for seed in 0..3_000 {
+        let Ok(mut case) = profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+        else {
+            continue;
+        };
+        let violations: Vec<(usize, CertViolation)> = case
+            .graph
+            .edges
+            .iter()
+            .enumerate()
+            .flat_map(|(at, e)| e.violations.iter().map(move |&v| (at, v)))
+            .collect();
+        let [(edge, violation)] = violations[..] else {
+            continue;
+        };
+        let Some(kind) = enforced.iter().position(|&v| v == violation) else {
+            continue;
+        };
+        // Signing an empty keyUsage on the leaf breaks no rule of section 6.
+        if kind == 0 && edge == case.graph.leaf {
+            continue;
+        }
+        case.context.max_depth = None;
+        case.context.policy = None;
+        let mut tc = TestCase::replay(
+            case.choices.clone(),
+            certfuzz::engine::Tail::Simplest,
+            Budget::default(),
+        );
+        let mut without = base.generate(&mut tc, &pool).expect("replays");
+        without.context = case.context.clone();
+        if without.graph.reachable(&without.context).is_err() {
+            continue;
+        }
+        assert!(
+            matches!(case.expected, Expectation::Unreachable(_))
+                || case.graph.reachable(&case.context).is_err(),
+            "seed {seed}"
+        );
+        let out = openssl_verify(&case, &dir);
+        assert!(
+            !out.status.success(),
+            "seed {seed}: openssl accepts {violation:?} on edge {edge}"
+        );
+        assert!(openssl_accepts(&without, &dir), "seed {seed}: without it");
+        checked[kind] += 1;
+    }
+    std::fs::remove_dir_all(&dir).expect("removes the directory");
+    eprintln!("checked (keyUsage empty, stale signature): {checked:?}");
+    assert!(checked.iter().all(|&n| n >= 10), "{checked:?}");
+}

@@ -127,6 +127,15 @@ pub enum Undetermined {
     /// not DER for another reason than a length: whether BC's re-encoding
     /// gives back the octets that were signed depends on the deviation.
     ReEncoding,
+    /// The target rejected where the model predicts an accept, or for a
+    /// reason the model does not give, and a certificate of the case carries
+    /// a single-certificate violation ([`Edge::violations`]): a rule of the
+    /// profile that path validation does not check, or an encoding
+    /// deviation, which the model does not know whether the library
+    /// enforces.
+    ///
+    /// [`Edge::violations`]: crate::pki::Edge::violations
+    CertificateViolation,
 }
 
 /// Whether a divergence has an expected cause.
@@ -435,6 +444,12 @@ impl TargetModel {
         if expected_reachable(case).is_none() {
             return Explanation::of(vec![PathClass::SearchLimit]);
         }
+        let violated = !accepted && has_violations(case);
+        let violation = || {
+            Explanation::of(vec![PathClass::ModelUndetermined(
+                Undetermined::CertificateViolation,
+            )])
+        };
         match self.predict(case) {
             Some(Prediction {
                 accept: None,
@@ -447,10 +462,15 @@ impl TargetModel {
                 reasons,
             }) if accept == accepted => match reject {
                 Some(reject) if !reasons.iter().any(|r| r.allows(reject)) => {
-                    Explanation::Unexplained
+                    if violated {
+                        violation()
+                    } else {
+                        Explanation::Unexplained
+                    }
                 }
                 _ => Explanation::of(causes),
             },
+            Some(_) if violated => violation(),
             Some(_) => Explanation::Unexplained,
             None => self.by_features(case, accepted),
         }
@@ -460,6 +480,7 @@ impl TargetModel {
     /// expectation of `case`, an accept (`None`) or this reject: it
     /// predicts the other verdict, or a reject for none of this one's
     /// reasons (its class and, where the model gives texts, its text).
+    /// Never for a case whose certificates carry violations.
     pub(super) fn contradicts(&self, case: &PathCase, reject: Option<&Reject>) -> bool {
         let Some(Prediction {
             accept: Some(accept),
@@ -469,6 +490,12 @@ impl TargetModel {
         else {
             return false;
         };
+        // The model does not know which certificates with a violation a
+        // library refuses to read or to take as an issuer, so it cannot tell
+        // which path that library builds (Undetermined::CertificateViolation).
+        if has_violations(case) {
+            return false;
+        }
         match reject {
             None => !accept,
             Some(reject) => accept || !reasons.iter().any(|r| r.allows(reject)),
@@ -956,9 +983,19 @@ impl TargetModel {
             if case.graph.is_anchor(case.graph.leaf) {
                 classes.push(PathClass::AnchorAsLeaf);
             }
+            if has_violations(case) {
+                classes.push(PathClass::ModelUndetermined(
+                    Undetermined::CertificateViolation,
+                ));
+            }
         }
         Explanation::FeatureOnly(classes).normalized()
     }
+}
+
+/// Whether a certificate of `case` carries a single-certificate violation.
+fn has_violations(case: &PathCase) -> bool {
+    case.graph.edges.iter().any(|e| !e.violations.is_empty())
 }
 
 /// How webpki's search of a case ends.
@@ -1197,7 +1234,9 @@ impl Walk<'_> {
             (Some(signer), Some(certificate)) => {
                 let signed_by =
                     key(certificate.issuer).map(|k| (k.0, certificate.parts.issuer_index));
-                signed_by.is_some() && signed_by == key(signer.subject)
+                signed_by.is_some()
+                    && signed_by == key(signer.subject)
+                    && certificate.signature_intact()
             }
             _ => false,
         }
@@ -1480,6 +1519,93 @@ mod tests {
             other.explain_verdict(&case, None),
             Explanation::FeatureOnly(vec![PathClass::KeyUsageIgnored])
         );
+    }
+
+    /// A case of a straight chain with one violation, the entry of `id`,
+    /// and what it expects.
+    fn violated(id: &str, keep: impl Fn(&PathCase) -> bool) -> PathCase {
+        let pool = KeyPool::new(41);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_defects_max(0)
+            .with_extras_max(0)
+            .with_violations_max(1);
+        let entry = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == id)
+            .map(crate::pki::CertViolation::Entry)
+            .expect("an entry");
+        (0..4000)
+            .filter_map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .ok()
+            })
+            .find(|case| {
+                case.graph.edges.iter().any(|e| e.violations == [entry])
+                    && case.context.purpose.is_none()
+                    && case.context.peer_name.is_none()
+                    && case.context.max_depth.is_none()
+                    && case.context.policy.is_none()
+                    && keep(case)
+            })
+            .expect("a case")
+    }
+
+    #[test]
+    fn a_reject_of_a_case_with_a_violation_is_undetermined_and_an_accept_is_not() {
+        let undetermined = expected(&[PathClass::ModelUndetermined(
+            Undetermined::CertificateViolation,
+        )]);
+        // A profile rule section 6 does not check: the models predict an
+        // accept, and a library that enforces the rule rejects.
+        let case = violated("pki.aia.critical", reachable);
+        let reject = rejected(RejectClass::Path, "unhandled critical extension");
+        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&case), Some(true));
+            assert_eq!(model.explain_verdict(&case, Some(&reject)), undetermined);
+            assert!(undetermined.is_flagged());
+            assert!(!model.contradicts(&case, Some(&reject)));
+            assert!(!model.contradicts(&case, None));
+        }
+        let other = TargetModel::of(&handshake("other", "", &[]));
+        assert_eq!(
+            other.explain_verdict(&case, Some(&reject)),
+            Explanation::FeatureOnly(vec![PathClass::ModelUndetermined(
+                Undetermined::CertificateViolation
+            )])
+        );
+        // Without the violation the same reject is unexplained.
+        let mut plain = case.clone();
+        for edge in &mut plain.graph.edges {
+            edge.violations.clear();
+        }
+        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+            assert_eq!(
+                model.explain_verdict(&plain, Some(&reject)),
+                Explanation::Unexplained
+            );
+            assert!(model.contradicts(&plain, Some(&reject)));
+        }
+        // A violation that breaks a rule of section 6 is expected to stop
+        // the path; an accept stays unexplained.
+        // A reject for a reason the model does not give (the library did
+        // not read the certificate) does not contradict it either.
+        let blocked = violated("pki.signature.stale", |c| !reachable(c));
+        let unread = rejected(RejectClass::Encoding, "not DER");
+        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&blocked), Some(false));
+            assert_eq!(
+                model.explain_verdict(&blocked, None),
+                Explanation::Unexplained
+            );
+            assert!(!model.contradicts(&blocked, Some(&unread)));
+            let mut plain = blocked.clone();
+            for edge in &mut plain.graph.edges {
+                edge.violations.clear();
+            }
+            assert!(model.contradicts(&plain, Some(&unread)));
+        }
     }
 
     #[test]

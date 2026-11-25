@@ -99,7 +99,11 @@
 //!   [`EdgeDefect`]s change one edge each, most of them to break a step of
 //!   RFC 5280 section 6 (a purpose or a peer name the leaf lacks is the
 //!   application's rule, labelled on the case), and the expectation then
-//!   names the labels that stop every path. The certificates are minimal
+//!   names the labels that stop every path. Optionally
+//!   ([`ChainProfile::with_violations_max`]) catalog entries and encoding
+//!   deviations ([`CertViolation`]) go on single certificates too, labelled
+//!   on them; one that breaks a rule of section 6 counts as the defect of
+//!   that rule. The certificates are minimal
 //!   or, with [`ChainProfile::br`], those of the Baseline Requirements for
 //!   each role ([`EdgeProfile`]). [`bettertls_cases`] builds the explicit
 //!   test cases of the BetterTLS path-building suite (Netflix) on its
@@ -122,6 +126,7 @@ mod chain_defect;
 mod chain_extra;
 mod chain_fixture;
 mod chain_reach;
+mod chain_violation;
 mod crl_dp;
 #[cfg(feature = "dsa")]
 mod dsa;
@@ -184,6 +189,7 @@ pub use chain_fixture::{
     bettertls_case_from_config, bettertls_cases,
 };
 pub use chain_reach::SEARCH_LIMIT;
+pub use chain_violation::CertViolation;
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};

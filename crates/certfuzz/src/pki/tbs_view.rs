@@ -15,8 +15,8 @@
 use super::alt_name::context;
 use super::oid;
 use crate::asn1::{
-    Body, Class, EncodeLimits, Limits, Node, StringKind, UniversalKind, encode, oid as oid_node,
-    parse,
+    Body, Class, EncodeLimits, Limits, Node, StringKind, UniversalKind, decode_integer, encode,
+    oid as oid_node, parse,
 };
 
 /// The index of the subject and the `[3]` extensions wrapper among the
@@ -211,6 +211,22 @@ pub(super) fn basic_constraints(extension: &Node) -> Option<(bool, bool)> {
     });
     let path_len = children.iter().any(|child| is_universal(child, 2));
     Some((ca, path_len))
+}
+
+/// The `pathLenConstraint` of the basicConstraints extension among
+/// `extensions`: `None` without the extension, without the field, or if it
+/// cannot be decoded as a non-negative INTEGER that fits in a `u64`.
+pub(super) fn path_len_constraint(extensions: &[Node]) -> Option<u64> {
+    let (extension, _) = find_extension(extensions, oid::BASIC_CONSTRAINTS)?;
+    let root = value_root(extension)?;
+    let Body::Constructed(children) = &root.body else {
+        return None;
+    };
+    let field = children.iter().find(|child| is_universal(child, 2))?;
+    let Body::Primitive(contents) = &field.body else {
+        return None;
+    };
+    u64::try_from(decode_integer(contents).value?).ok()
 }
 
 /// Whether the basicConstraints extension among `extensions` asserts `cA`:

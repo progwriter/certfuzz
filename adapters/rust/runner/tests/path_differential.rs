@@ -111,6 +111,11 @@ fn run(
     let mut model = Model::default();
     for (case, result) in cases.iter().zip(differential.run_path_cases(cases)) {
         report.add(&result);
+        // Which certificates with a violation a library reads and takes is
+        // what its model does not know.
+        if case.graph.edges.iter().any(|e| !e.violations.is_empty()) {
+            continue;
+        }
         for (target, (name, target_model)) in result.targets.iter().zip(&models) {
             let accepted = match &target.observed {
                 Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => true,
@@ -213,16 +218,21 @@ fn check(name: &str, report: &PathReport, model: &Model) {
     assert!(model.wrong.is_empty(), "{name}: {:#?}", model.wrong);
 }
 
+/// The cases of the seeds below `cases`; with violations a few are
+/// rejected (an encoding deviation that leaves no label).
 fn generated(config: &str, cases: u64) -> Vec<PathCase> {
     let profile = ChainProfile::from_config(config).expect("a profile");
     let pool = KeyPool::new(POOL_SEED);
-    (0..cases)
-        .map(|seed| {
+    let generated: Vec<PathCase> = (0..cases)
+        .filter_map(|seed| {
             profile
                 .generate(&mut TestCase::random(seed, Budget::default()), &pool)
-                .expect("generates")
+                .ok()
         })
-        .collect()
+        .collect();
+    let made = u64::try_from(generated.len()).expect("fits");
+    assert!(made >= cases - cases / 100, "{config}");
+    generated
 }
 
 /// A few hundred chains of each chain profile through every target that
@@ -241,6 +251,20 @@ fn generated_chains_have_no_unexplained_divergence() {
         check(config, &report, &model);
         assert!(report.targets.iter().any(|t| t.path.accept > 0), "{config}");
     }
+}
+
+/// Chains whose certificates carry single-certificate violations: no
+/// unexplained divergence, no crash, no model mismatch, and the models
+/// predict every verdict on the cases without one.
+#[test]
+fn chains_with_certificate_violations_have_no_unexplained_divergence() {
+    let mut differential = differential();
+    let config =
+        "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519,ecdsa-p256;violations-max=2";
+    let cases = generated(config, cases());
+    let (report, model) = run(&mut differential, &cases);
+    check(config, &report, &model);
+    assert!(report.flagged().count() > 0, "{config}");
 }
 
 /// The BetterTLS explicit cases: the same, with webpki answering each as

@@ -286,6 +286,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("pki.chain.aki-mismatch", CHAIN_GRAPH_LABEL),
     ("pki.chain.aki-names-decoy", CHAIN_GRAPH_LABEL),
     ("pki.chain.search-limit", CHAIN_GRAPH_LABEL),
+    ("pki.chain.tbs-encoding-deviation", CHAIN_ENCODING_LABEL),
 ];
 
 /// Why the `pki.chain.*` labels are excluded: they say what is wrong with a
@@ -299,6 +300,11 @@ const CHAIN_LABEL: &str =
 /// shows.
 const CHAIN_GRAPH_LABEL: &str =
     "about the graph of a chain, set by a graph extra of the chain generator";
+
+/// Why the label of a chain certificate signed over an encoding deviation
+/// is excluded: it marks an encoding deviation (`encoding`) the chain
+/// generator put on a certificate, whose own labels are in the tree.
+const CHAIN_ENCODING_LABEL: &str = "about a certificate of a chain whose signature covers an encoding deviation, set by the chain generator";
 
 const fn parts(label: Label, applies_to: Scope, apply: PartsFn) -> CatalogEntry {
     CatalogEntry {

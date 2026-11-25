@@ -563,7 +563,8 @@ flavour's worker verifying over the received TBS (verify only); --memory-mib is 
 limit of a C worker and the -Xmx of a JVM worker, 0 for none.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
-is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits.";
+is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits, and
+a trailing ;violations-max=V puts up to V single-certificate violations on the chain's certificates.";
 
 impl Default for Options {
     fn default() -> Self {
