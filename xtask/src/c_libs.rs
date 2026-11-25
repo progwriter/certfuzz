@@ -260,7 +260,16 @@ license = "ISC"
     fn the_committed_manifest_parses_and_pins_every_library() {
         let libs = load_manifest(&crate::repo_root()).unwrap();
         let names: Vec<_> = libs.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, ["aws-lc", "openssl", "boringssl"]);
+        assert_eq!(
+            names,
+            [
+                "aws-lc",
+                "aws-lc-5.12",
+                "aws-lc-fips-3.6",
+                "openssl",
+                "boringssl"
+            ]
+        );
     }
 
     #[test]

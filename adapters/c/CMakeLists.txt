@@ -58,7 +58,9 @@ cf_worker(dummy dummy/shim.c)
 
 # For each library that `cargo xtask build-c-adapters` has built into
 # <CF_ROOT>/<lib>/<variant>/{include,lib/libcrypto.a}: a smoke test and the
-# worker of its shim (<lib>/shim.c over common/ossl.c).
+# worker of its shim (<lib>/shim.c over common/ossl.c; every AWS-LC version
+# shares aws-lc/shim.c, which tells them apart by CF_LIB_NAME and the API
+# version of their headers).
 find_package(Threads REQUIRED)
 
 # The version of a library from fetch.toml, for the one that has no version
@@ -72,7 +74,7 @@ function(cf_library_version lib out)
   endif()
 endfunction()
 
-foreach(lib aws-lc openssl boringssl)
+foreach(lib aws-lc aws-lc-5.12 aws-lc-fips-3.6 openssl boringssl)
   set(prefix "${CF_ROOT}/${lib}/${CF_VARIANT}")
   if(EXISTS "${prefix}/lib/libcrypto.a")
     cf_library_version(${lib} lib_version)
@@ -90,11 +92,13 @@ foreach(lib aws-lc openssl boringssl)
       target_link_libraries(probe_${lib} PRIVATE stdc++)
     endif()
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${lib}/shim.c")
-      cf_worker(${lib} ${lib}/shim.c common/ossl.c)
+    string(REGEX REPLACE "^aws-lc-.+$" "aws-lc" shim "${lib}")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${shim}/shim.c")
+      cf_worker(${lib} ${shim}/shim.c common/ossl.c)
       target_include_directories(worker_${lib} SYSTEM PRIVATE "${prefix}/include")
       target_compile_definitions(worker_${lib} PRIVATE
-        "CF_VARIANT=\"${CF_VARIANT}\"" "CF_LIB_VERSION=\"${lib_version}\"")
+        "CF_VARIANT=\"${CF_VARIANT}\"" "CF_LIB_VERSION=\"${lib_version}\""
+        "CF_LIB_NAME=\"${lib}\"")
       target_link_libraries(worker_${lib} PRIVATE "${prefix}/lib/libcrypto.a" Threads::Threads ${CMAKE_DL_LIBS})
       if(lib STREQUAL "boringssl")
         target_link_libraries(worker_${lib} PRIVATE stdc++)

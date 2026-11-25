@@ -16,8 +16,9 @@
 //! building, target calls or report counting.
 //!
 //! The model of a target is chosen by its handshake name (the target's
-//! identity: `rustls-webpki`, `aws-lc`, `openssl`, `boringssl`) and refined
-//! by its declaration; a target of another name has no model and is
+//! identity: `rustls-webpki`, `aws-lc`, `openssl`, `boringssl`; a pinned
+//! AWS-LC version such as `aws-lc-5.12` or `aws-lc-fips-3.6` has the model of
+//! `aws-lc`) and refined by its declaration; a target of another name has no model and is
 //! explained by its declared features and the case's labels alone, which
 //! the explanation says ([`Explanation::FeatureOnly`]). Where a model
 //! cannot tell the verdict (several matching anchors, a leaf that is an
@@ -326,12 +327,24 @@ fn label_reasons(id: &str) -> Vec<Reason> {
     classes.iter().map(|&c| Reason::class(c)).collect()
 }
 
+/// The name whose model a target of handshake name `name` has: every
+/// pinned AWS-LC version (`aws-lc-<version>`) selects and matches issuers as
+/// `aws-lc` does (find_issuer() and X509_check_issued() are the same in
+/// 5.12.0, 5.15.0 and FIPS 3.6.0); what differs between them, they declare.
+fn model_name(name: &str) -> &str {
+    if name.starts_with("aws-lc-") {
+        "aws-lc"
+    } else {
+        name
+    }
+}
+
 impl TargetModel {
     /// The model of the target of `handshake`.
     #[must_use]
     pub fn of(handshake: &Handshake) -> Self {
         let caps = &handshake.capabilities;
-        let name = handshake.name.as_str();
+        let name = model_name(handshake.name.as_str());
         let selection = match name {
             "boringssl" => Some(Selection::First),
             "aws-lc" => Some(Selection::TimeValidElseLast),
@@ -1407,6 +1420,15 @@ mod tests {
         for model in [webpki(), aws_lc(), openssl(), boringssl()] {
             assert!(model.is_modelled());
         }
+        // A pinned AWS-LC version has the model of aws-lc; a name that only
+        // begins like it does not.
+        for name in ["aws-lc-5.12", "aws-lc-fips-3.6"] {
+            assert_eq!(
+                TargetModel::of(&handshake(name, "PARTIAL_CHAIN", OSSL)),
+                aws_lc()
+            );
+        }
+        assert!(!TargetModel::of(&handshake("aws-lcx", "PARTIAL_CHAIN", OSSL)).is_modelled());
         assert_eq!(other.predicts_accept(&case), None);
         assert_eq!(
             other.explain_verdict(&case, Some(&predicted(&other, &case))),

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The path differential over the targets that declare the path operation:
-//! rustls-webpki in process and the AWS-LC, OpenSSL and BoringSSL workers
-//! (each skipped, with a note, when its worker is not built).
+//! rustls-webpki in process and the workers of every pinned AWS-LC version,
+//! OpenSSL and BoringSSL (each skipped, with a note, when its worker is not
+//! built).
 //!
 //! Every divergence of a generated chain or a BetterTLS case must be
 //! explained (`diff::path_model`), but for the known findings of
@@ -33,8 +34,15 @@ fn options() -> Options {
     }
 }
 
-/// The four targets with path validation, each with a model of its own.
-const PATH_TARGETS: [&str; 4] = ["rustls-webpki", "aws-lc", "openssl", "boringssl"];
+/// The targets with path validation, each with a model of its own.
+const PATH_TARGETS: [&str; 6] = [
+    "rustls-webpki",
+    "aws-lc",
+    "aws-lc-5.12",
+    "aws-lc-fips-3.6",
+    "openssl",
+    "boringssl",
+];
 
 /// The differential over every target with path validation; the C
 /// libraries whose worker is not built are left out with a note.
@@ -47,7 +55,7 @@ fn differential() -> Differential<Box<dyn Driver>> {
     let mut differential = differential_for(&options, &Unreproduced::default(), &Stats::default())
         .expect("the targets start");
     differential.retain(|h| h.capabilities.ops.contains(&certfuzz_adapter::Op::Path));
-    // Every target that is built is one of the four and has a model; the
+    // Every target that is built is one of these and has a model; the
     // C libraries are there unless their worker is not built.
     let names = differential.names();
     let want: Vec<&str> = PATH_TARGETS

@@ -17,6 +17,23 @@ license = "Apache-2.0 OR ISC (parts under the OpenSSL, SSLeay and MIT licences)"
 probe-version = "5.15.0"
 
 [[library]]
+name = "aws-lc-5.12"
+version = "5.12.0"
+url = "https://github.com/aws/aws-lc/archive/refs/tags/v5.12.0.tar.gz"
+sha256 = "52c7f98ffd296d267cc015ad4653d1ffae399db65b14421da4f5f7efc44becd2"
+license = "Apache-2.0 OR ISC (parts under the OpenSSL, SSLeay and MIT licences)"
+probe-version = "5.12.0"
+
+# The FIPS branch, built as the FIPS module (cmake -DFIPS=1, which needs Go and Perl).
+[[library]]
+name = "aws-lc-fips-3.6"
+version = "3.6.0"
+url = "https://github.com/aws/aws-lc/archive/refs/tags/AWS-LC-FIPS-3.6.0.tar.gz"
+sha256 = "e3444e64c5e0adeaf23be8234f96e8e0834a68892df7dbd0ce511c81db3e557e"
+license = "Apache-2.0 OR ISC (parts under the OpenSSL, SSLeay and MIT licences)"
+probe-version = "3.6.0"
+
+[[library]]
 name = "openssl"
 version = "3.5.9"
 url = "https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz"

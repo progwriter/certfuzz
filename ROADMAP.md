@@ -45,6 +45,7 @@ not a commitment. Nothing here has been released.
 - [x] C ABI, generic C worker and a dummy shim for testing the transport
 - [x] AWS-LC, OpenSSL and BoringSSL shims, built from pinned upstream sources, with sanitizer builds
 - [x] C workers in the differential runner
+- [x] Several AWS-LC versions side by side (5.15.0, 5.12.0, and the FIPS 3.6.0 module) over one shim
 
 ## Chains and path validation
 

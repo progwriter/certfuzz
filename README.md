@@ -109,7 +109,9 @@ Code under test lives only under `adapters/`, never in the dependency graph of t
 | `x509-parser` 0.18.1 | Rust, in process | parse, verify |
 | `x509-cert` 0.3.1 with certfuzz's own verify oracle (`x509-cert+certfuzz-verify`) | Rust, in process | parse, verify |
 | `rustls-webpki` 0.103.17 | Rust, in process | parse, verify, path |
-| AWS-LC 5.15.0 | C worker process | parse, verify, path |
+| AWS-LC 5.15.0 (`aws-lc`) | C worker process | parse, verify, path |
+| AWS-LC 5.12.0 (`aws-lc-5.12`) | C worker process | parse, verify, path |
+| AWS-LC FIPS 3.6.0, built as the FIPS module (`aws-lc-fips-3.6`) | C worker process | parse, verify, path |
 | OpenSSL 3.5.9 | C worker process | parse, verify, path |
 | BoringSSL 0.20261105.0 | C worker process | parse, verify, path |
 
@@ -256,10 +258,11 @@ Options:
   before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
   the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last
   deviation is a configuration error.
-- `--targets rust|c|all|aws-lc|openssl|boringssl,...` (default `rust`) picks the targets; `c` and `all` skip a C worker
-  that is not built, with a note on stderr, and naming a library is an error when its worker is missing. The workers
-  are read from `target/c/<lib>/plain/certfuzz-worker`, or `<DIR>/<lib>/plain/certfuzz-worker` with
-  `--c-workers DIR`. `--request-timeout SECS` (5) and `--memory-mib MIB` (1024, 0 for none) limit each C worker.
+- `--targets rust|c|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl,...` (default `rust`) picks the targets;
+  `c` and `all` skip a C worker that is not built, with a note on stderr, and naming a library is an error when its
+  worker is missing. The workers are read from `target/c/<lib>/plain/certfuzz-worker`, or
+  `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`. `--request-timeout SECS` (5) and `--memory-mib MIB` (1024,
+  0 for none) limit each C worker.
 - `--show-choices`, `--list-targets`, and `--stats`, which prints the batches, requests and time per request of every
   target on stderr.
 - `--der-out DIR` writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each
@@ -298,7 +301,7 @@ pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, t
 expectation, each certificate's labels and each target's answer); `--replay FILE` replays a chain from its
 configuration and choices and a BetterTLS case from its configuration alone. The test
 `adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles and the BetterTLS cases
-through webpki and the three C libraries and fails on any unexplained divergence and on any model mismatch;
+through webpki and the C libraries and fails on any unexplained divergence and on any model mismatch;
 `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's signature and
 path-building budgets.
 
@@ -315,28 +318,31 @@ it declares the path operation anyway.
 
 `aws-lc/`, `openssl/` and `boringssl/` each hold a `shim.c`, the declaration of one library (name, version, the
 algorithms and RSA sizes it verifies, the fields it reports) and the few calls that differ between them, over
-`common/ossl.c`, the target the three share: `d2i_X509` with the trailing bytes rejected, the field view read from the
-`X509` and from the input (the octets of the SPKI and of the times are found in the input, since the libraries
-re-encode them), `X509_verify` against `d2i_PUBKEY` of the issuer SPKI, and the path operation on
-`X509_verify_cert`: the anchors in an `X509_STORE` (no default paths, no configuration), the intermediates as the
-untrusted stack, `PARTIAL_CHAIN` and `TRUSTED_FIRST`, the time always set, `NEVER_CHECK_SUBJECT`, the purpose, peer
-name, depth and policy inputs only when the request has them, and `X509_STRICT` for OpenSSL (these knobs are in the
-handshake's build string). The chain of `X509_STORE_CTX_get0_chain` is mapped back to the pool by the objects the shim
-decoded and cut at its first anchor. Each shim declares the path features its library's source shows (cited in the
-shim). The typed extensions are not declared: the libraries decode them on use, so a certificate whose extension does
-not decode is still parsed, and there is nothing exact to report.
+`common/ossl.c`, the target they share. Every pinned AWS-LC version builds `aws-lc/shim.c`, named after its manifest
+entry; the shim chooses what differs between the versions (ML-DSA, DSA, iPAddress name constraints, the checks of the
+anchor) by the API version of their headers and does not build for one it has not been checked against. `ossl.c` is
+`d2i_X509` with the trailing bytes rejected, the field view read from the `X509` and from the input (the octets of the
+SPKI and of the times are found in the input, since the libraries re-encode them), `X509_verify` against `d2i_PUBKEY` of
+the issuer SPKI, and the path operation on `X509_verify_cert`: the anchors in an `X509_STORE` (no default paths, no
+configuration), the intermediates as the untrusted stack, `PARTIAL_CHAIN` and `TRUSTED_FIRST`, the time always set,
+`NEVER_CHECK_SUBJECT`, the purpose, peer name, depth and policy inputs only when the request has them, and `X509_STRICT`
+for OpenSSL (these knobs are in the handshake's build string). The chain of `X509_STORE_CTX_get0_chain` is mapped back
+to the pool by the objects the shim decoded and cut at its first anchor. Each shim declares the path features its
+library's source shows (cited in the shim). The typed extensions are not declared: the libraries decode them on use, so
+a certificate whose extension does not decode is still parsed, and there is nothing exact to report.
 
-`cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (AWS-LC, OpenSSL, BoringSSL:
-name, version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose sha256
-differs, and extracts it next to it; a verified, extracted library is not fetched again. It needs network access and
-curl and tar, and `ci` never runs it. `cargo xtask build-c-adapters` then builds each fetched library from source, in
-the `plain` variant, into `target/c/<lib>/plain/{include,lib/libcrypto.a}` (AWS-LC and BoringSSL with cmake and ninja,
-OpenSSL with perl and `make`), prints how long each took and records it, and runs `certfuzz-probe`
+`cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (three AWS-LC versions, OpenSSL,
+BoringSSL: name, version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose
+sha256 differs, and extracts it next to it; a verified, extracted library is not fetched again. It needs network access
+and curl and tar, and `ci` never runs it. `cargo xtask build-c-adapters` then builds each fetched library from source,
+in the `plain` variant, into `target/c/<lib>/plain/{include,lib/libcrypto.a}` (AWS-LC and BoringSSL with cmake and
+ninja, OpenSSL with perl and `make`; the AWS-LC FIPS module also runs Go and Perl, offline and with its Go caches under
+`target/`, and is skipped without them), prints how long each took and records it, and runs `certfuzz-probe`
 (`adapters/c/probe/probe.c`: `d2i_X509` of an embedded certificate, with and without a trailing octet) against each,
-checking the version it prints against `probe-version` of the manifest. A library is rebuilt only when its tarball
-hash or build recipe changes. One that is not fetched is skipped with a notice, so an offline `ci` still passes: the
+checking the version it prints against `probe-version` of the manifest. A library is rebuilt only when its tarball hash
+or build recipe changes. One that is not fetched is skipped with a notice, so an offline `ci` still passes: the
 `c-adapters` step then prints `SKIP`, and `cargo xtask fetch-c-libs` followed by `cargo xtask ci` builds them (cold:
-about 2 minutes; warm: under a second).
+about 3 minutes; warm: under a second).
 
 `build-c-adapters` also builds the worker of each built library with cmake and ninja (`-Wall -Wextra -Werror
 -std=c11`) into `target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan)
@@ -555,9 +561,9 @@ certfuzz's design combines choices that each have precedents above: certificates
 the exact bytes, including deliberate BER and invalid encodings, with every deviation labelled and tied to the clause it
 breaks; deterministic replay from a seed and a choice sequence; shrinking of failures; declared target capabilities; one
 contract for Rust targets in process and C (later Go and Java) targets in a worker process; and chains generated
-together with their validation contexts. Its limits are as plain: it is young and largely AI-generated, tests six
-targets (four of them on path validation), has no coverage guidance, generates no CRLs or revocation data, and has no
-corpus of real certificates.
+together with their validation contexts. Its limits are as plain: it is young and largely AI-generated, tests eight
+targets (six of them on path validation, three of those AWS-LC versions), has no coverage guidance, generates no CRLs or
+revocation data, and has no corpus of real certificates.
 Its runs so far have shown differences in leniency between implementations, several of them known before (for example a
 parser accepting bytes after the signature, duplicate extensions or BER-encoded serial numbers, a BOOLEAN TRUE encoded
 as `01`, and libraries differing on which signature algorithms and key sizes they verify); none has been confirmed

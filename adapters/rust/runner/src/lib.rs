@@ -165,7 +165,13 @@ fn rust_drivers(unreproduced: &Unreproduced) -> Result<Vec<InProcessDriver>, Str
 
 /// The C libraries, in the order of the report, with the directory name
 /// their worker is built into (`<dir>/<lib>/plain/certfuzz-worker`).
-pub const C_LIBS: [&str; 3] = ["aws-lc", "openssl", "boringssl"];
+pub const C_LIBS: [&str; 5] = [
+    "aws-lc",
+    "aws-lc-5.12",
+    "aws-lc-fips-3.6",
+    "openssl",
+    "boringssl",
+];
 
 /// The targets a run uses, as [`plan`] resolves them from the options.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,9 +368,9 @@ pub struct Options {
     /// SPKI of the example of every group of divergences, crashes and
     /// violations to this directory.
     pub der_out: Option<PathBuf>,
-    /// The targets: `rust`, `c`, `all`, or the name of a C library
-    /// (`aws-lc`, `openssl`, `boringssl`). A C worker that is not built is
-    /// skipped when it is part of `c` or `all` and an error when named.
+    /// The targets: `rust`, `c`, `all`, or the name of a C library (one of
+    /// [`C_LIBS`]). A C worker that is not built is skipped when it is part
+    /// of `c` or `all` and an error when named.
     pub targets: Vec<String>,
     /// The directory the C workers are built into (`<dir>/<lib>/plain`).
     pub c_workers: Option<PathBuf>,
@@ -380,7 +386,7 @@ pub struct Options {
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
-[--targets rust|c|all|aws-lc|openssl|boringssl,...] [--c-workers DIR] [--request-timeout SECS] [--memory-mib MIB] [--stats]
+[--targets rust|c|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl,...] [--c-workers DIR] [--request-timeout SECS] [--memory-mib MIB] [--stats]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --memory-mib 0 sets no limit.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
@@ -448,7 +454,8 @@ impl Options {
                         !["rust", "c", "all"].contains(&t.as_str()) && !C_LIBS.contains(&t.as_str())
                     }) {
                         return Err(format!(
-                            "{bad:?} is not a target: rust, c, all, aws-lc, openssl or boringssl"
+                            "{bad:?} is not a target: rust, c, all or one of {}",
+                            C_LIBS.join(", ")
                         ));
                     }
                 }
@@ -932,7 +939,7 @@ mod tests {
         assert!(all.rust);
         let built: Vec<&str> = all.c.iter().map(|(lib, _)| lib.as_str()).collect();
         assert_eq!(built, ["openssl"]);
-        assert_eq!(all.skipped.len(), 2);
+        assert_eq!(all.skipped.len(), C_LIBS.len() - 1);
         assert!(
             all.skipped[0].starts_with("aws-lc: the worker "),
             "{:?}",

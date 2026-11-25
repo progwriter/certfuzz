@@ -11,7 +11,9 @@ use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_co
 use certfuzz_adapter::{Outcome, RejectClass, Verdict};
 use certfuzz_rust::{Options, Stats, Unreproduced, differential_for, plan};
 
-const AWS_LC: &str = "aws-lc";
+/// Every pinned AWS-LC version; they share the shim, and each split below
+/// holds for every one of them.
+const AWS_LCS: [&str; 3] = ["aws-lc", "aws-lc-5.12", "aws-lc-fips-3.6"];
 const OPENSSL: &str = "openssl";
 const BORINGSSL: &str = "boringssl";
 const ISSUER: [usize; 2] = [0, 3];
@@ -34,7 +36,7 @@ fn said(observed: &Observed) -> Said {
     }
 }
 
-/// The options that select the three C libraries and the three Rust
+/// The options that select the C libraries and the three Rust
 /// adapters, or `None` (with a note) when a worker is not built.
 fn options() -> Option<Options> {
     let options = Options {
@@ -115,7 +117,7 @@ fn of<'a>(row: &'a [(String, Said, Said)], target: &str) -> &'a (String, Said, S
 }
 
 #[test]
-fn the_runner_starts_six_targets_in_a_fixed_order() {
+fn the_runner_starts_the_targets_in_a_fixed_order() {
     let Some(options) = options() else { return };
     let differential =
         differential_for(&options, &Unreproduced::default(), &Stats::default()).expect("starts");
@@ -125,7 +127,9 @@ fn the_runner_starts_six_targets_in_a_fixed_order() {
             "rustls-webpki",
             "x509-parser",
             "x509-cert+certfuzz-verify",
-            AWS_LC,
+            AWS_LCS[0],
+            AWS_LCS[1],
+            AWS_LCS[2],
             OPENSSL,
             BORINGSSL
         ]
@@ -148,7 +152,9 @@ fn openssl_alone_among_the_c_libraries_accepts_a_high_tag_name() {
         assert!(
             rows.iter().any(|row| {
                 of(row, OPENSSL).1 == Said::Accept
-                    && matches!(of(row, AWS_LC).1, Said::Reject(RejectClass::Encoding))
+                    && AWS_LCS
+                        .iter()
+                        .all(|&a| matches!(of(row, a).1, Said::Reject(RejectClass::Encoding)))
                     && matches!(of(row, BORINGSSL).1, Said::Reject(RejectClass::Encoding))
             }),
             "{path:?}: {rows:?}"
@@ -171,7 +177,7 @@ fn boringssl_rejects_a_name_that_is_not_der() {
             300,
         );
         seen |= rows.iter().any(|row| {
-            of(row, AWS_LC).1 == Said::Accept
+            AWS_LCS.iter().all(|&a| of(row, a).1 == Said::Accept)
                 && of(row, OPENSSL).1 == Said::Accept
                 && matches!(of(row, BORINGSSL).1, Said::Reject(RejectClass::Encoding))
         });
@@ -197,7 +203,9 @@ fn a_utctime_offset_is_a_shim_time_reject_for_aws_lc_and_boringssl() {
     );
     assert!(
         rows.iter().any(|row| {
-            of(row, AWS_LC).1 == Said::Reject(RejectClass::Time)
+            AWS_LCS
+                .iter()
+                .all(|&a| of(row, a).1 == Said::Reject(RejectClass::Time))
                 && of(row, BORINGSSL).1 == Said::Reject(RejectClass::Time)
                 && of(row, OPENSSL).1 == Said::Accept
         }),
@@ -205,13 +213,13 @@ fn a_utctime_offset_is_a_shim_time_reject_for_aws_lc_and_boringssl() {
     );
 }
 
-/// The six-target run of `docs/design/findings.md`: 3000 random RFC 5280
+/// The run of `docs/design/findings.md` over every target: 3000 random RFC 5280
 /// cases per key kind. No target may crash, time out, run out of resources
 /// or break the contract.
 /// `cargo test --release -p certfuzz-rust --test c_differential -- --ignored --nocapture`.
 #[test]
 #[ignore = "a larger run; prints the summary"]
-fn six_target_run_with_three_thousand_cases_per_key_kind() {
+fn every_target_run_with_three_thousand_cases_per_key_kind() {
     let Some(options) = options() else { return };
     for kind in [
         KeyKind::Ed25519,
@@ -225,7 +233,7 @@ fn six_target_run_with_three_thousand_cases_per_key_kind() {
             ..options.clone()
         };
         let (names, report, unreproduced) = certfuzz_rust::run(&options).expect("runs");
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 3 + certfuzz_rust::C_LIBS.len());
         println!("{}", certfuzz_rust::render(&options, &report, false));
         assert_eq!(report.crashes().count(), 0);
         assert_eq!(report.violations().count(), 0);

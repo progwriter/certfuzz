@@ -5,18 +5,20 @@
 //! The variants are `plain` and `asan` (AddressSanitizer and UBSan, which the
 //! tests run the codec under; a compiler that cannot link the sanitizers
 //! skips it with a notice). The dummy shim is built for both; the shim of each
-//! library (`adapters/c/<lib>/shim.c`) is built in the `plain` variant only,
-//! against the library of the same variant, into
-//! `target/c/<lib>/plain/certfuzz-worker`.
+//! library (`adapters/c/<lib>/shim.c`, `adapters/c/aws-lc/shim.c` for every
+//! AWS-LC version) is built in the `plain` variant only, against the library
+//! of the same variant, into `target/c/<lib>/plain/certfuzz-worker`.
 //!
 //! It also builds the libraries that `fetch-c-libs` has extracted, in the
 //! `plain` variant only, into `target/c/<lib>/plain/{include,lib/libcrypto.a}`,
 //! and runs the probe (`adapters/c/probe`) against each. A library that has
-//! not been fetched is skipped with a notice, so an offline `ci` still passes;
+//! not been fetched, or whose build needs a tool that is not installed (Perl
+//! and make for OpenSSL, Go and Perl for the AWS-LC FIPS module), is skipped
+//! with a notice, so an offline `ci` still passes;
 //! a library is rebuilt only when its tarball hash or its recipe changes.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -103,10 +105,12 @@ fn run_tool(program: &str, args: &[String]) -> Result<(), String> {
 /// How a library is built.
 #[derive(Debug, PartialEq, Eq)]
 enum Recipe {
-    /// cmake and ninja with these flags; `lib` is `libcrypto.a` relative to the build directory.
+    /// cmake and ninja with these flags; `lib` is `libcrypto.a` relative to
+    /// the build directory; `go`: the build runs Go and Perl tools.
     CMake {
         flags: &'static [&'static str],
         lib: &'static str,
+        go: bool,
     },
     /// `Configure` and `make` out of tree.
     OpenSsl,
@@ -116,7 +120,7 @@ const OPENSSL_FLAGS: &[&str] = &["no-shared", "no-tests", "no-docs", "no-apps"];
 
 fn recipe(name: &str) -> Option<Recipe> {
     match name {
-        "aws-lc" => Some(Recipe::CMake {
+        "aws-lc" | "aws-lc-5.12" => Some(Recipe::CMake {
             flags: &[
                 "-DBUILD_LIBSSL=OFF",
                 "-DBUILD_TOOL=OFF",
@@ -126,10 +130,25 @@ fn recipe(name: &str) -> Option<Recipe> {
                 "-DBUILD_SHARED_LIBS=OFF",
             ],
             lib: "crypto/libcrypto.a",
+            go: false,
+        }),
+        // The static FIPS module is delocated and hashed by Go and Perl
+        // tools, which DISABLE_GO and DISABLE_PERL would refuse.
+        "aws-lc-fips-3.6" => Some(Recipe::CMake {
+            flags: &[
+                "-DFIPS=1",
+                "-DBUILD_LIBSSL=OFF",
+                "-DBUILD_TOOL=OFF",
+                "-DBUILD_TESTING=OFF",
+                "-DBUILD_SHARED_LIBS=OFF",
+            ],
+            lib: "crypto/libcrypto.a",
+            go: true,
         }),
         "boringssl" => Some(Recipe::CMake {
             flags: &["-DBUILD_TESTING=OFF", "-DBUILD_SHARED_LIBS=OFF"],
             lib: "libcrypto.a",
+            go: false,
         }),
         "openssl" => Some(Recipe::OpenSsl),
         _ => None,
@@ -139,7 +158,7 @@ fn recipe(name: &str) -> Option<Recipe> {
 /// What identifies a build: the pinned tarball and everything that shapes it.
 fn build_key(lib: &Library, recipe: &Recipe) -> String {
     let flags = match recipe {
-        Recipe::CMake { flags, lib } => format!("cmake {} {lib}", flags.join(" ")),
+        Recipe::CMake { flags, lib, .. } => format!("cmake {} {lib}", flags.join(" ")),
         Recipe::OpenSsl => format!("openssl {}", OPENSSL_FLAGS.join(" ")),
     };
     format!("{} {flags}", lib.sha256)
@@ -154,19 +173,28 @@ fn recorded_seconds(stamp: &str) -> Option<&str> {
     stamp.lines().find_map(|l| l.strip_prefix("seconds="))
 }
 
-fn extra_tools(recipe: &Recipe) -> Vec<&'static str> {
-    match recipe {
-        Recipe::CMake { .. } => Vec::new(),
-        Recipe::OpenSsl => [("perl", "-v"), ("make", "--version")]
-            .iter()
-            .filter(|(p, f)| !works(p, f))
-            .map(|(p, _)| *p)
-            .collect(),
-    }
+/// The tools besides `TOOLS` that `recipe` needs and `present` does not find.
+fn extra_tools(recipe: &Recipe, present: impl Fn(&str, &str) -> bool) -> Vec<&'static str> {
+    let needed: &[(&str, &str)] = match recipe {
+        Recipe::CMake { go: false, .. } => &[],
+        Recipe::CMake { go: true, .. } => &[("go", "version"), ("perl", "-v")],
+        Recipe::OpenSsl => &[("perl", "-v"), ("make", "--version")],
+    };
+    needed
+        .iter()
+        .filter(|(p, f)| !present(p, f))
+        .map(|(p, _)| *p)
+        .collect()
 }
 
 /// Runs a build step with its output in `log`, which the error quotes the end of.
-fn run_logged(program: &str, args: &[String], cwd: &Path, log: &Path) -> Result<(), String> {
+fn run_logged(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &[(&str, String)],
+    log: &Path,
+) -> Result<(), String> {
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -175,6 +203,7 @@ fn run_logged(program: &str, args: &[String], cwd: &Path, log: &Path) -> Result<
     let status = Command::new(program)
         .args(args)
         .current_dir(cwd)
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdout(file.try_clone().map_err(|e| e.to_string())?)
         .stderr(file)
         .status()
@@ -213,11 +242,24 @@ fn jobs() -> String {
         .to_string()
 }
 
+/// The environment of a build that runs Go: offline, with the installed
+/// toolchain, and with its module and build caches in `dir`, so that it
+/// downloads and installs nothing and writes nothing outside `target/`.
+fn go_env(dir: &Path) -> Vec<(&'static str, String)> {
+    vec![
+        ("GOPROXY", "off".to_owned()),
+        ("GOTOOLCHAIN", "local".to_owned()),
+        ("GOPATH", dir.join("gopath").display().to_string()),
+        ("GOCACHE", dir.join("gocache").display().to_string()),
+    ]
+}
+
 fn build_with_cmake(
     lib: &Library,
     root: &Path,
     flags: &[&str],
     built_lib: &str,
+    go: bool,
     log: &Path,
 ) -> Result<(), String> {
     let src = lib.source_dir(root);
@@ -226,6 +268,7 @@ fn build_with_cmake(
         .join("build")
         .join(format!("{}-{LIB_VARIANT}", lib.name));
     let out = root.join(OUT_ROOT).join(&lib.name).join(LIB_VARIANT);
+    let env = if go { go_env(&build) } else { Vec::new() };
     let mut configure = vec![
         "-S".to_owned(),
         src.display().to_string(),
@@ -236,13 +279,13 @@ fn build_with_cmake(
         "-DCMAKE_BUILD_TYPE=Release".to_owned(),
     ];
     configure.extend(flags.iter().map(|f| (*f).to_owned()));
-    run_logged("cmake", &configure, root, log)?;
+    run_logged("cmake", &configure, root, &env, log)?;
     let ninja = [
         "-C".to_owned(),
         build.display().to_string(),
         "crypto".to_owned(),
     ];
-    run_logged("ninja", &ninja, root, log)?;
+    run_logged("ninja", &ninja, root, &env, log)?;
     fs::create_dir_all(out.join("lib")).map_err(|e| e.to_string())?;
     fs::copy(build.join(built_lib), out.join("lib/libcrypto.a"))
         .map_err(|e| format!("{}: {e}", build.join(built_lib).display()))?;
@@ -261,11 +304,18 @@ fn build_with_openssl(lib: &Library, root: &Path, log: &Path) -> Result<(), Stri
     configure.push(format!("--prefix={}", out.display()));
     configure.push("--libdir=lib".to_owned());
     let script = lib.source_dir(root).join("Configure");
-    run_logged(&script.display().to_string(), &configure, &build, log)?;
+    run_logged(&script.display().to_string(), &configure, &build, &[], log)?;
     let jobs = ["-j".to_owned(), jobs()];
     let make = [&jobs[..], &["build_libs".to_owned()]].concat();
-    run_logged("make", &make, &build, log)?;
-    run_logged("make", &["install_dev".to_owned()], &build, log)
+    run_logged("make", &make, &build, &[], log)?;
+    run_logged("make", &["install_dev".to_owned()], &build, &[], log)
+}
+
+/// The log of the build of library `name`, beside its build directory.
+fn build_log(root: &Path, name: &str) -> PathBuf {
+    root.join(OUT_ROOT)
+        .join("build")
+        .join(format!("{name}-{LIB_VARIANT}.log"))
 }
 
 /// Builds one library unless its stamp says it is up to date.
@@ -298,11 +348,15 @@ fn build_library(lib: &Library, recipe: &Recipe, root: &Path) -> Result<(), Stri
     }
     fs::create_dir_all(&build).map_err(|e| e.to_string())?;
     fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-    let log = build.with_extension("log");
+    let log = build_log(root, &lib.name);
     let _ = fs::remove_file(&log);
     let start = Instant::now();
     match recipe {
-        Recipe::CMake { flags, lib: built } => build_with_cmake(lib, root, flags, built, &log)?,
+        Recipe::CMake {
+            flags,
+            lib: built,
+            go,
+        } => build_with_cmake(lib, root, flags, built, *go, &log)?,
         Recipe::OpenSsl => build_with_openssl(lib, root, &log)?,
     }
     let secs = format!("{:.1}", start.elapsed().as_secs_f64());
@@ -321,7 +375,7 @@ fn build_libraries(root: &Path) -> Result<(Vec<Library>, Vec<String>), String> {
     for lib in c_libs::load_manifest(root)? {
         let recipe = recipe(&lib.name)
             .ok_or_else(|| format!("no build recipe for library `{}`", lib.name))?;
-        let missing = extra_tools(&recipe);
+        let missing = extra_tools(&recipe, works);
         if !missing.is_empty() {
             skipped.push(format!(
                 "{}: {} not installed",
@@ -470,6 +524,27 @@ mod tests {
     }
 
     #[test]
+    fn the_fips_module_needs_go_and_perl_and_the_others_do_not() {
+        let fips = recipe("aws-lc-fips-3.6").unwrap();
+        assert_eq!(extra_tools(&fips, |p, _| p != "go"), ["go"]);
+        assert_eq!(extra_tools(&fips, |_, _| false), ["go", "perl"]);
+        assert!(extra_tools(&fips, |_, _| true).is_empty());
+        for name in ["aws-lc", "aws-lc-5.12", "boringssl"] {
+            assert!(extra_tools(&recipe(name).unwrap(), |_, _| false).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dotted_library_name_keeps_its_whole_log_name() {
+        let root = Path::new("/r");
+        assert_eq!(
+            build_log(root, "aws-lc-5.12"),
+            Path::new("/r/target/c/build/aws-lc-5.12-plain.log")
+        );
+        assert_ne!(build_log(root, "a-1.2"), build_log(root, "a-1.3"));
+    }
+
+    #[test]
     fn every_pinned_library_has_a_recipe() {
         for l in c_libs::load_manifest(&crate::repo_root()).unwrap() {
             assert!(recipe(&l.name).is_some(), "{}", l.name);
@@ -488,7 +563,7 @@ mod tests {
         .unwrap();
         let (built, skipped) = build_libraries(&root).unwrap();
         assert!(built.is_empty());
-        assert_eq!(skipped.len(), 3);
+        assert_eq!(skipped.len(), 5);
         assert!(
             skipped.iter().all(|s| s.ends_with("not fetched")),
             "{skipped:?}"

@@ -31,7 +31,13 @@ use certfuzz_adapter::{
     RejectClass, Request, Requirement, Response, SigAlg, Verdict,
 };
 
-const LIBS: [&str; 3] = ["aws-lc", "openssl", "boringssl"];
+const LIBS: [&str; 5] = [
+    "aws-lc",
+    "aws-lc-5.12",
+    "aws-lc-fips-3.6",
+    "openssl",
+    "boringssl",
+];
 const POOL_SEED: u64 = 41;
 
 fn worker(lib: &str) -> Option<PathBuf> {
@@ -235,8 +241,13 @@ fn path_features(lib: &str) -> BTreeSet<Feature> {
         Feature::ReportsChain,
         Feature::AkidIssuerMatching,
     ]);
-    if lib != "boringssl" {
+    // BoringSSL and the AWS-LC FIPS 3.6 branch know no iPAddress subtree;
+    // that branch checks the extensions of the untrusted certificates only.
+    if !matches!(lib, "boringssl" | "aws-lc-fips-3.6") {
         features.insert(Feature::NameConstraintsIp);
+    }
+    if lib == "aws-lc-fips-3.6" {
+        features.remove(&Feature::ChecksAnchorBasicConstraints);
     }
     features
 }
@@ -967,6 +978,8 @@ fn with_anchor(case: &PathCase, edit: impl FnOnce(&mut Node)) -> Pool {
     pool
 }
 
+/// Every library checks the validity of an anchor, and its basicConstraints
+/// where it declares that it does (all but the AWS-LC FIPS 3.6 branch).
 #[test]
 fn an_anchor_is_checked_for_its_validity_and_basic_constraints() {
     let case = plain_case(1);
@@ -1003,7 +1016,15 @@ fn an_anchor_is_checked_for_its_validity_and_basic_constraints() {
         let answer = ask_pool(driver, &case, &expired, &context);
         assert_eq!(answer.class(), Some(RejectClass::Time), "{lib}: {answer:?}");
         let answer = ask_pool(driver, &case, &not_ca, &context);
-        assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
+        if driver
+            .handshake()
+            .capabilities
+            .has(Feature::ChecksAnchorBasicConstraints)
+        {
+            assert_eq!(answer.class(), Some(RejectClass::Path), "{lib}: {answer:?}");
+        } else {
+            assert!(answer.accepted(), "{lib}: {answer:?}");
+        }
     });
 }
 

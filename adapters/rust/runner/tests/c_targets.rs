@@ -33,7 +33,13 @@ use certfuzz_rust::{SubprocessDriver, Unreproduced};
 use rand_core::SeedableRng as _;
 
 const POOL_SEED: u64 = 1;
-const LIBS: [&str; 3] = ["aws-lc", "openssl", "boringssl"];
+const LIBS: [&str; 5] = [
+    "aws-lc",
+    "aws-lc-5.12",
+    "aws-lc-fips-3.6",
+    "openssl",
+    "boringssl",
+];
 
 fn worker(lib: &str) -> Option<PathBuf> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -515,6 +521,12 @@ fn cases() -> Vec<(&'static str, &'static str, Vec<u8>)> {
 fn undeclared(lib: &str) -> &'static [SigAlg] {
     match lib {
         "boringssl" => &[SigAlg::RsaPssSha1, SigAlg::DsaSha256],
+        "aws-lc-fips-3.6" => &[
+            SigAlg::MlDsa44,
+            SigAlg::MlDsa65,
+            SigAlg::MlDsa87,
+            SigAlg::DsaSha256,
+        ],
         _ => &[],
     }
 }
@@ -525,6 +537,8 @@ fn the_declarations_are_valid_and_name_the_library() {
         let h = driver.handshake();
         let version = match lib {
             "aws-lc" => "5.15.0",
+            "aws-lc-5.12" => "5.12.0",
+            "aws-lc-fips-3.6" => "3.6.0",
             "openssl" => "3.5.9",
             _ => "0.20261105.0",
         };
@@ -1213,7 +1227,7 @@ fn x_behaviours_through_the_c_libraries() {
     each_lib(|lib, driver| {
         let got = x_table(lib, driver);
         let want = match lib {
-            "aws-lc" => X_AWS_LC,
+            "aws-lc" | "aws-lc-5.12" | "aws-lc-fips-3.6" => X_AWS_LC,
             "openssl" => X_OPENSSL,
             _ => X_BORINGSSL,
         };
@@ -1613,7 +1627,7 @@ fn the_spki_and_the_times_are_the_octets_of_the_input_when_they_are_not_der() {
         assert_eq!(openssl_accepted, all);
     }
     // The test has teeth only where the libraries take such input.
-    for lib in ["aws-lc", "openssl"] {
+    for lib in ["aws-lc", "aws-lc-5.12", "aws-lc-fips-3.6", "openssl"] {
         if worker(lib).is_some() {
             assert!(
                 accepting.get(lib).copied().unwrap_or(0) >= 5,
