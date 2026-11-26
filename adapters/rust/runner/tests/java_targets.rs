@@ -431,6 +431,33 @@ fn the_declarations_are_valid_and_name_the_flavour() {
     });
 }
 
+/// `--list-targets` lists the JVM targets with the others, siblings
+/// included, from their handshakes.
+#[test]
+fn list_targets_lists_the_jvm_targets() {
+    let options = Options {
+        targets: vec!["java".to_owned()],
+        ..Options::default()
+    };
+    let plan = plan(&options).expect("`java` skips what is not built");
+    if plan.java.is_empty() {
+        eprintln!("skipped: {}", plan.skipped.join("; "));
+        return;
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-rust"))
+        .args(["--targets", "java", "--list-targets"])
+        .output()
+        .expect("runs");
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).expect("UTF-8");
+    for (target, _) in &plan.java {
+        assert!(
+            text.lines().any(|l| l.starts_with(&format!("{target} "))),
+            "{target}: {text}"
+        );
+    }
+}
+
 /// bc-fips runs in its default mode: started in approved-only mode (its
 /// argfile with the flag turned around), the worker refuses to start with an
 /// ERROR after its preamble.

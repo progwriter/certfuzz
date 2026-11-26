@@ -5,9 +5,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use certfuzz_rust::{
-    Options, Stats, USAGE, Unreproduced, describe, export, export_path, plan, render, render_path,
-    render_path_stats, render_stats, render_unreproduced, run_measured, run_path, targets,
-    wants_path,
+    Options, Stats, USAGE, Unreproduced, describe, differential_for, export, export_path, plan,
+    render, render_path, render_path_stats, render_stats, render_unreproduced, run_measured,
+    run_path, wants_path,
 };
 
 fn main() -> ExitCode {
@@ -112,18 +112,6 @@ fn main_path(options: &Options, start: Instant) -> ExitCode {
 
 /// The handshakes of the selected targets, one line each.
 fn listed(options: &Options) -> Result<String, String> {
-    let plan = plan(options)?;
-    let mut handshakes = Vec::new();
-    if plan.rust {
-        handshakes.extend(targets().iter().map(|t| t.handshake()));
-    }
-    for (lib, path) in &plan.c {
-        let process = certfuzz::driver::Subprocess::spawn(
-            std::process::Command::new(path),
-            certfuzz::driver::SubprocessLimits::default(),
-        )
-        .map_err(|e| format!("{lib}: {e}"))?;
-        handshakes.push(process.handshake().clone());
-    }
-    Ok(describe(&handshakes))
+    let differential = differential_for(options, &Unreproduced::default(), &Stats::default())?;
+    Ok(describe(&differential.handshakes()))
 }
