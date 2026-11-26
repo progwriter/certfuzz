@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `certfuzz-rust`: runs the parse and verify differential, and the path
 //! differential of chain profiles and BetterTLS cases (`path`), over the
-//! Rust stack adapters and the C workers.
+//! Rust stack adapters, the C workers and the JVM workers.
 //!
 //! Owns the list of registered adapters ([`targets`]), the wrappers that
 //! make `certfuzz::driver::InProcess` and `certfuzz::driver::Subprocess`
@@ -22,7 +22,7 @@ use certfuzz::driver::InProcess;
 use certfuzz::driver::{MemoryLimit, Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
-use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, Request};
+use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, RejectClass, Request, Verdict};
 use certfuzz_adapter_webpki::WebpkiAdapter;
 use certfuzz_adapter_x509_cert::X509CertAdapter;
 use certfuzz_adapter_x509_parser::X509ParserAdapter;
@@ -173,6 +173,20 @@ pub const C_LIBS: [&str; 5] = [
     "boringssl",
 ];
 
+/// The BouncyCastle flavours, in the order of the report, with the directory
+/// name their JVM worker is built into (`<dir>/<lib>/worker.args`).
+pub const JAVA_LIBS: [&str; 2] = ["bc-fips", "bcprov"];
+
+/// The variables that add options to every JVM or change its class path
+/// (`JAVA_TOOL_OPTIONS` can switch bc-fips to approved-only mode), which the
+/// runner removes from the environment of a JVM worker.
+pub const JVM_ENVIRONMENT: [&str; 4] = [
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    "CLASSPATH",
+];
+
 /// The targets a run uses, as [`plan`] resolves them from the options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -180,8 +194,11 @@ pub struct Plan {
     pub rust: bool,
     /// The C libraries whose worker exists, with the path of the worker.
     pub c: Vec<(String, PathBuf)>,
-    /// One message per C library that was asked for as part of a group and
-    /// whose worker is not built.
+    /// The BouncyCastle flavours whose JVM worker exists, with the path of
+    /// its argfile.
+    pub java: Vec<(String, PathBuf)>,
+    /// One message per C library or flavour that was asked for as part of a
+    /// group and whose worker is not built.
     pub skipped: Vec<String>,
 }
 
@@ -191,12 +208,17 @@ fn default_workers_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/c")
 }
 
+/// The directory of the JVM workers when `--java-workers` is not given.
+fn default_java_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/java")
+}
+
 /// Resolves `options.targets` to the targets of this run.
 ///
 /// # Errors
 ///
-/// A message when a C library that `--targets` names on its own has no
-/// worker: a group (`c`, `all`) skips such a library instead.
+/// A message when a C library or a flavour that `--targets` names on its
+/// own has no worker: a group (`c`, `java`, `all`) skips it instead.
 pub fn plan(options: &Options) -> Result<Plan, String> {
     let wants = |name: &str| options.targets.iter().any(|t| t == name);
     let dir = options
@@ -206,6 +228,7 @@ pub fn plan(options: &Options) -> Result<Plan, String> {
     let mut plan = Plan {
         rust: wants("rust") || wants("all"),
         c: Vec::new(),
+        java: Vec::new(),
         skipped: Vec::new(),
     };
     for lib in C_LIBS {
@@ -227,6 +250,29 @@ pub fn plan(options: &Options) -> Result<Plan, String> {
             plan.skipped.push(message);
         }
     }
+    let java_dir = options
+        .java_workers
+        .clone()
+        .unwrap_or_else(default_java_dir);
+    for lib in JAVA_LIBS {
+        let named = wants(lib);
+        if !(named || wants("java") || wants("all")) {
+            continue;
+        }
+        let path = java_dir.join(lib).join("worker.args");
+        if path.exists() {
+            plan.java.push((lib.to_owned(), path));
+        } else {
+            let message = format!(
+                "{lib}: the JVM worker {} is not built (cargo xtask fetch-java-libs, then cargo xtask build-java-adapters, or give --java-workers)",
+                path.display()
+            );
+            if named {
+                return Err(message);
+            }
+            plan.skipped.push(message);
+        }
+    }
     Ok(plan)
 }
 
@@ -240,15 +286,23 @@ pub struct DriverStats {
     pub requests: u64,
     /// The time spent in them.
     pub time: Duration,
+    /// For a JVM worker, how many of its rejects came from an unchecked
+    /// exception: the BouncyCastle adapter gives class Other to those and
+    /// only those. Robustness bugs of the library, which are rejects rather
+    /// than crashes so that each does not cost a JVM restart; `None` for
+    /// the other targets.
+    pub unchecked: Option<u64>,
 }
 
 /// The [`DriverStats`] of every target of a run.
 pub type Stats = Rc<RefCell<BTreeMap<String, DriverStats>>>;
 
-/// A driver that adds its batches to a [`Stats`].
+/// A driver that adds its batches to a [`Stats`], and for a JVM worker
+/// (`jvm`) counts its rejects of class Other.
 struct Measured {
     inner: Box<dyn Driver>,
     stats: Stats,
+    jvm: bool,
 }
 
 impl Driver for Measured {
@@ -271,8 +325,62 @@ impl Driver for Measured {
         entry.batches += 1;
         entry.requests += batch.len() as u64;
         entry.time += elapsed;
+        if self.jvm {
+            let unchecked = outcomes
+                .iter()
+                .filter(|o| {
+                    matches!(o, Outcome::Returned(Verdict::Reject(r)) if r.class == RejectClass::Other)
+                })
+                .count() as u64;
+            *entry.unchecked.get_or_insert(0) += unchecked;
+        }
         outcomes
     }
+}
+
+/// The longest start of a JVM worker: the JVM, the provider and the warm-up
+/// take under a second alone, several seconds next to a parallel build.
+const JVM_START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The limits the options give a JVM worker: it bounds its own heap
+/// (`-Xmx`, see [`java_command`]), so the driver sets no address-space limit,
+/// which a JVM cannot start under, and reads an exhausted heap as a
+/// resource kill.
+fn java_limits(options: &Options) -> SubprocessLimits {
+    SubprocessLimits {
+        start_timeout: JVM_START_TIMEOUT,
+        request_timeout: Duration::from_secs(options.request_timeout_secs),
+        memory: if options.memory_mib > 0 {
+            MemoryLimit::Worker
+        } else {
+            MemoryLimit::None
+        },
+        ..SubprocessLimits::default()
+    }
+}
+
+/// The command of the JVM worker whose argfile is `args`: `java`, the flags
+/// of the run (`-Xmx` from `--memory-mib`, no core dumps), then the argfile,
+/// in an environment without [`JVM_ENVIRONMENT`].
+#[must_use]
+pub fn java_command(options: &Options, args: &Path) -> Command {
+    let mut cmd = Command::new(
+        options
+            .java
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("java")),
+    );
+    for var in JVM_ENVIRONMENT {
+        cmd.env_remove(var);
+    }
+    if options.memory_mib > 0 {
+        cmd.arg(format!("-Xmx{}m", options.memory_mib));
+    }
+    // The runner never asks for core dumps, and the worker refuses
+    // --no-core-dumps unless the JVM is started not to write them.
+    cmd.arg("-XX:-CreateCoredumpOnCrash")
+        .arg(format!("@{}", args.display()));
+    cmd
 }
 
 /// The limits the options give a C worker.
@@ -288,8 +396,9 @@ fn subprocess_limits(options: &Options) -> SubprocessLimits {
     }
 }
 
-/// The differential over the targets of [`plan`]: the Rust adapters, then
-/// the C workers, each C worker started with the limits of the options.
+/// The differential over the targets of [`plan`]: the Rust adapters, the C
+/// workers, then the JVM workers, each worker started with the limits of the
+/// options.
 /// The drivers note unreproduced crashes in `unreproduced` and their batches
 /// in `stats`.
 ///
@@ -303,25 +412,34 @@ pub fn differential_for(
     stats: &Stats,
 ) -> Result<Differential<Box<dyn Driver>>, String> {
     let plan = plan(options)?;
-    let measured = |inner: Box<dyn Driver>| -> Box<dyn Driver> {
+    let measured = |inner: Box<dyn Driver>, jvm: bool| -> Box<dyn Driver> {
         Box::new(Measured {
             inner,
             stats: Rc::clone(stats),
+            jvm,
         })
     };
     let mut drivers: Vec<Box<dyn Driver>> = Vec::new();
     if plan.rust {
         for driver in rust_drivers(unreproduced)? {
-            drivers.push(measured(Box::new(driver)));
+            drivers.push(measured(Box::new(driver), false));
         }
     }
     for (lib, path) in &plan.c {
         let process = Subprocess::spawn(Command::new(path), subprocess_limits(options))
             .map_err(|e| format!("{lib}: {}: {e}", path.display()))?;
-        drivers.push(measured(Box::new(SubprocessDriver::new(
-            process,
-            unreproduced,
-        ))));
+        drivers.push(measured(
+            Box::new(SubprocessDriver::new(process, unreproduced)),
+            false,
+        ));
+    }
+    for (lib, path) in &plan.java {
+        let process = Subprocess::spawn(java_command(options, path), java_limits(options))
+            .map_err(|e| format!("{lib}: {}: {e}", path.display()))?;
+        drivers.push(measured(
+            Box::new(SubprocessDriver::new(process, unreproduced)),
+            true,
+        ));
     }
     if drivers.is_empty() {
         return Err("--targets selects no target that can run".to_owned());
@@ -371,16 +489,25 @@ pub struct Options {
     /// SPKI of the example of every group of divergences, crashes and
     /// violations to this directory.
     pub der_out: Option<PathBuf>,
-    /// The targets: `rust`, `c`, `all`, or the name of a C library (one of
-    /// [`C_LIBS`]). A C worker that is not built is skipped when it is part
-    /// of `c` or `all` and an error when named.
+    /// The targets: `rust`, `c`, `java`, `all`, or the name of a C library
+    /// (one of [`C_LIBS`]) or of a BouncyCastle flavour (one of
+    /// [`JAVA_LIBS`]). A worker that is not built is skipped when it is part
+    /// of a group and an error when named.
     pub targets: Vec<String>,
     /// The directory the C workers are built into (`<dir>/<lib>/plain`).
     pub c_workers: Option<PathBuf>,
-    /// The deadline of each verdict of a C worker, in seconds; its start has
-    /// the default `start_timeout`.
+    /// The directory the JVM workers are built into
+    /// (`<dir>/<lib>/worker.args`).
+    pub java_workers: Option<PathBuf>,
+    /// The `java` that starts the JVM workers; `java` on the `PATH` if not
+    /// given.
+    pub java: Option<PathBuf>,
+    /// The deadline of each verdict of a C or JVM worker, in seconds; the
+    /// start of a C worker has the default `start_timeout`, that of a JVM
+    /// worker 30 s.
     pub request_timeout_secs: u64,
-    /// The address-space limit of a C worker in MiB; 0 for none.
+    /// The memory limit of a worker in MiB, 0 for none: the address-space
+    /// limit of a C worker, the `-Xmx` of a JVM worker.
     pub memory_mib: u64,
     /// Report the batches and the time per request of every target on
     /// stderr.
@@ -390,9 +517,12 @@ pub struct Options {
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
-[--targets rust|c|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl,...] [--c-workers DIR] [--request-timeout SECS] [--memory-mib MIB] [--stats]
+[--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bcprov,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
+[--request-timeout SECS] [--memory-mib MIB] [--stats]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
---c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --memory-mib 0 sets no limit.
+--c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
+<lib>/worker.args (default: target/java), started with --java (default: java on the PATH); --memory-mib is the address-space
+limit of a C worker and the -Xmx of a JVM worker, 0 for none.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
 is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits.";
@@ -411,6 +541,8 @@ impl Default for Options {
             der_out: None,
             targets: vec!["rust".to_owned()],
             c_workers: None,
+            java_workers: None,
+            java: None,
             request_timeout_secs: 5,
             memory_mib: 1024,
             stats: false,
@@ -455,15 +587,22 @@ impl Options {
                     let list = value("--targets")?;
                     options.targets = list.split(',').map(str::to_owned).collect();
                     if let Some(bad) = options.targets.iter().find(|t| {
-                        !["rust", "c", "all"].contains(&t.as_str()) && !C_LIBS.contains(&t.as_str())
+                        !["rust", "c", "java", "all"].contains(&t.as_str())
+                            && !C_LIBS.contains(&t.as_str())
+                            && !JAVA_LIBS.contains(&t.as_str())
                     }) {
                         return Err(format!(
-                            "{bad:?} is not a target: rust, c, all or one of {}",
-                            C_LIBS.join(", ")
+                            "{bad:?} is not a target: rust, c, java, all or one of {}, {}",
+                            C_LIBS.join(", "),
+                            JAVA_LIBS.join(", ")
                         ));
                     }
                 }
                 "--c-workers" => options.c_workers = Some(PathBuf::from(value("--c-workers")?)),
+                "--java-workers" => {
+                    options.java_workers = Some(PathBuf::from(value("--java-workers")?));
+                }
+                "--java" => options.java = Some(PathBuf::from(value("--java")?)),
                 "--request-timeout" => {
                     options.request_timeout_secs = value("--request-timeout")?
                         .parse()
@@ -807,16 +946,20 @@ pub fn render(options: &Options, report: &Report, full: bool) -> String {
     out
 }
 
-/// The batches and the time per request of every target, one line each.
+/// The batches and the time per request of every target, one line each,
+/// and for a JVM worker the rejects that an unchecked exception made.
 #[must_use]
 pub fn render_stats(stats: &Stats, elapsed: Duration, cases: u64) -> String {
     let mut out = String::new();
     for (target, s) in stats.borrow().iter() {
         let per_request = s.time.as_secs_f64() * 1e6 / s.requests.max(1) as f64;
         let per_batch = s.requests as f64 / s.batches.max(1) as f64;
+        let unchecked = s.unchecked.map_or(String::new(), |n| {
+            format!(", {n} rejects by an unchecked exception")
+        });
         let _ = writeln!(
             out,
-            "  {target:<28} {} batches, {} requests ({per_batch:.1} per batch), {:.2} s in the target, {per_request:.1} us per request",
+            "  {target:<28} {} batches, {} requests ({per_batch:.1} per batch), {:.2} s in the target, {per_request:.1} us per request{unchecked}",
             s.batches,
             s.requests,
             s.time.as_secs_f64()
@@ -915,14 +1058,32 @@ mod tests {
             (2, 0, true)
         );
         assert_eq!(subprocess_limits(&o).memory, MemoryLimit::None);
+        assert_eq!(java_limits(&o).memory, MemoryLimit::None);
         let d = Options::default();
         assert_eq!((d.request_timeout_secs, d.memory_mib), (5, 1024));
         assert_eq!(
             subprocess_limits(&d).memory,
             MemoryLimit::AddressSpace(1 << 30)
         );
+        assert_eq!(java_limits(&d).memory, MemoryLimit::Worker);
+        assert_eq!(java_limits(&d).start_timeout, JVM_START_TIMEOUT);
+        let o = Options::parse(args(&[
+            "--targets",
+            "java,bcprov,bc-fips,c",
+            "--java-workers",
+            "/j",
+            "--java",
+            "/jdk/bin/java",
+        ]))
+        .expect("parses");
+        assert_eq!(o.targets, ["java", "bcprov", "bc-fips", "c"]);
+        assert_eq!(o.java_workers, Some(PathBuf::from("/j")));
+        assert_eq!(o.java, Some(PathBuf::from("/jdk/bin/java")));
         for bad in [
             &["--targets", "rust,go"][..],
+            &["--targets", "bouncycastle"],
+            &["--java"],
+            &["--java-workers"],
             &["--targets", ""],
             &["--request-timeout", "0"],
             &["--memory-mib", "-1"],
@@ -937,30 +1098,150 @@ mod tests {
         let worker = dir.join("openssl/plain");
         std::fs::create_dir_all(&worker).expect("creates");
         std::fs::write(worker.join("certfuzz-worker"), b"").expect("writes");
+        let jvm = dir.join("bcprov");
+        std::fs::create_dir_all(&jvm).expect("creates");
+        std::fs::write(jvm.join("worker.args"), b"").expect("writes");
         let with = |targets: &[&str]| Options {
             targets: targets.iter().map(|t| (*t).to_owned()).collect(),
             c_workers: Some(dir.clone()),
+            java_workers: Some(dir.clone()),
             ..Options::default()
         };
         let all = plan(&with(&["all"])).expect("a group skips");
         assert!(all.rust);
         let built: Vec<&str> = all.c.iter().map(|(lib, _)| lib.as_str()).collect();
         assert_eq!(built, ["openssl"]);
-        assert_eq!(all.skipped.len(), C_LIBS.len() - 1);
+        assert_eq!(all.java, [("bcprov".to_owned(), jvm.join("worker.args"))]);
+        assert_eq!(all.skipped.len(), C_LIBS.len() - 1 + JAVA_LIBS.len() - 1);
         assert!(
             all.skipped[0].starts_with("aws-lc: the worker "),
             "{:?}",
             all.skipped
         );
+        assert!(
+            all.skipped
+                .last()
+                .is_some_and(|m| m.starts_with("bc-fips: the JVM worker ")),
+            "{:?}",
+            all.skipped
+        );
         let only_c = plan(&with(&["c"])).expect("a group skips");
         assert!(!only_c.rust);
+        assert_eq!(only_c.java, []);
+        let only_java = plan(&with(&["java"])).expect("a group skips");
+        assert!(!only_java.rust && only_java.c.is_empty());
+        assert_eq!(only_java.java.len(), 1);
+        assert_eq!(only_java.skipped.len(), 1);
         assert_eq!(plan(&with(&["rust"])).expect("rust").c, []);
         assert!(plan(&with(&["openssl"])).is_ok());
+        assert!(plan(&with(&["bcprov"])).is_ok());
         let message = plan(&with(&["openssl", "boringssl"])).expect_err("named");
         assert!(message.starts_with("boringssl: the worker "), "{message}");
+        let message = plan(&with(&["bc-fips"])).expect_err("named");
+        assert!(message.starts_with("bc-fips: the JVM worker "), "{message}");
         let none = differential_for(&with(&["c"]), &Unreproduced::default(), &Stats::default());
         assert!(none.is_err(), "the empty worker does not handshake");
+        let none = differential_for(
+            &Options {
+                java: Some(dir.join("no-such-java")),
+                ..with(&["java"])
+            },
+            &Unreproduced::default(),
+            &Stats::default(),
+        );
+        assert!(none.is_err(), "no java to start");
         std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn a_jvm_worker_gets_its_heap_and_no_core_dumps_in_a_clean_environment() {
+        let path = Path::new("/w/bcprov/worker.args");
+        let cmd = java_command(&Options::default(), path);
+        assert_eq!(cmd.get_program(), "java");
+        let argv: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            argv,
+            [
+                "-Xmx1024m",
+                "-XX:-CreateCoredumpOnCrash",
+                "@/w/bcprov/worker.args"
+            ]
+        );
+        for var in JVM_ENVIRONMENT {
+            assert!(
+                cmd.get_envs().any(|(k, v)| k == var && v.is_none()),
+                "{var} is not removed"
+            );
+        }
+        let unbounded = Options {
+            memory_mib: 0,
+            java: Some(PathBuf::from("/jdk/bin/java")),
+            ..Options::default()
+        };
+        let cmd = java_command(&unbounded, path);
+        assert_eq!(cmd.get_program(), "/jdk/bin/java");
+        assert_eq!(cmd.get_args().count(), 2);
+    }
+
+    /// A JVM worker's rejects of class Other are counted (the BouncyCastle
+    /// adapter gives that class to unchecked exceptions only); other targets
+    /// count none.
+    #[test]
+    fn the_rejects_of_a_jvm_worker_by_an_unchecked_exception_are_counted() {
+        use certfuzz_adapter::{Reject, Response};
+        struct Answers(Handshake);
+        impl Driver for Answers {
+            fn handshake(&self) -> &Handshake {
+                &self.0
+            }
+            fn run_gated(
+                &mut self,
+                batch: &[Request<'_>],
+                _: &[Option<Requirement>],
+            ) -> Vec<Outcome> {
+                let reject = |class, detail: &str| {
+                    Outcome::Returned(Verdict::Reject(Reject {
+                        class,
+                        detail: detail.to_owned(),
+                    }))
+                };
+                [
+                    reject(RejectClass::Other, "java.lang.IllegalStateException: x"),
+                    reject(
+                        RejectClass::Encoding,
+                        "java.security.cert.CertificateException",
+                    ),
+                    Outcome::Returned(Verdict::Accept(Response::Verified)),
+                    reject(RejectClass::Other, "java.lang.IllegalArgumentException"),
+                ]
+                .into_iter()
+                .take(batch.len())
+                .collect()
+            }
+        }
+        let stats = Stats::default();
+        let verify = Request::Verify {
+            cert: b"x",
+            issuer_spki: b"y",
+        };
+        for (name, jvm) in [("bcprov", true), ("openssl", false)] {
+            let mut driver = Measured {
+                inner: Box::new(Answers(handshake(name))),
+                stats: Rc::clone(&stats),
+                jvm,
+            };
+            driver.run_gated(&[verify; 4], &[None, None, None, None]);
+            driver.run_gated(&[verify], &[None]);
+        }
+        assert_eq!(stats.borrow()["bcprov"].unchecked, Some(3));
+        assert_eq!(stats.borrow()["openssl"].unchecked, None);
+        let text = render_stats(&stats, Duration::from_secs(1), 1);
+        assert!(text.contains("5 requests"), "{text}");
+        assert!(
+            text.contains(", 3 rejects by an unchecked exception\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("unchecked").count(), 1, "{text}");
     }
 
     #[test]
@@ -1028,7 +1309,7 @@ mod tests {
 
     #[test]
     fn a_panic_that_no_replay_reproduces_is_noted_and_rendered() {
-        use certfuzz_adapter::{Response, Verdict};
+        use certfuzz_adapter::Response;
         /// Panics when it gets two requests at once.
         struct Stateful;
         impl Adapter for Stateful {

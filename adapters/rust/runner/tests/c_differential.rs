@@ -2,7 +2,8 @@
 //! The C libraries inside the runner's differential: the splits that
 //! `docs/design/findings.md` records for them (N8, N9, N11), found again
 //! from forced deviations through `differential_for`, next to the Rust
-//! adapters. Skipped when the C workers are not built.
+//! adapters (not the JVM workers, which `java_targets.rs` adds). Skipped
+//! when the C workers are not built.
 #![cfg(target_os = "linux")]
 
 use certfuzz::diff::{CaseResult, Differential, Driver, Observed};
@@ -40,10 +41,10 @@ fn said(observed: &Observed) -> Said {
 /// adapters, or `None` (with a note) when a worker is not built.
 fn options() -> Option<Options> {
     let options = Options {
-        targets: vec!["all".to_owned()],
+        targets: vec!["rust".to_owned(), "c".to_owned()],
         ..Options::default()
     };
-    let plan = plan(&options).expect("`all` skips what is not built");
+    let plan = plan(&options).expect("a group skips what is not built");
     if plan.skipped.is_empty() {
         Some(options)
     } else {
@@ -213,7 +214,7 @@ fn a_utctime_offset_is_a_shim_time_reject_for_aws_lc_and_boringssl() {
     );
 }
 
-/// The run of `docs/design/findings.md` over every target: 3000 random RFC 5280
+/// The run of `docs/design/findings.md` over the Rust and C targets: 3000 random RFC 5280
 /// cases per key kind. No target may crash, time out, run out of resources
 /// or break the contract.
 /// `cargo test --release -p certfuzz-rust --test c_differential -- --ignored --nocapture`.

@@ -248,7 +248,7 @@ skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
 ### Running the differential
 
 `certfuzz-rust` (`adapters/rust/runner`) runs the parse and verify differential over the Rust adapters and, with
-`--targets`, the C workers:
+`--targets`, the C workers and the BouncyCastle JVM workers:
 
 ```
 cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
@@ -266,13 +266,17 @@ Options:
   before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
   the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last
   deviation is a configuration error.
-- `--targets rust|c|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl,...` (default `rust`) picks the targets;
-  `c` and `all` skip a C worker that is not built, with a note on stderr, and naming a library is an error when its
-  worker is missing. The workers are read from `target/c/<lib>/plain/certfuzz-worker`, or
-  `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`. `--request-timeout SECS` (5, per verdict; a worker's start
-  has 10 s) and `--memory-mib MIB` (1024, 0 for none; an address-space limit) limit each C worker.
+- `--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bcprov,...` (default
+  `rust`) picks the targets; `c`, `java` and `all` skip a worker that is not built, with a note on stderr, and naming a
+  library is an error when its worker is missing. The C workers are read from `target/c/<lib>/plain/certfuzz-worker`,
+  or `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`; the JVM workers are started as `java -Xmx<MIB>m
+  -XX:-CreateCoredumpOnCrash @target/java/<lib>/worker.args` (`--java-workers DIR` for another directory, `--java PATH`
+  for another `java`) in an environment without `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and
+  `CLASSPATH`. `--request-timeout SECS` (5, per verdict; a C worker's start has 10 s, a JVM worker's 30 s) and
+  `--memory-mib MIB` (1024, 0 for none) limit each worker: an address-space limit for a C worker, `-Xmx` for a JVM
+  worker, whose exhausted heap the driver reads as a resource kill (`MemoryLimit::Worker`).
 - `--show-choices`, `--list-targets`, and `--stats`, which prints the batches, requests and time per request of every
-  target on stderr.
+  target on stderr, and for a JVM worker how many of its rejects an unchecked exception made.
 - `--der-out DIR` writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each
   example; `--replay FILE` runs one. An unknown flag prints the usage.
 
@@ -440,6 +444,13 @@ hang, an exhausted heap, a fatal error of the JVM (a protocol violation: the JVM
 standard output), the stderr markers, every truncation and single-octet mutation of a session and the crafted
 violations of `c_worker.rs` against the Rust codec's reading of the same bytes, and random sessions whose answers must
 be octet for octet those of the C worker with its dummy shim.
+
+`adapters/rust/runner/tests/java_targets.rs` runs both flavours as the runner starts them, like `c_targets.rs`: the
+declarations, the field view of every key kind against `certfuzz::asn1`, serials, extensions, times and re-encoded
+names, trailing data, PEM and other input that does not start with a SEQUENCE, every declared algorithm and the RSA
+bounds, the failed verify of a TBS that is not DER, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500 per
+base certificate) that must not crash or restart a worker, and the differential over every built target, which must
+have no crash, timeout, resource kill or contract violation. It skips a flavour that is not built.
 
 ### Adapter protocol
 
