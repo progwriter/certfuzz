@@ -451,9 +451,14 @@ impl TargetModel {
         self.predict(case).and_then(|p| p.accept)
     }
 
-    /// What the model says the target answers, or `None` for a greedy
-    /// target whose selection is not modelled.
+    /// What the model says the target answers, or `None` for a target
+    /// without a model, whatever its builder: the generic rules of a
+    /// backtracking builder are not the rules of a library they were not
+    /// written for.
     fn predict(&self, case: &PathCase) -> Option<Prediction> {
+        if !self.modelled {
+            return None;
+        }
         let expected = expected_reachable(case)?;
         match self.builder {
             Builder::Backtracking => Some(self.backtracking(case, expected)),
@@ -1395,6 +1400,28 @@ mod tests {
         matches!(case.expected, Expectation::Reachable(_))
     }
 
+    /// A backtracking target of a name the classifier does not know gets
+    /// no prediction, so its divergences are explained by its features
+    /// alone and flagged, and it is never contradicted: an accept through
+    /// a CA without keyCertSign is feature-only, not a prediction of the
+    /// generic backtracking rules.
+    #[test]
+    fn an_unnamed_backtracking_target_gets_no_prediction() {
+        let case = find(2, 1, 0, |c| {
+            matches!(&c.expected, Expectation::Unreachable(l)
+                if l.len() == 1 && l[0].id == NO_KEY_CERT_SIGN)
+                && c.context.peer_name.is_none()
+        });
+        let other = TargetModel::of(&handshake("other", "", &[Feature::BacktrackingPathBuilder]));
+        assert!(!other.is_modelled());
+        assert_eq!(other.predicts_accept(&case), None);
+        assert!(!other.contradicts(&case, None));
+        assert_eq!(
+            other.explain_verdict(&case, None),
+            Explanation::FeatureOnly(vec![PathClass::KeyUsageIgnored])
+        );
+    }
+
     #[test]
     fn a_greedy_choice_among_namesakes_is_explained_for_a_greedy_builder_only() {
         let case = find(4, 0, 2, |c| {
@@ -1897,8 +1924,8 @@ mod tests {
         );
     }
 
-    /// The errors of webpki's search are webpki's: another backtracking
-    /// builder that checks keyUsage may refuse a CA without keyCertSign
+    /// The errors of webpki's search are webpki's: a model of another
+    /// backtracking builder that checks keyUsage lets it refuse a CA without keyCertSign
     /// for its keyUsage, which webpki ignores.
     #[test]
     fn another_backtracking_builder_has_the_reasons_of_the_rules() {
@@ -1907,11 +1934,16 @@ mod tests {
                 if l.len() == 1 && l[0].id == NO_KEY_CERT_SIGN)
                 && c.context.peer_name.is_none()
         });
-        let backtracking = TargetModel::of(&handshake(
-            "other",
-            "",
-            &[Feature::BacktrackingPathBuilder, Feature::KeyUsageCheck],
-        ));
+        // No such target has a model yet: the generic rules, as a model of
+        // one would use them.
+        let backtracking = TargetModel {
+            modelled: true,
+            ..TargetModel::of(&handshake(
+                "other",
+                "",
+                &[Feature::BacktrackingPathBuilder, Feature::KeyUsageCheck],
+            ))
+        };
         assert_eq!(backtracking.predicts_accept(&case), Some(false));
         let usage = rejected(RejectClass::Usage, "keyCertSign");
         assert!(!backtracking.contradicts(&case, Some(&usage)));
