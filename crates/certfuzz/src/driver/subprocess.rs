@@ -43,12 +43,16 @@
 //!
 //! # Deadlines
 //!
-//! [`SubprocessLimits::request_timeout`] bounds the wait for the HANDSHAKE and,
-//! in a batch, the wait for each VERDICT counted from the end of the previous
-//! one (or the sending of the BATCH). When it passes, the worker is killed
-//! and the request being processed is [`Outcome::Timeout`], which carries the
-//! configured deadline and not the time measured; the requests
-//! after it run on a new worker.
+//! [`SubprocessLimits::start_timeout`] bounds the wait for the worker's
+//! preamble and HANDSHAKE, counted from its start; a worker that misses it
+//! cannot be started. [`SubprocessLimits::request_timeout`] bounds, in a
+//! batch, the wait for each VERDICT counted from the end of the previous one
+//! (or the sending of the BATCH). The two are separate because a runtime
+//! such as a JVM takes far longer to start than to answer a request, and a
+//! deadline that fits the start would hide a hang for as long. When the
+//! request deadline passes, the worker is killed and the request being
+//! processed is [`Outcome::Timeout`], which carries the configured deadline
+//! and not the time measured; the requests after it run on a new worker.
 //!
 //! # Crashes
 //!
@@ -76,19 +80,25 @@
 //!
 //! # Memory
 //!
-//! With `memory_bytes`, the address-space limit (`RLIMIT_AS`) of the worker is
-//! set with `prlimit` right after it starts, before the HELLO is sent. Unless
+//! [`SubprocessLimits::memory`] says who bounds the worker's memory. With
+//! [`MemoryLimit::AddressSpace`], the address-space limit (`RLIMIT_AS`) of the
+//! worker is set with `prlimit` right after it starts, before the HELLO is
+//! sent. With [`MemoryLimit::Worker`] the worker bounds its own memory (a JVM
+//! given `-Xmx`, which cannot start under an address-space limit of the size
+//! of its heap: it reserves far more than it uses) and the driver sets no
+//! limit. With [`MemoryLimit::None`] nothing bounds it. Unless
 //! [`SubprocessLimits::core_dumps`] is set, so is `RLIMIT_CORE`, to 0, and the
 //! worker is told with [`NO_CORE_DUMPS`] to make itself not dumpable, which
 //! a pipe `core_pattern` needs (it ignores `RLIMIT_CORE`). A
 //! crash is reported as [`Outcome::Resource`] instead of `Crash` when
 //!
 //! - the worker was killed by SIGKILL without the driver sending it (the
-//!   kernel's out-of-memory killer, a cgroup limit), with or without
-//!   `memory_bytes`; or
-//! - `memory_bytes` is set and its stderr mentions an allocation failure
-//!   (see `ALLOCATION_FAILURES`), which is what Rust, C++ and the JVM print
-//!   before they abort on a failed allocation.
+//!   kernel's out-of-memory killer, a cgroup limit), whatever the
+//!   [`MemoryLimit`]; or
+//! - the memory is bounded ([`MemoryLimit::AddressSpace`] or
+//!   [`MemoryLimit::Worker`]) and the worker's stderr mentions an allocation
+//!   failure (see `ALLOCATION_FAILURES`), which is what Rust, C++ and the JVM
+//!   print before they abort on a failed allocation.
 //!
 //! Only what the worker wrote to stderr for the request counts, so a message
 //! printed for an earlier request cannot turn a later plain abort into a
@@ -108,8 +118,8 @@
 //!
 //! This is a heuristic: a worker that aborts without a message under the
 //! limit is a `Crash`, and one that prints such a message for another reason
-//! is a `Resource`. The limit is Linux-only; on other systems `spawn` refuses
-//! `memory_bytes`.
+//! is a `Resource`. The address-space limit is Linux-only; on other systems
+//! `spawn` refuses [`MemoryLimit::AddressSpace`].
 //!
 //! # Requests that do not run
 //!
@@ -177,13 +187,39 @@ const ALLOCATION_FAILURES: [&str; 6] = [
     "allocation failed",
 ];
 
+/// Who bounds the memory of a worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryLimit {
+    /// Nothing does: an allocation failure the worker reports is a crash.
+    #[default]
+    None,
+    /// The driver limits the worker's address space to this many bytes.
+    /// Linux only.
+    AddressSpace(u64),
+    /// The worker bounds its own memory (a JVM started with `-Xmx`); the
+    /// driver sets no limit and reads an allocation failure the worker
+    /// reports as [`Outcome::Resource`], as under
+    /// [`MemoryLimit::AddressSpace`].
+    Worker,
+}
+
+impl MemoryLimit {
+    /// Whether an allocation failure on stderr is a resource kill.
+    fn bounded(self) -> bool {
+        !matches!(self, MemoryLimit::None)
+    }
+}
+
 /// The limits of a [`Subprocess`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubprocessLimits {
-    /// The longest wait for the handshake and for each verdict.
+    /// The longest wait for the worker's preamble and handshake, from its
+    /// start.
+    pub start_timeout: Duration,
+    /// The longest wait for each verdict.
     pub request_timeout: Duration,
-    /// The address-space limit of the worker in bytes, or `None`. Linux only.
-    pub memory_bytes: Option<u64>,
+    /// Who bounds the worker's memory.
+    pub memory: MemoryLimit,
     /// Whether a crash of the worker may write a core file. Off by default,
     /// because the dump of a worker that exhausted its memory takes seconds
     /// and fills the disk: the worker is started with the last argument
@@ -208,8 +244,9 @@ pub struct SubprocessLimits {
 impl Default for SubprocessLimits {
     fn default() -> Self {
         SubprocessLimits {
+            start_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
-            memory_bytes: None,
+            memory: MemoryLimit::None,
             core_dumps: false,
             max_restarts: 64,
             max_frame: Limits::DEFAULT.max_frame,
@@ -236,7 +273,7 @@ pub enum SpawnError {
     /// The frame or batch limit is outside what a HELLO may carry.
     #[error("{0}")]
     Limits(#[from] InvalidLimits),
-    /// `memory_bytes` is set on a system without `prlimit`.
+    /// [`MemoryLimit::AddressSpace`] on a system without `prlimit`.
     #[error("a memory limit needs Linux")]
     MemoryLimitUnsupported,
     /// The worker died, reported an error or stayed silent before its
@@ -769,7 +806,7 @@ pub const NO_CORE_DUMPS: &str = "--no-core-dumps";
 
 /// Starts a worker, sets its limits and reads its handshake.
 fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Handshake), SpawnError> {
-    if limits.memory_bytes.is_some() && !cfg!(target_os = "linux") {
+    if matches!(limits.memory, MemoryLimit::AddressSpace(_)) && !cfg!(target_os = "linux") {
         return Err(SpawnError::MemoryLimitUnsupported);
     }
     cmd.stdin(Stdio::piped())
@@ -809,7 +846,7 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
         leader_gone: false,
         version: 0,
     };
-    if let Some(bytes) = limits.memory_bytes {
+    if let MemoryLimit::AddressSpace(bytes) = limits.memory {
         limit_memory(&session.child, bytes)?;
     }
     if !limits.core_dumps {
@@ -827,7 +864,7 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
         .spawn(move || keep_tail(stderr, &stderr_tx, &marks_tx, &stderr_total))?;
 
     let mut session = session;
-    let deadline = Instant::now() + limits.request_timeout;
+    let deadline = Instant::now() + limits.start_timeout;
     session.send(codec::encode_preamble().to_vec());
     // The driver speaks the version of the worker's preamble, which the reader
     // has checked to be one it implements; the HELLO names it.
@@ -837,7 +874,7 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
             return Err(lost_at_start(
                 lost,
                 "preamble",
-                limits.request_timeout,
+                limits.start_timeout,
                 &mut session,
             ));
         }
@@ -878,7 +915,7 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
             return Err(lost_at_start(
                 lost,
                 "handshake",
-                limits.request_timeout,
+                limits.start_timeout,
                 &mut session,
             ));
         }
@@ -1190,10 +1227,10 @@ fn exit_note(exit: &Exit) -> String {
 
 /// The outcome of a worker that ended on its own, `Resource` when the
 /// heuristic of the module documentation says it ran out of memory.
-fn ended(why: &str, exit: &Exit, memory_limit: bool) -> Outcome {
+fn ended(why: &str, exit: &Exit, memory_bounded: bool) -> Outcome {
     let detail = format!("{why}{}", exit_note(exit));
     let sigkill = !exit.killed && exit.status.is_some_and(is_sigkill);
-    let alloc = memory_limit && {
+    let alloc = memory_bounded && {
         let lower = exit.recent.to_lowercase();
         ALLOCATION_FAILURES.iter().any(|m| lower.contains(m))
     };
@@ -1294,7 +1331,7 @@ fn exchange(
 
     let caps = &handshake.capabilities;
     let timeout = limits.request_timeout;
-    let memory_limit = limits.memory_bytes.is_some();
+    let memory_bounded = limits.memory.bounded();
     let mut outcomes = Vec::with_capacity(count);
     let mut started = Instant::now();
     let fail = |outcomes: Vec<Outcome>, last: Outcome, replayable: bool| {
@@ -1352,7 +1389,7 @@ fn exchange(
             Ok(Incoming::Error(text)) => {
                 let exit = session.reap_since(mark);
                 let why = format!("the worker reported an error: {text}");
-                return fail(outcomes, ended(&why, &exit, memory_limit), true);
+                return fail(outcomes, ended(&why, &exit, memory_bounded), true);
             }
             Ok(Incoming::Handshake(_)) => Lost::Protocol("a second HANDSHAKE".to_owned()),
             Ok(Incoming::Other(ty)) => Lost::Protocol(format!("{ty:?} from the worker")),
@@ -1365,7 +1402,7 @@ fn exchange(
             }
             Lost::Closed(why) => {
                 let exit = session.reap_since(mark);
-                fail(outcomes, ended(&why, &exit, memory_limit), true)
+                fail(outcomes, ended(&why, &exit, memory_bounded), true)
             }
             Lost::Protocol(why) => {
                 session.kill();
@@ -1409,14 +1446,14 @@ fn exchange(
                     let exit = session.reap_since(mark);
                     let why =
                         format!("the worker reported an error after its last verdict: {text}");
-                    detail_of(&ended(&why, &exit, memory_limit))
+                    detail_of(&ended(&why, &exit, memory_bounded))
                 }
                 Ok(_) => "no BATCH_END after the last verdict".to_owned(),
                 Err(Lost::Deadline) => "no BATCH_END after the last verdict in time".to_owned(),
                 Err(Lost::Closed(why)) => {
                     let exit = session.reap_since(mark);
                     let why = format!("after its last verdict: {why}");
-                    detail_of(&ended(&why, &exit, memory_limit))
+                    detail_of(&ended(&why, &exit, memory_bounded))
                 }
                 Err(Lost::Protocol(why)) => format!("after its last verdict: {why}"),
             };

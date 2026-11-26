@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use certfuzz::driver::{STDERR_TAIL, SpawnError, Subprocess, SubprocessLimits};
+use certfuzz::driver::{MemoryLimit, STDERR_TAIL, SpawnError, Subprocess, SubprocessLimits};
 use certfuzz_adapter::{
     Outcome, PathContext, Reject, RejectClass, Request, Response, Verdict, Violation,
 };
@@ -227,7 +227,7 @@ fn stderr_is_kept_bounded() {
 #[test]
 fn unbounded_allocation_under_a_memory_limit_is_a_resource_kill() {
     let limits = SubprocessLimits {
-        memory_bytes: Some(256 << 20),
+        memory: MemoryLimit::AddressSpace(256 << 20),
         request_timeout: Duration::from_secs(10),
         ..limits()
     };
@@ -243,12 +243,89 @@ fn unbounded_allocation_under_a_memory_limit_is_a_resource_kill() {
 #[test]
 fn an_abort_without_an_allocation_message_is_a_crash_under_a_limit() {
     let limits = SubprocessLimits {
-        memory_bytes: Some(64 << 20),
+        memory: MemoryLimit::AddressSpace(64 << 20),
         ..limits()
     };
     let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
     let outcomes = driver.run(&[parse(b"abort")]);
     assert!(crash_detail(&outcomes[0]).contains("boom"));
+}
+
+/// The address-space line of the worker's `/proc/self/limits` under `memory`.
+fn address_space_limit(memory: MemoryLimit) -> String {
+    let limits = SubprocessLimits { memory, ..limits() };
+    let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
+    match driver.run(&[parse(b"as-limit-report")]).remove(0) {
+        Outcome::Returned(Verdict::Reject(Reject { detail, .. })) => detail,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A JVM cannot start under an address-space limit of its heap's size, so
+/// `Worker` must leave the limit alone: the worker inherits this process's.
+#[test]
+fn only_an_address_space_memory_limit_sets_rlimit_as() {
+    let own = std::fs::read_to_string("/proc/self/limits").expect("reads limits");
+    let own = own
+        .lines()
+        .find(|l| l.starts_with("Max address space"))
+        .expect("an address-space line");
+    assert_eq!(address_space_limit(MemoryLimit::None), own);
+    assert_eq!(address_space_limit(MemoryLimit::Worker), own);
+    let limited = address_space_limit(MemoryLimit::AddressSpace(256 << 20));
+    assert!(limited.contains(" 268435456 "), "{limited}");
+}
+
+/// The worker prints an allocation failure and aborts without allocating:
+/// whether that is a resource kill depends only on whether something bounds
+/// its memory.
+#[test]
+fn an_allocation_failure_is_a_resource_kill_only_when_the_memory_is_bounded() {
+    let outcome = |memory: MemoryLimit| {
+        let limits = SubprocessLimits { memory, ..limits() };
+        let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");
+        driver.run(&[parse(b"alloc-abort")]).remove(0)
+    };
+    for memory in [MemoryLimit::Worker, MemoryLimit::AddressSpace(256 << 20)] {
+        let got = outcome(memory);
+        let Outcome::Resource { detail } = &got else {
+            panic!("{memory:?}: {got:?}");
+        };
+        assert!(detail.contains("memory allocation of"), "{detail}");
+    }
+    let got = outcome(MemoryLimit::None);
+    assert!(
+        crash_detail(&got).contains("memory allocation of"),
+        "{got:?}"
+    );
+}
+
+/// A worker that warms up before its handshake (a JVM) needs a start
+/// deadline longer than the deadline of a request.
+#[test]
+fn a_slow_start_is_bounded_by_start_timeout_not_request_timeout() {
+    let limits = SubprocessLimits {
+        start_timeout: GENEROUS,
+        request_timeout: TIMEOUT,
+        ..SubprocessLimits::default()
+    };
+    let mut driver =
+        Subprocess::spawn(worker(&["--start-delay-ms", "1500"]), limits).expect("starts");
+    let outcomes = driver.run(&[parse(b"accept")]);
+    assert!(returned(&outcomes[0]), "{outcomes:?}");
+
+    let limits = SubprocessLimits {
+        start_timeout: TIMEOUT,
+        request_timeout: GENEROUS,
+        ..SubprocessLimits::default()
+    };
+    let started = Instant::now();
+    let slow = Subprocess::spawn(worker(&["--start-delay-ms", "60000"]), limits);
+    let Err(SpawnError::Failed(why)) = slow else {
+        panic!("{:?}", slow.map(|_| ()));
+    };
+    assert!(why.contains(&format!("within {TIMEOUT:?}")), "{why}");
+    assert!(started.elapsed() < GENEROUS, "{:?}", started.elapsed());
 }
 
 #[test]
@@ -744,7 +821,7 @@ fn a_worker_without_stderr_markers_is_not_waited_for_at_every_frame() {
 #[test]
 fn an_allocation_message_of_an_earlier_request_does_not_make_a_later_abort_a_resource_kill() {
     let limits = SubprocessLimits {
-        memory_bytes: Some(256 << 20),
+        memory: MemoryLimit::AddressSpace(256 << 20),
         ..limits()
     };
     let mut driver = Subprocess::spawn(worker(&[]), limits).expect("starts");

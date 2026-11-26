@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use certfuzz::diff::{Differential, Driver, Group, GroupKey, Kind, Report, Requirement};
 use certfuzz::driver::InProcess;
-use certfuzz::driver::{Subprocess, SubprocessLimits};
+use certfuzz::driver::{MemoryLimit, Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
 use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, Request};
@@ -279,8 +279,11 @@ impl Driver for Measured {
 fn subprocess_limits(options: &Options) -> SubprocessLimits {
     SubprocessLimits {
         request_timeout: Duration::from_secs(options.request_timeout_secs),
-        memory_bytes: (options.memory_mib > 0)
-            .then_some(options.memory_mib.saturating_mul(1 << 20)),
+        memory: if options.memory_mib > 0 {
+            MemoryLimit::AddressSpace(options.memory_mib.saturating_mul(1 << 20))
+        } else {
+            MemoryLimit::None
+        },
         ..SubprocessLimits::default()
     }
 }
@@ -374,7 +377,8 @@ pub struct Options {
     pub targets: Vec<String>,
     /// The directory the C workers are built into (`<dir>/<lib>/plain`).
     pub c_workers: Option<PathBuf>,
-    /// The deadline of a C worker's handshake and of each verdict, in seconds.
+    /// The deadline of each verdict of a C worker, in seconds; its start has
+    /// the default `start_timeout`.
     pub request_timeout_secs: u64,
     /// The address-space limit of a C worker in MiB; 0 for none.
     pub memory_mib: u64,
@@ -910,10 +914,13 @@ mod tests {
             (o.request_timeout_secs, o.memory_mib, o.stats),
             (2, 0, true)
         );
-        assert_eq!(subprocess_limits(&o).memory_bytes, None);
+        assert_eq!(subprocess_limits(&o).memory, MemoryLimit::None);
         let d = Options::default();
         assert_eq!((d.request_timeout_secs, d.memory_mib), (5, 1024));
-        assert_eq!(subprocess_limits(&d).memory_bytes, Some(1 << 30));
+        assert_eq!(
+            subprocess_limits(&d).memory,
+            MemoryLimit::AddressSpace(1 << 30)
+        );
         for bad in [
             &["--targets", "rust,go"][..],
             &["--targets", ""],

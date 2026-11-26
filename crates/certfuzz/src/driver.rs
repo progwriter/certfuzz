@@ -37,7 +37,9 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "driver-subprocess")]
 pub mod subprocess;
 #[cfg(feature = "driver-subprocess")]
-pub use subprocess::{NO_CORE_DUMPS, STDERR_TAIL, SpawnError, Subprocess, SubprocessLimits};
+pub use subprocess::{
+    MemoryLimit, NO_CORE_DUMPS, STDERR_TAIL, SpawnError, Subprocess, SubprocessLimits,
+};
 
 use certfuzz_adapter::{
     Adapter, CONTRACT_VERSION, Capabilities, Capability, Feature, Field, FieldView, Handshake, Op,

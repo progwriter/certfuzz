@@ -4,7 +4,7 @@
 //! It speaks the protocol with `certfuzz_adapter::codec` and does what the
 //! bytes of each request say: `accept`, `reject`, `abort`, `abort-once`,
 //! `hang`, `alloc`, `garbage`, `wrong-index`, `short`, `extra`, `exit`,
-//! `error`, `big-stderr`, `sigkill` and `alloc-message` (accepts after printing an allocation failure), `core-limit` (prints its core size limit and aborts), `core-limit-report` (rejects with its core size limit as the detail, without aborting), `abort-then-hang` (aborts the first time, hangs the replay), `end-crash` (answers, then aborts instead of ending the batch), `flood` (answers, ends the batch and
+//! `error`, `big-stderr`, `sigkill` and `alloc-message` (accepts after printing an allocation failure), `core-limit` (prints its core size limit and aborts), `core-limit-report` and `as-limit-report` (reject with the line of their core size or address-space limit as the detail, without aborting), `alloc-abort` (prints an allocation failure and aborts, without allocating), `abort-then-hang` (aborts the first time, hangs the replay), `end-crash` (answers, then aborts instead of ending the batch), `flood` (answers, ends the batch and
 //! then sends unsolicited verdicts of 100 KB for ever, counting them in the
 //! file `--state` with the extension `flood`), `reject-path`,
 //! `unsupported-path`, `unsupported-feature` and `path-ok` (verdicts with
@@ -23,7 +23,9 @@
 //! version it announces), `--path` (it declares the path operation with
 //! Ed25519 and `ReportsChain`), `--no-core-dumps` (it makes itself not
 //! dumpable, as the driver asks), `--no-stderr-markers` (it writes no stderr
-//! marker before its frames, as a worker that ignores spec section 9). The request `dumpable` is rejected with the
+//! marker before its frames, as a worker that ignores spec section 9),
+//! `--start-delay-ms N` (it waits that long after its preamble, before it
+//! reads the driver's, as a JVM that warms up). The request `dumpable` is rejected with the
 //! detail `dumpable N`, N its `PR_GET_DUMPABLE` state.
 
 use std::io::{self, Read, Write};
@@ -51,6 +53,7 @@ struct Args {
     preamble_version: u16,
     path: bool,
     no_core_dumps: bool,
+    start_delay: Duration,
 }
 
 fn parse_args() -> Args {
@@ -63,6 +66,7 @@ fn parse_args() -> Args {
         preamble_version: codec::PROTOCOL_VERSION,
         path: false,
         no_core_dumps: false,
+        start_delay: Duration::ZERO,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -78,6 +82,10 @@ fn parse_args() -> Args {
             }
             "--contract-version" => {
                 args.contract_version = it.next().and_then(|v| v.parse().ok()).expect("a number");
+            }
+            "--start-delay-ms" => {
+                let ms = it.next().and_then(|v| v.parse().ok()).expect("a number");
+                args.start_delay = Duration::from_millis(ms);
             }
             "--preamble-version" => {
                 args.preamble_version = it.next().and_then(|v| v.parse().ok()).expect("a number");
@@ -211,6 +219,7 @@ fn main() {
     preamble.extend_from_slice(&args.preamble_version.to_le_bytes());
     out.write_all(&preamble).expect("writes");
     out.flush().expect("flushes");
+    sleep(args.start_delay);
     let mut driver_preamble = [0; codec::PREAMBLE_LEN];
     input
         .read_exact(&mut driver_preamble)
@@ -374,22 +383,27 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
                     }),
                 );
             }
-            b"core-limit-report" => {
-                let limits = std::fs::read_to_string("/proc/self/limits").expect("reads limits");
-                let line = limits.lines().find(|l| l.starts_with("Max core file size"));
+            b"core-limit-report" | b"as-limit-report" => {
+                let which = if bytes == b"core-limit-report" {
+                    "Max core file size"
+                } else {
+                    "Max address space"
+                };
                 verdict(
                     out,
                     i,
                     Verdict::Reject(Reject {
                         class: RejectClass::Other,
-                        detail: line.expect("a core line").to_owned(),
+                        detail: limit_line(which),
                     }),
                 );
             }
             b"core-limit" => {
-                let limits = std::fs::read_to_string("/proc/self/limits").expect("reads limits");
-                let line = limits.lines().find(|l| l.starts_with("Max core file size"));
-                eprintln!("{}", line.expect("a core line"));
+                eprintln!("{}", limit_line("Max core file size"));
+                std::process::abort();
+            }
+            b"alloc-abort" => {
+                eprintln!("memory allocation of 1073741824 bytes failed");
                 std::process::abort();
             }
             b"abort-then-hang" => {
@@ -424,4 +438,11 @@ fn batch(requests: &[Request<'_>], state: Option<&Path>, out: &mut impl Write) -
         }
     }
     true
+}
+
+/// The line of `/proc/self/limits` that starts with `which`.
+fn limit_line(which: &str) -> String {
+    let limits = std::fs::read_to_string("/proc/self/limits").expect("reads limits");
+    let line = limits.lines().find(|l| l.starts_with(which));
+    line.expect("a limit line").to_owned()
 }
