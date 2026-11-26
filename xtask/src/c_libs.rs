@@ -10,7 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::{Outcome, specs};
+use crate::Outcome;
+use crate::pinned::{self, string_field};
 
 const MANIFEST: &str = "adapters/c/fetch.toml";
 const SRC_DIR: &str = "target/c/src";
@@ -41,47 +42,25 @@ impl Library {
     }
 }
 
-fn string_field(table: &toml::Table, key: &str, at: &str) -> Result<String, String> {
-    match table.get(key) {
-        Some(toml::Value::String(s)) if !s.is_empty() => Ok(s.clone()),
-        Some(_) => Err(format!("{at}: `{key}` must be a non-empty string")),
-        None => Err(format!("{at}: missing `{key}`")),
-    }
-}
-
 /// Parses the text of `fetch.toml`.
 pub fn parse_manifest(text: &str) -> Result<Vec<Library>, String> {
-    let doc: toml::Table = text.parse().map_err(|e| format!("{MANIFEST}: {e}"))?;
-    let Some(toml::Value::Array(entries)) = doc.get("library") else {
-        return Err(format!("{MANIFEST}: no [[library]] entries"));
-    };
-    let mut libs: Vec<Library> = Vec::new();
-    for (i, entry) in entries.iter().enumerate() {
+    let mut libs = Vec::new();
+    for (i, (pin, t)) in pinned::parse_entries(text, MANIFEST, "library")?
+        .into_iter()
+        .enumerate()
+    {
         let at = format!("{MANIFEST}: library #{}", i + 1);
-        let toml::Value::Table(t) = entry else {
-            return Err(format!("{at}: not a table"));
-        };
-        let lib = Library {
-            name: string_field(t, "name", &at)?,
-            version: string_field(t, "version", &at)?,
-            url: string_field(t, "url", &at)?,
-            sha256: string_field(t, "sha256", &at)?,
-            license: string_field(t, "license", &at)?,
+        libs.push(Library {
             probe_version: match t.get("probe-version") {
                 None => None,
-                Some(_) => Some(string_field(t, "probe-version", &at)?),
+                Some(_) => Some(string_field(&t, "probe-version", &at)?),
             },
-        };
-        if !specs::is_sha256(&lib.sha256) {
-            return Err(format!("{at}: `sha256` is not 64 hexadecimal digits"));
-        }
-        if !lib.url.starts_with("https://") {
-            return Err(format!("{at}: `url` must be https"));
-        }
-        if libs.iter().any(|l| l.name == lib.name) {
-            return Err(format!("{at}: duplicate library `{}`", lib.name));
-        }
-        libs.push(lib);
+            name: pin.name,
+            version: pin.version,
+            url: pin.url,
+            sha256: pin.sha256,
+            license: pin.license,
+        });
     }
     Ok(libs)
 }
@@ -90,19 +69,6 @@ pub fn load_manifest(root: &Path) -> Result<Vec<Library>, String> {
     let path = root.join(MANIFEST);
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     parse_manifest(&text)
-}
-
-/// Errors unless the file at `path` has the sha256 `expected`.
-fn verify(path: &Path, expected: &str) -> Result<(), String> {
-    let got = specs::sha256_file(path)?;
-    if got == expected {
-        Ok(())
-    } else {
-        Err(format!(
-            "{}: sha256 is {got}, expected {expected}",
-            path.display()
-        ))
-    }
 }
 
 /// What `fetch-c-libs` has to do for one library.
@@ -156,7 +122,7 @@ fn extract(lib: &Library, root: &Path) -> Result<(), String> {
 
 fn fetch_one(lib: &Library, root: &Path) -> Result<(), String> {
     let tarball = lib.tarball(root);
-    let verified = tarball.is_file() && verify(&tarball, &lib.sha256).is_ok();
+    let verified = pinned::is_verified(&tarball, &lib.sha256);
     let step = plan(verified, is_fetched(root, lib));
     if step == Step::Nothing {
         println!(
@@ -167,14 +133,7 @@ fn fetch_one(lib: &Library, root: &Path) -> Result<(), String> {
     }
     if step == Step::Download {
         println!("fetch-c-libs: downloading {}", lib.url);
-        let part = tarball.with_extension("gz.part");
-        fs::create_dir_all(root.join(SRC_DIR)).map_err(|e| e.to_string())?;
-        specs::download(&lib.url, &part)?;
-        if let Err(e) = verify(&part, &lib.sha256) {
-            let _ = fs::remove_file(&part);
-            return Err(e);
-        }
-        fs::rename(&part, &tarball).map_err(|e| format!("{}: {e}", tarball.display()))?;
+        pinned::download_verified(&lib.url, &lib.sha256, &tarball)?;
     }
     println!("fetch-c-libs: extracting {} {}", lib.name, lib.version);
     extract(lib, root)
@@ -273,18 +232,6 @@ license = "ISC"
     }
 
     #[test]
-    fn a_wrong_sha256_is_an_error_and_the_right_one_is_not() {
-        let dir = scratch("verify");
-        let file = dir.join("t.tar.gz");
-        fs::write(&file, b"hello\n").unwrap();
-        let hello = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03";
-        verify(&file, hello).unwrap();
-        let err = verify(&file, &"0".repeat(64)).unwrap_err();
-        assert!(err.contains(hello) && err.contains("expected"), "{err}");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn a_verified_tarball_and_a_matching_extraction_need_nothing() {
         assert_eq!(plan(false, true), Step::Download);
         assert_eq!(plan(false, false), Step::Download);
@@ -320,7 +267,7 @@ license = "ISC"
             .status()
             .unwrap();
         assert!(status.success());
-        let sha = specs::sha256_file(&file).unwrap();
+        let sha = crate::specs::sha256_file(&file).unwrap();
         (file, sha)
     }
 

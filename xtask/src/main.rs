@@ -14,6 +14,7 @@ mod fetch;
 mod java_adapters;
 mod labels;
 mod layers;
+mod pinned;
 mod release;
 mod specs;
 
