@@ -365,6 +365,10 @@ directory holds exactly its pinned jars: anything else in it, such as an older v
 is removed, so a class path built from it never mixes the two. It needs network access and curl, and `ci` never runs
 it. The Java workers that use the jars are not built yet.
 
+`fetch-specs`, `fetch-c-libs` and `fetch-java-libs` download with curl and retry a transient failure (a timeout, HTTP
+408, 429, 500, 502, 503 or 504) six times, waiting 1, 2, 4, ... 32 seconds or what the server's `Retry-After` asks,
+because Maven Central answers bursts with HTTP 429 for tens of seconds.
+
 `crates/certfuzz/tests/c_worker.rs` (feature `driver-subprocess`) runs the dummy worker through `driver::subprocess`,
 feeds the sanitized worker every truncation and single-octet mutation of a session, and compares what it does with the
 Rust codec's reading of the same bytes. `adapters/rust/runner/tests/c_targets.rs` runs the worker of each built library

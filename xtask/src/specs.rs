@@ -8,7 +8,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// Downloads `url` to `to` with curl.
+/// Downloads `url` to `to` with curl, retrying transient failures (a
+/// timeout, HTTP 408, 429, 500, 502, 503, 504): Maven Central answers bursts
+/// of requests with HTTP 429 for tens of seconds. Without `--retry-delay`,
+/// curl waits 1, 2, 4, ... seconds, or what a `Retry-After` header asks.
+/// Other errors are not retried (`--retry-all-errors` would make every
+/// missing file cost a minute).
 pub fn download(url: &str, to: &Path) -> Result<(), String> {
     let status = Command::new("curl")
         .args([
@@ -16,6 +21,8 @@ pub fn download(url: &str, to: &Path) -> Result<(), String> {
             "--silent",
             "--show-error",
             "--location",
+            "--retry",
+            "6",
             "--output",
         ])
         .arg(to)
