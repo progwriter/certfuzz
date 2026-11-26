@@ -157,6 +157,46 @@ fn fetch(jars: &[Jar], root: &Path) -> Result<(), String> {
     prune(jars, root)
 }
 
+/// A pinned jar of a flavour, present and verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub path: PathBuf,
+    /// `<name>-<version>.jar`.
+    pub file: String,
+    pub version: String,
+}
+
+/// The pinned jars of `flavour`, in manifest order, if each is present with
+/// its sha256; otherwise `Ok(Err(why))`. The outer error is a broken
+/// manifest.
+pub fn flavour_jars(root: &Path, flavour: &str) -> Result<Result<Vec<Verified>, String>, String> {
+    let jars = load_manifest(root)?;
+    Ok(verified(&jars, root, flavour))
+}
+
+fn verified(jars: &[Jar], root: &Path, flavour: &str) -> Result<Vec<Verified>, String> {
+    let mut out = Vec::new();
+    for jar in jars.iter().filter(|j| j.flavour == flavour) {
+        let path = jar.path(root);
+        if !path.is_file() {
+            return Err(format!(
+                "{} is not fetched (cargo xtask fetch-java-libs)",
+                path.display()
+            ));
+        }
+        pinned::verify(&path, &jar.pin.sha256)?;
+        out.push(Verified {
+            path,
+            file: jar.file_name(),
+            version: jar.pin.version.clone(),
+        });
+    }
+    if out.is_empty() {
+        return Err(format!("{MANIFEST} pins no jar of the flavour {flavour}"));
+    }
+    Ok(out)
+}
+
 pub fn run(root: &Path) -> Result<Outcome, String> {
     fetch(&load_manifest(root)?, root)?;
     println!("fetch-java-libs: ok");
@@ -374,6 +414,32 @@ license = "MIT"
         assert_eq!(listing(&fips_dir), ["fips-1.jar"]);
         assert_eq!(listing(&prov_dir), ["prov-1.jar", "util-1.jar"]);
         assert_eq!(fs::read(prov_dir.join("util-1.jar")).unwrap(), b"u");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_flavour_is_built_only_from_its_present_and_verified_jars() {
+        let _exec = crate::exec_lock();
+        let dir = scratch("java-verified");
+        let root = dir.join("root");
+        let jars = [
+            local_jar(&dir, "fips", "bc-fips", b"f"),
+            local_jar(&dir, "prov", "bcprov", b"p"),
+            local_jar(&dir, "util", "bcprov", b"u"),
+        ];
+        let err = verified(&jars, &root, "bcprov").unwrap_err();
+        assert!(err.contains("prov-1.jar is not fetched"), "{err}");
+        fetch(&jars, &root).unwrap();
+        let got = verified(&jars, &root, "bcprov").unwrap();
+        let files: Vec<&str> = got.iter().map(|v| v.file.as_str()).collect();
+        assert_eq!(files, ["prov-1.jar", "util-1.jar"]);
+        assert_eq!(got[0].path, flavour_dir(&root, "bcprov").join("prov-1.jar"));
+        assert_eq!(got[1].version, "1");
+        fs::write(jars[2].path(&root), b"changed").unwrap();
+        let err = verified(&jars, &root, "bcprov").unwrap_err();
+        assert!(err.contains("util-1.jar: sha256 is"), "{err}");
+        assert_eq!(verified(&jars, &root, "bc-fips").unwrap().len(), 1);
+        assert!(verified(&jars, &root, "other").is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

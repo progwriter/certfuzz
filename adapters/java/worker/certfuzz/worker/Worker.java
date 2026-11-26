@@ -199,8 +199,13 @@ public final class Worker {
         write(w.toArray());
     }
 
-    /** The class and message of a throwable and of its causes, for a Reject detail or an ERROR. */
-    static String describe(Throwable t) {
+    /**
+     * The class and message of a throwable and of its causes, for a Reject detail or an ERROR.
+     *
+     * @param t the throwable
+     * @return {@code class: message; caused by class: message ...}, at most eight deep
+     */
+    public static String describe(Throwable t) {
         StringBuilder s = new StringBuilder();
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         int depth = 0;

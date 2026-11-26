@@ -182,7 +182,7 @@ xtask                    cargo xtask: CI, layering checks, Duvet gate, spec, C l
 spec/adapter-protocol.md normative wire protocol specification
 adapters/rust            separate workspace: the Rust adapters and the certfuzz-rust runner
 adapters/c               C ABI header, generic C worker, dummy shim, AWS-LC/OpenSSL/BoringSSL shims, probe
-adapters/java            the pinned BouncyCastle jars (fetch.toml), the JVM worker and the dummy Java adapter
+adapters/java            the pinned BouncyCastle jars (fetch.toml), the JVM worker, the dummy and the BouncyCastle adapter
 .duvet                   Duvet configuration, pinned specification texts and snapshot
 docs/prior-work.md       the survey of prior work the design is based on
 ```
@@ -363,7 +363,7 @@ version, url, sha256, licence) from Maven Central into `target/java/libs/<flavou
 licence must be an SPDX identifier on the `[licenses] allow` list of `deny.toml` (all six are MIT). A flavour's
 directory holds exactly its pinned jars: anything else in it, such as an older version or a jar of the other flavour,
 is removed, so a class path built from it never mixes the two. It needs network access and curl, and `ci` never runs
-it. The Java workers that use the jars are not built yet.
+it.
 
 `fetch-specs`, `fetch-c-libs` and `fetch-java-libs` download with curl and retry a transient failure (a timeout, HTTP
 408, 429, 500, 502, 503 or 504) six times, waiting 1, 2, 4, ... 32 seconds or what the server's `Retry-After` asks,
@@ -406,6 +406,33 @@ among them one about an hsperfdata file of a reused pid),
 run go before the argfile: `java -Xmx<N>m -XX:-CreateCoredumpOnCrash @target/java/dummy/worker.args`, in an
 environment without `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and `CLASSPATH`. `ci` runs it as the
 `java-adapters` step, after `c-adapters` and before the tests.
+
+The BouncyCastle targets are `bc-fips` (bc-fips 2.0.0, the certified module, with bcutil-fips 2.0.8 and bcpkix-fips
+2.0.13; provider `BCFIPS` in its default mode, approved-only off) and `bcprov` (bcprov, bcutil and bcpkix-jdk18on
+1.87; provider `BC`). One adapter, `adapters/java/bc` (package `certfuzz.bc`), serves both; each flavour's `Main`
+(`adapters/java/bc-fips`, `adapters/java/bcprov`) holds what differs: the provider, the declaration and the start-up
+checks. `build-java-adapters` compiles the shared sources and the flavour's `Main` against that flavour's three jars
+only (a class path never holds both), adds `-Dorg.bouncycastle.fips.approved_only=false` to the argfile of `bc-fips`,
+and runs each flavour's `Main --probe` through its argfile: it must list exactly the pinned jars, with the versions of
+their manifests, and pass a self-test (the parse and verify of a built-in certificate). A flavour whose jars are not
+fetched, or do not match their sha256, is skipped with a note. The worker registers the provider at position 1 and
+passes it to every `getInstance`; `bc-fips` refuses to start (an ERROR after its preamble) if the module is in
+approved-only mode, which `JAVA_TOOL_OPTIONS` or a `java.security` file could switch on (the runner removes the
+former; the latter is not detected). Each start parses and verifies the built-in certificate, so that class loading
+and the module's self-tests are paid before the handshake.
+
+Both declare Parse and Verify, the fields Serial, Issuer, Subject, Validity and Extensions, and `RejectsTrailingData`.
+Parse is `CertificateFactory.generateCertificate`, then the accessors (bc-fips decodes lazily, so an accessor can
+throw); the adapter refuses an input that does not start with 0x30 (`generateCertificate` would read it as PEM) and
+octets after the certificate, which `generateCertificate` leaves in the stream. The names are BC's DER re-encoding
+(`Provenance::Reencoded`); the SPKI is not declared, since BC only gives a re-encoding of it and the protocol gives the
+field no provenance. Verify builds the issuer key with the `KeyFactory` that the SPKI's algorithm OID names and calls
+`X509Certificate.verify`, which, like BC's path validator, checks the signature over BC's DER re-encoding of the TBS,
+not the received octets: a TBS that is not DER fails verify even when it was signed over exactly its octets. The
+algorithms are those of OpenSSL with RSA up to 16384 bits for `bcprov` and up to 15360 bits, without ML-DSA, for
+`bc-fips`. A checked exception is a reject of the class of the step that threw it; an unchecked one (an accessor of
+bc-fips, a malformed BIT STRING) is a reject of class Other naming the exception, and only those are of class Other,
+so that a report can count them; `FipsUnapprovedOperationError` is a reject; any other `Error` is a crash.
 
 `crates/certfuzz/tests/java_worker.rs` (feature `driver-subprocess`) runs the dummy through `driver::subprocess` and
 over raw streams: the tables against the Rust ones, the views, rejects and exceptions, crashes and their replays, a

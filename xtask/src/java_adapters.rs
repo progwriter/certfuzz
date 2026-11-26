@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `build-java-adapters`: compiles the JVM worker of `adapters/java/worker`
-//! and the dummy adapter of `adapters/java/dummy` with `javac` into
-//! `target/java/worker` and `target/java/dummy/classes`, and writes
-//! `target/java/dummy/worker.args`, the `java @argfile` that starts the
-//! dummy with the fixed JVM flags.
+//! with `javac` into `target/java/worker`, then each adapter into
+//! `target/java/<adapter>/classes` and writes `target/java/<adapter>/worker.args`,
+//! the `java @argfile` that starts it with the fixed JVM flags: the dummy of
+//! `adapters/java/dummy`, and the BouncyCastle targets `bc-fips` and `bcprov`
+//! (the shared `adapters/java/bc` and the flavour's `Main`), each against its
+//! flavour's jars of `target/java/libs/<flavour>/` only, so that no class path
+//! holds both flavours. A flavour whose jars are not fetched or do not match
+//! their sha256 is skipped with a note and its old build removed. Each built
+//! flavour's `Main --probe` runs through its argfile and must name exactly the
+//! pinned jars, with the versions of their manifests, and pass its self-test.
 //!
 //! The flags make a run deterministic and its failures readable: one GC
 //! thread, an out-of-memory error that ends the JVM at once with its message
@@ -21,7 +27,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::Outcome;
+use crate::{Outcome, java_libs};
 
 const SOURCE_DIR: &str = "adapters/java";
 const OUT_ROOT: &str = "target/java";
@@ -56,17 +62,42 @@ const JVM_FLAGS: &[&str] = &[
     "-Duser.country=US",
 ];
 
-/// An adapter compiled against the worker: its sources under `SOURCE_DIR`,
-/// its main class.
+/// An adapter compiled against the worker: the directories of its sources
+/// under `SOURCE_DIR`, its main class, the flavour of `fetch.toml` whose jars
+/// it is compiled and run with, and its own JVM flags.
 struct Adapter {
     name: &'static str,
     main: &'static str,
+    sources: &'static [&'static str],
+    flavour: Option<&'static str>,
+    flags: &'static [&'static str],
 }
 
-const ADAPTERS: &[Adapter] = &[Adapter {
-    name: "dummy",
-    main: "certfuzz.dummy.Main",
-}];
+const ADAPTERS: &[Adapter] = &[
+    Adapter {
+        name: "dummy",
+        main: "certfuzz.dummy.Main",
+        sources: &["dummy"],
+        flavour: None,
+        flags: &[],
+    },
+    Adapter {
+        name: "bc-fips",
+        main: "certfuzz.bc.fips.Main",
+        sources: &["bc", "bc-fips"],
+        flavour: Some("bc-fips"),
+        // The default mode, whatever a security property file says; the
+        // worker checks it at start.
+        flags: &["-Dorg.bouncycastle.fips.approved_only=false"],
+    },
+    Adapter {
+        name: "bcprov",
+        main: "certfuzz.bc.prov.Main",
+        sources: &["bc", "bcprov"],
+        flavour: Some("bcprov"),
+        flags: &[],
+    },
+];
 
 /// The major version in the output of `javac -version` (`javac 21.0.13`) or
 /// `java -version` (`openjdk version "21.0.13" ...`, `java version "1.8.0_402"`).
@@ -193,12 +224,13 @@ fn quote(arg: &str) -> String {
     s
 }
 
-/// The argfile of a worker: the class path, the fixed flags and the main
-/// class, one quoted argument per line.
-fn args_file(classpath: &[PathBuf], crash: &Path, main: &str) -> String {
+/// The argfile of a worker: the class path, the fixed flags, the adapter's
+/// own flags and the main class, one quoted argument per line.
+fn args_file(classpath: &[PathBuf], crash: &Path, flags: &[&str], main: &str) -> String {
     let crash = crash.display().to_string();
     let mut args = vec!["-cp".to_owned(), join_classpath(classpath)];
     args.extend(JVM_FLAGS.iter().map(|f| f.replace("{crash}", &crash)));
+    args.extend(flags.iter().map(|f| (*f).to_owned()));
     args.push(main.to_owned());
     args.iter().map(|a| quote(a) + "\n").collect()
 }
@@ -219,18 +251,96 @@ pub fn run(root: &Path) -> Result<Outcome, String> {
     fs::create_dir_all(&crash).map_err(|e| format!("{}: {e}", crash.display()))?;
     for adapter in ADAPTERS {
         let dir = out.join(adapter.name);
+        let jars = match adapter.flavour {
+            None => Vec::new(),
+            Some(flavour) => match java_libs::flavour_jars(root, flavour)? {
+                Ok(jars) => jars,
+                Err(why) => {
+                    if dir.exists() {
+                        fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    }
+                    eprintln!(
+                        "warning: build-java-adapters: {} skipped: {why}",
+                        adapter.name
+                    );
+                    continue;
+                }
+            },
+        };
         let classes = dir.join("classes");
-        let sources = java_sources(&root.join(SOURCE_DIR).join(adapter.name))?;
-        javac(&sources, std::slice::from_ref(&worker), &classes)?;
+        let mut sources = Vec::new();
+        for sub in adapter.sources {
+            sources.extend(java_sources(&root.join(SOURCE_DIR).join(sub))?);
+        }
+        sources.sort();
+        let mut classpath = vec![worker.clone()];
+        classpath.extend(jars.iter().map(|j| j.path.clone()));
+        javac(&sources, &classpath, &classes)?;
+        classpath.insert(1, classes);
         let args = dir.join("worker.args");
         fs::write(
             &args,
-            args_file(&[worker.clone(), classes], &crash, adapter.main),
+            args_file(&classpath, &crash, adapter.flags, adapter.main),
         )
         .map_err(|e| format!("{}: {e}", args.display()))?;
+        if !jars.is_empty() {
+            let probe = probe(&args)?;
+            check_probe(&probe, &jars).map_err(|e| format!("{}: {e}\n{probe}", adapter.name))?;
+            let provider = probe.lines().next().unwrap_or_default();
+            println!(
+                "build-java-adapters: probe {}: {provider}, self-test ok",
+                adapter.name
+            );
+        }
         println!("build-java-adapters: {} ({})", adapter.name, args.display());
     }
     Ok(Outcome::Ran)
+}
+
+/// What `java @args --probe` prints.
+fn probe(args: &Path) -> Result<String, String> {
+    let out = Command::new("java")
+        .arg(format!("@{}", args.display()))
+        .arg("--probe")
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .env_remove("CLASSPATH")
+        .output()
+        .map_err(|e| format!("failed to run java: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "the probe of {} failed ({}): {}",
+            args.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    String::from_utf8(out.stdout).map_err(|_| "the probe printed non-UTF-8".to_owned())
+}
+
+/// The probe must list exactly the flavour's pinned jars (`jar <file>
+/// <version>`, the version of the jar's manifest) and end its self-test.
+fn check_probe(probe: &str, jars: &[java_libs::Verified]) -> Result<(), String> {
+    let mut listed: Vec<&str> = probe
+        .lines()
+        .filter_map(|l| l.strip_prefix("jar "))
+        .collect();
+    listed.sort_unstable();
+    let mut pinned: Vec<String> = jars
+        .iter()
+        .map(|j| format!("{} {}", j.file, j.version))
+        .collect();
+    pinned.sort();
+    if listed != pinned {
+        return Err(format!(
+            "the class path holds {listed:?}, but fetch.toml pins {pinned:?}"
+        ));
+    }
+    if !probe.lines().any(|l| l == "self-test ok") {
+        return Err("the probe did not pass its self-test".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -301,6 +411,7 @@ mod tests {
         let text = args_file(
             &[PathBuf::from("/a b/w"), PathBuf::from("/c\"d\\e")],
             Path::new("/t/crash"),
+            &["-Dflavour=1"],
             "x.Main",
         );
         let lines: Vec<&str> = text.lines().collect();
@@ -317,6 +428,7 @@ mod tests {
         ] {
             assert!(lines.contains(&quote(flag).as_str()), "{flag}");
         }
+        assert_eq!(lines[lines.len() - 2], "\"-Dflavour=1\"");
         assert_eq!(lines.last(), Some(&"\"x.Main\""));
         assert!(!text.contains("{crash}"));
     }
@@ -356,7 +468,7 @@ mod tests {
         let args = dir.join("worker.args");
         fs::write(
             &args,
-            args_file(std::slice::from_ref(&classes), &dir, "p.Main"),
+            args_file(std::slice::from_ref(&classes), &dir, &[], "p.Main"),
         )
         .unwrap();
         let out = Command::new("java")
@@ -370,6 +482,51 @@ mod tests {
             "UTC --no-core-dumps\n"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn pinned(file: &str, version: &str) -> java_libs::Verified {
+        java_libs::Verified {
+            path: PathBuf::from(file),
+            file: file.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_probe_must_list_exactly_the_pinned_jars_and_pass_its_self_test() {
+        let jars = [pinned("a-1.jar", "1"), pinned("b-2.jar", "2")];
+        let good = "provider P 1\njar b-2.jar 2\njar a-1.jar 1\nmode m\nself-test ok\n";
+        assert_eq!(check_probe(good, &jars), Ok(()));
+        for (bad, why) in [
+            ("jar a-1.jar 1\nself-test ok\n", "holds"),
+            (
+                "jar a-1.jar 1\njar b-2.jar 2\njar c-3.jar 3\nself-test ok\n",
+                "holds",
+            ),
+            ("jar a-1.jar 1\njar b-2.jar 2.1\nself-test ok\n", "holds"),
+            ("jar a-1.jar 1\njar b-2.jar 2\n", "self-test"),
+            (
+                "jar a-1.jar 1\njar b-2.jar 2\nself-test failed\n",
+                "self-test",
+            ),
+        ] {
+            let err = check_probe(bad, &jars).unwrap_err();
+            assert!(err.contains(why), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn each_flavour_is_built_from_the_shared_sources_and_its_own_jars() {
+        let flavours: Vec<_> = ADAPTERS.iter().filter(|a| a.flavour.is_some()).collect();
+        let names: Vec<&str> = flavours.iter().map(|a| a.name).collect();
+        assert_eq!(names, ["bc-fips", "bcprov"]);
+        for a in flavours {
+            assert_eq!(a.flavour, Some(a.name));
+            assert_eq!(a.sources, ["bc", a.name]);
+            for dir in a.sources {
+                assert!(java_sources(&crate::repo_root().join(SOURCE_DIR).join(dir)).is_ok());
+            }
+        }
     }
 
     #[test]

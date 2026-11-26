@@ -59,7 +59,7 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     ),
     (
         "build-java-adapters",
-        "build the JVM worker and the dummy Java adapter of adapters/java",
+        "build the JVM worker, the dummy and the BouncyCastle adapters of adapters/java",
     ),
     (
         "fetch-c-libs",
