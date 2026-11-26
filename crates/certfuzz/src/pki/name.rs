@@ -9,14 +9,14 @@ use crate::asn1::{
     teletex, universal, utf8,
 };
 
-pub(super) const EMPTY_ISSUER: Label = Label {
+pub(crate) const EMPTY_ISSUER: Label = Label {
     id: "pki.name.empty-issuer",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
 
-pub(super) const EMPTY_RDN: Label = Label {
+pub(crate) const EMPTY_RDN: Label = Label {
     id: "pki.name.empty-rdn",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"],
     kind: LabelKind::ValidDer,

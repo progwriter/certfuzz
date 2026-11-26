@@ -245,6 +245,7 @@ pub(crate) use chain_extra::{AKI_NAMES_DECOY, AMBIGUOUS_ISSUER};
 #[cfg(all(test, feature = "ed25519"))]
 pub(crate) use extensions::PATHLEN_WITHOUT_KEY_CERT_SIGN;
 pub(crate) use key_id::{AKI_MISSING, SKI_MISSING_IN_CA};
+pub(crate) use name::{EMPTY_ISSUER, EMPTY_RDN};
 
 #[cfg(doc)]
 use crate::asn1::LabelKind;
