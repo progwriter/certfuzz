@@ -224,8 +224,9 @@ impl WebpkiBudget {
         }
     }
 
-    /// The start of its error as the adapter reports it, as a one-text
-    /// slice for a [`Reason`].
+    /// The start of its error as the adapter reports it (its
+    /// `*_BUDGET_DETAIL`, which the adapters workspace tests against this),
+    /// as a one-text slice for a [`Reason`].
     const fn error(self) -> &'static [&'static str] {
         match self {
             Self::Signatures => &["MaximumSignatureChecksExceeded"],

@@ -12,10 +12,10 @@ use certfuzz::diff::{
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Anchor, ChainProfile, Expectation, Extra, KeyPool, PathCase};
 use certfuzz_adapter::{Handshake, Op, Outcome, Reject, RejectClass, Request, Verdict};
+use certfuzz_adapter_webpki::{
+    BUILD_BUDGET_DETAIL, NAME_CONSTRAINT_BUDGET_DETAIL, SIGNATURE_BUDGET_DETAIL,
+};
 use certfuzz_rust::InProcessDriver;
-
-const SIGNATURE_BUDGET: &str = "MaximumSignatureChecksExceeded";
-const CALL_BUDGET: &str = "MaximumPathBuildCallsExceeded";
 
 fn webpki() -> Differential<InProcessDriver> {
     let mut differential = certfuzz_rust::differential().expect("the targets start");
@@ -158,7 +158,7 @@ fn the_signature_budget_runs_out_where_the_model_says() {
     };
     let budget = Reject {
         class: RejectClass::Path,
-        detail: format!("{SIGNATURE_BUDGET} (webpki budget: 100 signature checks)"),
+        detail: SIGNATURE_BUDGET_DETAIL.to_owned(),
     };
     for (count, with_root, want) in [
         (98, true, None),
@@ -227,7 +227,7 @@ fn the_path_building_budget_runs_out_where_the_model_says() {
     };
     let budget = Reject {
         class: RejectClass::Path,
-        detail: format!("{CALL_BUDGET} (webpki budget: 200000 path-building calls)"),
+        detail: BUILD_BUDGET_DETAIL.to_owned(),
     };
     // 10 + 10*7 + ... + 10*7*7*11*6*5 = 200 000, and the same of
     // 3, 6, 10, 10, 10, 10 is 200 001.
@@ -249,6 +249,36 @@ fn the_path_building_budget_runs_out_where_the_model_says() {
             faked(&handshake, &case, other.clone()),
             [PathKind::ModelMismatch],
             "{copies:?}"
+        );
+    }
+}
+
+/// The model, which cannot depend on the adapter, knows webpki's budget
+/// errors by the start of the adapter's details: a search that ends for
+/// want of an issuer allows any Path reject but a budget's, so each
+/// detail of the adapter is a model mismatch there.
+#[test]
+fn the_model_knows_each_budget_detail_of_the_adapter() {
+    let base = find(
+        "chain;depth-max=1;defects-max=0;extras-max=0;kinds=ed25519",
+        |c| matches!(c.expected, Expectation::Reachable(_)),
+    );
+    let case = with_anchors(&base, Vec::new());
+    let handshake = webpki().handshakes()[0].clone();
+    let path = |detail: &str| Reject {
+        class: RejectClass::Path,
+        detail: detail.to_owned(),
+    };
+    assert_eq!(faked(&handshake, &case, path("UnknownIssuer")), []);
+    for detail in [
+        SIGNATURE_BUDGET_DETAIL,
+        BUILD_BUDGET_DETAIL,
+        NAME_CONSTRAINT_BUDGET_DETAIL,
+    ] {
+        assert_eq!(
+            faked(&handshake, &case, path(detail)),
+            [PathKind::ModelMismatch],
+            "{detail}"
         );
     }
 }
