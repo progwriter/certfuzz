@@ -97,12 +97,31 @@ fn part_path(path: &Path) -> PathBuf {
 /// `dest` only once its sha256 is `sha256`; on a mismatch it is deleted, so
 /// `dest` is never a file that has not been verified.
 pub fn download_verified(url: &str, sha256: &str, dest: &Path) -> Result<(), String> {
+    place_verified(sha256, dest, |part| specs::download(url, part))
+}
+
+/// Copies the file `src` to `dest` as [`download_verified`] downloads, so
+/// `dest` is never a file that has not been verified.
+pub fn copy_verified(src: &Path, sha256: &str, dest: &Path) -> Result<(), String> {
+    place_verified(sha256, dest, |part| {
+        fs::copy(src, part)
+            .map(drop)
+            .map_err(|e| format!("{}: {e}", src.display()))
+    })
+}
+
+/// Writes `<dest>.part` with `write`, then renames it over `dest` if its
+/// sha256 is `sha256`, else deletes it.
+fn place_verified(
+    sha256: &str,
+    dest: &Path,
+    write: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let part = part_path(dest);
-    specs::download(url, &part)?;
-    if let Err(e) = verify(&part, sha256) {
+    if let Err(e) = write(&part).and_then(|()| verify(&part, sha256)) {
         let _ = fs::remove_file(&part);
         return Err(e);
     }
@@ -164,6 +183,26 @@ mod tests {
         assert!(err.contains("expected"), "{err}");
         assert!(!part_path(&dest).exists());
         assert_eq!(fs::read(&dest).unwrap(), b"old");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_verified_copy_replaces_the_destination_and_a_mismatched_one_does_not() {
+        let dir = scratch("pinned-copy");
+        let src = dir.join("src");
+        fs::write(&src, b"hello\n").unwrap();
+        let dest = dir.join("out/f.jar");
+        copy_verified(&src, HELLO, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"hello\n");
+        assert!(!part_path(&dest).exists());
+        fs::write(&dest, b"old").unwrap();
+        let err = copy_verified(&src, &"0".repeat(64), &dest).unwrap_err();
+        assert!(err.contains("expected"), "{err}");
+        assert!(!part_path(&dest).exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        let err = copy_verified(&dir.join("missing"), HELLO, &dest).unwrap_err();
+        assert!(err.contains("missing"), "{err}");
+        assert!(!part_path(&dest).exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

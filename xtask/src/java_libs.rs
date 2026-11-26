@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `fetch-java-libs`: download the jars pinned in `adapters/java/fetch.toml`
-//! into `target/java/libs/<flavour>/`.
+//! into `target/java/libs/<flavour>/`, or with `--from DIR` copy those that
+//! `DIR` holds as `<name>-<version>.jar` (for a host that a repository
+//! rate-limits).
 //!
 //! Each jar is checked against its sha256 before it is placed, and its licence
 //! against the allowlist of `deny.toml`. A flavour's directory holds exactly
@@ -141,7 +143,9 @@ fn prune(jars: &[Jar], root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn fetch(jars: &[Jar], root: &Path) -> Result<(), String> {
+/// Places every jar that is not present and verified: copied from `from`
+/// if that directory holds it with its sha256, else downloaded.
+fn fetch(jars: &[Jar], root: &Path, from: Option<&Path>) -> Result<(), String> {
     for jar in jars {
         let path = jar.path(root);
         if pinned::is_verified(&path, &jar.pin.sha256) {
@@ -149,7 +153,25 @@ fn fetch(jars: &[Jar], root: &Path) -> Result<(), String> {
                 "fetch-java-libs: {} {} present ({})",
                 jar.pin.name, jar.pin.version, jar.pin.license
             );
-        } else {
+            continue;
+        }
+        let local = from.map(|dir| dir.join(jar.file_name()));
+        let copied = match &local {
+            Some(src) if src.is_file() => {
+                match pinned::copy_verified(src, &jar.pin.sha256, &path) {
+                    Ok(()) => {
+                        println!("fetch-java-libs: copied {}", src.display());
+                        true
+                    }
+                    Err(e) => {
+                        println!("fetch-java-libs: not taken: {e}");
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !copied {
             println!("fetch-java-libs: downloading {}", jar.pin.url);
             pinned::download_verified(&jar.pin.url, &jar.pin.sha256, &path)?;
         }
@@ -197,8 +219,14 @@ fn verified(jars: &[Jar], root: &Path, flavour: &str) -> Result<Vec<Verified>, S
     Ok(out)
 }
 
-pub fn run(root: &Path) -> Result<Outcome, String> {
-    fetch(&load_manifest(root)?, root)?;
+/// Fetches the pinned jars, from the directory `from` where it holds them.
+pub fn run(root: &Path, from: Option<&Path>) -> Result<Outcome, String> {
+    if let Some(dir) = from
+        && !dir.is_dir()
+    {
+        return Err(format!("--from {}: not a directory", dir.display()));
+    }
+    fetch(&load_manifest(root)?, root, from)?;
     println!("fetch-java-libs: ok");
     Ok(Outcome::Ran)
 }
@@ -410,7 +438,7 @@ license = "MIT"
         fs::write(fips_dir.join("fips-0.jar"), b"old").unwrap();
         fs::write(fips_dir.join("prov-1.jar"), b"p").unwrap();
         fs::write(prov_dir.join("util-1.jar.part"), b"u").unwrap();
-        fetch(&jars, &root).unwrap();
+        fetch(&jars, &root, None).unwrap();
         assert_eq!(listing(&fips_dir), ["fips-1.jar"]);
         assert_eq!(listing(&prov_dir), ["prov-1.jar", "util-1.jar"]);
         assert_eq!(fs::read(prov_dir.join("util-1.jar")).unwrap(), b"u");
@@ -429,7 +457,7 @@ license = "MIT"
         ];
         let err = verified(&jars, &root, "bcprov").unwrap_err();
         assert!(err.contains("prov-1.jar is not fetched"), "{err}");
-        fetch(&jars, &root).unwrap();
+        fetch(&jars, &root, None).unwrap();
         let got = verified(&jars, &root, "bcprov").unwrap();
         let files: Vec<&str> = got.iter().map(|v| v.file.as_str()).collect();
         assert_eq!(files, ["prov-1.jar", "util-1.jar"]);
@@ -450,7 +478,7 @@ license = "MIT"
         let root = dir.join("root");
         let mut jar = local_jar(&dir, "fips", "bc-fips", b"f");
         jar.pin.sha256 = "0".repeat(64);
-        let err = fetch(std::slice::from_ref(&jar), &root).unwrap_err();
+        let err = fetch(std::slice::from_ref(&jar), &root, None).unwrap_err();
         assert!(err.contains("expected"), "{err}");
         assert_eq!(
             listing(&flavour_dir(&root, "bc-fips")),
@@ -466,17 +494,55 @@ license = "MIT"
         let root = dir.join("root");
         let jar = local_jar(&dir, "prov", "bcprov", b"p");
         let jars = std::slice::from_ref(&jar);
-        fetch(jars, &root).unwrap();
+        fetch(jars, &root, None).unwrap();
         let src = dir.join("src-prov");
         fs::remove_file(&src).unwrap();
-        fetch(jars, &root).unwrap();
+        fetch(jars, &root, None).unwrap();
         assert_eq!(fs::read(jar.path(&root)).unwrap(), b"p");
 
         fs::write(jar.path(&root), b"junk").unwrap();
-        assert!(fetch(jars, &root).is_err());
+        assert!(fetch(jars, &root, None).is_err());
         fs::write(&src, b"p").unwrap();
-        fetch(jars, &root).unwrap();
+        fetch(jars, &root, None).unwrap();
         assert_eq!(fs::read(jar.path(&root)).unwrap(), b"p");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    /// With `--from`, a jar the directory holds with its sha256 is copied and
+    /// not downloaded; one whose copy there does not match is downloaded,
+    /// and so is one the directory lacks.
+    #[test]
+    fn jars_are_taken_from_a_local_directory_before_they_are_downloaded() {
+        let _exec = crate::exec_lock();
+        let dir = scratch("java-from");
+        let root = dir.join("root");
+        let from = dir.join("from");
+        fs::create_dir_all(&from).unwrap();
+        let jars = [
+            local_jar(&dir, "fips", "bc-fips", b"f"),
+            local_jar(&dir, "prov", "bcprov", b"p"),
+            local_jar(&dir, "util", "bcprov", b"u"),
+        ];
+        // The copy of fips is good, its download gone; the one of prov is
+        // corrupted; util has none.
+        fs::write(from.join("fips-1.jar"), b"f").unwrap();
+        fs::remove_file(dir.join("src-fips")).unwrap();
+        fs::write(from.join("prov-1.jar"), b"junk").unwrap();
+        fetch(&jars, &root, Some(&from)).unwrap();
+        for (jar, content) in jars.iter().zip([b"f", b"p", b"u"]) {
+            assert_eq!(fs::read(jar.path(&root)).unwrap(), content);
+        }
+        assert_eq!(
+            listing(&flavour_dir(&root, "bcprov")),
+            ["prov-1.jar", "util-1.jar"]
+        );
+        assert_eq!(fs::read(from.join("prov-1.jar")).unwrap(), b"junk");
+        // Without the directory the missing download is an error.
+        let again = dir.join("again");
+        assert!(fetch(&jars, &again, None).is_err());
+        assert!(matches!(
+            run(&root, Some(&dir.join("absent"))),
+            Err(e) if e.contains("not a directory")
+        ));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

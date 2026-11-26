@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Repository automation, invoked as `cargo xtask <subcommand>`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod adapters;
@@ -67,7 +67,7 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     ),
     (
         "fetch-java-libs",
-        "download and verify the pinned BouncyCastle jars",
+        "download and verify the pinned BouncyCastle jars (--from DIR: copy verified ones from DIR first)",
     ),
     ("ci", "run the full local CI pipeline"),
 ];
@@ -135,7 +135,16 @@ fn main() -> ExitCode {
         Some("build-c-adapters") => report(c_adapters::run(&repo_root())),
         Some("fetch-c-libs") => report(c_libs::run(&repo_root())),
         Some("build-java-adapters") => report(java_adapters::run(&repo_root())),
-        Some("fetch-java-libs") => report(java_libs::run(&repo_root())),
+        Some("fetch-java-libs") => match (args.next(), args.next(), args.next()) {
+            (None, _, _) => report(java_libs::run(&repo_root(), None)),
+            (Some(flag), Some(dir), None) if flag == "--from" => {
+                report(java_libs::run(&repo_root(), Some(Path::new(&dir))))
+            }
+            _ => {
+                eprintln!("usage: cargo xtask fetch-java-libs [--from DIR]");
+                ExitCode::FAILURE
+            }
+        },
         Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");

@@ -372,7 +372,8 @@ version, url, sha256, licence) from Maven Central into `target/java/libs/<flavou
 licence must be an SPDX identifier on the `[licenses] allow` list of `deny.toml` (all six are MIT). A flavour's
 directory holds exactly its pinned jars: anything else in it, such as an older version or a jar of the other flavour,
 is removed, so a class path built from it never mixes the two. It needs network access and curl, and `ci` never runs
-it.
+it. On a host that Maven Central rate-limits, `--from DIR` first copies each missing jar that `DIR` holds as
+`<name>-<version>.jar` with its pinned sha256 (a copy that does not match is left alone and the jar is downloaded).
 
 `fetch-specs`, `fetch-c-libs` and `fetch-java-libs` download with curl and retry a transient failure (a timeout, HTTP
 408, 429, 500, 502, 503 or 504) six times, waiting 1, 2, 4, ... 32 seconds or what the server's `Retry-After` asks,
