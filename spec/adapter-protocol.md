@@ -307,7 +307,9 @@ decoder refuses it, for an unsupported critical extension say) is left out, as i
 answers as it would without it; a leaf that it cannot decode is a Reject, of the class of the decoder's error.
 
 The time is any `i64`, before the epoch included; certfuzz generates times after it. A target whose library cannot
-represent a negative time MAY reject the request, with a detail that starts with `shim:` (5.4).
+represent a negative time MAY reject the request, with a detail that starts with `shim:` (5.4). So MAY a target whose
+library cannot represent the time because it overflows there (a library that counts milliseconds in an `i64`, for
+one, cannot represent a time beyond ±`i64::MAX` / 1000 seconds), with a reject of class Time.
 
 The `context` of the request is the `bytes` that ends it: a sequence of optional items, each
 
