@@ -489,6 +489,49 @@ fn bc_fips_refuses_to_start_in_approved_only_mode() {
     assert!(text.contains("bc-fips is in approved-only mode"), "{text}");
 }
 
+/// What can switch bc-fips to approved-only mode past the argfile's
+/// `-Dorg.bouncycastle.fips.approved_only=false` (`JVM_ENVIRONMENT`): the
+/// property itself cannot, given in `JAVA_TOOL_OPTIONS` or
+/// `JDK_JAVA_OPTIONS` (the argfile's comes later and wins), but a
+/// `java.security` file that sets it, named by
+/// `-Djava.security.properties`, can, and the worker's start check then
+/// refuses to start.
+#[test]
+fn only_a_security_file_switches_bc_fips_to_approved_only_mode() {
+    let Some(path) = args_file("bc-fips") else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("certfuzz-security-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("creates");
+    let file = dir.join("approved.security");
+    std::fs::write(&file, "org.bouncycastle.fips.approved_only=true\n").expect("writes");
+    let limits = || SubprocessLimits {
+        start_timeout: Duration::from_secs(60),
+        ..SubprocessLimits::default()
+    };
+    let property = "-Dorg.bouncycastle.fips.approved_only=true".to_owned();
+    let security = format!("-Djava.security.properties={}", file.display());
+    let started = |var: &str, value: &str| {
+        let mut cmd = java_command(&Options::default(), &path);
+        cmd.env(var, value);
+        Subprocess::spawn(cmd, limits())
+    };
+    for var in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"] {
+        let driver = started(var, &property).expect("starts in the default mode");
+        assert!(
+            driver.handshake().build.contains("approved-only off"),
+            "{var}: {}",
+            driver.handshake().build
+        );
+    }
+    let refused = started("JAVA_TOOL_OPTIONS", &security);
+    std::fs::remove_dir_all(&dir).expect("cleans up");
+    let Err(SpawnError::Failed(text)) = refused else {
+        panic!("{:?}", refused.map(|d| d.handshake().clone()));
+    };
+    assert!(text.contains("bc-fips is in approved-only mode"), "{text}");
+}
+
 // ---- Parse ----
 
 #[test]

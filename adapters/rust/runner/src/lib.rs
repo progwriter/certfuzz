@@ -195,9 +195,13 @@ pub fn java_targets() -> Vec<(String, &'static str)> {
         .collect()
 }
 
-/// The variables that add options to every JVM or change its class path
-/// (`JAVA_TOOL_OPTIONS` can switch bc-fips to approved-only mode), which the
-/// runner removes from the environment of a JVM worker.
+/// The variables that add options to every JVM or change its class path,
+/// which the runner removes from the environment of a JVM worker. The
+/// argfile of bc-fips sets `-Dorg.bouncycastle.fips.approved_only=false`
+/// after the options of these variables, so the same property given in
+/// them does not switch bc-fips to approved-only mode, but a
+/// `-Djava.security.properties=<file>` whose file sets it does (and the
+/// worker's start check then refuses to start).
 pub const JVM_ENVIRONMENT: [&str; 4] = [
     "JAVA_TOOL_OPTIONS",
     "JDK_JAVA_OPTIONS",

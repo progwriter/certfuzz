@@ -426,9 +426,11 @@ and runs each flavour's `Main --probe` through its argfile: it must list exactly
 their manifests, and pass a self-test (the parse and verify of a built-in certificate). A flavour whose jars are not
 fetched, or do not match their sha256, is skipped with a note. The worker registers the provider at position 1 and
 passes it to every `getInstance`; `bc-fips` refuses to start (an ERROR after its preamble) if the module is in
-approved-only mode, which `JAVA_TOOL_OPTIONS` or a `java.security` file could switch on (the runner removes the
-former; the latter is not detected). Each start parses and verifies the built-in certificate, so that class loading
-and the module's self-tests are paid before the handshake.
+approved-only mode. The argfile's `-Dorg.bouncycastle.fips.approved_only=false` comes after the options of
+`JAVA_TOOL_OPTIONS` and `JDK_JAVA_OPTIONS`, so the same property given there does not switch the mode, but a security
+properties file that sets it does, such as one that `-Djava.security.properties=<file>` names (the runner removes those
+variables, and the start check refuses the mode). Each start parses and verifies the built-in certificate, so that
+class loading and the module's self-tests are paid before the handshake.
 
 Both declare Parse, Verify and Path, the fields Serial, Issuer, Subject, Validity and Extensions, and
 `RejectsTrailingData`.
