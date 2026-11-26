@@ -171,7 +171,7 @@ public final class Ids {
         BACKTRACKING_PATH_BUILDER(19),
         /** Reports the chain it built. */
         REPORTS_CHAIN(20),
-        /** Takes as issuers only certificates whose subject key identifier is the authorityKeyIdentifier. */
+        /** Takes as intermediates only certificates whose subject key identifier is the authorityKeyIdentifier. */
         AKID_ISSUER_MATCHING(21);
 
         /** The wire id. */

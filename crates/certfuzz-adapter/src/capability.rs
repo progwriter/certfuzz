@@ -276,9 +276,11 @@ pub enum Feature {
     /// The target takes as issuer candidates only the certificates whose
     /// subject key identifier is the authorityKeyIdentifier of the
     /// certificate it builds from (when both are present), not every
-    /// certificate of the issuer's name. Descriptive: such a target rejects
-    /// a path whose AKI names another key of the issuer's name, where a
-    /// target that matches by name alone may find the real issuer.
+    /// certificate of the issuer's name, among the intermediates; whether
+    /// it matches an anchor that way too is not declared (spec 6.5).
+    /// Descriptive: such a target rejects a path whose AKI names another
+    /// key of the issuer's name, where a target that matches by name alone
+    /// may find the real issuer.
     AkidIssuerMatching,
 }
 

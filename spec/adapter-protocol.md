@@ -429,7 +429,7 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 18 | CaCertAsAnchor               | the target accepts as an anchor a CA certificate that is not self-signed, without asking for its issuer           |
 | 19 | BacktrackingPathBuilder      | the target tries other issuers when the first leads nowhere, so the order of the pool does not decide the verdict |
 | 20 | ReportsChain                 | an accepted path request reports the chain the target built                                                       |
-| 21 | AkidIssuerMatching           | the target takes as issuers only certificates whose subject key identifier is the authorityKeyIdentifier          |
+| 21 | AkidIssuerMatching           | the target takes as intermediates only certificates whose subject key identifier is the authorityKeyIdentifier    |
 
 Features 2 to 21 are in version 2 and later. Features 2 to 6, 8 and 9 gate the items of a path request (5.7); the
 others describe how the target builds and checks a path, and the driver never withholds a request because of them.
@@ -441,9 +441,11 @@ anchor certificate itself: a target that declares one rejects a path whose ancho
 does not, both answers are expected (many targets trust an anchor as given). `AnchorOfferedAsIntermediate` (17) is about
 a certificate whose index is in both lists of a request; `CaCertAsAnchor` (18) about an anchor whose certificate is not
 self-signed. `AkidIssuerMatching` (21) is about a certificate whose authorityKeyIdentifier names another key of its
-issuer's name: a target that declares it does not take the issuer that signed it, and one that matches by name alone
-may. `KeyUsageCheck` (7) is about the CAs of a path only: whether a target checks the leaf's keyUsage against the
-purpose (digitalSignature for server authentication, say) is not declared, and both answers are expected.
+issuer's name: a target that declares it does not take an intermediate that signed it, and one that matches by name
+alone may. The feature says nothing of anchors: a target that declares it may match an anchor by the
+authorityKeyIdentifier too, or by name and signature alone. `KeyUsageCheck` (7) is about the CAs of a path only:
+whether a target checks the leaf's keyUsage against the purpose (digitalSignature for server authentication, say) is not
+declared, and both answers are expected.
 
 ### 6.6 Reject classes
 

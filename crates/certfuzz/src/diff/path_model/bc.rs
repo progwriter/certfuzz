@@ -477,6 +477,9 @@ impl Walk<'_> {
             matches!((self.graph.edges.get(parent), self.graph.edges.get(head)),
                 (Some(p), Some(c)) if p.parts.tbs.subject == c.parts.tbs.issuer)
         };
+        // Anchors are matched by name and signature alone, whatever
+        // `rules.akid`: bc-fips sets the AKI selector in findIssuerCerts,
+        // which searches the stores, not in findTrustAnchor.
         let keyless = |edge: usize| self.keyless.get(edge) == Some(&true);
         let (unread, verifying): (Vec<usize>, Vec<usize>) = self
             .anchors
