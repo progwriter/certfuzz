@@ -7,6 +7,7 @@ import certfuzz.worker.FieldView.Name;
 import certfuzz.worker.FieldView.Time;
 import certfuzz.worker.FieldView.Validity;
 import certfuzz.worker.Handshake;
+import certfuzz.worker.Handshake.SigAlgEntry;
 import certfuzz.worker.Ids;
 import certfuzz.worker.Ids.Feature;
 import certfuzz.worker.Ids.Field;
@@ -36,6 +37,7 @@ import java.util.Base64;
 import java.util.Date;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.bouncycastle.asn1.ASN1InputStream;
@@ -58,7 +60,7 @@ import org.bouncycastle.asn1.x509.TBSCertificate;
  * <p>Started with {@value #RECEIVED_TBS}, the adapter is the flavour's {@code +received-tbs} sibling: Verify only, over
  * the TBS octets as received, which it cuts out of the input with BC's own reader and verifies with bcpkix's
  * {@code JcaContentVerifierProviderBuilder}, so that a case it accepts and the plain flavour rejects isolates BC's
- * re-encoding of the TBS from its cryptography.
+ * re-encoding of the TBS from its cryptography. Path is {@link BcPath}.
  *
  * <p>A checked exception is a Reject of the class of the step that threw it; an unchecked one is a Reject of class
  * Other naming the exception (and only such a Reject is of class Other, so a report can count them); an {@link Error}
@@ -77,6 +79,9 @@ public final class Bc implements Adapter {
                     + "FATCDZIL3Wm4PH9gb2UZXYTZVYhQMB8GA1UdIwQYMBaAFATCDZIL3Wm4PH9gb2UZXYTZVYhQMA8GA1UdEwEB/wQFMAMBAf8wCgYI"
                     + "KoZIzj0EAwIDSAAwRQIhAJr5eat4X7g+NrVA5QmvFnZDfU+ZFsT1JmfD/+kQCFXBAiADb28Lo3PzGDkNrysuK3YjARVInPYl/3dD"
                     + "EdIKfjgSxQ==");
+
+    /** A time within the validity of {@link #WARM_UP}: 2027-01-01T00:00:00Z. */
+    private static final long WARM_UP_TIME = 1_798_761_600L;
 
     /** The argument that makes {@link #main} print the probe instead of running the worker. */
     public static final String PROBE = "--probe";
@@ -118,7 +123,8 @@ public final class Bc implements Adapter {
                 + "; jars " + jars + "; " + flavour.mode()
                 + (receivedTbs
                         ? "; verify over received TBS: JcaContentVerifierProviderBuilder over the TBS octets of the input"
-                        : "; verify: X509Certificate.verify (over BC's DER re-encoding of the TBS)");
+                        : "; verify: X509Certificate.verify (over BC's DER re-encoding of the TBS)"
+                                + "; path: CertPathBuilder PKIX, policy constraints always enforced");
         selfTest();
     }
 
@@ -183,11 +189,25 @@ public final class Bc implements Adapter {
             throw new IllegalStateException(
                     "self-test: the verify over the received TBS of the built-in certificate gave " + received);
         }
+        Request.Path path = new Request.Path(List.of(WARM_UP), 0, new int[0], new int[] {0},
+                new Request.PathContext(WARM_UP_TIME, null, null, OptionalInt.empty(), null));
+        Verdict built = runPath(path);
+        if (!(built instanceof Verdict.PathOk)) {
+            throw new IllegalStateException("self-test: the path of the built-in certificate gave " + built);
+        }
     }
 
     private Verdict verifyReceived(Request.Verify v) {
         try {
             return ReceivedTbs.verify(this, v);
+        } catch (Refused e) {
+            return e.reject;
+        }
+    }
+
+    private Verdict runPath(Request.Path p) {
+        try {
+            return BcPath.path(this, p);
         } catch (Refused e) {
             return e.reject;
         }
@@ -206,15 +226,22 @@ public final class Bc implements Adapter {
                     EnumSet.noneOf(Field.class),
                     EnumSet.of(Feature.REJECTS_TRAILING_DATA));
         }
+        // BC's path validator checks each signature with X509Certificate.verify, as Verify does.
+        List<SigAlgEntry> sigAlgs = new ArrayList<>(flavour.sigAlgs());
+        for (SigAlgEntry e : flavour.sigAlgs()) {
+            sigAlgs.add(new SigAlgEntry(Op.PATH, e.sigAlg(), e.minBits(), e.maxBits()));
+        }
+        EnumSet<Feature> features = EnumSet.of(Feature.REJECTS_TRAILING_DATA);
+        features.addAll(flavour.pathFeatures());
         return new Handshake(
                 Ids.CONTRACT_VERSION,
                 flavour.name(),
                 version,
                 build,
-                EnumSet.of(Op.PARSE, Op.VERIFY),
-                flavour.sigAlgs(),
+                EnumSet.of(Op.PARSE, Op.VERIFY, Op.PATH),
+                sigAlgs,
                 EnumSet.of(Field.SERIAL, Field.ISSUER, Field.SUBJECT, Field.VALIDITY, Field.EXTENSIONS),
-                EnumSet.of(Feature.REJECTS_TRAILING_DATA));
+                features);
     }
 
     @Override
@@ -223,7 +250,7 @@ public final class Bc implements Adapter {
             return switch (request) {
                 case Request.Parse p -> new Verdict.Parsed(view(decode(p.der())));
                 case Request.Verify v -> receivedTbs ? ReceivedTbs.verify(this, v) : verify(v);
-                case Request.Path p -> new Verdict.Unsupported(null, null, null);
+                case Request.Path p -> BcPath.path(this, p);
             };
         } catch (Refused e) {
             return e.reject;
@@ -283,10 +310,29 @@ public final class Bc implements Adapter {
     }
 
     /**
+     * The certificate of {@code der} if the Parse op accepts it, its fields read as Parse reads them (bc-fips decodes
+     * lazily, so this is where it fails), else the Parse op's reject.
+     */
+    X509Certificate accept(byte[] der) throws Refused {
+        try {
+            X509Certificate c = decode(der);
+            view(c);
+            return c;
+        } catch (RuntimeException e) {
+            throw new Refused(RejectClass.OTHER, e);
+        } catch (Error e) {
+            if (flavour.rejectError().test(e)) {
+                throw new Refused(RejectClass.ALGORITHM, Worker.describe(e));
+            }
+            throw e;
+        }
+    }
+
+    /**
      * The declared fields, each from BC's accessors: the names and the TBS are BC's DER re-encoding (hence
      * {@link Provenance#REENCODED}), the extnValue contents are the received octets, which BC keeps.
      */
-    private static FieldView view(X509Certificate c) throws Refused {
+    static FieldView view(X509Certificate c) throws Refused {
         FieldView v = new FieldView();
         // BC refuses a non-minimal INTEGER, so the minimal two's complement is the received content.
         v.serial = c.getSerialNumber().toByteArray();

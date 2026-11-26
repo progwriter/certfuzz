@@ -426,7 +426,8 @@ approved-only mode, which `JAVA_TOOL_OPTIONS` or a `java.security` file could sw
 former; the latter is not detected). Each start parses and verifies the built-in certificate, so that class loading
 and the module's self-tests are paid before the handshake.
 
-Both declare Parse and Verify, the fields Serial, Issuer, Subject, Validity and Extensions, and `RejectsTrailingData`.
+Both declare Parse, Verify and Path, the fields Serial, Issuer, Subject, Validity and Extensions, and
+`RejectsTrailingData`.
 Parse is `CertificateFactory.generateCertificate`, then the accessors (bc-fips decodes lazily, so an accessor can
 throw); the adapter refuses an input that does not start with 0x30 (`generateCertificate` would read it as PEM) and
 octets after the certificate, which `generateCertificate` leaves in the stream. The names are BC's DER re-encoding
@@ -450,6 +451,22 @@ Verify does, cuts the TBS out of it with BC's `ASN1InputStream`, requires its si
 accepts and the flavour rejects, or the other way round (a stale signature over the DER of a TBS sent in another
 encoding), is BC's re-encoding at work, not its cryptography.
 
+Path (`BcPath`) is the JCA `CertPathBuilder` "PKIX" of the flavour's provider: the anchors as `TrustAnchor`s, the
+intermediates in a `Collection` CertStore, the leaf as the target constraints, with the purpose as the selector's
+extended key usage (the JDK's `X509CertSelector`; Any sets none), the request's time, revocation off, policies
+(explicit, inhibit any, inhibit mapping, the initial set) and `setMaxPathLength` (no limit without a MaxDepth item; the
+JDK's default is 5). Each pool certificate must pass the Parse op's acceptance; an intermediate or anchor that does
+not is left out, a leaf that does not is the Parse op's reject. The chain is mapped back to the pool by object
+identity and reported up to its first anchor. Both flavours declare the purposes, keyUsage, policies, the five kinds of
+name constraints, `AnchorOfferedAsIntermediate`, `CaCertAsAnchor`, `BacktrackingPathBuilder` and `ReportsChain`, not
+the peer names (PKIX has none) or the anchor checks (BC takes a `TrustAnchor` as given). `bcprov` declares MaxDepth;
+bc-fips 2.0.0 accepts one intermediate more than `setMaxPathLength` allows, so it does not, and declares
+`AkidIssuerMatching` instead (which it does not apply to an anchor). BC processes policies on every path, so a
+requireExplicitPolicy binds without a Policy item (the build string says "policy constraints always enforced"). bcprov
+bounds its search at 262144 nodes; bc-fips 2.0.0 has no bound and no setting for one, so an adversarial pool ends at
+the request timeout. The `+received-tbs` siblings do not declare Path: the builder verifies every signature with
+`X509Certificate.verify`, over BC's DER re-encoding, and has no hook for the received octets.
+
 `crates/certfuzz/tests/java_worker.rs` (feature `driver-subprocess`) runs the dummy through `driver::subprocess` and
 over raw streams: the tables against the Rust ones, the views, rejects and exceptions, crashes and their replays, a
 hang, an exhausted heap, a fatal error of the JVM (a protocol violation: the JVM writes its report's header to
@@ -464,6 +481,11 @@ bounds, the failed verify of a TBS that is not DER and the siblings' answers to 
 multi-valued RDN that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500 per
 base certificate) that must not crash or restart a worker, and the differential over every built target, which must
 have no crash, timeout, resource kill or contract violation. It skips a flavour that is not built.
+`adapters/rust/runner/tests/java_path.rs` pins the path declaration like `c_path.rs`: generated chains against the
+generator, each defect's class, the purposes, MaxDepth (and bc-fips's extra intermediate, sent past the gate),
+policies and their mapping, times, the five kinds of name constraints, the anchors, the BetterTLS cases, that the
+order of the intermediates does not decide, the AKI matching of bc-fips, the re-encoded signatures along a path,
+malformed and mutated pools (`CERTFUZZ_JAVA_PATH_MUTATIONS`).
 
 ### Adapter protocol
 

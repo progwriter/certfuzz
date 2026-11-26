@@ -3,7 +3,7 @@
 //! their verify-only `+received-tbs` siblings through `driver::subprocess`,
 //! started as the runner starts them (`certfuzz_rust::java_target_command`),
 //! against certificates made by certfuzz's `pki`, like `c_targets.rs` for the
-//! C shims.
+//! C shims. Their path operation is in `java_path.rs`.
 //!
 //! The JVM workers are built by `cargo xtask fetch-java-libs` and
 //! `cargo xtask build-java-adapters` into `target/java/<flavour>/worker.args`;
@@ -393,7 +393,7 @@ fn the_declarations_are_valid_and_name_the_flavour() {
         assert_eq!(c.validate(), Ok(()), "{lib}");
         assert_eq!(
             c.ops.iter().copied().collect::<Vec<_>>(),
-            [Op::Parse, Op::Verify]
+            [Op::Parse, Op::Verify, Op::Path]
         );
         assert_eq!(
             c.fields.iter().copied().collect::<Vec<_>>(),
@@ -406,10 +406,7 @@ fn the_declarations_are_valid_and_name_the_flavour() {
             ],
             "{lib}"
         );
-        assert_eq!(
-            c.features.iter().copied().collect::<Vec<_>>(),
-            [Feature::RejectsTrailingData]
-        );
+        assert!(c.has(Feature::RejectsTrailingData), "{lib}");
         for alg in SigAlg::ALL {
             let want = !undeclared(lib).contains(&alg);
             assert_eq!(
@@ -417,7 +414,12 @@ fn the_declarations_are_valid_and_name_the_flavour() {
                 want,
                 "{lib} {alg:?}"
             );
-            assert!(!c.sig_algs.contains_key(&(Op::Path, alg)), "{lib} {alg:?}");
+            // The path validator verifies with X509Certificate.verify too.
+            assert_eq!(
+                c.sig_algs.get(&(Op::Path, alg)),
+                c.sig_algs.get(&(Op::Verify, alg)),
+                "{lib} {alg:?}"
+            );
         }
         for (key, sizes) in &c.sig_algs {
             if let Some(sizes) = sizes

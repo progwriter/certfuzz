@@ -4,9 +4,12 @@ package certfuzz.bc.prov;
 import certfuzz.bc.Bc;
 import certfuzz.bc.Flavour;
 import certfuzz.worker.Handshake.SigAlgEntry;
+import certfuzz.worker.Ids.Feature;
 import certfuzz.worker.Ids.Op;
 import certfuzz.worker.Ids.SigAlg;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 
 /**
@@ -41,6 +44,22 @@ public final class Main {
             any(SigAlg.ML_DSA_87),
             new SigAlgEntry(Op.VERIFY, SigAlg.DSA_SHA256, 2048L, 2048L));
 
+    static final Set<Feature> PATH_FEATURES = EnumSet.of(
+            Feature.PURPOSE_CHECK,
+            Feature.PURPOSE_OID,
+            Feature.KEY_USAGE_CHECK,
+            Feature.MAX_DEPTH,
+            Feature.POLICY_CHECK,
+            Feature.NAME_CONSTRAINTS_DNS,
+            Feature.NAME_CONSTRAINTS_IP,
+            Feature.NAME_CONSTRAINTS_EMAIL,
+            Feature.NAME_CONSTRAINTS_DN,
+            Feature.NAME_CONSTRAINTS_URI,
+            Feature.ANCHOR_OFFERED_AS_INTERMEDIATE,
+            Feature.CA_CERT_AS_ANCHOR,
+            Feature.BACKTRACKING_PATH_BUILDER,
+            Feature.REPORTS_CHAIN);
+
     private static SigAlgEntry rsa(SigAlg alg, long min) {
         return new SigAlgEntry(Op.VERIFY, alg, min, RSA_MAX);
     }
@@ -55,7 +74,7 @@ public final class Main {
      * @param args the command line
      */
     public static void main(String[] args) {
-        Bc.main(args, () -> new Flavour("bcprov", new BouncyCastleProvider(), SIG_ALGS, "no approved-only mode",
-                e -> false));
+        Bc.main(args, () -> new Flavour(
+                "bcprov", new BouncyCastleProvider(), SIG_ALGS, PATH_FEATURES, "no approved-only mode", e -> false));
     }
 }

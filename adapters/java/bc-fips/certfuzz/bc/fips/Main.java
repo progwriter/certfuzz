@@ -4,9 +4,12 @@ package certfuzz.bc.fips;
 import certfuzz.bc.Bc;
 import certfuzz.bc.Flavour;
 import certfuzz.worker.Handshake.SigAlgEntry;
+import certfuzz.worker.Ids.Feature;
 import certfuzz.worker.Ids.Op;
 import certfuzz.worker.Ids.SigAlg;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import org.bouncycastle.crypto.CryptoServicesRegistrar;
 import org.bouncycastle.crypto.fips.FipsUnapprovedOperationError;
 import org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider;
@@ -42,6 +45,22 @@ public final class Main {
             any(SigAlg.ED25519),
             new SigAlgEntry(Op.VERIFY, SigAlg.DSA_SHA256, 2048L, 2048L));
 
+    static final Set<Feature> PATH_FEATURES = EnumSet.of(
+            Feature.PURPOSE_CHECK,
+            Feature.PURPOSE_OID,
+            Feature.KEY_USAGE_CHECK,
+            Feature.AKID_ISSUER_MATCHING,
+            Feature.POLICY_CHECK,
+            Feature.NAME_CONSTRAINTS_DNS,
+            Feature.NAME_CONSTRAINTS_IP,
+            Feature.NAME_CONSTRAINTS_EMAIL,
+            Feature.NAME_CONSTRAINTS_DN,
+            Feature.NAME_CONSTRAINTS_URI,
+            Feature.ANCHOR_OFFERED_AS_INTERMEDIATE,
+            Feature.CA_CERT_AS_ANCHOR,
+            Feature.BACKTRACKING_PATH_BUILDER,
+            Feature.REPORTS_CHAIN);
+
     private static SigAlgEntry rsa(SigAlg alg, long min) {
         return new SigAlgEntry(Op.VERIFY, alg, min, RSA_MAX);
     }
@@ -62,7 +81,7 @@ public final class Main {
                 throw new IllegalStateException(
                         "bc-fips is in approved-only mode; the bc-fips target runs in the default mode");
             }
-            return new Flavour("bc-fips", provider, SIG_ALGS, "approved-only off",
+            return new Flavour("bc-fips", provider, SIG_ALGS, PATH_FEATURES, "approved-only off",
                     e -> e instanceof FipsUnapprovedOperationError);
         });
     }

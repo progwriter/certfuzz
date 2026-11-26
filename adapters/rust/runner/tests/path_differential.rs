@@ -27,9 +27,11 @@ const CASES: u64 = 300;
 /// case and the target, with the finding that explains them: none so far.
 const ALLOWLIST: &[(&str, &str, &str)] = &[];
 
+/// The targets that have a model: webpki and the C libraries. The JVM
+/// targets have none yet, so their divergences are feature-only.
 fn options() -> Options {
     Options {
-        targets: vec!["all".to_owned()],
+        targets: vec!["rust".to_owned(), "c".to_owned()],
         ..Options::default()
     }
 }
