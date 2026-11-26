@@ -7,18 +7,26 @@
 //!
 //! The rules (design 0005 section 3):
 //!
-//! - names are compared as DER bytes when every compared name is
-//!   [`Provenance::Original`], and by the parsed structure (tags and
-//!   contents, not lengths) when any is [`Provenance::Reencoded`];
+//! - names are compared per pair: two [`Provenance::Original`] names by
+//!   their DER bytes, and a [`Provenance::Reencoded`] one with any other by
+//!   the parsed structure (tags and contents, not lengths, with the
+//!   elements of every SET in sorted order), since a re-encoding to DER
+//!   sorts a SET OF such as a multi-valued RDN. A re-encoded name takes the
+//!   text of the first original name it is structurally equal to, so that
+//!   a re-encoding target never hides a difference between two original
+//!   ones;
 //! - times are compared by Unix seconds when any compared time has no TLV,
 //!   and by TLV and Unix seconds when all have one;
 //! - extensions are compared by (OID, critical, value), in order.
 //!
 //! [`asn1`]: crate::asn1
 
-use crate::asn1::{Limits, Parsed, ParsedNode, parse};
+use crate::asn1::{Class, Limits, Parsed, ParsedNode, parse};
 use certfuzz_adapter::{Bytes, Field, FieldView, Provenance, Time};
 use std::fmt::Write as _;
+
+/// The universal tag number of SET and SET OF.
+const SET: u32 = 17;
 
 /// The fields in the order a report lists them.
 pub(super) const FIELDS: [Field; 10] = Field::ALL;
@@ -38,9 +46,12 @@ pub(super) fn values(field: Field, views: &[&FieldView]) -> Vec<(usize, String)>
         Field::Subject => v.subject.clone(),
         _ => None,
     };
-    let reencoded = reported
+    let originals: Vec<(String, String)> = reported
         .iter()
-        .any(|(_, v)| name_of(v).is_some_and(|b| b.provenance == Provenance::Reencoded));
+        .filter_map(|(_, v)| name_of(v))
+        .filter(|b| b.provenance == Provenance::Original)
+        .map(|b| (hex(&b.der), structure(&b)))
+        .collect();
     let unix_only = reported.iter().any(|(_, v)| {
         v.validity
             .as_ref()
@@ -48,7 +59,7 @@ pub(super) fn values(field: Field, views: &[&FieldView]) -> Vec<(usize, String)>
     });
     reported
         .into_iter()
-        .filter_map(|(i, view)| render(field, view, reencoded, unix_only).map(|text| (i, text)))
+        .filter_map(|(i, view)| render(field, view, &originals, unix_only).map(|text| (i, text)))
         .collect()
 }
 
@@ -67,11 +78,18 @@ fn reports(field: Field, view: &FieldView) -> bool {
     }
 }
 
-fn render(field: Field, view: &FieldView, reencoded: bool, unix_only: bool) -> Option<String> {
+/// The text of `field` of `view`; `originals` are the octets and the
+/// structure of the original names of the field among the compared views.
+fn render(
+    field: Field,
+    view: &FieldView,
+    originals: &[(String, String)],
+    unix_only: bool,
+) -> Option<String> {
     Some(match field {
         Field::Serial => hex(view.serial.as_deref()?),
-        Field::Issuer => name(view.issuer.as_ref()?, reencoded),
-        Field::Subject => name(view.subject.as_ref()?, reencoded),
+        Field::Issuer => name(view.issuer.as_ref()?, originals),
+        Field::Subject => name(view.subject.as_ref()?, originals),
         Field::Validity => {
             let v = view.validity.as_ref()?;
             format!(
@@ -102,10 +120,21 @@ fn time(t: &Time, unix_only: bool) -> String {
     }
 }
 
-fn name(b: &Bytes, structural: bool) -> String {
-    if !structural {
+/// An original name as its octets; a re-encoded one as the octets of the
+/// first of `originals` with its structure, else as its structure.
+fn name(b: &Bytes, originals: &[(String, String)]) -> String {
+    if b.provenance == Provenance::Original {
         return hex(&b.der);
     }
+    let own = structure(b);
+    originals
+        .iter()
+        .find(|(_, structure)| *structure == own)
+        .map_or_else(|| format!("re-encoded {own}"), |(octets, _)| octets.clone())
+}
+
+/// The parsed structure of a name ([`tree`]).
+fn structure(b: &Bytes) -> String {
     let Ok(parsed) = parse(&b.der, Limits::default()) else {
         return format!("unreadable {}", hex(&b.der));
     };
@@ -119,17 +148,28 @@ fn name(b: &Bytes, structural: bool) -> String {
 }
 
 /// The tags and contents of a node and its children, without the lengths
-/// and the other framing a re-encoding may change.
+/// and the other framing a re-encoding may change, and with the children of
+/// a SET sorted: DER orders a SET OF by encoding (X.690 11.6), so a target
+/// that re-encodes reorders one the input did not sort.
 fn tree(parsed: &Parsed<'_>, node: &ParsedNode, out: &mut String) {
     let tag = node.tag;
     let _ = write!(out, "{:?}.{}", tag.class, tag.number);
     if node.tag.constructed {
-        out.push('(');
-        for &child in parsed.children(node) {
-            if let Some(child) = parsed.node(child) {
-                tree(parsed, child, out);
-            }
+        let mut children: Vec<String> = parsed
+            .children(node)
+            .iter()
+            .filter_map(|&child| parsed.node(child))
+            .map(|child| {
+                let mut text = String::new();
+                tree(parsed, child, &mut text);
+                text
+            })
+            .collect();
+        if tag.class == Class::Universal && tag.number == SET {
+            children.sort_unstable();
         }
+        out.push('(');
+        out.extend(children);
         out.push(')');
     } else {
         let _ = write!(out, ":{}", hex(parsed.bytes(&node.contents)));
@@ -197,6 +237,102 @@ mod tests {
         let c = view_with_issuer(original(&NAME));
         let v = values(Field::Issuer, &[&a, &c]);
         assert_ne!(v[0].1, v[1].1);
+    }
+
+    // SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, "b" }, SEQUENCE { OID 2.5.4.3, "a" } } }:
+    // a multi-valued RDN whose SET is not in DER order.
+    const UNSORTED_RDN: [u8; 24] = [
+        0x30, 0x16, 0x31, 0x14, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, b'b', 0x30,
+        0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, b'a',
+    ];
+
+    #[test]
+    fn a_reencoded_name_is_compared_whatever_the_order_of_its_sets() {
+        let mut sorted = UNSORTED_RDN;
+        sorted[13] = b'a';
+        sorted[23] = b'b';
+        let input = view_with_issuer(original(&UNSORTED_RDN));
+        let reencoded = view_with_issuer(Bytes {
+            der: sorted.to_vec(),
+            provenance: Provenance::Reencoded,
+        });
+        let v = values(Field::Issuer, &[&input, &reencoded]);
+        assert_eq!(v[0].1, v[1].1);
+        // Another value is still a difference, and so is the order of the
+        // RDNs of a SEQUENCE.
+        let mut other = sorted;
+        other[23] = b'c';
+        let other = view_with_issuer(Bytes {
+            der: other.to_vec(),
+            provenance: Provenance::Reencoded,
+        });
+        let v = values(Field::Issuer, &[&input, &other]);
+        assert_ne!(v[0].1, v[1].1);
+        let two_rdns = |first: u8, second: u8| {
+            let rdn = |c: u8| {
+                [
+                    0x31, 0x0a, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, c,
+                ]
+            };
+            let mut der = vec![0x30, 0x18];
+            der.extend(rdn(first));
+            der.extend(rdn(second));
+            Bytes {
+                der,
+                provenance: Provenance::Reencoded,
+            }
+        };
+        let ab = view_with_issuer(two_rdns(b'a', b'b'));
+        let ba = view_with_issuer(two_rdns(b'b', b'a'));
+        let v = values(Field::Issuer, &[&ab, &ba]);
+        assert_ne!(v[0].1, v[1].1);
+        // Both original: the octets are compared, the order with them.
+        let sorted = view_with_issuer(original(&sorted));
+        let v = values(Field::Issuer, &[&input, &sorted]);
+        assert_ne!(v[0].1, v[1].1);
+    }
+
+    /// An original target that reorders a SET differs from one that keeps
+    /// the input's octets even when a re-encoding target, which equals both
+    /// by structure, is compared with them: names are compared per pair.
+    #[test]
+    fn a_reencoding_target_does_not_hide_a_set_reordered_by_an_original_one() {
+        let mut sorted = UNSORTED_RDN;
+        sorted[13] = b'a';
+        sorted[23] = b'b';
+        let keeps = view_with_issuer(original(&UNSORTED_RDN));
+        let reorders = view_with_issuer(original(&sorted));
+        let reencoded = view_with_issuer(Bytes {
+            der: sorted.to_vec(),
+            provenance: Provenance::Reencoded,
+        });
+        for views in [
+            [&keeps, &reorders, &reencoded],
+            [&reencoded, &keeps, &reorders],
+        ] {
+            let v = values(Field::Issuer, &views);
+            let text = |view: &FieldView| {
+                let at = views
+                    .iter()
+                    .position(|v| std::ptr::eq(*v, view))
+                    .expect("in");
+                v[at].1.clone()
+            };
+            assert_ne!(text(&keeps), text(&reorders));
+            // The re-encoded name joins the first original it equals.
+            assert!(
+                text(&reencoded) == text(&keeps) || text(&reencoded) == text(&reorders),
+                "{v:?}"
+            );
+        }
+        // Two re-encoded names without an original are compared by
+        // structure.
+        let other = view_with_issuer(Bytes {
+            der: UNSORTED_RDN.to_vec(),
+            provenance: Provenance::Reencoded,
+        });
+        let v = values(Field::Issuer, &[&reencoded, &other]);
+        assert_eq!(v[0].1, v[1].1);
     }
 
     #[test]

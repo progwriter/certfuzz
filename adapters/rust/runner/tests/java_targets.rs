@@ -637,6 +637,37 @@ fn names_are_bcs_der_reencoding_when_the_input_is_not_der() {
     });
 }
 
+/// BC re-encodes a Name to DER, which sorts the elements of a SET OF: a
+/// multi-valued RDN whose AVAs are not in DER order comes back sorted, so
+/// the differential compares re-encoded names with their SETs sorted.
+#[test]
+fn a_multi_valued_rdn_comes_back_with_its_set_sorted() {
+    let ava = |root: &mut Node, value: &[u8]| {
+        let mut ava = at(root, &[0, 3, 0, 0]).clone();
+        let Body::Constructed(parts) = &mut ava.body else {
+            panic!("an AVA is a SEQUENCE");
+        };
+        parts[1].body = Body::Primitive(value.to_vec());
+        ava
+    };
+    let unsorted = edited(|c| {
+        let (zz, aa) = (ava(c, b"zz"), ava(c, b"aa"));
+        *children(c, &[0, 3, 0]) = vec![zz, aa];
+    });
+    let sorted = edited(|c| {
+        let (zz, aa) = (ava(c, b"zz"), ava(c, b"aa"));
+        *children(c, &[0, 3, 0]) = vec![aa, zz];
+    });
+    let (input, canonical) = (expected(&unsorted).issuer, expected(&sorted).issuer);
+    assert_ne!(input, canonical);
+    each_lib(|lib, driver| {
+        let view = view_of(driver, &unsorted).unwrap_or_else(|| panic!("{lib}: rejects"));
+        let issuer = view.issuer.expect("issuer");
+        assert_eq!(issuer.provenance, Provenance::Reencoded);
+        assert_eq!(hex(&issuer.der), hex(&canonical), "{lib}");
+    });
+}
+
 #[test]
 fn trailing_data_is_rejected_for_parse_and_verify() {
     let pool = KeyPool::new(POOL_SEED);

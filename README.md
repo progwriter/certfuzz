@@ -436,7 +436,10 @@ not the received octets: a TBS that is not DER fails verify even when it was sig
 algorithms are those of OpenSSL with RSA up to 16384 bits for `bcprov` and up to 15360 bits, without ML-DSA, for
 `bc-fips`. A checked exception is a reject of the class of the step that threw it; an unchecked one (an accessor of
 bc-fips, a malformed BIT STRING) is a reject of class Other naming the exception, and only those are of class Other,
-so that a report can count them; `FipsUnapprovedOperationError` is a reject; any other `Error` is a crash.
+so that a report can count them; `FipsUnapprovedOperationError` is a reject; any other `Error` is a crash. The
+differential compares a re-encoded name with any other by its structure with the elements of every SET sorted, since
+BC's DER re-encoding sorts a multi-valued RDN, and two original names still by their octets, so BC in a run does not
+hide a target that reorders a SET.
 
 `crates/certfuzz/tests/java_worker.rs` (feature `driver-subprocess`) runs the dummy through `driver::subprocess` and
 over raw streams: the tables against the Rust ones, the views, rejects and exceptions, crashes and their replays, a
@@ -448,7 +451,7 @@ be octet for octet those of the C worker with its dummy shim.
 `adapters/rust/runner/tests/java_targets.rs` runs both flavours as the runner starts them, like `c_targets.rs`: the
 declarations, the field view of every key kind against `certfuzz::asn1`, serials, extensions, times and re-encoded
 names, trailing data, PEM and other input that does not start with a SEQUENCE, every declared algorithm and the RSA
-bounds, the failed verify of a TBS that is not DER, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500 per
+bounds, the failed verify of a TBS that is not DER, a multi-valued RDN that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500 per
 base certificate) that must not crash or restart a worker, and the differential over every built target, which must
 have no crash, timeout, resource kill or contract violation. It skips a flavour that is not built.
 
