@@ -651,6 +651,20 @@ the helper the core whatever `RLIMIT_CORE` says, and the worker's output closes 
 delays the driver's view of the crash by a tenth of a second or more per dump. A worker that does not recognise an
 argument of its own command line may ignore it.
 
+A worker whose runtime gives it no way to make itself not dumpable (a JVM without native code cannot call `prctl`)
+MUST instead refuse `--no-core-dumps` unless its runtime is configured not to dump core, and it MUST check that before
+it reads the driver's preamble: it sends ERROR after its own preamble and stops. For a JVM, the configuration is the
+option `-XX:-CreateCoredumpOnCrash`, which the worker reads back from the running JVM; whoever starts the worker with
+`--no-core-dumps` passes that option too. Such a configuration covers the crashes the runtime handles (a fatal error
+of the JVM); a native library that aborts outside them may still dump core, through a `core_pattern` pipe even under
+an `RLIMIT_CORE` of 0.
+
+A runtime may write to standard output on its own: a JVM writes the header of its fatal-error report to descriptor 1
+whatever its options. A worker on such a runtime moves every other writer away from standard output (a JVM worker
+writes its frames to descriptor 1 directly and points `System.out` at standard error). What the runtime still writes
+there is, for the driver, octets that are not a frame: a protocol violation of the request being answered, not a
+crash.
+
 A worker is a loop: write the preamble (the newest version you implement that is not above the driver's, which you know
 only after reading its preamble; with one version, write yours at once; a worker that implements 2 only stops at a
 driver of 1); read and check the driver's preamble; read the
