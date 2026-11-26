@@ -31,7 +31,7 @@ pub(super) const CA_NOT_CRITICAL: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const PATHLEN_WITHOUT_KEY_CERT_SIGN: Label = Label {
+pub(crate) const PATHLEN_WITHOUT_KEY_CERT_SIGN: Label = Label {
     id: "pki.basic-constraints.pathlen-without-key-cert-sign",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
     kind: LabelKind::ValidDer,

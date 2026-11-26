@@ -61,11 +61,11 @@
 //! `wrapupCertB` `:2160-2210`, `:514`).
 
 use super::{
-    BAD_SIGNATURE, NO_KEY_CERT_SIGN, PathClass, Prediction, Reason, TargetModel, Undetermined,
-    explicit_policy_unmet,
+    BAD_SIGNATURE, EKU_MISSING_SERVER_AUTH, EXPIRED, NO_KEY_CERT_SIGN, NOT_YET_VALID, PathClass,
+    Prediction, Reason, TargetModel, Undetermined, explicit_policy_unmet,
 };
 use crate::asn1::{DerVerdict, LabelKind, Limits, parse};
-use crate::pki::{AkiMode, ChainContext, ChainGraph, KeyKind, PathCase};
+use crate::pki::{self, AkiMode, ChainContext, ChainGraph, KeyKind, PathCase};
 use certfuzz_adapter::RejectClass;
 
 /// The handshake name of the bcprov target.
@@ -80,7 +80,7 @@ pub(super) const NODES: u64 = 262_144;
 
 /// The label of a signature made after an encoding deviation of the
 /// certificate (`pki::certificate`): over the DER before it.
-const STALE: &str = "pki.signature.stale";
+const STALE: &str = pki::SIGNATURE_STALE.id;
 
 /// The deviations that BC reads (both flavours accept BER lengths, design
 /// 0009 section 2) and that its DER re-encoding undoes exactly: a length in
@@ -352,8 +352,8 @@ fn signed(case: &PathCase, edge: usize) -> Signed {
 fn reason(id: &str) -> Reason {
     Reason::class(match id {
         BAD_SIGNATURE => RejectClass::Signature,
-        "pki.chain.expired" | "pki.chain.not-yet-valid" => RejectClass::Time,
-        NO_KEY_CERT_SIGN | "pki.chain.eku-missing-server-auth" => RejectClass::Usage,
+        EXPIRED | NOT_YET_VALID => RejectClass::Time,
+        NO_KEY_CERT_SIGN | EKU_MISSING_SERVER_AUTH => RejectClass::Usage,
         _ => RejectClass::Path,
     })
 }

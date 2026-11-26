@@ -39,7 +39,7 @@ mod bc;
 
 use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
-use crate::pki::{AkiMode, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase, oid};
+use crate::pki::{self, AkiMode, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase, oid};
 use certfuzz_adapter::{Feature, Handshake, Reject, RejectClass};
 use std::collections::BTreeSet;
 
@@ -240,17 +240,23 @@ impl WebpkiBudget {
     }
 }
 
-const AMBIGUOUS_ISSUER: &str = "pki.chain.ambiguous-issuer";
-const BAD_SIGNATURE: &str = "pki.chain.bad-signature";
-const PATH_LEN_EXCEEDED: &str = "pki.chain.path-len-exceeded";
-const NAME_CONSTRAINTS_EXCLUDE: &str = "pki.chain.name-constraints-exclude";
-const PEER_NAME_MISMATCH: &str = "pki.chain.leaf-peer-name-mismatch";
-const AKI_NAMES_DECOY: &str = "pki.chain.aki-names-decoy";
-const NO_KEY_CERT_SIGN: &str = "pki.chain.issuer-no-key-cert-sign";
-const CA_NO_KEY_USAGE: &str = "pki.chain.ca-no-key-usage";
-const AKI_MISSING: &str = "pki.aki.missing";
-const MAX_DEPTH_EXCEEDED: &str = "pki.chain.max-depth-exceeded";
-const SKI_MISSING_IN_CA: &str = "pki.ski.missing-in-ca";
+// `&str` copies of the pki labels' ids, so that they can be match patterns.
+const AMBIGUOUS_ISSUER: &str = pki::AMBIGUOUS_ISSUER.id;
+const BAD_SIGNATURE: &str = pki::BAD_SIGNATURE.id;
+const PATH_LEN_EXCEEDED: &str = pki::PATH_LEN_EXCEEDED.id;
+const NAME_CONSTRAINTS_EXCLUDE: &str = pki::NAME_CONSTRAINTS_EXCLUDE.id;
+const PEER_NAME_MISMATCH: &str = pki::LEAF_PEER_NAME_MISMATCH.id;
+const AKI_NAMES_DECOY: &str = pki::AKI_NAMES_DECOY.id;
+const NO_KEY_CERT_SIGN: &str = pki::NO_KEY_CERT_SIGN.id;
+const CA_NO_KEY_USAGE: &str = pki::CA_NO_KEY_USAGE.id;
+const AKI_MISSING: &str = pki::AKI_MISSING.id;
+const MAX_DEPTH_EXCEEDED: &str = pki::MAX_DEPTH_EXCEEDED.id;
+const SKI_MISSING_IN_CA: &str = pki::SKI_MISSING_IN_CA.id;
+const EXPIRED: &str = pki::EXPIRED.id;
+const NOT_YET_VALID: &str = pki::NOT_YET_VALID.id;
+const EKU_MISSING_SERVER_AUTH: &str = pki::EKU_MISSING_SERVER_AUTH.id;
+const NOT_CA: &str = pki::NOT_CA.id;
+const NO_BASIC_CONSTRAINTS: &str = pki::NO_BASIC_CONSTRAINTS.id;
 
 /// How a greedy builder picks one issuer among the matching candidates of
 /// a list.
@@ -352,9 +358,9 @@ static STRICT_TEXTS: [&str; 4] = [
 fn label_reasons(id: &str) -> Vec<Reason> {
     let classes: &[RejectClass] = match id {
         BAD_SIGNATURE => &[RejectClass::Signature],
-        "pki.chain.expired" | "pki.chain.not-yet-valid" => &[RejectClass::Time],
+        EXPIRED | NOT_YET_VALID => &[RejectClass::Time],
         NO_KEY_CERT_SIGN => &[RejectClass::Path, RejectClass::Usage],
-        "pki.chain.eku-missing-server-auth" => &[RejectClass::Usage],
+        EKU_MISSING_SERVER_AUTH => &[RejectClass::Usage],
         PEER_NAME_MISMATCH => &[RejectClass::Name],
         _ => &[RejectClass::Path],
     };
@@ -906,10 +912,8 @@ impl TargetModel {
             .edge_blocks(anchor, &case.context)
             .iter()
             .any(|label| match label.id {
-                "pki.chain.expired" | "pki.chain.not-yet-valid" => self.anchor_validity,
-                "pki.chain.issuer-not-ca" | "pki.chain.issuer-no-basic-constraints" => {
-                    self.anchor_basic_constraints
-                }
+                EXPIRED | NOT_YET_VALID => self.anchor_validity,
+                NOT_CA | NO_BASIC_CONSTRAINTS => self.anchor_basic_constraints,
                 NO_KEY_CERT_SIGN => self.anchor_basic_constraints && self.key_usage,
                 _ => false,
             })
@@ -1706,10 +1710,7 @@ mod tests {
             .generate(&mut tc, &KeyPool::new(3_000_000))
             .expect("replays");
         assert!(labelled(&case, CA_NO_KEY_USAGE));
-        assert!(labelled(
-            &case,
-            "pki.basic-constraints.pathlen-without-key-cert-sign"
-        ));
+        assert!(labelled(&case, pki::PATHLEN_WITHOUT_KEY_CERT_SIGN.id));
         assert_eq!(openssl().predicts_accept(&case), Some(false));
         let path_len = rejected(
             RejectClass::Policy,
@@ -1780,7 +1781,7 @@ mod tests {
             ignored
         );
         assert_eq!(
-            webpki().explain_chain(&case, &[], &[NO_KEY_CERT_SIGN, "pki.chain.expired"]),
+            webpki().explain_chain(&case, &[], &[NO_KEY_CERT_SIGN, EXPIRED]),
             Explanation::Unexplained
         );
         assert_eq!(
@@ -2054,7 +2055,7 @@ mod tests {
         expired.graph.edges[leaf].validity = (time - 2, time - 1);
         let search = webpki_search(&expired);
         assert_eq!((search.calls, search.signatures), (0, 0));
-        assert!(search.rules.contains("pki.chain.expired"));
+        assert!(search.rules.contains(EXPIRED));
     }
 
     /// webpki reports UnknownIssuer only when no branch failed otherwise,
@@ -2589,7 +2590,7 @@ mod tests {
             assert!(
                 case.labels[at]
                     .iter()
-                    .any(|l| l.id == "pki.signature.stale")
+                    .any(|l| l.id == pki::SIGNATURE_STALE.id)
             );
             case
         };

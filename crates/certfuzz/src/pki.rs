@@ -226,6 +226,20 @@ pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
 pub use signer::{KeySigner, SigScheme, SignError, SignedWith, Signer};
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
 
+// The path differential matches these labels by id; naming the constants
+// rather than copying their ids keeps a renamed label from silently
+// falling out of its model.
+pub(crate) use certificate::SIGNATURE_STALE;
+pub(crate) use chain_defect::{
+    BAD_SIGNATURE, CA_NO_KEY_USAGE, EKU_MISSING_SERVER_AUTH, EXPIRED, LEAF_PEER_NAME_MISMATCH,
+    MAX_DEPTH_EXCEEDED, NAME_CONSTRAINTS_EXCLUDE, NO_BASIC_CONSTRAINTS, NO_KEY_CERT_SIGN, NOT_CA,
+    NOT_YET_VALID, PATH_LEN_EXCEEDED, WRONG_ISSUER_NAME,
+};
+pub(crate) use chain_extra::{AKI_NAMES_DECOY, AMBIGUOUS_ISSUER};
+#[cfg(all(test, feature = "ed25519"))]
+pub(crate) use extensions::PATHLEN_WITHOUT_KEY_CERT_SIGN;
+pub(crate) use key_id::{AKI_MISSING, SKI_MISSING_IN_CA};
+
 #[cfg(doc)]
 use crate::asn1::LabelKind;
 

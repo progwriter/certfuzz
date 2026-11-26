@@ -22,49 +22,49 @@ use super::chain_context::{ChainContext, Purpose};
 use crate::asn1::{Label, LabelKind, Visibility};
 
 /// 6.1.3 (a)(2): the validity period does not include the time.
-pub(super) const EXPIRED: Label = Label {
+pub(crate) const EXPIRED: Label = Label {
     id: "pki.chain.expired",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const NOT_YET_VALID: Label = Label {
+pub(crate) const NOT_YET_VALID: Label = Label {
     id: "pki.chain.not-yet-valid",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const NOT_CA: Label = Label {
+pub(crate) const NOT_CA: Label = Label {
     id: "pki.chain.issuer-not-ca",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const NO_BASIC_CONSTRAINTS: Label = Label {
+pub(crate) const NO_BASIC_CONSTRAINTS: Label = Label {
     id: "pki.chain.issuer-no-basic-constraints",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const NO_KEY_CERT_SIGN: Label = Label {
+pub(crate) const NO_KEY_CERT_SIGN: Label = Label {
     id: "pki.chain.issuer-no-key-cert-sign",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const PATH_LEN_EXCEEDED: Label = Label {
+pub(crate) const PATH_LEN_EXCEEDED: Label = Label {
     id: "pki.chain.path-len-exceeded",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const BAD_SIGNATURE: Label = Label {
+pub(crate) const BAD_SIGNATURE: Label = Label {
     id: "pki.chain.bad-signature",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const WRONG_ISSUER_NAME: Label = Label {
+pub(crate) const WRONG_ISSUER_NAME: Label = Label {
     id: "pki.chain.wrong-issuer-name",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
     kind: LabelKind::ValidDer,
@@ -73,7 +73,7 @@ pub(super) const WRONG_ISSUER_NAME: Label = Label {
 /// Not a defect: a CA without keyUsage, which path validation accepts
 /// (6.1.4 (n) checks keyCertSign only if the extension is present). The
 /// label is intent: the path stays reachable.
-pub(super) const CA_NO_KEY_USAGE: Label = Label {
+pub(crate) const CA_NO_KEY_USAGE: Label = Label {
     id: "pki.chain.ca-no-key-usage",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
     kind: LabelKind::ValidDer,
@@ -81,7 +81,7 @@ pub(super) const CA_NO_KEY_USAGE: Label = Label {
 };
 /// Context-dependent: only a context that asks for server authentication
 /// makes a leaf without that purpose stop a path. Not a rule of section 6.
-pub(super) const EKU_MISSING_SERVER_AUTH: Label = Label {
+pub(crate) const EKU_MISSING_SERVER_AUTH: Label = Label {
     id: "pki.chain.eku-missing-server-auth",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
     kind: LabelKind::ValidDer,
@@ -89,7 +89,7 @@ pub(super) const EKU_MISSING_SERVER_AUTH: Label = Label {
 };
 /// The constraint is recorded at 6.1.4 (g) and the leaf's names are checked
 /// against its excluded subtrees at 6.1.3 (c).
-pub(super) const NAME_CONSTRAINTS_EXCLUDE: Label = Label {
+pub(crate) const NAME_CONSTRAINTS_EXCLUDE: Label = Label {
     id: "pki.chain.name-constraints-exclude",
     clause: &[
         "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
@@ -101,7 +101,7 @@ pub(super) const NAME_CONSTRAINTS_EXCLUDE: Label = Label {
 };
 /// Context-dependent: the peer name is the context's. Not a rule of
 /// section 6; 4.2.1.6 is where the leaf's names are bound.
-pub(super) const LEAF_PEER_NAME_MISMATCH: Label = Label {
+pub(crate) const LEAF_PEER_NAME_MISMATCH: Label = Label {
     id: "pki.chain.leaf-peer-name-mismatch",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
@@ -109,7 +109,7 @@ pub(super) const LEAF_PEER_NAME_MISMATCH: Label = Label {
 };
 /// The context's depth limit is below the number of intermediates; the
 /// limit stands for a lower initial max_path_length (6.1.4 (l)).
-pub(super) const MAX_DEPTH_EXCEEDED: Label = Label {
+pub(crate) const MAX_DEPTH_EXCEEDED: Label = Label {
     id: "pki.chain.max-depth-exceeded",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
     kind: LabelKind::ValidDer,

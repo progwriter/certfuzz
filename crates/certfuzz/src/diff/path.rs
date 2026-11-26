@@ -10,7 +10,9 @@
 use std::collections::BTreeSet;
 
 use super::signing::{extra_hash, signing};
-use crate::pki::{Anchor, ChainContext, EdgeDefect, PathCase, PeerName, PolicyInput, Purpose};
+use crate::pki::{
+    self, Anchor, ChainContext, EdgeDefect, PathCase, PeerName, PolicyInput, Purpose,
+};
 use certfuzz_adapter::{Feature, PathRequirements};
 
 /// The [`certfuzz_adapter::PathContext`] that asks what `context` describes.
@@ -107,10 +109,10 @@ pub fn exercised_features(case: &PathCase) -> BTreeSet<Feature> {
 
 /// The id of the label of a certificate with more than one candidate
 /// issuer.
-const AMBIGUOUS_ISSUER: &str = "pki.chain.ambiguous-issuer";
+const AMBIGUOUS_ISSUER: &str = pki::AMBIGUOUS_ISSUER.id;
 /// The id of the label of a certificate whose authorityKeyIdentifier names
 /// a decoy of its issuer.
-const AKI_NAMES_DECOY: &str = "pki.chain.aki-names-decoy";
+const AKI_NAMES_DECOY: &str = pki::AKI_NAMES_DECOY.id;
 
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
@@ -279,7 +281,7 @@ mod tests {
                 .labels
                 .iter()
                 .flatten()
-                .any(|l| l.id == "pki.chain.ambiguous-issuer");
+                .any(|l| l.id == AMBIGUOUS_ISSUER);
             let mut expected = BTreeSet::new();
             if ca_anchor {
                 expected.insert(Feature::CaCertAsAnchor);

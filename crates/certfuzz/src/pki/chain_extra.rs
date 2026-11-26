@@ -98,7 +98,7 @@ pub(super) const BRIDGE: Label = Label {
 /// authorityKeyIdentifier names ([`AKI_NAMES_DECOY`]). No rule is broken, and how a path is found is
 /// outside RFC 5280, so greedy path builders (the OpenSSL family) and
 /// backtracking ones (webpki) may differ here (design 0007 decision F).
-pub(super) const AMBIGUOUS_ISSUER: Label = Label {
+pub(crate) const AMBIGUOUS_ISSUER: Label = Label {
     id: "pki.chain.ambiguous-issuer",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1"],
     kind: LabelKind::ValidDer,
@@ -110,7 +110,7 @@ pub(super) const AMBIGUOUS_ISSUER: Label = Label {
 /// candidates the identifier names finds no path through the real issuer,
 /// one that matches by name may, so this is the case of
 /// `AkidIssuerMatching`, not of `ambiguous-issuer`.
-pub(super) const AKI_NAMES_DECOY: Label = Label {
+pub(crate) const AKI_NAMES_DECOY: Label = Label {
     id: "pki.chain.aki-names-decoy",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
     kind: LabelKind::ValidDer,

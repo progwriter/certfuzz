@@ -22,7 +22,7 @@ use super::path_report::{
     PathCaseResult, PathFinding, PathKind, PathReport, PathTargetReport, PathTargetResult,
 };
 use super::report::is_adapter_reject;
-use crate::pki::{ChainProfile, Expectation, KeyPool, PathCase, SEARCH_LIMIT};
+use crate::pki::{self, ChainProfile, Expectation, KeyPool, PathCase, SEARCH_LIMIT};
 use certfuzz_adapter::{
     Capabilities, Capability, Op, Outcome, PathContext, PathRequirements, Request, Requirement,
     Response, Verdict, Violation,
@@ -207,7 +207,7 @@ pub(super) fn chain_breaks(case: &PathCase, chain: &[u32]) -> Option<Vec<&'stati
         })
         .collect();
     let Some(edges) = edges else {
-        return Some(vec!["pki.chain.wrong-issuer-name"]);
+        return Some(vec![pki::WRONG_ISSUER_NAME.id]);
     };
     case.graph
         .check_path(&edges, &case.context)
@@ -505,10 +505,7 @@ mod tests {
         let result = differential.run_path_case(&case);
         assert_eq!(kinds(&result), [PathKind::InvalidChain]);
         let breaks = &result.findings[0].targets[0].chain_breaks;
-        assert!(
-            breaks.contains(&"pki.chain.wrong-issuer-name"),
-            "{breaks:?}"
-        );
+        assert!(breaks.contains(&pki::WRONG_ISSUER_NAME.id), "{breaks:?}");
         // A chain the target does not report is not checked.
         let mut differential = Differential::new(vec![mock("a", &[], |_| {
             Outcome::Returned(Verdict::Accept(Response::Path { chain: None }))
@@ -566,7 +563,7 @@ mod tests {
         let case = case_where(|c| {
             plain(c)
                 && matches!(&c.expected, Expectation::Unreachable(l)
-                    if l.len() == 1 && l[0].id == "pki.chain.issuer-no-key-cert-sign")
+                    if l.len() == 1 && l[0].id == pki::NO_KEY_CERT_SIGN.id)
         });
         let unreported = || Outcome::Returned(Verdict::Accept(Response::Path { chain: None }));
         let webpki = || {
@@ -643,7 +640,7 @@ mod tests {
         let case = case_where(|c| {
             plain(c)
                 && matches!(&c.expected, Expectation::Unreachable(l)
-                    if l.len() == 1 && l[0].id == "pki.chain.bad-signature")
+                    if l.len() == 1 && l[0].id == pki::BAD_SIGNATURE.id)
         });
         let rejecting = |class: RejectClass, detail: &'static str| {
             move |_: &Request<'_>| {

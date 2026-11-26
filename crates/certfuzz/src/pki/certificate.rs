@@ -55,7 +55,7 @@ pub(super) const ALGORITHM_NOT_SIGNER: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-pub(super) const SIGNATURE_STALE: Label = Label {
+pub(crate) const SIGNATURE_STALE: Label = Label {
     id: "pki.signature.stale",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3"],
     kind: LabelKind::ValidDer,
