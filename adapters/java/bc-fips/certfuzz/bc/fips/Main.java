@@ -49,6 +49,7 @@ public final class Main {
             Feature.PURPOSE_CHECK,
             Feature.PURPOSE_OID,
             Feature.KEY_USAGE_CHECK,
+            Feature.MAX_DEPTH,
             Feature.AKID_ISSUER_MATCHING,
             Feature.POLICY_CHECK,
             Feature.NAME_CONSTRAINTS_DNS,

@@ -169,6 +169,9 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::AnchorChecks => "anchor-checks",
         PathClass::PolicyConstraintsAlways => "policy-constraints-always",
         PathClass::AnchorAsLeaf => "anchor-as-leaf",
+        PathClass::ReEncodedSignature => "reencoded-signature",
+        PathClass::DepthRule => "depth-rule",
+        PathClass::MissingKeyFactory => "missing-key-factory",
         PathClass::SearchLimit => "search-limit",
         PathClass::ModelUndetermined(Undetermined::SeveralAnchors) => {
             "model-undetermined (several matching anchors)"
@@ -178,6 +181,12 @@ fn class_text(class: PathClass) -> &'static str {
         }
         PathClass::ModelUndetermined(Undetermined::ComparisonBudget) => {
             "model-undetermined (name-constraint comparisons may run out)"
+        }
+        PathClass::ModelUndetermined(Undetermined::SearchBound) => {
+            "model-undetermined (the search passes the nodes the model walks)"
+        }
+        PathClass::ModelUndetermined(Undetermined::ReEncoding) => {
+            "model-undetermined (a stale signature over a TBS BC may not re-encode back)"
         }
     }
 }

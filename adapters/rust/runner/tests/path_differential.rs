@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The path differential over the targets that declare the path operation:
-//! rustls-webpki in process and the workers of every pinned AWS-LC version,
-//! OpenSSL and BoringSSL (each skipped, with a note, when its worker is not
-//! built).
+//! rustls-webpki in process, the workers of every pinned AWS-LC version,
+//! OpenSSL and BoringSSL, and the JVM workers of bc-fips and bcprov (each
+//! skipped, with a note, when its worker is not built).
 //!
 //! Every divergence of a generated chain or a BetterTLS case must be
 //! explained (`diff::path_model`), but for the known findings of
@@ -21,33 +21,41 @@ use certfuzz_rust::{
 };
 
 const POOL_SEED: u64 = 41;
-const CASES: u64 = 300;
+/// The chains of each profile; `CERTFUZZ_PATH_CASES` sets another number.
+fn cases() -> u64 {
+    std::env::var("CERTFUZZ_PATH_CASES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(300)
+}
 
 /// Unexplained divergences that are known findings, by the labels of the
 /// case and the target, with the finding that explains them: none so far.
 const ALLOWLIST: &[(&str, &str, &str)] = &[];
 
-/// The targets that have a model: webpki and the C libraries. The JVM
-/// targets have none yet, so their divergences are feature-only.
 fn options() -> Options {
     Options {
-        targets: vec!["rust".to_owned(), "c".to_owned()],
+        targets: vec!["all".to_owned()],
         ..Options::default()
     }
 }
 
-/// The targets with path validation, each with a model of its own.
-const PATH_TARGETS: [&str; 6] = [
+/// The targets with path validation, each with a model of its own. The
+/// `+received-tbs` siblings of the JVM targets verify only.
+const PATH_TARGETS: [&str; 8] = [
     "rustls-webpki",
     "aws-lc",
     "aws-lc-5.12",
     "aws-lc-fips-3.6",
     "openssl",
     "boringssl",
+    "bc-fips",
+    "bcprov",
 ];
 
 /// The differential over every target with path validation; the C
-/// libraries whose worker is not built are left out with a note.
+/// libraries and JVM flavours whose worker is not built are left out with
+/// a note.
 fn differential() -> Differential<Box<dyn Driver>> {
     let options = options();
     let plan = plan(&options).expect("a plan");
@@ -58,12 +66,17 @@ fn differential() -> Differential<Box<dyn Driver>> {
         .expect("the targets start");
     differential.retain(|h| h.capabilities.ops.contains(&certfuzz_adapter::Op::Path));
     // Every target that is built is one of these and has a model; the
-    // C libraries are there unless their worker is not built.
+    // C libraries and JVM flavours are there unless their worker is not
+    // built.
     let names = differential.names();
     let want: Vec<&str> = PATH_TARGETS
         .iter()
         .copied()
-        .filter(|&t| t == "rustls-webpki" || plan.c.iter().any(|(lib, _)| lib == t))
+        .filter(|&t| {
+            t == "rustls-webpki"
+                || plan.c.iter().any(|(lib, _)| lib == t)
+                || plan.java.iter().any(|(target, _)| target == t)
+        })
         .collect();
     assert_eq!(names, want);
     for handshake in differential.handshakes() {
@@ -223,7 +236,7 @@ fn generated_chains_have_no_unexplained_divergence() {
         "chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p384,rsa-2048,ml-dsa-65",
         "chain;profile=br;depth-max=4;defects-max=2;extras-max=2;kinds=ecdsa-p256,rsa-2048,ecdsa-p384",
     ] {
-        let cases = generated(config, CASES);
+        let cases = generated(config, cases());
         let (report, model) = run(&mut differential, &cases);
         check(config, &report, &model);
         assert!(report.targets.iter().any(|t| t.path.accept > 0), "{config}");

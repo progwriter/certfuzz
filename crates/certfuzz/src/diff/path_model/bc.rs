@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The model of BouncyCastle's PKIX `CertPathBuilder` (design 0009 D9,
+//! D12): the targets `bcprov` (bcprov-jdk18on 1.87) and `bc-fips` (bc-fips
+//! 2.0.0), which share it; what differs between them, they declare or the
+//! flavour says.
+//!
+//! Owns BC's search ([`search_within`]) and what BC's validator checks on each
+//! path the search hands it. It must not contain the classes, the
+//! explanation of a verdict, or another library's rules.
+//!
+//! The citations are to the `-sources.jar` of the pinned versions:
+//! bcprov's `org/bouncycastle/jce/provider/` (`PKIXCertPathBuilderSpi_8`,
+//! the class the provider registers for Java 8 and later,
+//! `CertPathValidatorUtilities`, `PKIXCertPathValidatorSpi_8`,
+//! `RFC3280CertPathUtilities`) and bc-fips's
+//! `org/bouncycastle/jcajce/provider/` (the same classes). BC's search,
+//! from the leaf (`build`, bcprov `PKIXCertPathBuilderSpi_8.java:144-286`,
+//! bc-fips `:116-257`):
+//!
+//! - a certificate already on the path ends the branch (`:161`; bc-fips
+//!   `:128`), and so does one past the request's MaxDepth: bcprov counts
+//!   the intermediates that are not self-issued, this one included
+//!   (`:172-178`, `countIntermediates` `:305-321`), bc-fips the
+//!   intermediates already on the path (`tbvPath.size() - 1 > max`,
+//!   `:141`), so it allows one more than asked;
+//! - if a trust anchor names the certificate's issuer and its key verifies
+//!   the certificate (`isIssuerTrustAnchor`, `:198`; `findTrustAnchor`
+//!   takes the first such anchor, `CertPathValidatorUtilities.java:175-240`,
+//!   bc-fips `:193-278`, in the order of the JDK's copy of the anchors, a
+//!   `HashSet` of `TrustAnchor`s, which hash by identity: JDK 21
+//!   `PKIXParameters.java:209-210`), the path up to it is validated and the
+//!   search returns its result: a failed validation is not retried through
+//!   the intermediates of that name (`:216-226`);
+//! - otherwise every offered certificate whose subject is the issuer name
+//!   is tried in turn (`findIssuerCerts` into a `HashSet`, `:245-272`;
+//!   bcprov leaves its AKI selector commented out,
+//!   `CertPathValidatorUtilities.java:1271`, bc-fips sets the selector's
+//!   subjectKeyIdentifier to the AKI's keyIdentifier, `:1426-1442`, which
+//!   a certificate without one does not match), with "No issuer
+//!   certificate" when there is none (`:257-261`);
+//! - bcprov stops after 262144 calls (`:110`, `:151`); bc-fips has no bound.
+//!
+//! The candidates are tried in hash order, which decides the chain and the
+//! reject detail, not the verdict: a path is valid or not whatever led to
+//! it. The validator (`PKIXCertPathValidatorSpi_8.engineValidate`, bcprov
+//! `:63-517`) checks the target constraints first (the purpose as the leaf's
+//! extended key usage, `:314`), takes the anchor as given (it only decodes
+//! it, `:149`; its nameConstraints extension is not read,
+//! `RFC3280CertPathUtilities.prepareNameConstraintsFromTrustAnchor`
+//! `:1435-1488` reads the `TrustAnchor`'s, which the adapter leaves empty),
+//! then from the top: each signature over BC's DER re-encoding of the TBS
+//! (`processCertA` `:1245-1276`, `X509CertificateImpl.checkSignature`
+//! `c.getTBSCertificate().encodeTo(sigOut, DER)`, bcprov
+//! `jcajce/provider/asymmetric/x509/X509CertificateImpl.java:661`,
+//! bc-fips `X509CertificateImpl.java:648`), validity, name constraints,
+//! policies, and for each CA basicConstraints (`prepareNextCertK`
+//! `:1941`), its position against pathLenConstraint (`:1970-2021`) and
+//! keyCertSign when it has a keyUsage (`prepareNextCertN` `:2023`).
+//! Policies are processed on every path, so a requireExplicitPolicy of a
+//! certificate binds without a policy input (`prepareNextCertI1` `:1325`,
+//! `wrapupCertB` `:2160-2210`, `:514`).
+
+use super::{
+    BAD_SIGNATURE, NO_KEY_CERT_SIGN, PathClass, Prediction, Reason, TargetModel, Undetermined,
+    explicit_policy_unmet,
+};
+use crate::asn1::{DerVerdict, LabelKind, Limits, parse};
+use crate::pki::{AkiMode, ChainContext, ChainGraph, KeyKind, PathCase};
+use certfuzz_adapter::RejectClass;
+
+/// The handshake name of the bcprov target.
+pub(super) const BCPROV: &str = "bcprov";
+/// The handshake name of the bc-fips target.
+pub(super) const BC_FIPS: &str = "bc-fips";
+
+/// bcprov's default `org.bouncycastle.x509.max_cert_path_build_nodes`
+/// (`PKIXCertPathBuilderSpi_8.java:110`), also the most calls the model
+/// walks for bc-fips, which has no bound.
+pub(super) const NODES: u64 = 262_144;
+
+/// The label of a signature made after an encoding deviation of the
+/// certificate (`pki::certificate`): over the DER before it.
+const STALE: &str = "pki.signature.stale";
+
+/// The deviations that BC reads (both flavours accept BER lengths, design
+/// 0009 section 2) and that its DER re-encoding undoes exactly: a length in
+/// a longer form than needed, or an indefinite length.
+const REENCODED_LENGTHS: [&str; 3] = [
+    "asn1.length.long-form-short",
+    "asn1.length.non-minimal",
+    "asn1.length.indefinite",
+];
+
+/// The flavour of a BouncyCastle target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Bc {
+    /// bcprov-jdk18on 1.87.
+    Prov,
+    /// bc-fips 2.0.0.
+    Fips,
+}
+
+impl Bc {
+    /// The flavour whose handshake name is `name`.
+    pub(super) fn of(name: &str) -> Option<Self> {
+        match name {
+            BCPROV => Some(Self::Prov),
+            BC_FIPS => Some(Self::Fips),
+            _ => None,
+        }
+    }
+
+    /// Whether it has no key factory for `kind`, so that
+    /// `X509Certificate.getPublicKey()` is null: bc-fips 2.0.0 has none for
+    /// ML-DSA (design 0009 D8; 2.1 adds it).
+    fn lacks_key(self, kind: KeyKind) -> bool {
+        match kind {
+            #[cfg(feature = "ml-dsa")]
+            KeyKind::MlDsa(_) => self == Self::Fips,
+            #[cfg(feature = "ed25519")]
+            KeyKind::Ed25519 => false,
+            #[cfg(feature = "ec")]
+            KeyKind::Ecdsa(_) => false,
+            #[cfg(feature = "rsa")]
+            KeyKind::Rsa(_) => false,
+            #[cfg(feature = "weak-crypto")]
+            KeyKind::RsaExponent3(_) => false,
+            #[cfg(feature = "dsa")]
+            KeyKind::Dsa => false,
+        }
+    }
+
+    /// How it counts the intermediates against a MaxDepth.
+    pub(super) fn depth(self) -> Depth {
+        match self {
+            Self::Prov => Depth::NotSelfIssued,
+            Self::Fips => Depth::OneMore,
+        }
+    }
+}
+
+/// How a builder counts the intermediates against a MaxDepth of k.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Depth {
+    /// At most k that are not self-issued (bcprov).
+    NotSelfIssued,
+    /// At most k + 1 (bc-fips).
+    OneMore,
+    /// At most k (the contract).
+    All,
+}
+
+/// The rules of BC that the generic reachability does not have, each of
+/// which can be turned off to find the one that makes a verdict differ
+/// from the expectation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rules {
+    /// Signatures are verified over the DER re-encoding of the TBS.
+    pub(super) reencoding: bool,
+    /// A certificate's requireExplicitPolicy binds without a policy input.
+    pub(super) policy_always: bool,
+    /// The count against a MaxDepth.
+    pub(super) depth: Depth,
+    /// An intermediate is taken only if its subjectKeyIdentifier is the
+    /// keyIdentifier of the AKI of the certificate below (bc-fips).
+    pub(super) akid: bool,
+    /// A leaf among the anchors is trusted only as its own issuer, so only
+    /// if it signed itself (else the generic rule: a leaf that is an anchor
+    /// is trusted as it is).
+    pub(super) leaf_anchor_signs: bool,
+    /// The flavour whose missing key factories apply, if any: a key it
+    /// cannot read is null. An anchor with such a key that names the
+    /// issuer is taken without a verification (`findTrustAnchor` verifies
+    /// only a key that is not null, bc-fips
+    /// `CertPathValidatorUtilities.java:257-268`, and returns the anchor),
+    /// and the validator cannot read its key ("Algorithm identifier of
+    /// public key of trust anchor could not be read.",
+    /// `PKIXCertPathValidatorSpi_8.java:277-286`); a path to a leaf with
+    /// such a key that the validator accepts ends in the JDK's
+    /// `PKIXCertPathValidatorResult`, which refuses a null key
+    /// ("subjectPublicKey must be non-null").
+    pub(super) missing_keys: Option<Bc>,
+}
+
+/// The classes of the rules of [`Rules`], one each.
+const RULE_CLASSES: [PathClass; 6] = [
+    PathClass::ReEncodedSignature,
+    PathClass::PolicyConstraintsAlways,
+    PathClass::DepthRule,
+    PathClass::AkidIssuerMatching,
+    PathClass::AnchorAsLeaf,
+    PathClass::MissingKeyFactory,
+];
+
+/// `rules` with the rule of `class` as `from` has it.
+fn with_rule(rules: Rules, from: Rules, class: PathClass) -> Rules {
+    match class {
+        PathClass::ReEncodedSignature => Rules {
+            reencoding: from.reencoding,
+            ..rules
+        },
+        PathClass::PolicyConstraintsAlways => Rules {
+            policy_always: from.policy_always,
+            ..rules
+        },
+        PathClass::DepthRule => Rules {
+            depth: from.depth,
+            ..rules
+        },
+        PathClass::AkidIssuerMatching => Rules {
+            akid: from.akid,
+            ..rules
+        },
+        PathClass::AnchorAsLeaf => Rules {
+            leaf_anchor_signs: from.leaf_anchor_signs,
+            ..rules
+        },
+        PathClass::MissingKeyFactory => Rules {
+            missing_keys: from.missing_keys,
+            ..rules
+        },
+        _ => rules,
+    }
+}
+
+/// Whether the chain `chain` (indices into the pool of `case`, leaf first,
+/// anchor last) is within the case's MaxDepth as `depth` counts its
+/// intermediates.
+pub(super) fn within_depth(case: &PathCase, chain: &[u32], depth: Depth) -> bool {
+    let Some(max) = case.context.max_depth.map(usize::from) else {
+        return true;
+    };
+    let graph = &case.graph;
+    let intermediates: Vec<usize> = chain
+        .get(1..chain.len().saturating_sub(1))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|&at| {
+            usize::try_from(at)
+                .ok()
+                .and_then(|at| graph.pool.get(at).copied())
+        })
+        .collect();
+    match depth {
+        Depth::NotSelfIssued => {
+            intermediates
+                .iter()
+                .filter(|&&e| {
+                    graph
+                        .edges
+                        .get(e)
+                        .is_none_or(|e| e.parts.tbs.issuer != e.parts.tbs.subject)
+                })
+                .count()
+                <= max
+        }
+        Depth::OneMore => intermediates.len() <= max + 1,
+        Depth::All => intermediates.len() <= max,
+    }
+}
+
+/// How BC's search of a case ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum End {
+    /// At a path the validator accepts.
+    Found,
+    /// Every branch failed.
+    Exhausted,
+    /// The walk went past [`NODES`] calls: where bcprov's budget runs out,
+    /// and whether bc-fips ends, depends on the order of its candidates.
+    Bound,
+    /// A certificate of the pool has a signature made over its DER before
+    /// a deviation inside its TBS other than a length: whether BC's
+    /// re-encoding gives the signed octets back depends on the deviation.
+    Stale,
+    /// Anchors that verify a certificate and anchors whose key the flavour
+    /// cannot read name its issuer: which `findTrustAnchor` meets first,
+    /// the identity hashes of the JDK's set decide.
+    AnchorOrder,
+}
+
+/// What BC's search of a case did.
+#[derive(Debug)]
+pub(super) struct Search {
+    pub(super) end: End,
+    /// The reasons of the failures it met: BC reports the last, which the
+    /// hash order of its candidates decides, so any of them.
+    pub(super) reasons: Vec<Reason>,
+    calls: u64,
+    /// The most calls it walks.
+    limit: u64,
+}
+
+/// How the signature of a certificate relates to BC's re-encoding of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Signed {
+    /// Its TBS is DER as far as the reader sees: BC verifies the octets
+    /// that were signed.
+    Der,
+    /// Its TBS is not DER and was signed as received (certfuzz signs what
+    /// it emits): BC's re-encoding is not what was signed.
+    Received,
+    /// Its TBS is not DER for other reasons than [`REENCODED_LENGTHS`], and
+    /// its signature is stale.
+    Stale,
+}
+
+/// How the certificate of `edge` was signed, by what the reader finds in
+/// the TBS of its octets in `case`. A stale signature over a TBS whose
+/// deviations are only [`REENCODED_LENGTHS`] was made over the DER that
+/// BC's re-encoding gives back.
+fn signed(case: &PathCase, edge: usize) -> Signed {
+    let Some(at) = case.graph.pool.iter().position(|&e| e == edge) else {
+        return Signed::Der;
+    };
+    let Some(der) = case.certs.get(at) else {
+        return Signed::Der;
+    };
+    let tbs = parse(der, Limits::default()).ok().and_then(|parsed| {
+        let root = parsed.node(*parsed.roots().first()?)?;
+        let tbs = parsed.node(*parsed.children(root).first()?)?;
+        Some(parsed.tlv_bytes(tbs))
+    });
+    let Some(tbs) = tbs.and_then(|tbs| parse(tbs, Limits::default()).ok()) else {
+        return Signed::Der;
+    };
+    if tbs.framing_and_universal_der_verdict() != DerVerdict::NotDer {
+        return Signed::Der;
+    }
+    let stale = case
+        .labels
+        .get(at)
+        .is_some_and(|labels| labels.iter().any(|l| l.id == STALE));
+    let lengths_only = tbs
+        .nodes()
+        .iter()
+        .flat_map(|node| &node.facts)
+        .filter(|f| matches!(f.kind, LabelKind::BerNotDer | LabelKind::InvalidBer))
+        .all(|f| REENCODED_LENGTHS.contains(&f.id));
+    match (stale, lengths_only) {
+        (false, _) => Signed::Received,
+        (true, true) => Signed::Der,
+        (true, false) => Signed::Stale,
+    }
+}
+
+/// The class BC's reject has for a rule a path breaks, as `BcPath.classOf`
+/// groups BC's messages: a validity exception is Time, keyUsage ("does not
+/// permit key signing") and the target constraints Usage, a signature
+/// Signature, the rest (basicConstraints, pathLen, name constraints,
+/// policies) Path.
+fn reason(id: &str) -> Reason {
+    Reason::class(match id {
+        BAD_SIGNATURE => RejectClass::Signature,
+        "pki.chain.expired" | "pki.chain.not-yet-valid" => RejectClass::Time,
+        NO_KEY_CERT_SIGN | "pki.chain.eku-missing-server-auth" => RejectClass::Usage,
+        _ => RejectClass::Path,
+    })
+}
+
+/// BC's search of `case` under `rules`, over the anchors and the
+/// intermediates of the request, each once, giving up after `limit` calls.
+pub(super) fn search_within(case: &PathCase, rules: Rules, limit: u64) -> Search {
+    let graph = &case.graph;
+    let edges = |list: &[u32]| -> Vec<usize> {
+        let mut edges: Vec<usize> = Vec::new();
+        for edge in list.iter().filter_map(|&at| {
+            usize::try_from(at)
+                .ok()
+                .and_then(|at| graph.pool.get(at).copied())
+        }) {
+            if !edges.contains(&edge) {
+                edges.push(edge);
+            }
+        }
+        edges
+    };
+    let signed: Vec<Signed> = (0..graph.edges.len()).map(|e| signed(case, e)).collect();
+    let mut search = Search {
+        end: End::Exhausted,
+        reasons: Vec::new(),
+        calls: 0,
+        limit,
+    };
+    if rules.reencoding && signed.contains(&Signed::Stale) {
+        search.end = End::Stale;
+        return search;
+    }
+    let walk = Walk {
+        graph,
+        context: ChainContext {
+            peer_name: None,
+            max_depth: None,
+            ..case.context.clone()
+        },
+        max_depth: case.context.max_depth,
+        initial: case
+            .context
+            .policy
+            .as_ref()
+            .map(|p| p.initial.clone())
+            .unwrap_or_default(),
+        anchors: edges(&case.anchors),
+        intermediates: edges(&case.intermediates),
+        signed,
+        keyless: graph
+            .edges
+            .iter()
+            .map(|e| {
+                let kind = graph.entities.get(e.subject).map(|s| s.key.0);
+                rules
+                    .missing_keys
+                    .zip(kind)
+                    .is_some_and(|(flavour, kind)| flavour.lacks_key(kind))
+            })
+            .collect(),
+        rules,
+    };
+    search.end = if !rules.leaf_anchor_signs && walk.anchors.contains(&graph.leaf) {
+        End::Found
+    } else {
+        walk.build(&mut Vec::new(), graph.leaf, &mut search)
+    };
+    if search.reasons.is_empty() {
+        // "Unable to find certificate chain.": every branch ended at the
+        // depth or at a loop.
+        search.reasons.push(Reason::class(RejectClass::Path));
+    }
+    search.reasons.dedup();
+    search
+}
+
+struct Walk<'a> {
+    graph: &'a ChainGraph,
+    /// The case's context without what the builder, not the validator,
+    /// applies (the depth) or no PKIX validator has (the peer name).
+    context: ChainContext,
+    max_depth: Option<u8>,
+    /// The user-initial-policy-set; empty is any.
+    initial: Vec<Vec<u8>>,
+    anchors: Vec<usize>,
+    intermediates: Vec<usize>,
+    signed: Vec<Signed>,
+    /// Per edge: whether the flavour of `rules.missing_keys` cannot read
+    /// its key.
+    keyless: Vec<bool>,
+    rules: Rules,
+}
+
+impl Walk<'_> {
+    /// One call of BC's `build` for `head` over `path`.
+    fn build(&self, path: &mut Vec<usize>, head: usize, search: &mut Search) -> End {
+        search.calls += 1;
+        if search.calls > search.limit {
+            return End::Bound;
+        }
+        if path.contains(&head) {
+            return End::Exhausted;
+        }
+        if let Some(max) = self.max_depth
+            && !path.is_empty()
+            && self.too_deep(path, head, usize::from(max))
+        {
+            return End::Exhausted;
+        }
+        path.push(head);
+        let end = self.from(path, search);
+        path.pop();
+        end
+    }
+
+    fn from(&self, path: &mut Vec<usize>, search: &mut Search) -> End {
+        let Some(&head) = path.last() else {
+            return End::Exhausted;
+        };
+        let issued = |parent: usize| {
+            matches!((self.graph.edges.get(parent), self.graph.edges.get(head)),
+                (Some(p), Some(c)) if p.parts.tbs.subject == c.parts.tbs.issuer)
+        };
+        let keyless = |edge: usize| self.keyless.get(edge) == Some(&true);
+        let (unread, verifying): (Vec<usize>, Vec<usize>) = self
+            .anchors
+            .iter()
+            .copied()
+            .filter(|&a| issued(a) && (keyless(a) || self.verifies(a, head)))
+            .partition(|&a| keyless(a));
+        if !unread.is_empty() {
+            if !verifying.is_empty() {
+                return End::AnchorOrder;
+            }
+            search.reasons.push(Reason::class(RejectClass::Algorithm));
+            return End::Exhausted;
+        }
+        if let Some(&anchor) = verifying.first() {
+            let mut chain = path.to_vec();
+            chain.push(anchor);
+            let mut reasons = self.check(&chain);
+            if reasons.is_empty() && path.first().copied().is_some_and(keyless) {
+                reasons.push(Reason {
+                    class: RejectClass::Path,
+                    texts: &["subjectPublicKey must be non-null"],
+                });
+            }
+            if reasons.is_empty() {
+                return End::Found;
+            }
+            search.reasons.extend(reasons);
+            return End::Exhausted;
+        }
+        let candidates: Vec<usize> = self
+            .intermediates
+            .iter()
+            .copied()
+            .filter(|&c| issued(c) && (!self.rules.akid || self.aki_selects(head, c)))
+            .collect();
+        if candidates.is_empty() {
+            search.reasons.push(Reason::class(RejectClass::Path));
+            return End::Exhausted;
+        }
+        for candidate in candidates {
+            match self.build(path, candidate, search) {
+                End::Exhausted => {}
+                end => return end,
+            }
+        }
+        End::Exhausted
+    }
+
+    /// Whether pushing `head` onto `path` goes past a MaxDepth of `max`.
+    fn too_deep(&self, path: &[usize], head: usize, max: usize) -> bool {
+        let below = path.len().saturating_sub(1);
+        match self.rules.depth {
+            Depth::NotSelfIssued => {
+                let counted = path
+                    .iter()
+                    .skip(1)
+                    .chain([&head])
+                    .filter(|&&e| !self.self_issued(e))
+                    .count();
+                counted > max
+            }
+            Depth::OneMore => below > max,
+            Depth::All => below + 1 > max,
+        }
+    }
+
+    fn self_issued(&self, edge: usize) -> bool {
+        self.graph
+            .edges
+            .get(edge)
+            .is_some_and(|e| e.parts.tbs.issuer == e.parts.tbs.subject)
+    }
+
+    /// Whether the key of `signer`'s subject verifies the certificate of
+    /// `edge` as BC verifies it.
+    fn verifies(&self, signer: usize, edge: usize) -> bool {
+        let key = |entity: usize| self.graph.entities.get(entity).map(|e| e.key);
+        let (Some(signer), Some(certificate)) =
+            (self.graph.edges.get(signer), self.graph.edges.get(edge))
+        else {
+            return false;
+        };
+        let signed_by = key(certificate.issuer).map(|k| (k.0, certificate.parts.issuer_index));
+        signed_by.is_some()
+            && signed_by == key(signer.subject)
+            && !(self.rules.reencoding && self.signed.get(edge) == Some(&Signed::Received))
+    }
+
+    /// Whether bc-fips's issuer selector takes `candidate` for the
+    /// certificate of `child`: no AKI keyIdentifier, or a
+    /// subjectKeyIdentifier equal to it.
+    fn aki_selects(&self, child: usize, candidate: usize) -> bool {
+        let key = |entity: usize| self.graph.entities.get(entity).map(|e| e.key);
+        let (Some(child), Some(candidate)) =
+            (self.graph.edges.get(child), self.graph.edges.get(candidate))
+        else {
+            return false;
+        };
+        let named = match child.aki {
+            AkiMode::Absent => return true,
+            AkiMode::Match => key(child.issuer),
+            AkiMode::Wrong(decoy) => key(decoy),
+        };
+        candidate.has_subject_key_identifier() && key(candidate.subject) == named
+    }
+
+    /// The reasons BC's validator refuses `chain` (edges, anchor last)
+    /// for; none if it accepts it.
+    fn check(&self, chain: &[usize]) -> Vec<Reason> {
+        let mut reasons: Vec<Reason> = match self.graph.check_path(chain, &self.context) {
+            Ok(()) => Vec::new(),
+            Err(labels) => labels.iter().map(|l| reason(l.id)).collect(),
+        };
+        let below_anchor = &chain[..chain.len().saturating_sub(1)];
+        if self.rules.reencoding
+            && below_anchor
+                .iter()
+                .any(|&e| self.signed.get(e) == Some(&Signed::Received))
+        {
+            reasons.push(Reason::class(RejectClass::Signature));
+        }
+        if self.rules.policy_always && explicit_policy_unmet(self.graph, chain, &self.initial) {
+            // "No valid policy tree found when one expected." or "Path
+            // processing failed on policy."
+            reasons.push(Reason {
+                class: RejectClass::Path,
+                texts: &["policy"],
+            });
+        }
+        reasons
+    }
+}
+
+impl TargetModel {
+    /// The verdict of BC's search, and, when it is not the expectation, the
+    /// rules of BC that make it differ: each one alone that, turned off,
+    /// gives the expectation back, else all of them if together they do.
+    pub(super) fn bc_predict(&self, case: &PathCase, expected: bool, flavour: Bc) -> Prediction {
+        self.bc_predict_within(case, expected, flavour, NODES)
+    }
+
+    /// [`Self::bc_predict`], each search giving up after `limit` calls.
+    pub(super) fn bc_predict_within(
+        &self,
+        case: &PathCase,
+        expected: bool,
+        flavour: Bc,
+        limit: u64,
+    ) -> Prediction {
+        let rules = Rules {
+            reencoding: true,
+            policy_always: self.policy_always,
+            depth: flavour.depth(),
+            akid: self.akid,
+            leaf_anchor_signs: true,
+            missing_keys: Some(flavour),
+        };
+        let full = search_within(case, rules, limit);
+        let undetermined = |why| Prediction {
+            accept: None,
+            causes: vec![PathClass::ModelUndetermined(why)],
+            reasons: Vec::new(),
+        };
+        let accept = match full.end {
+            End::Found => true,
+            End::Exhausted => false,
+            End::Bound => return undetermined(Undetermined::SearchBound),
+            End::Stale => return undetermined(Undetermined::ReEncoding),
+            End::AnchorOrder => return undetermined(Undetermined::SeveralAnchors),
+        };
+        let mut causes = Vec::new();
+        if accept != expected {
+            let gives_expected = |rules: Rules| match search_within(case, rules, limit).end {
+                End::Found => expected,
+                End::Exhausted => !expected,
+                End::Bound | End::Stale | End::AnchorOrder => false,
+            };
+            let generic = Rules {
+                reencoding: false,
+                policy_always: false,
+                depth: Depth::All,
+                akid: false,
+                leaf_anchor_signs: false,
+                missing_keys: None,
+            };
+            let differing: Vec<PathClass> = RULE_CLASSES
+                .iter()
+                .copied()
+                .filter(|&class| with_rule(rules, generic, class) != rules)
+                .collect();
+            causes.extend(
+                differing
+                    .iter()
+                    .copied()
+                    .filter(|&class| gives_expected(with_rule(rules, generic, class))),
+            );
+            if causes.is_empty() && gives_expected(generic) {
+                // Only several together: from the generic rules, put back
+                // each of BC's that leaves the expectation.
+                let mut current = generic;
+                for &class in &differing {
+                    let back = with_rule(current, rules, class);
+                    if gives_expected(back) {
+                        current = back;
+                    } else {
+                        causes.push(class);
+                    }
+                }
+            }
+        }
+        Prediction {
+            accept: Some(accept),
+            causes,
+            reasons: full.reasons,
+        }
+    }
+}

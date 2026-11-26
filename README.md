@@ -301,22 +301,26 @@ A target that declares the signatures and the context items a case needs gets it
 (gated). The report lists splits of accept against reject, each verdict that is not the case's expectation and each
 accepted chain that is not a valid path of the case's graph, every one classified by a model of the target's path
 builder (`diff::path_model`: greedy issuer choice, an AKI that names a decoy, keyUsage ignored, webpki's depth cap and
-budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's policy constraints, a leaf that is an anchor). The
-unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake name,
-whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell says
-why (model-undetermined: several matching anchors, a leaf that is an anchor, or webpki's name-constraint comparisons,
-which the model bounds rather than counts, may run out). The webpki model follows webpki's search in its order and
-counts its signature checks and path-building calls exactly. A reject is explained only for a reason its model gives
-(the class, and the library's text where the model knows it). The model-mismatch section lists the verdicts that agree
-with the expectation but not with the target's model: the other verdict, or a reject for a reason the model does not
-give; each is a finding about the model. `--stats` adds each target's accept, reject and gated counts and its findings
-by kind and class; `--der-out DIR` writes for each example a replay file, every certificate of the pool (`NNN.K.der`)
-and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the anchors, the context, the expectation, each
-certificate's labels and each target's answer); `--replay FILE` replays a chain from its configuration and choices and a
-BetterTLS case from its configuration alone. The test `adapters/rust/runner/tests/path_differential.rs` runs a few
-hundred chains of three profiles and the BetterTLS cases through webpki and the C libraries and fails on any unexplained
-divergence and on any model mismatch; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just
-short of webpki's signature and path-building budgets.
+budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's and BC's policy constraints, a leaf that is an anchor, BC's
+signatures over the DER re-encoding of each TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory).
+The unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake
+name, whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell
+says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint comparisons,
+which the model bounds rather than counts, may run out, a BC search past the 262144 calls the model walks, or a stale
+signature over a TBS whose deviation BC's re-encoding may not undo). The webpki model follows webpki's search in its
+order and counts its signature checks and path-building calls exactly; the BC model (`path_model::bc`) follows BC's
+depth-first search over every name match, which ends a branch at the first anchor that verifies it. A reject is
+explained only for a reason its model gives (the class, and the library's text where the model knows it). The
+model-mismatch section lists the verdicts that agree with the expectation but not with the target's model: the other
+verdict, or a reject for a reason the model does not give; each is a finding about the model. `--stats` adds each
+target's accept, reject and gated counts and its findings by kind and class; `--der-out DIR` writes for each example a
+replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the
+anchors, the context, the expectation, each certificate's labels and each target's answer); `--replay FILE` replays a
+chain from its configuration and choices and a BetterTLS case from its configuration alone. The test
+`adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles (`CERTFUZZ_PATH_CASES`
+sets the number) and the BetterTLS cases through webpki, the C libraries and the BouncyCastle flavours and fails on any
+unexplained divergence and on any model mismatch; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop
+at and just short of webpki's signature and path-building budgets.
 
 ### C adapters
 
@@ -455,17 +459,22 @@ Path (`BcPath`) is the JCA `CertPathBuilder` "PKIX" of the flavour's provider: t
 intermediates in a `Collection` CertStore, the leaf as the target constraints, with the purpose as the selector's
 extended key usage (the JDK's `X509CertSelector`; Any sets none), the request's time, revocation off, policies
 (explicit, inhibit any, inhibit mapping, the initial set) and `setMaxPathLength` (no limit without a MaxDepth item; the
-JDK's default is 5). Each pool certificate must pass the Parse op's acceptance; an intermediate or anchor that does
-not is left out, a leaf that does not is the Parse op's reject. The chain is mapped back to the pool by object
-identity and reported up to its first anchor. Both flavours declare the purposes, keyUsage, policies, the five kinds of
-name constraints, `AnchorOfferedAsIntermediate`, `CaCertAsAnchor`, `BacktrackingPathBuilder` and `ReportsChain`, not
-the peer names (PKIX has none) or the anchor checks (BC takes a `TrustAnchor` as given). `bcprov` declares MaxDepth;
-bc-fips 2.0.0 accepts one intermediate more than `setMaxPathLength` allows, so it does not, and declares
-`AkidIssuerMatching` instead (which it does not apply to an anchor). BC processes policies on every path, so a
+JDK's default is 5). Each pool certificate must pass the Parse op's acceptance; an intermediate or anchor that does not
+is left out, a leaf that does not is the Parse op's reject. The chain is mapped back to the pool by object identity and
+reported up to its first anchor. Both flavours declare the purposes, keyUsage, policies, the five kinds of name
+constraints, `AnchorOfferedAsIntermediate`, `CaCertAsAnchor`, `BacktrackingPathBuilder` and `ReportsChain`, not the peer
+names (PKIX has none) or the anchor checks (BC takes a `TrustAnchor` as given). Both declare MaxDepth, which is
+`setMaxPathLength`: bcprov leaves out self-issued intermediates, and bc-fips 2.0.0 accepts one intermediate more than
+asked (it prunes at `tbvPath.size() - 1 > max`), a finding that the classifier explains as `depth-rule`. bc-fips also
+declares `AkidIssuerMatching` (which it does not apply to an anchor). BC processes policies on every path, so a
 requireExplicitPolicy binds without a Policy item (the build string says "policy constraints always enforced"). bcprov
-bounds its search at 262144 nodes; bc-fips 2.0.0 has no bound and no setting for one, so an adversarial pool ends at
-the request timeout. The `+received-tbs` siblings do not declare Path: the builder verifies every signature with
-`X509Certificate.verify`, over BC's DER re-encoding, and has no hook for the received octets.
+bounds its search at 262144 nodes; bc-fips 2.0.0 has no bound and no setting for one, so an adversarial pool ends at the
+request timeout. bc-fips 2.0.0 has no ML-DSA key factory: it refuses every path to a leaf with an ML-DSA key (the JDK's
+`PKIXCertPathValidatorResult` refuses the null key), and takes an ML-DSA anchor that names an issuer without verifying
+it, then fails on its key; next to an anchor that does verify, which one it meets first is the identity-hash order of
+the JDK's set of anchors, so its answer changes from one request to the next. The `+received-tbs` siblings do not
+declare Path: the builder verifies every signature with `X509Certificate.verify`, over BC's DER re-encoding, and has no
+hook for the received octets.
 
 `crates/certfuzz/tests/java_worker.rs` (feature `driver-subprocess`) runs the dummy through `driver::subprocess` and
 over raw streams: the tables against the Rust ones, the views, rejects and exceptions, crashes and their replays, a
@@ -482,10 +491,11 @@ multi-valued RDN that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIO
 base certificate) that must not crash or restart a worker, and the differential over every built target, which must
 have no crash, timeout, resource kill or contract violation. It skips a flavour that is not built.
 `adapters/rust/runner/tests/java_path.rs` pins the path declaration like `c_path.rs`: generated chains against the
-generator, each defect's class, the purposes, MaxDepth (and bc-fips's extra intermediate, sent past the gate),
+generator, each defect's class, the purposes, MaxDepth (and bc-fips's extra intermediate),
 policies and their mapping, times, the five kinds of name constraints, the anchors, the BetterTLS cases, that the
 order of the intermediates does not decide, the AKI matching of bc-fips, the re-encoded signatures along a path,
-malformed and mutated pools (`CERTFUZZ_JAVA_PATH_MUTATIONS`).
+bc-fips with ML-DSA leaves and anchors, malformed and mutated pools (`CERTFUZZ_JAVA_PATH_MUTATIONS`); the classifier's
+model of BC must predict each flavour's verdict on the generated chains.
 
 ### Adapter protocol
 

@@ -16,7 +16,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use certfuzz::asn1::{
-    Body, Class, EncodeLimits, LengthForm, Limits, Node, Path, Tag, encode, node_at_mut, parse,
+    Body, Class, EncodeLimits, LengthForm, Limits, Node, Path, Tag, collect_labels, encode,
+    node_at_mut, parse,
 };
 use certfuzz::diff::{TargetModel, path_context, path_requirements};
 use certfuzz::driver::{MemoryLimit, Subprocess, SubprocessLimits};
@@ -24,8 +25,9 @@ use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::generate::sign_parts;
 use certfuzz::pki::{
     AkiMode, BetterTlsCase, CertificatePolicies, ChainProfile, Curve, EdgeDefect, Expectation,
-    Extension, GeneralName, GeneralSubtree, InvalidReason, KeyKind, KeyPool, NameConstraints,
-    PathCase, PolicyInformation, Role, SubjectAltName, TrustGraph, assemble, bettertls_cases,
+    Extension, GeneralName, GeneralSubtree, InvalidReason, KeyKind, KeyPool, Level,
+    NameConstraints, PathCase, PolicyInformation, Role, SubjectAltName, TrustGraph, assemble,
+    bettertls_cases, deviate_signed,
 };
 use certfuzz_adapter::{
     Feature, Op, Outcome, PathContext, PathRequirements, PolicyInput, Purpose, Reject, RejectClass,
@@ -232,10 +234,11 @@ fn with(case: &PathCase, edit: impl FnOnce(&mut PathContext)) -> PathContext {
 /// The path features of `lib` (design 0009 D9, each pinned below): the
 /// PKIX builder of both flavours backtracks, checks keyCertSign, the
 /// selector's extended key usage, policies and all five kinds of name
-/// constraints, and trusts an anchor as given. bcprov counts the depth as
-/// the contract does; bc-fips does not (one intermediate too many), so it
-/// does not declare MaxDepth; bc-fips 2.0.0 matches the
-/// authorityKeyIdentifier, bcprov does not.
+/// constraints, and trusts an anchor as given. Both declare MaxDepth, as
+/// the JDK contract of `setMaxPathLength` defines it: bcprov leaves out the
+/// self-issued intermediates, bc-fips 2.0.0 accepts one intermediate more
+/// (a finding, which the classifier explains as `DepthRule`); bc-fips
+/// matches the authorityKeyIdentifier, bcprov does not.
 fn path_features(lib: &str) -> BTreeSet<Feature> {
     let mut features = BTreeSet::from([
         Feature::RejectsTrailingData,
@@ -253,10 +256,10 @@ fn path_features(lib: &str) -> BTreeSet<Feature> {
         Feature::BacktrackingPathBuilder,
         Feature::ReportsChain,
     ]);
-    match lib {
-        "bc-fips" => features.insert(Feature::AkidIssuerMatching),
-        _ => features.insert(Feature::MaxDepth),
-    };
+    features.insert(Feature::MaxDepth);
+    if lib == "bc-fips" {
+        features.insert(Feature::AkidIssuerMatching);
+    }
     features
 }
 
@@ -284,14 +287,18 @@ fn the_path_declaration_follows_each_flavours_builder() {
                 "{lib} {alg:?}"
             );
         }
-        // No classifier model yet: its divergences are feature-only.
-        assert!(!TargetModel::of(h).is_modelled(), "{lib}");
+        // The classifier models BC's builder (diff::path_model::bc).
+        assert!(TargetModel::of(h).is_modelled(), "{lib}");
     });
     for lib in JAVA_LIBS {
         let sibling = format!("{lib}{RECEIVED_TBS}");
         if let Some(driver) = target_driver(&sibling, lib) {
             assert!(
                 !driver.handshake().capabilities.ops.contains(&Op::Path),
+                "{sibling}"
+            );
+            assert!(
+                !TargetModel::of(driver.handshake()).is_modelled(),
                 "{sibling}"
             );
         }
@@ -305,7 +312,7 @@ fn the_path_declaration_follows_each_flavours_builder() {
 struct Tally {
     cases: usize,
     agreed: usize,
-    /// Not sent: the context has a peer name, or (bc-fips) a MaxDepth.
+    /// Not sent: the context has a peer name.
     gated: usize,
     /// Disagreements by kind.
     differ: BTreeMap<String, usize>,
@@ -313,9 +320,11 @@ struct Tally {
 
 /// Over 600 generated chains each flavour agrees with the generator but
 /// where an authorityKeyIdentifier names a decoy (bc-fips matches it,
-/// `AkidIssuerMatching`): a backtracking builder is not misled by an
-/// ambiguous issuer. An accepted chain is a path the generator accepts.
-/// Run with `--nocapture` for the numbers.
+/// `AkidIssuerMatching`) and, for bc-fips, where a MaxDepth is one below
+/// the path (it accepts one intermediate more): a backtracking builder is
+/// not misled by an ambiguous issuer. An accepted chain is a path the generator accepts.
+/// The classifier's model of BC predicts every verdict. Run with
+/// `--nocapture` for the numbers.
 #[test]
 fn generated_chains_agree_with_the_expectation() {
     let pool = KeyPool::new(POOL_SEED);
@@ -324,6 +333,7 @@ fn generated_chains_agree_with_the_expectation() {
         .map(|seed| generate(&profile, &pool, seed))
         .collect();
     each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
         let mut t = Tally::default();
         for case in &generated {
             let answer = ask(driver, case);
@@ -332,6 +342,12 @@ fn generated_chains_agree_with_the_expectation() {
                 continue;
             }
             t.cases += 1;
+            assert_eq!(
+                model.predicts_accept(case),
+                Some(answer.accepted()),
+                "{lib}: {answer:?} {:?}",
+                ids(case)
+            );
             let expected = reachable(case);
             if expected.is_some() == answer.accepted() {
                 t.agreed += 1;
@@ -339,7 +355,11 @@ fn generated_chains_agree_with_the_expectation() {
             }
             let key = match &answer {
                 Answer::Rejected(r) => format!("reachable, rejected: {} {:?}", r.detail, ids(case)),
-                _ => format!("unreachable, accepted {:?}", ids(case)),
+                _ => format!(
+                    "unreachable, accepted {:?} max depth {:?}",
+                    ids(case),
+                    case.context.max_depth
+                ),
             };
             *t.differ.entry(key).or_insert(0) += 1;
         }
@@ -350,12 +370,10 @@ fn generated_chains_agree_with_the_expectation() {
         assert!(t.cases > 300, "{lib}: {}", t.cases);
         for (kind, n) in &t.differ {
             eprintln!("  {n:4} {kind}");
-            assert!(
-                lib == "bc-fips"
-                    && kind.starts_with("reachable, rejected")
-                    && kind.contains("pki.chain.aki-names-decoy"),
-                "{lib}: {kind}"
-            );
+            let decoy = kind.starts_with("reachable, rejected")
+                && kind.contains("pki.chain.aki-names-decoy");
+            let one_more = kind.starts_with("unreachable, accepted") && !kind.ends_with("None");
+            assert!(lib == "bc-fips" && (decoy || one_more), "{lib}: {kind}");
         }
     });
 }
@@ -517,43 +535,34 @@ fn purposes_check_the_leafs_extended_key_usage() {
 }
 
 /// `setMaxPathLength` with the request's MaxDepth: bcprov counts the
-/// intermediates (none of the generated ones is self-issued), as the
-/// contract does. bc-fips 2.0.0 accepts one intermediate more than asked,
-/// so it does not declare MaxDepth and the driver does not send it; sent
-/// anyway (ungated), the off-by-one is pinned.
+/// intermediates that are not self-issued (none of the generated ones is),
+/// as the contract does here. bc-fips 2.0.0 prunes a branch only when the
+/// intermediates already on it exceed the limit (`tbvPath.size() - 1 >
+/// max`), so it accepts one intermediate more than asked: a finding, which
+/// the classifier explains (`DepthRule`) and whose verdict its model
+/// predicts.
 #[test]
-fn max_depth_counts_the_intermediates_on_bcprov_only() {
-    let case = plain_case(2);
-    let intermediates = reachable(&case).expect("a path").len() - 2;
+fn max_depth_counts_one_intermediate_more_on_bc_fips() {
+    let base = plain_case(2);
+    let intermediates = reachable(&base).expect("a path").len() - 2;
     let depth = u8::try_from(intermediates).expect("small");
     each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
         for (max_depth, contract) in [
             (depth + 1, true),
             (depth, true),
             (depth - 1, false),
             (0, false),
         ] {
-            let context = with(&case, |c| c.max_depth = Some(max_depth));
-            let answer = ask_in(driver, &case, &context);
-            if lib == "bc-fips" {
-                assert_eq!(answer, Answer::Gated, "{lib}");
-                let pool = Pool::of(&case);
-                let certs: Vec<&[u8]> = pool.certs.iter().map(Vec::as_slice).collect();
-                let request = Request::Path {
-                    certs: &certs,
-                    leaf: pool.leaf,
-                    intermediates: &pool.intermediates,
-                    anchors: &pool.anchors,
-                    context: &context,
-                };
-                let answer = answer_of(driver.run(&[request]).remove(0), &pool);
-                let off_by_one = max_depth + 1 >= depth;
-                assert_eq!(
-                    answer.accepted(),
-                    off_by_one,
-                    "{lib} {max_depth}: {answer:?}"
-                );
-            } else if contract {
+            let mut case = base.clone();
+            case.context.max_depth = Some(max_depth);
+            let answer = ask(driver, &case);
+            let accepted = if lib == "bc-fips" {
+                max_depth + 1 >= depth
+            } else {
+                contract
+            };
+            if accepted {
                 assert!(answer.accepted(), "{lib} {max_depth}: {answer:?}");
             } else {
                 assert_eq!(
@@ -562,6 +571,11 @@ fn max_depth_counts_the_intermediates_on_bcprov_only() {
                     "{lib} {max_depth}: {answer:?}"
                 );
             }
+            assert_eq!(
+                model.predicts_accept(&case),
+                Some(accepted),
+                "{lib} {max_depth}"
+            );
         }
     });
 }
@@ -855,7 +869,8 @@ fn times_before_the_validity_and_the_epoch_are_time_errors() {
 /// 0009 D8, D9): a leaf whose TBS has a non-minimal length and is signed
 /// over exactly its octets breaks the path (Signature), and the same leaf
 /// with the signature over its DER TBS, which it does not carry, is
-/// accepted. This is what the classifier must know of BC (D12).
+/// accepted. The classifier's model says both, the second from the
+/// stale-signature label `deviate_signed` gives it.
 #[test]
 fn a_path_is_checked_over_the_der_reencoding_of_each_tbs() {
     let case = plain_case(1);
@@ -870,16 +885,38 @@ fn a_path_is_checked_over_the_der_reencoding_of_each_tbs() {
     let certificate = assemble(tbs, edge.parts.tbs.signature_index(), signer).expect("signs");
     let mut received = Pool::of(&case);
     received.certs[leaf] = encode(&certificate, &EncodeLimits::default()).expect("encodes");
+    let mut stale_leaf = parse(&case.certs[leaf], Limits::default())
+        .expect("parses")
+        .to_node()
+        .expect("one root");
+    deviate_signed(
+        &mut stale_leaf,
+        edge.parts.tbs.signature_index(),
+        signer,
+        &Path(vec![0]),
+        |tbs| tbs.encoding.length = LengthForm::Long { octets: 3 },
+    )
+    .expect("applies");
     let mut stale = Pool::of(&case);
-    stale.certs[leaf] = edited(&stale.certs[leaf], |c| {
-        node_at_mut(c, &Path(vec![0]))
-            .expect("the TBS")
-            .encoding
-            .length = LengthForm::Long { octets: 3 };
-    });
+    stale.certs[leaf] = encode(&stale_leaf, &EncodeLimits::default()).expect("encodes");
     assert_ne!(stale.certs[leaf], case.certs[leaf]);
+    let received_case = PathCase {
+        certs: received.certs.clone(),
+        ..case.clone()
+    };
+    let mut stale_case = PathCase {
+        certs: stale.certs.clone(),
+        ..case.clone()
+    };
+    stale_case.labels[leaf] = collect_labels(&stale_leaf)
+        .into_iter()
+        .map(|(_, label)| label)
+        .collect();
     let context = path_context(&case.context);
     each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        assert_eq!(model.predicts_accept(&received_case), Some(false), "{lib}");
+        assert_eq!(model.predicts_accept(&stale_case), Some(true), "{lib}");
         let answer = ask_pool(driver, &case, &received, &context);
         assert_eq!(
             answer.class(),
@@ -892,6 +929,158 @@ fn a_path_is_checked_over_the_der_reencoding_of_each_tbs() {
             "{lib}"
         );
     });
+}
+
+/// A chain of Ed25519 signatures whose leaf has an ML-DSA-65 key, without
+/// defects or extras.
+fn ml_dsa_leaf_case() -> PathCase {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = ChainProfile::new(vec![KeyKind::Ed25519, KeyKind::MlDsa(Level::L65)])
+        .expect("kinds")
+        .with_defects_max(0)
+        .with_extras_max(0);
+    (0..2000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .find(|case| {
+            let leaf = &case.graph.edges[case.graph.leaf];
+            matches!(case.graph.entities[leaf.subject].key.0, KeyKind::MlDsa(_))
+                && case
+                    .graph
+                    .edges
+                    .iter()
+                    .filter(|e| e.subject != leaf.subject)
+                    .all(|e| case.graph.entities[e.subject].key.0 == KeyKind::Ed25519)
+                && reachable(case).is_some()
+                && case.context.peer_name.is_none()
+                && case.context.max_depth.is_none()
+                && case.context.policy.is_none()
+        })
+        .expect("a case")
+}
+
+/// bc-fips 2.0.0 has no ML-DSA key factory (`getPublicKey()` is null): a
+/// path to a leaf with an ML-DSA key passes BC's validator and then fails
+/// in the JDK's `PKIXCertPathValidatorResult`, which refuses a null key;
+/// bcprov accepts it. A finding of bc-fips (the leaf's key is not an input
+/// of path validation), and the classifier's `MissingKeyFactory`.
+#[test]
+fn bc_fips_refuses_a_path_to_a_leaf_whose_key_it_cannot_read() {
+    let case = ml_dsa_leaf_case();
+    let path = reachable(&case).expect("a path").to_vec();
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        let answer = ask(driver, &case);
+        assert_eq!(
+            model.predicts_accept(&case),
+            Some(answer.accepted()),
+            "{lib}"
+        );
+        if lib == "bc-fips" {
+            let Answer::Rejected(reject) = &answer else {
+                panic!("{lib}: {answer:?}");
+            };
+            assert_eq!(reject.class, RejectClass::Path, "{lib}: {reject:?}");
+            assert!(
+                reject
+                    .detail
+                    .contains("NullPointerException: subjectPublicKey must be non-null"),
+                "{lib}: {reject:?}"
+            );
+        } else {
+            assert_eq!(answer, Answer::Accepted(path.clone()), "{lib}");
+        }
+    });
+}
+
+/// bc-fips's `findTrustAnchor` verifies a candidate anchor only if it can
+/// read its key: an ML-DSA anchor with the name of the root is taken as the
+/// issuer unverified, and the validator then fails on its key (class
+/// Algorithm) without trying another anchor or the intermediates. Next to
+/// the root, which of the two it meets first is the order of the JDK's copy
+/// of the anchors, a `HashSet` of `TrustAnchor`s hashed by identity: the
+/// same request is accepted or rejected from one call to the next, and the
+/// classifier's model says it cannot tell. bcprov reads ML-DSA keys: it
+/// accepts the path to the root, and without the root finds no issuer.
+/// Findings of bc-fips, and the classifier's `MissingKeyFactory`.
+#[test]
+fn bc_fips_takes_an_anchor_whose_key_it_cannot_read_unverified() {
+    let ml_dsa = ml_dsa_leaf_case();
+    let base = plain_case(1);
+    let path = reachable(&base).expect("a path").to_vec();
+    let root_at = *path.last().expect("an anchor");
+    let root = base.graph.pool[usize::try_from(root_at).expect("an index")];
+    // A self-signed ML-DSA certificate with the root's name: the leaf of
+    // the ML-DSA case, made a root of that name and signed by its own key.
+    let mut parts = ml_dsa.graph.edges[ml_dsa.graph.leaf].parts.clone();
+    parts.tbs.subject = base.graph.edges[root].parts.tbs.subject.clone();
+    parts.tbs.issuer = parts.tbs.subject.clone();
+    let key = ml_dsa.graph.entities[ml_dsa.graph.edges[ml_dsa.graph.leaf].subject].key;
+    let mut both = base.clone();
+    let mut edge = both.graph.edges[root].clone();
+    let entity = both.graph.entities.len();
+    both.graph.entities.push(certfuzz::pki::Entity {
+        key,
+        ..both.graph.entities[edge.subject].clone()
+    });
+    (edge.issuer, edge.subject) = (entity, entity);
+    both.graph.edges.push(edge);
+    both.graph.anchors.push(certfuzz::pki::Anchor::SelfSigned(
+        both.graph.edges.len() - 1,
+    ));
+    both.graph.pool.push(both.graph.edges.len() - 1);
+    both.certs.push(ml_dsa_self_signed(parts, key));
+    both.labels.push(Vec::new());
+    both.requirements
+        .push(both.requirements[usize::try_from(root_at).expect("an index")]);
+    let at = u32::try_from(both.certs.len() - 1).expect("an index");
+    both.anchors.insert(0, at);
+    let mut alone = both.clone();
+    alone.anchors = vec![at];
+    alone.graph.anchors.retain(|a| a.edge() != root);
+    let algorithm = "Algorithm identifier of public key of trust anchor could not be read";
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        let answer = ask(driver, &alone);
+        assert_eq!(model.predicts_accept(&alone), Some(false), "{lib}");
+        let Answer::Rejected(reject) = &answer else {
+            panic!("{lib}: {answer:?}");
+        };
+        if lib == "bc-fips" {
+            assert_eq!(reject.class, RejectClass::Algorithm, "{reject:?}");
+            assert!(reject.detail.contains(algorithm), "{reject:?}");
+        } else {
+            assert_eq!(reject.class, RejectClass::Path, "{reject:?}");
+        }
+        let answers: BTreeSet<String> = (0..40)
+            .map(|_| match ask(driver, &both) {
+                Answer::Accepted(chain) => {
+                    assert_eq!(chain, path, "{lib}");
+                    "accepted".to_owned()
+                }
+                Answer::Rejected(r) if r.detail.contains(algorithm) => "algorithm".to_owned(),
+                other => panic!("{lib}: {other:?}"),
+            })
+            .collect();
+        if lib == "bc-fips" {
+            assert_eq!(model.predicts_accept(&both), None);
+            assert_eq!(answers.len(), 2, "{lib}: {answers:?}");
+        } else {
+            assert_eq!(model.predicts_accept(&both), Some(true));
+            assert_eq!(answers.len(), 1, "{lib}: {answers:?}");
+        }
+    });
+}
+
+/// The DER of `parts` signed by the ML-DSA key `key` of the pool.
+fn ml_dsa_self_signed(parts: certfuzz::pki::generate::CertParts, key: (KeyKind, u8)) -> Vec<u8> {
+    let pool = KeyPool::new(POOL_SEED);
+    use certfuzz::pki::Signer;
+    let signer = pool.signer(key.0, key.1).expect("a key");
+    let mut parts = parts;
+    parts.tbs.signature = signer.signature_algorithm();
+    let certificate =
+        assemble(parts.tbs_node(), parts.tbs.signature_index(), signer).expect("signs");
+    encode(&certificate, &EncodeLimits::default()).expect("encodes")
 }
 
 // ---- Name constraints ----

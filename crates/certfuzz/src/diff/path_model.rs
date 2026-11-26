@@ -12,22 +12,30 @@
 //! the last match, keyCertSign in the match; OpenSSL: the first valid at
 //! the time else the latest notAfter, a key of the signature's type in the
 //! match, X509_STRICT; BoringSSL: the first match, keyCertSign in the
-//! match, policy constraints always applied). It must not contain request
-//! building, target calls or report counting.
+//! match, policy constraints always applied), and BouncyCastle's
+//! backtracking PKIX builder (`bc`: an anchor that verifies a certificate
+//! ends the branch there, signatures over the DER re-encoding of each TBS,
+//! policy constraints always applied, its count against a MaxDepth). It
+//! must not contain request building, target calls or report counting.
 //!
 //! The model of a target is chosen by its handshake name (the target's
-//! identity: `rustls-webpki`, `aws-lc`, `openssl`, `boringssl`; a pinned
-//! AWS-LC version such as `aws-lc-5.12` or `aws-lc-fips-3.6` has the model of
-//! `aws-lc`) and refined by its declaration; a target of another name has no model and is
-//! explained by its declared features and the case's labels alone, which
-//! the explanation says ([`Explanation::FeatureOnly`]). Where a model
-//! cannot tell the verdict (several matching anchors, a leaf that is an
-//! anchor, webpki's name-constraint comparisons that may run out), the
-//! class is [`PathClass::ModelUndetermined`] with the reason. A class
+//! identity: `rustls-webpki`, `aws-lc`, `openssl`, `boringssl`, `bcprov`,
+//! `bc-fips`; a pinned AWS-LC version such as `aws-lc-5.12` or
+//! `aws-lc-fips-3.6` has the model of `aws-lc`) and refined by its
+//! declaration; a target of another name has no model and is explained by
+//! its declared features and the case's labels alone, which the
+//! explanation says ([`Explanation::FeatureOnly`]). Where a model cannot
+//! tell the verdict (several matching anchors, a leaf that is an anchor,
+//! webpki's name-constraint comparisons that may run out, a BC search past
+//! the nodes the model walks, a stale signature over a TBS whose deviation
+//! BC's re-encoding may not undo), the class is
+//! [`PathClass::ModelUndetermined`] with the reason. A class
 //! explains a verdict only when the model predicts that verdict and the
 //! class is the reason it differs from the expectation: a verdict the
 //! model does not predict is unexplained even if the case's labels suggest
 //! a class.
+
+mod bc;
 
 use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
@@ -72,15 +80,29 @@ pub enum PathClass {
     /// takes as input (RFC 5280 6.1.1).
     AnchorChecks,
     /// The target applies policy constraints without being asked for a
-    /// policy check (BoringSSL, as its build string says), and a
+    /// policy check (BoringSSL and BC, as their build strings say), and a
     /// requireExplicitPolicy on the chain it builds takes effect with no
-    /// policy common to the certificates below the anchor.
+    /// policy common to the certificates below the anchor (for BC: none of
+    /// them in the initial set, when the request gives one).
     PolicyConstraintsAlways,
     /// The leaf is a trust anchor: BoringSSL trusts it at once, AWS-LC and
-    /// OpenSSL build and check above it first. Given only to a target
-    /// without a model; the models say
+    /// OpenSSL build and check above it first, BC trusts it only as its own
+    /// issuer (a self-signed leaf, whose validity it checks). Given to a
+    /// target without a model and to BC; the OpenSSL-family models say
     /// `ModelUndetermined(Undetermined::LeafIsAnchor)`.
     AnchorAsLeaf,
+    /// BC verifies each signature over its DER re-encoding of the TBS
+    /// (design 0009 D8): a certificate whose TBS is not DER, signed over
+    /// its octets as certfuzz signs them, does not verify.
+    ReEncodedSignature,
+    /// The target counts the intermediates against a MaxDepth otherwise
+    /// than the contract: bcprov leaves out the self-issued ones, bc-fips
+    /// allows one more.
+    DepthRule,
+    /// bc-fips 2.0.0 has no key factory for ML-DSA: it refuses every path
+    /// to a leaf with such a key, and an anchor with such a key that names
+    /// an issuer ends the branch unverified.
+    MissingKeyFactory,
     /// The reachability search gave up, so the expectation is not known.
     SearchLimit,
 }
@@ -97,6 +119,14 @@ pub enum Undetermined {
     /// The bound of webpki's name-constraint comparisons exceeds their
     /// budget, so whether its search runs out of it is not known.
     ComparisonBudget,
+    /// BC's search goes past the nodes the model walks (bcprov's budget):
+    /// where bcprov's budget runs out, and whether bc-fips, which has none,
+    /// ends in time, depends on the hash order of its candidates.
+    SearchBound,
+    /// A certificate of the pool has a stale signature and a TBS that is
+    /// not DER for another reason than a length: whether BC's re-encoding
+    /// gives back the octets that were signed depends on the deviation.
+    ReEncoding,
 }
 
 /// Whether a divergence has an expected cause.
@@ -219,6 +249,7 @@ const AKI_NAMES_DECOY: &str = "pki.chain.aki-names-decoy";
 const NO_KEY_CERT_SIGN: &str = "pki.chain.issuer-no-key-cert-sign";
 const CA_NO_KEY_USAGE: &str = "pki.chain.ca-no-key-usage";
 const AKI_MISSING: &str = "pki.aki.missing";
+const MAX_DEPTH_EXCEEDED: &str = "pki.chain.max-depth-exceeded";
 const SKI_MISSING_IN_CA: &str = "pki.ski.missing-in-ca";
 
 /// How a greedy builder picks one issuer among the matching candidates of
@@ -257,6 +288,9 @@ pub struct TargetModel {
     /// The target is webpki, whose search, budgets and error ranking
     /// [`WebpkiSearch`] models.
     webpki: bool,
+    /// The target is BouncyCastle of this flavour, whose search `bc`
+    /// models.
+    bc: Option<bc::Bc>,
     key_cert_sign_in_match: bool,
     key_type_in_match: bool,
     trusts_leaf_anchor: bool,
@@ -345,6 +379,7 @@ impl TargetModel {
     pub fn of(handshake: &Handshake) -> Self {
         let caps = &handshake.capabilities;
         let name = model_name(handshake.name.as_str());
+        let bc = bc::Bc::of(name);
         let selection = match name {
             "boringssl" => Some(Selection::First),
             "aws-lc" => Some(Selection::TimeValidElseLast),
@@ -367,10 +402,11 @@ impl TargetModel {
                 .contains("policy constraints always enforced"),
             depth_cap: (name == WEBPKI).then_some(WEBPKI_MAX_INTERMEDIATES),
             webpki: name == WEBPKI,
+            bc,
             key_cert_sign_in_match: matches!(name, "aws-lc" | "boringssl"),
             key_type_in_match: name == "openssl",
             trusts_leaf_anchor: name == "boringssl",
-            modelled: name == WEBPKI || selection.is_some(),
+            modelled: name == WEBPKI || selection.is_some() || bc.is_some(),
         }
     }
 
@@ -432,11 +468,24 @@ impl TargetModel {
         }
     }
 
-    /// The explanation of an accepted chain that breaks the rules
-    /// `breaks` (label ids) as a path of the case's graph.
-    pub(super) fn explain_chain(&self, breaks: &[&str]) -> Explanation {
-        if !self.key_usage && !breaks.is_empty() && breaks.iter().all(|&b| b == NO_KEY_CERT_SIGN) {
+    /// The explanation of the accepted chain `chain` (indices into the
+    /// pool of `case`) that breaks the rules `breaks` (label ids) as a path
+    /// of the case's graph.
+    pub(super) fn explain_chain(
+        &self,
+        case: &PathCase,
+        chain: &[u32],
+        breaks: &[&str],
+    ) -> Explanation {
+        let only = |id: &str| !breaks.is_empty() && breaks.iter().all(|&b| b == id);
+        if !self.key_usage && only(NO_KEY_CERT_SIGN) {
             Explanation::of(vec![PathClass::KeyUsageIgnored])
+        } else if only(MAX_DEPTH_EXCEEDED)
+            && self
+                .bc
+                .is_some_and(|flavour| bc::within_depth(case, chain, flavour.depth()))
+        {
+            Explanation::of(vec![PathClass::DepthRule])
         } else {
             Explanation::Unexplained
         }
@@ -460,6 +509,9 @@ impl TargetModel {
             return None;
         }
         let expected = expected_reachable(case)?;
+        if let Some(flavour) = self.bc {
+            return Some(self.bc_predict(case, expected, flavour));
+        }
         match self.builder {
             Builder::Backtracking => Some(self.backtracking(case, expected)),
             Builder::Greedy(Some(selection)) => Some(self.greedy(case, expected, selection)),
@@ -810,7 +862,7 @@ impl TargetModel {
         let policy_bad = trusted
             && self.policy_always
             && case.context.policy.is_none()
-            && explicit_policy_unmet(&case.graph, chain);
+            && explicit_policy_unmet(&case.graph, chain, &[]);
         if policy_bad {
             causes.push(PathClass::PolicyConstraintsAlways);
             reasons.push(Reason {
@@ -1171,8 +1223,10 @@ impl Walk<'_> {
 /// (6.1.5 (b)). Self-issued certificates, which do not decrement it
 /// (6.1.4 (h)), are not modelled. anyPolicy matches every policy, as it
 /// does while inhibit_anyPolicy is above 0 (6.1.3 (d)(2)): no certificate
-/// carries inhibitAnyPolicy, and none maps policies.
-fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize]) -> bool {
+/// carries inhibitAnyPolicy, and none maps policies. A policy that remains
+/// must be in `initial`, the user-initial-policy-set, unless it is empty
+/// or holds anyPolicy (any-policy, 6.1.5 (g)).
+fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize], initial: &[Vec<u8>]) -> bool {
     let below_anchor = &chain[..chain.len().saturating_sub(1)];
     let required = below_anchor.iter().enumerate().any(|(below, &edge)| {
         graph
@@ -1199,7 +1253,8 @@ fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize]) -> bool {
                 .collect(),
         });
     }
-    valid.is_some_and(|v| v.is_empty())
+    let any_initial = initial.is_empty() || initial.iter().any(is_any);
+    valid.is_some_and(|v| !v.iter().any(|p| any_initial || initial.contains(p)))
 }
 
 /// The texts OpenSSL's `X509_STRICT` checks can refuse a certificate of
@@ -1720,14 +1775,20 @@ mod tests {
             aws_lc().explain_verdict(&case, None),
             Explanation::Unexplained
         );
-        assert_eq!(webpki().explain_chain(&[NO_KEY_CERT_SIGN]), ignored);
         assert_eq!(
-            webpki().explain_chain(&[NO_KEY_CERT_SIGN, "pki.chain.expired"]),
+            webpki().explain_chain(&case, &[], &[NO_KEY_CERT_SIGN]),
+            ignored
+        );
+        assert_eq!(
+            webpki().explain_chain(&case, &[], &[NO_KEY_CERT_SIGN, "pki.chain.expired"]),
             Explanation::Unexplained
         );
-        assert_eq!(webpki().explain_chain(&[]), Explanation::Unexplained);
         assert_eq!(
-            aws_lc().explain_chain(&[NO_KEY_CERT_SIGN]),
+            webpki().explain_chain(&case, &[], &[]),
+            Explanation::Unexplained
+        );
+        assert_eq!(
+            aws_lc().explain_chain(&case, &[], &[NO_KEY_CERT_SIGN]),
             Explanation::Unexplained
         );
     }
@@ -2383,6 +2444,464 @@ mod tests {
         );
         assert_eq!(Explanation::Unexplained.and(a), Explanation::Unexplained);
         assert!(Explanation::Unexplained < expected(&[PathClass::GreedyBuilder]));
+    }
+
+    /// A BouncyCastle target as its worker declares it
+    /// (`adapters/java/*/Main.java`): bcprov with MaxDepth, bc-fips with
+    /// AKI matching instead.
+    fn bc(name: &str) -> TargetModel {
+        let mut features = vec![
+            Feature::PurposeCheck,
+            Feature::PurposeOid,
+            Feature::KeyUsageCheck,
+            Feature::PolicyCheck,
+            Feature::NameConstraintsDns,
+            Feature::AnchorOfferedAsIntermediate,
+            Feature::CaCertAsAnchor,
+            Feature::BacktrackingPathBuilder,
+            Feature::ReportsChain,
+        ];
+        features.push(if name == bc::BCPROV {
+            Feature::MaxDepth
+        } else {
+            Feature::AkidIssuerMatching
+        });
+        TargetModel::of(&handshake(
+            name,
+            "path: CertPathBuilder PKIX, policy constraints always enforced",
+            &features,
+        ))
+    }
+
+    fn bcprov() -> TargetModel {
+        bc(bc::BCPROV)
+    }
+
+    fn bc_fips() -> TargetModel {
+        bc(bc::BC_FIPS)
+    }
+
+    /// `case` with its expectation as the graph's reachability says, after
+    /// an edit of the graph or the context.
+    fn reexpected(mut case: PathCase) -> PathCase {
+        case.expected = match case.graph.reachable(&case.context) {
+            Ok(_) => Expectation::Reachable(Vec::new()),
+            Err(labels) => Expectation::Unreachable(labels),
+        };
+        case
+    }
+
+    /// The edges of the leaf, the CA and the root of [`short`].
+    fn short_edges(case: &PathCase) -> (usize, usize, usize) {
+        let root = case.graph.anchors[0].edge();
+        let leaf = case.graph.leaf;
+        let ca = (0..case.graph.edges.len())
+            .find(|&e| e != root && e != leaf)
+            .expect("the CA");
+        (leaf, ca, root)
+    }
+
+    #[test]
+    fn the_bouncycastle_targets_have_a_model_by_name() {
+        let case = short();
+        for model in [bcprov(), bc_fips()] {
+            assert!(model.is_modelled());
+            assert_eq!(model.predicts_accept(&case), Some(true));
+        }
+        for name in ["bcprov+received-tbs", "bc", "bc-fips-2.0.2"] {
+            assert!(!bc(name).is_modelled(), "{name}");
+        }
+    }
+
+    /// BC verifies a signature over its DER re-encoding of the TBS: a leaf
+    /// whose TBS has a non-minimal length, signed over those octets, does
+    /// not verify for BC, which rejects with Signature; a non-minimal outer
+    /// length leaves the TBS as signed.
+    #[test]
+    fn bc_verifies_each_signature_over_the_der_of_the_tbs() {
+        use crate::asn1::{EncodeLimits, LengthForm, Limits, Path, encode, parse};
+        let case = short();
+        let at = usize::try_from(case.leaf).expect("an index");
+        let edge = &case.graph.edges[case.graph.leaf];
+        let (kind, index) = case.graph.entities[edge.issuer].key;
+        let pool = KeyPool::new(41);
+        let signer = pool.signer(kind, index).expect("a key");
+        let with_leaf = |edit: &dyn Fn(&mut crate::asn1::Node), resign: bool| {
+            let mut case = case.clone();
+            let certificate = if resign {
+                let mut tbs = edge.parts.tbs_node();
+                edit(&mut tbs);
+                crate::pki::assemble(tbs, edge.parts.tbs.signature_index(), signer).expect("signs")
+            } else {
+                let mut certificate = parse(&case.certs[at], Limits::default())
+                    .expect("parses")
+                    .to_node()
+                    .expect("one certificate");
+                edit(&mut certificate);
+                certificate
+            };
+            case.certs[at] = encode(&certificate, &EncodeLimits::default()).expect("encodes");
+            case
+        };
+        let long = |node: &mut crate::asn1::Node| {
+            node.encoding.length = LengthForm::Long { octets: 3 };
+        };
+        let received = with_leaf(&long, true);
+        assert_ne!(received.certs[at], case.certs[at]);
+        let signature = rejected(RejectClass::Signature, "certificate does not verify");
+        for model in [bcprov(), bc_fips()] {
+            assert_eq!(model.predicts_accept(&received), Some(false));
+            assert_eq!(
+                model.explain_verdict(&received, Some(&signature)),
+                expected(&[PathClass::ReEncodedSignature])
+            );
+            assert_eq!(
+                model.explain_verdict(&received, Some(&rejected(RejectClass::Path, "x"))),
+                Explanation::Unexplained
+            );
+        }
+        assert_eq!(webpki().predicts_accept(&received), Some(true));
+        let outer = with_leaf(&long, false);
+        assert_ne!(outer.certs[at], case.certs[at]);
+        assert_eq!(bcprov().predicts_accept(&outer), Some(true));
+        // A stale signature: over the DER before a deviation inside the
+        // TBS (`deviate_signed` labels it). BC's re-encoding undoes a
+        // length; another deviation, the model cannot tell.
+        let stale = |path: Vec<usize>, change: &dyn Fn(&mut crate::asn1::Node)| {
+            let mut case = case.clone();
+            let mut certificate = parse(&case.certs[at], Limits::default())
+                .expect("parses")
+                .to_node()
+                .expect("one certificate");
+            crate::pki::deviate_signed(
+                &mut certificate,
+                edge.parts.tbs.signature_index(),
+                signer,
+                &Path(path),
+                change,
+            )
+            .expect("applies");
+            case.certs[at] = encode(&certificate, &EncodeLimits::default()).expect("encodes");
+            case.labels[at] = crate::asn1::collect_labels(&certificate)
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect();
+            assert!(
+                case.labels[at]
+                    .iter()
+                    .any(|l| l.id == "pki.signature.stale")
+            );
+            case
+        };
+        let length = stale(vec![0], &long);
+        assert_eq!(bcprov().predicts_accept(&length), Some(true));
+        let tag = stale(vec![0, 1], &|serial: &mut crate::asn1::Node| {
+            serial.encoding.tag_form = crate::asn1::TagForm::HighForm { padding: 0 };
+        });
+        assert_eq!(bcprov().predicts_accept(&tag), None);
+        assert_eq!(
+            bcprov().explain_verdict(&tag, None),
+            expected(&[PathClass::ModelUndetermined(Undetermined::ReEncoding)])
+        );
+        // Without the label, the same octets were signed as received.
+        let mut unlabelled = length.clone();
+        unlabelled.labels[at] = case.labels[at].clone();
+        assert_eq!(bcprov().predicts_accept(&unlabelled), Some(false));
+    }
+
+    /// BC processes policies on every path: a requireExplicitPolicy that
+    /// takes effect binds without a policy input, and with an initial set
+    /// that is not anyPolicy a policy of that set must remain.
+    #[test]
+    fn bc_applies_policy_constraints_without_a_policy_input() {
+        let mut case = find(2, 0, 0, |c| {
+            matches!(&c.expected, Expectation::Reachable(p) if p.len() == 4)
+                && c.context.policy.is_none()
+                && c.context.max_depth.is_none()
+        });
+        let Expectation::Reachable(path) = case.expected.clone() else {
+            unreachable!("reachable");
+        };
+        let upper_ca = case.graph.pool[usize::try_from(path[2]).expect("an index")];
+        for edge in &mut case.graph.edges {
+            edge.policies.clear();
+        }
+        require_explicit_policy(&mut case.graph.edges[upper_ca], 2);
+        let case = reexpected(case);
+        assert!(reachable(&case));
+        let policy_reject = rejected(
+            RejectClass::Path,
+            "No valid policy tree found when one expected.",
+        );
+        for model in [bcprov(), bc_fips()] {
+            assert_eq!(model.predicts_accept(&case), Some(false));
+            assert_eq!(
+                model.explain_verdict(&case, Some(&policy_reject)),
+                expected(&[PathClass::PolicyConstraintsAlways])
+            );
+            assert_eq!(
+                model.explain_verdict(&case, Some(&rejected(RejectClass::Path, "x"))),
+                Explanation::Unexplained
+            );
+        }
+        let ours = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x02];
+        let other = vec![0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x03];
+        let mut asserted = case.clone();
+        for edge in &mut asserted.graph.edges {
+            edge.policies = vec![ours.clone()];
+        }
+        assert_eq!(bcprov().predicts_accept(&asserted), Some(true));
+        for (initial, accept) in [(vec![ours.clone()], true), (vec![other], false)] {
+            let mut input = asserted.clone();
+            input.context.policy = Some(crate::pki::PolicyInput {
+                initial,
+                ..crate::pki::PolicyInput::default()
+            });
+            let input = reexpected(input);
+            assert!(reachable(&input));
+            assert_eq!(bcprov().predicts_accept(&input), Some(accept));
+        }
+    }
+
+    /// bcprov counts the intermediates that are not self-issued against a
+    /// MaxDepth, bc-fips allows one more than asked.
+    #[test]
+    fn bc_counts_the_intermediates_by_its_flavours_rule() {
+        let mut case = find(2, 0, 0, |c| {
+            matches!(&c.expected, Expectation::Reachable(p) if p.len() == 4)
+                && c.context.peer_name.is_none()
+                && c.context.policy.is_none()
+        });
+        let Expectation::Reachable(path) = case.expected.clone() else {
+            unreachable!("reachable");
+        };
+        case.context.max_depth = Some(1);
+        let case = reexpected(case);
+        assert!(!reachable(&case));
+        assert_eq!(bcprov().predicts_accept(&case), Some(false));
+        assert_eq!(bc_fips().predicts_accept(&case), Some(true));
+        assert_eq!(
+            bc_fips().explain_verdict(&case, None),
+            expected(&[PathClass::DepthRule])
+        );
+        // Its chain has one intermediate past the limit: explained for
+        // bc-fips, not for bcprov, and not two past it.
+        let depth = [MAX_DEPTH_EXCEEDED];
+        assert_eq!(
+            bc_fips().explain_chain(&case, &path, &depth),
+            expected(&[PathClass::DepthRule])
+        );
+        assert_eq!(
+            bcprov().explain_chain(&case, &path, &depth),
+            Explanation::Unexplained
+        );
+        let mut zero = case.clone();
+        zero.context.max_depth = Some(0);
+        assert_eq!(bc_fips().predicts_accept(&zero), Some(false));
+        assert_eq!(
+            bc_fips().explain_chain(&zero, &path, &depth),
+            Explanation::Unexplained
+        );
+        // A CA whose issuer is its subject name (self-issued) does not count
+        // for bcprov.
+        let mut issued = short();
+        let (leaf, ca, root) = short_edges(&issued);
+        let root_name = issued.graph.edges[root].parts.tbs.subject.clone();
+        issued.graph.edges[ca].parts.tbs.subject = root_name.clone();
+        issued.graph.edges[leaf].parts.tbs.issuer = root_name;
+        issued.context.max_depth = Some(0);
+        let issued = reexpected(issued);
+        assert!(!reachable(&issued));
+        assert_eq!(bcprov().predicts_accept(&issued), Some(true));
+        assert_eq!(
+            bcprov().explain_verdict(&issued, None),
+            expected(&[PathClass::DepthRule])
+        );
+    }
+
+    /// bc-fips takes an intermediate only if its subjectKeyIdentifier is
+    /// the AKI's keyIdentifier, so it misses a path past a decoy the AKI
+    /// names, and one through an issuer without a subjectKeyIdentifier; an
+    /// anchor is matched by name and signature alone. bcprov matches by
+    /// name.
+    #[test]
+    fn bc_fips_matches_the_aki_among_the_intermediates_only() {
+        let decoy = find(4, 0, 2, |c| {
+            reachable(c)
+                && labelled(c, AKI_NAMES_DECOY)
+                && c.context.max_depth.is_none()
+                && bc_fips().predicts_accept(c) == Some(false)
+        });
+        assert_eq!(bcprov().predicts_accept(&decoy), Some(true));
+        assert_eq!(
+            bc_fips().explain_verdict(&decoy, Some(&predicted(&bc_fips(), &decoy))),
+            expected(&[PathClass::AkidIssuerMatching])
+        );
+        let mut no_ski = short();
+        let (_, ca, root) = short_edges(&no_ski);
+        no_ski.graph.edges[ca].parts.tbs.extensions.retain(|e| {
+            let ski = crate::asn1::oid(oid::SUBJECT_KEY_IDENTIFIER);
+            !matches!(&e.body, crate::asn1::Body::Constructed(parts)
+                    if parts.first().is_some_and(|id| id.body == ski.body))
+        });
+        assert!(!no_ski.graph.edges[ca].has_subject_key_identifier());
+        assert_eq!(bc_fips().predicts_accept(&no_ski), Some(false));
+        assert_eq!(bcprov().predicts_accept(&no_ski), Some(true));
+        assert_eq!(aws_lc().predicts_accept(&no_ski), Some(true));
+        let mut wrong = short();
+        let leaf_entity = wrong.graph.edges[wrong.graph.leaf].subject;
+        wrong.graph.edges[ca].aki = AkiMode::Wrong(leaf_entity);
+        assert_eq!(
+            wrong.graph.edges[ca].issuer,
+            wrong.graph.edges[root].subject
+        );
+        assert_eq!(bc_fips().predicts_accept(&wrong), Some(true));
+    }
+
+    /// bc-fips 2.0.0 has no ML-DSA key factory: it refuses a path to a
+    /// leaf with an ML-DSA key, and takes an ML-DSA anchor of the issuer's
+    /// name unverified, whose key the validator then cannot read.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn bc_fips_reads_no_ml_dsa_key() {
+        let ml_dsa = (KeyKind::MlDsa(crate::pki::Level::L65), 0);
+        let mut leaf = short();
+        let entity = leaf.graph.edges[leaf.graph.leaf].subject;
+        leaf.graph.entities[entity].key = ml_dsa;
+        assert_eq!(bcprov().predicts_accept(&leaf), Some(true));
+        assert_eq!(bc_fips().predicts_accept(&leaf), Some(false));
+        let null = rejected(
+            RejectClass::Path,
+            "caused by java.lang.NullPointerException: subjectPublicKey must be non-null",
+        );
+        assert_eq!(
+            bc_fips().explain_verdict(&leaf, Some(&null)),
+            expected(&[PathClass::MissingKeyFactory])
+        );
+        // With a decoy the AKI names too, only both rules together make
+        // the reject: each is a cause.
+        let mut both = find(4, 0, 2, |c| {
+            reachable(c)
+                && labelled(c, AKI_NAMES_DECOY)
+                && c.context.max_depth.is_none()
+                && bc_fips().predicts_accept(c) == Some(false)
+        });
+        let entity = both.graph.edges[both.graph.leaf].subject;
+        both.graph.entities[entity].key = ml_dsa;
+        assert_eq!(
+            bc_fips().predict(&both).map(|p| (p.accept, p.causes)),
+            Some((
+                Some(false),
+                vec![PathClass::AkidIssuerMatching, PathClass::MissingKeyFactory]
+            ))
+        );
+        // Next to the root, which of the two the JDK's set yields first
+        // decides; alone, it ends the search.
+        let mut case = with_namesake_anchors(&short(), 1, true);
+        let namesake = case.graph.edges.len() - 1;
+        let entity = case.graph.edges[namesake].subject;
+        case.graph.entities[entity].key = ml_dsa;
+        assert_eq!(bcprov().predicts_accept(&case), Some(true));
+        assert_eq!(bc_fips().predicts_accept(&case), None);
+        assert_eq!(
+            bc_fips().explain_verdict(&case, None),
+            expected(&[PathClass::ModelUndetermined(Undetermined::SeveralAnchors)])
+        );
+        case.anchors.truncate(1);
+        case.graph.anchors.remove(0);
+        let alone = reexpected(case);
+        assert!(!reachable(&alone));
+        assert_eq!(bc_fips().predicts_accept(&alone), Some(false));
+        let algorithm = rejected(
+            RejectClass::Algorithm,
+            "Algorithm identifier of public key of trust anchor could not be read.",
+        );
+        assert!(!bc_fips().contradicts(&alone, Some(&algorithm)));
+        assert!(bc_fips().contradicts(&alone, Some(&rejected(RejectClass::Path, "x"))));
+        assert!(bcprov().contradicts(&alone, Some(&algorithm)));
+    }
+
+    /// BC trusts a leaf among the anchors only as its own issuer: a leaf
+    /// issued by a CA is built above, so a path that breaks above it is
+    /// refused, where the generic rule trusts the leaf as it is.
+    #[test]
+    fn bc_trusts_a_leaf_anchor_only_as_its_own_issuer() {
+        let mut case = short();
+        let (leaf, ca, _) = short_edges(&case);
+        case.graph.anchors.push(Anchor::Certificate(leaf));
+        case.anchors.push(case.leaf);
+        case.expected = Expectation::Reachable(vec![case.leaf]);
+        assert_eq!(bcprov().predicts_accept(&case), Some(true));
+        let time = case.context.time;
+        case.graph.edges[ca].validity = (time - 2, time - 1);
+        assert!(reachable(&reexpected(case.clone())));
+        assert_eq!(bcprov().predicts_accept(&case), Some(false));
+        let expired = rejected(RejectClass::Time, "certificate expired");
+        assert_eq!(
+            bcprov().explain_verdict(&case, Some(&expired)),
+            expected(&[PathClass::AnchorAsLeaf])
+        );
+    }
+
+    /// A reject is BC's for a failure its search meets: an expired leaf is
+    /// Time, a bad signature below the CA under the anchor Signature, and
+    /// one by the anchor leaves no issuer (Path), since BC matches an
+    /// anchor by its signature.
+    #[test]
+    fn bc_rejects_for_the_failures_of_its_search() {
+        let path = rejected(RejectClass::Path, "No issuer certificate");
+        let signature = rejected(RejectClass::Signature, "does not verify");
+        let time = rejected(RejectClass::Time, "expired");
+        let mut expired = short();
+        let (leaf, ca, _) = short_edges(&expired);
+        let now = expired.context.time;
+        expired.graph.edges[leaf].validity = (now - 2, now - 1);
+        let expired = reexpected(expired);
+        assert!(!bcprov().contradicts(&expired, Some(&time)));
+        assert!(bcprov().contradicts(&expired, Some(&path)));
+        assert!(bcprov().contradicts(&expired, None));
+        let mut below = short();
+        below.graph.edges[leaf].parts.issuer_index = crate::pki::KEY_SLOTS - 1;
+        let below = reexpected(below);
+        assert!(!bcprov().contradicts(&below, Some(&signature)));
+        assert!(bcprov().contradicts(&below, Some(&path)));
+        let mut by_anchor = short();
+        by_anchor.graph.edges[ca].parts.issuer_index = crate::pki::KEY_SLOTS - 1;
+        let by_anchor = reexpected(by_anchor);
+        assert!(!bcprov().contradicts(&by_anchor, Some(&path)));
+        assert!(bcprov().contradicts(&by_anchor, Some(&signature)));
+        // Two CAs of one name, one expired and one the anchor did not
+        // sign: BC reports the last failure, Time or no issuer.
+        let mut both = short();
+        let mut other = both.graph.edges[ca].clone();
+        other.parts.issuer_index = crate::pki::KEY_SLOTS - 1;
+        both.graph.edges.push(other);
+        both.graph.pool.push(both.graph.edges.len() - 1);
+        both.intermediates
+            .push(u32::try_from(both.graph.pool.len() - 1).expect("an index"));
+        both.graph.edges[ca].validity = (now - 2, now - 1);
+        let both = reexpected(both);
+        assert_eq!(bcprov().predicts_accept(&both), Some(false));
+        assert!(!bcprov().contradicts(&both, Some(&time)));
+        assert!(!bcprov().contradicts(&both, Some(&path)));
+        assert!(bcprov().contradicts(&both, Some(&signature)));
+    }
+
+    /// A search past the calls the model walks leaves it undetermined: the
+    /// short chain takes two, the leaf's and the CA's.
+    #[test]
+    fn a_bc_search_past_the_bound_is_undetermined() {
+        let case = short();
+        for (limit, accept) in [(1, None), (2, Some(true))] {
+            let prediction = bcprov().bc_predict_within(&case, true, bc::Bc::Prov, limit);
+            assert_eq!(prediction.accept, accept, "{limit}");
+            if accept.is_none() {
+                assert_eq!(
+                    prediction.causes,
+                    [PathClass::ModelUndetermined(Undetermined::SearchBound)]
+                );
+            }
+        }
     }
 
     #[test]

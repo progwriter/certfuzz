@@ -40,7 +40,9 @@
 //! the target's verdict and names why it is not the expectation (a greedy
 //! issuer choice, an authorityKeyIdentifier that names a decoy, keyUsage
 //! ignored, webpki's depth cap or budgets, OpenSSL's X509_STRICT, anchor
-//! checks, BoringSSL's policy constraints, a leaf that is an anchor). The
+//! checks, BoringSSL's and BC's policy constraints, a leaf that is an
+//! anchor, BC's signatures over the DER re-encoding of each TBS, its count
+//! against a MaxDepth and bc-fips's missing ML-DSA key factory). The
 //! [`Explanation::Unexplained`] groups come first: they are the findings.
 //! Next come the flagged ones: a target without a model (models are known
 //! by handshake name) is explained from its features and the case's labels

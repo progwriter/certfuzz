@@ -341,7 +341,7 @@ fn analyze(
         };
         if let Some(breaks) = chain_breaks(case, chain) {
             let mut report = report(target);
-            report.explanation = Some(model.explain_chain(&breaks));
+            report.explanation = Some(model.explain_chain(case, chain, &breaks));
             report.chain_breaks = breaks;
             findings.push(one(PathKind::InvalidChain, report));
         }
