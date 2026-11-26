@@ -177,6 +177,24 @@ pub const C_LIBS: [&str; 5] = [
 /// name their JVM worker is built into (`<dir>/<lib>/worker.args`).
 pub const JAVA_LIBS: [&str; 2] = ["bc-fips", "bcprov"];
 
+/// The suffix of a flavour's verify-only sibling (design 0009 D8): the same
+/// JVM worker started with [`RECEIVED_TBS_ARG`], which verifies over the TBS
+/// octets as received instead of BC's DER re-encoding of them.
+pub const RECEIVED_TBS: &str = "+received-tbs";
+
+/// The worker argument that starts the [`RECEIVED_TBS`] sibling.
+pub const RECEIVED_TBS_ARG: &str = "--verify=received-tbs";
+
+/// The JVM targets, in the order of the report: each flavour of
+/// [`JAVA_LIBS`] and then its [`RECEIVED_TBS`] sibling, with the flavour.
+#[must_use]
+pub fn java_targets() -> Vec<(String, &'static str)> {
+    JAVA_LIBS
+        .iter()
+        .flat_map(|&lib| [(lib.to_owned(), lib), (format!("{lib}{RECEIVED_TBS}"), lib)])
+        .collect()
+}
+
 /// The variables that add options to every JVM or change its class path
 /// (`JAVA_TOOL_OPTIONS` can switch bc-fips to approved-only mode), which the
 /// runner removes from the environment of a JVM worker.
@@ -194,8 +212,8 @@ pub struct Plan {
     pub rust: bool,
     /// The C libraries whose worker exists, with the path of the worker.
     pub c: Vec<(String, PathBuf)>,
-    /// The BouncyCastle flavours whose JVM worker exists, with the path of
-    /// its argfile.
+    /// The JVM targets ([`java_targets`]) whose worker exists, with the path
+    /// of its flavour's argfile.
     pub java: Vec<(String, PathBuf)>,
     /// One message per C library or flavour that was asked for as part of a
     /// group and whose worker is not built.
@@ -254,17 +272,17 @@ pub fn plan(options: &Options) -> Result<Plan, String> {
         .java_workers
         .clone()
         .unwrap_or_else(default_java_dir);
-    for lib in JAVA_LIBS {
-        let named = wants(lib);
+    for (target, lib) in java_targets() {
+        let named = wants(&target);
         if !(named || wants("java") || wants("all")) {
             continue;
         }
         let path = java_dir.join(lib).join("worker.args");
         if path.exists() {
-            plan.java.push((lib.to_owned(), path));
+            plan.java.push((target, path));
         } else {
             let message = format!(
-                "{lib}: the JVM worker {} is not built (cargo xtask fetch-java-libs, then cargo xtask build-java-adapters, or give --java-workers)",
+                "{target}: the JVM worker {} is not built (cargo xtask fetch-java-libs, then cargo xtask build-java-adapters, or give --java-workers)",
                 path.display()
             );
             if named {
@@ -383,6 +401,18 @@ pub fn java_command(options: &Options, args: &Path) -> Command {
     cmd
 }
 
+/// The command of the JVM target `target` ([`java_targets`]) whose flavour's
+/// argfile is `args`: [`java_command`], and [`RECEIVED_TBS_ARG`] for a
+/// sibling.
+#[must_use]
+pub fn java_target_command(options: &Options, target: &str, args: &Path) -> Command {
+    let mut cmd = java_command(options, args);
+    if target.ends_with(RECEIVED_TBS) {
+        cmd.arg(RECEIVED_TBS_ARG);
+    }
+    cmd
+}
+
 /// The limits the options give a C worker.
 fn subprocess_limits(options: &Options) -> SubprocessLimits {
     SubprocessLimits {
@@ -434,8 +464,11 @@ pub fn differential_for(
         ));
     }
     for (lib, path) in &plan.java {
-        let process = Subprocess::spawn(java_command(options, path), java_limits(options))
-            .map_err(|e| format!("{lib}: {}: {e}", path.display()))?;
+        let process = Subprocess::spawn(
+            java_target_command(options, lib, path),
+            java_limits(options),
+        )
+        .map_err(|e| format!("{lib}: {}: {e}", path.display()))?;
         drivers.push(measured(
             Box::new(SubprocessDriver::new(process, unreproduced)),
             true,
@@ -490,9 +523,9 @@ pub struct Options {
     /// violations to this directory.
     pub der_out: Option<PathBuf>,
     /// The targets: `rust`, `c`, `java`, `all`, or the name of a C library
-    /// (one of [`C_LIBS`]) or of a BouncyCastle flavour (one of
-    /// [`JAVA_LIBS`]). A worker that is not built is skipped when it is part
-    /// of a group and an error when named.
+    /// (one of [`C_LIBS`]) or of a JVM target (a BouncyCastle flavour of
+    /// [`JAVA_LIBS`] or its sibling, [`java_targets`]). A worker that is not
+    /// built is skipped when it is part of a group and an error when named.
     pub targets: Vec<String>,
     /// The directory the C workers are built into (`<dir>/<lib>/plain`).
     pub c_workers: Option<PathBuf>,
@@ -517,11 +550,12 @@ pub struct Options {
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
-[--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bcprov,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
+[--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
 [--request-timeout SECS] [--memory-mib MIB] [--stats]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
-<lib>/worker.args (default: target/java), started with --java (default: java on the PATH); --memory-mib is the address-space
+<lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
+flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
 limit of a C worker and the -Xmx of a JVM worker, 0 for none.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
@@ -586,15 +620,16 @@ impl Options {
                 "--targets" => {
                     let list = value("--targets")?;
                     options.targets = list.split(',').map(str::to_owned).collect();
+                    let java: Vec<String> = java_targets().into_iter().map(|(t, _)| t).collect();
                     if let Some(bad) = options.targets.iter().find(|t| {
                         !["rust", "c", "java", "all"].contains(&t.as_str())
                             && !C_LIBS.contains(&t.as_str())
-                            && !JAVA_LIBS.contains(&t.as_str())
+                            && !java.contains(t)
                     }) {
                         return Err(format!(
                             "{bad:?} is not a target: rust, c, java, all or one of {}, {}",
                             C_LIBS.join(", "),
-                            JAVA_LIBS.join(", ")
+                            java.join(", ")
                         ));
                     }
                 }
@@ -1069,19 +1104,20 @@ mod tests {
         assert_eq!(java_limits(&d).start_timeout, JVM_START_TIMEOUT);
         let o = Options::parse(args(&[
             "--targets",
-            "java,bcprov,bc-fips,c",
+            "java,bcprov,bc-fips+received-tbs,c",
             "--java-workers",
             "/j",
             "--java",
             "/jdk/bin/java",
         ]))
         .expect("parses");
-        assert_eq!(o.targets, ["java", "bcprov", "bc-fips", "c"]);
+        assert_eq!(o.targets, ["java", "bcprov", "bc-fips+received-tbs", "c"]);
         assert_eq!(o.java_workers, Some(PathBuf::from("/j")));
         assert_eq!(o.java, Some(PathBuf::from("/jdk/bin/java")));
         for bad in [
             &["--targets", "rust,go"][..],
             &["--targets", "bouncycastle"],
+            &["--targets", "openssl+received-tbs"],
             &["--java"],
             &["--java-workers"],
             &["--targets", ""],
@@ -1111,8 +1147,14 @@ mod tests {
         assert!(all.rust);
         let built: Vec<&str> = all.c.iter().map(|(lib, _)| lib.as_str()).collect();
         assert_eq!(built, ["openssl"]);
-        assert_eq!(all.java, [("bcprov".to_owned(), jvm.join("worker.args"))]);
-        assert_eq!(all.skipped.len(), C_LIBS.len() - 1 + JAVA_LIBS.len() - 1);
+        assert_eq!(
+            all.java,
+            [
+                ("bcprov".to_owned(), jvm.join("worker.args")),
+                ("bcprov+received-tbs".to_owned(), jvm.join("worker.args")),
+            ]
+        );
+        assert_eq!(all.skipped.len(), C_LIBS.len() - 1 + 2);
         assert!(
             all.skipped[0].starts_with("aws-lc: the worker "),
             "{:?}",
@@ -1121,7 +1163,7 @@ mod tests {
         assert!(
             all.skipped
                 .last()
-                .is_some_and(|m| m.starts_with("bc-fips: the JVM worker ")),
+                .is_some_and(|m| m.starts_with("bc-fips+received-tbs: the JVM worker ")),
             "{:?}",
             all.skipped
         );
@@ -1130,8 +1172,8 @@ mod tests {
         assert_eq!(only_c.java, []);
         let only_java = plan(&with(&["java"])).expect("a group skips");
         assert!(!only_java.rust && only_java.c.is_empty());
-        assert_eq!(only_java.java.len(), 1);
-        assert_eq!(only_java.skipped.len(), 1);
+        assert_eq!(only_java.java.len(), 2);
+        assert_eq!(only_java.skipped.len(), 2);
         assert_eq!(plan(&with(&["rust"])).expect("rust").c, []);
         assert!(plan(&with(&["openssl"])).is_ok());
         assert!(plan(&with(&["bcprov"])).is_ok());
@@ -1139,6 +1181,13 @@ mod tests {
         assert!(message.starts_with("boringssl: the worker "), "{message}");
         let message = plan(&with(&["bc-fips"])).expect_err("named");
         assert!(message.starts_with("bc-fips: the JVM worker "), "{message}");
+        let message = plan(&with(&["bc-fips+received-tbs"])).expect_err("named");
+        assert!(
+            message.starts_with("bc-fips+received-tbs: the JVM worker "),
+            "{message}"
+        );
+        let sibling = plan(&with(&["bcprov+received-tbs"])).expect("built");
+        assert_eq!(sibling.java.len(), 1);
         let none = differential_for(&with(&["c"]), &Unreproduced::default(), &Stats::default());
         assert!(none.is_err(), "the empty worker does not handshake");
         let none = differential_for(
@@ -1181,6 +1230,24 @@ mod tests {
         let cmd = java_command(&unbounded, path);
         assert_eq!(cmd.get_program(), "/jdk/bin/java");
         assert_eq!(cmd.get_args().count(), 2);
+        // A sibling is its flavour's worker with one argument after the
+        // argfile; the flavour gets none.
+        let sibling = java_target_command(&unbounded, "bcprov+received-tbs", path);
+        let argv: Vec<&std::ffi::OsStr> = sibling.get_args().collect();
+        assert_eq!(
+            argv,
+            [
+                "-XX:-CreateCoredumpOnCrash",
+                "@/w/bcprov/worker.args",
+                "--verify=received-tbs"
+            ]
+        );
+        assert_eq!(
+            java_target_command(&unbounded, "bcprov", path)
+                .get_args()
+                .count(),
+            2
+        );
     }
 
     /// A JVM worker's rejects of class Other are counted (the BouncyCastle

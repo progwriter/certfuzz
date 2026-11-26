@@ -266,8 +266,10 @@ Options:
   before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
   the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last
   deviation is a configuration error.
-- `--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bcprov,...` (default
-  `rust`) picks the targets; `c`, `java` and `all` skip a worker that is not built, with a note on stderr, and naming a
+- `--targets T,...` (default `rust`) picks the targets: `rust`, `c`, `java`, `all`, a C library (`aws-lc`,
+  `aws-lc-5.12`, `aws-lc-fips-3.6`, `openssl`, `boringssl`) or a JVM target (`bc-fips`, `bc-fips+received-tbs`,
+  `bcprov`, `bcprov+received-tbs`; a `+received-tbs` target is its flavour's worker started with
+  `--verify=received-tbs`); `c`, `java` and `all` skip a worker that is not built, with a note on stderr, and naming a
   library is an error when its worker is missing. The C workers are read from `target/c/<lib>/plain/certfuzz-worker`,
   or `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`; the JVM workers are started as `java -Xmx<MIB>m
   -XX:-CreateCoredumpOnCrash @target/java/<lib>/worker.args` (`--java-workers DIR` for another directory, `--java PATH`
@@ -441,6 +443,14 @@ differential compares a re-encoded name with any other by its structure with the
 BC's DER re-encoding sorts a multi-valued RDN, and two original names still by their octets, so BC in a run does not
 hide a target that reorders a SET.
 
+Each flavour also runs as a verify-only sibling, `bc-fips+received-tbs` and `bcprov+received-tbs`: the same worker
+started with `--verify=received-tbs`, declaring Verify alone with the flavour's algorithms. It decodes the input as
+Verify does, cuts the TBS out of it with BC's `ASN1InputStream`, requires its signature algorithm to be the outer one
+(as `X509Certificate.verify` does) and verifies the received TBS octets with bcpkix's
+`JcaContentVerifierProviderBuilder` and the flavour's provider (present in bcpkix-fips 2.0.13 too). A case the sibling
+accepts and the flavour rejects, or the other way round (a stale signature over the DER of a TBS sent in another
+encoding), is BC's re-encoding at work, not its cryptography.
+
 `crates/certfuzz/tests/java_worker.rs` (feature `driver-subprocess`) runs the dummy through `driver::subprocess` and
 over raw streams: the tables against the Rust ones, the views, rejects and exceptions, crashes and their replays, a
 hang, an exhausted heap, a fatal error of the JVM (a protocol violation: the JVM writes its report's header to
@@ -451,7 +461,8 @@ be octet for octet those of the C worker with its dummy shim.
 `adapters/rust/runner/tests/java_targets.rs` runs both flavours as the runner starts them, like `c_targets.rs`: the
 declarations, the field view of every key kind against `certfuzz::asn1`, serials, extensions, times and re-encoded
 names, trailing data, PEM and other input that does not start with a SEQUENCE, every declared algorithm and the RSA
-bounds, the failed verify of a TBS that is not DER, a multi-valued RDN that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500 per
+bounds, the failed verify of a TBS that is not DER and the siblings' answers to it and to a stale signature, a
+multi-valued RDN that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500 per
 base certificate) that must not crash or restart a worker, and the differential over every built target, which must
 have no crash, timeout, resource kill or contract violation. It skips a flavour that is not built.
 

@@ -55,6 +55,11 @@ import org.bouncycastle.asn1.x509.TBSCertificate;
  * the SPKI's algorithm OID names, and calls {@code X509Certificate.verify}, which checks the signature over BC's DER
  * re-encoding of the TBS, not over the received octets.
  *
+ * <p>Started with {@value #RECEIVED_TBS}, the adapter is the flavour's {@code +received-tbs} sibling: Verify only, over
+ * the TBS octets as received, which it cuts out of the input with BC's own reader and verifies with bcpkix's
+ * {@code JcaContentVerifierProviderBuilder}, so that a case it accepts and the plain flavour rejects isolates BC's
+ * re-encoding of the TBS from its cryptography.
+ *
  * <p>A checked exception is a Reject of the class of the step that threw it; an unchecked one is a Reject of class
  * Other naming the exception (and only such a Reject is of class Other, so a report can count them); an {@link Error}
  * is a crash unless the flavour names it a refusal. The adapter's own rejects start with {@code shim:}. Must not hold
@@ -76,7 +81,14 @@ public final class Bc implements Adapter {
     /** The argument that makes {@link #main} print the probe instead of running the worker. */
     public static final String PROBE = "--probe";
 
-    private final Flavour flavour;
+    /** The argument that starts the {@code +received-tbs} sibling of the flavour. */
+    public static final String RECEIVED_TBS = "--verify=received-tbs";
+
+    /** The suffix of the sibling's target name. */
+    private static final String SIBLING = "+received-tbs";
+
+    final Flavour flavour;
+    private final boolean receivedTbs;
     private final CertificateFactory factory;
     private final String version;
     private final String build;
@@ -85,10 +97,12 @@ public final class Bc implements Adapter {
      * Registers the flavour's provider and runs the self-test.
      *
      * @param flavour the flavour
+     * @param receivedTbs whether this is the {@code +received-tbs} sibling
      * @throws GeneralSecurityException the provider has no X.509 certificate factory
      */
-    public Bc(Flavour flavour) throws GeneralSecurityException {
+    public Bc(Flavour flavour, boolean receivedTbs) throws GeneralSecurityException {
         this.flavour = flavour;
+        this.receivedTbs = receivedTbs;
         int at = Security.insertProviderAt(flavour.provider(), 1);
         if (at != 1) {
             throw new IllegalStateException("the provider " + flavour.provider().getName()
@@ -102,7 +116,9 @@ public final class Bc implements Adapter {
         build = "JDK " + System.getProperty("java.vendor") + " " + System.getProperty("java.runtime.version")
                 + "; provider " + flavour.provider().getName() + " " + flavour.provider().getVersionStr()
                 + "; jars " + jars + "; " + flavour.mode()
-                + "; verify: X509Certificate.verify (over BC's DER re-encoding of the TBS)";
+                + (receivedTbs
+                        ? "; verify over received TBS: JcaContentVerifierProviderBuilder over the TBS octets of the input"
+                        : "; verify: X509Certificate.verify (over BC's DER re-encoding of the TBS)");
         selfTest();
     }
 
@@ -118,9 +134,10 @@ public final class Bc implements Adapter {
             System.out.print(probe(flavour.get()));
             System.exit(0);
         }
+        boolean receivedTbs = Arrays.asList(args).contains(RECEIVED_TBS);
         Worker.run(args, () -> {
             try {
-                return new Bc(flavour.get());
+                return new Bc(flavour.get(), receivedTbs);
             } catch (GeneralSecurityException e) {
                 throw new IllegalStateException(e);
             }
@@ -131,7 +148,7 @@ public final class Bc implements Adapter {
         StringBuilder s = new StringBuilder();
         Bc bc;
         try {
-            bc = new Bc(flavour);
+            bc = new Bc(flavour, false);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException(e);
         }
@@ -161,10 +178,34 @@ public final class Bc implements Adapter {
         if (!(verified instanceof Verdict.Verified)) {
             throw new IllegalStateException("self-test: the verify of the built-in certificate gave " + verified);
         }
+        Verdict received = verifyReceived(new Request.Verify(WARM_UP, spki));
+        if (!(received instanceof Verdict.Verified)) {
+            throw new IllegalStateException(
+                    "self-test: the verify over the received TBS of the built-in certificate gave " + received);
+        }
+    }
+
+    private Verdict verifyReceived(Request.Verify v) {
+        try {
+            return ReceivedTbs.verify(this, v);
+        } catch (Refused e) {
+            return e.reject;
+        }
     }
 
     @Override
     public Handshake handshake() {
+        if (receivedTbs) {
+            return new Handshake(
+                    Ids.CONTRACT_VERSION,
+                    flavour.name() + SIBLING,
+                    version,
+                    build,
+                    EnumSet.of(Op.VERIFY),
+                    flavour.sigAlgs(),
+                    EnumSet.noneOf(Field.class),
+                    EnumSet.of(Feature.REJECTS_TRAILING_DATA));
+        }
         return new Handshake(
                 Ids.CONTRACT_VERSION,
                 flavour.name(),
@@ -181,7 +222,7 @@ public final class Bc implements Adapter {
         try {
             return switch (request) {
                 case Request.Parse p -> new Verdict.Parsed(view(decode(p.der())));
-                case Request.Verify v -> verify(v);
+                case Request.Verify v -> receivedTbs ? ReceivedTbs.verify(this, v) : verify(v);
                 case Request.Path p -> new Verdict.Unsupported(null, null, null);
             };
         } catch (Refused e) {
@@ -197,7 +238,7 @@ public final class Bc implements Adapter {
     }
 
     /** A reject decided inside a step, with the class of that step. */
-    private static final class Refused extends Exception {
+    static final class Refused extends Exception {
         private static final long serialVersionUID = 1L;
         final transient Verdict.Reject reject;
 
@@ -216,7 +257,7 @@ public final class Bc implements Adapter {
      * anything that does not start with a SEQUENCE as PEM, and leaves octets after the certificate in the stream:
      * both are refused here.
      */
-    private X509Certificate decode(byte[] der) throws Refused {
+    X509Certificate decode(byte[] der) throws Refused {
         if (der.length == 0 || der[0] != 0x30) {
             throw new Refused(RejectClass.ENCODING,
                     "shim: the input does not start with a SEQUENCE (0x30), which CertificateFactory would read as PEM");
@@ -320,7 +361,7 @@ public final class Bc implements Adapter {
      * The issuer key from the {@code KeyFactory} that the SPKI's algorithm OID names, the look-up that bcpkix's
      * {@code JcaContentVerifierProviderBuilder} makes. Octets after the SPKI are refused, as the C shims do.
      */
-    private PublicKey issuerKey(byte[] spki) throws Refused {
+    PublicKey issuerKey(byte[] spki) throws Refused {
         ByteArrayInputStream in = new ByteArrayInputStream(spki);
         ASN1Primitive p;
         try (ASN1InputStream a = new ASN1InputStream(in)) {

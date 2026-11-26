@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The BouncyCastle targets `bc-fips` and `bcprov` (`adapters/java/bc`)
-//! through `driver::subprocess`, started as the runner starts them
-//! (`certfuzz_rust::java_command`), against certificates made by certfuzz's
-//! `pki`, like `c_targets.rs` for the C shims.
+//! The BouncyCastle targets `bc-fips` and `bcprov` (`adapters/java/bc`) and
+//! their verify-only `+received-tbs` siblings through `driver::subprocess`,
+//! started as the runner starts them (`certfuzz_rust::java_target_command`),
+//! against certificates made by certfuzz's `pki`, like `c_targets.rs` for the
+//! C shims.
 //!
 //! The JVM workers are built by `cargo xtask fetch-java-libs` and
 //! `cargo xtask build-java-adapters` into `target/java/<flavour>/worker.args`;
@@ -28,7 +29,9 @@ use certfuzz_adapter::{
     Capabilities, Feature, Field, Op, Outcome, Provenance, RejectClass, Request, Response, SigAlg,
     Verdict,
 };
-use certfuzz_rust::{JAVA_LIBS, Options, java_command, plan, run_measured};
+use certfuzz_rust::{
+    JAVA_LIBS, Options, RECEIVED_TBS, java_command, java_target_command, plan, run_measured,
+};
 use rand_core::SeedableRng as _;
 
 const POOL_SEED: u64 = 1;
@@ -52,6 +55,11 @@ fn args_file(lib: &str) -> Option<PathBuf> {
 /// A started worker of `lib`, with the runner's command (`-Xmx1024m`) and
 /// memory limit, and deadlines that a parallel `cargo test` does not reach.
 fn driver(lib: &str) -> Option<Subprocess> {
+    target_driver(lib, lib)
+}
+
+/// A started worker of the JVM target `target` of flavour `lib`.
+fn target_driver(target: &str, lib: &str) -> Option<Subprocess> {
     let path = args_file(lib)?;
     let limits = SubprocessLimits {
         start_timeout: Duration::from_secs(60),
@@ -60,9 +68,23 @@ fn driver(lib: &str) -> Option<Subprocess> {
         ..SubprocessLimits::default()
     };
     Some(
-        Subprocess::spawn(java_command(&Options::default(), &path), limits)
-            .expect("the worker starts"),
+        Subprocess::spawn(
+            java_target_command(&Options::default(), target, &path),
+            limits,
+        )
+        .expect("the worker starts"),
     )
+}
+
+/// Each flavour with its started worker and that of its `+received-tbs`
+/// sibling.
+fn each_pair(mut test: impl FnMut(&str, &mut Subprocess, &mut Subprocess)) {
+    for lib in JAVA_LIBS {
+        let sibling = format!("{lib}{RECEIVED_TBS}");
+        if let (Some(mut plain), Some(mut received)) = (driver(lib), target_driver(&sibling, lib)) {
+            test(lib, &mut plain, &mut received);
+        }
+    }
 }
 
 fn each_lib(mut test: impl FnMut(&str, &mut Subprocess)) {
@@ -1089,6 +1111,177 @@ fn a_tbs_that_is_not_der_fails_verify_because_bc_verifies_its_reencoding() {
             "{lib}: {}",
             reject.detail
         );
+    });
+}
+
+// ---- The received-TBS siblings ----
+
+/// The sibling is the flavour's worker, verify only, with the flavour's
+/// algorithms, and says that it verifies over the received TBS.
+#[test]
+fn the_siblings_declare_verify_only_with_the_flavours_algorithms() {
+    each_pair(|lib, plain, received| {
+        let h = received.handshake();
+        assert_eq!(h.name, format!("{lib}{RECEIVED_TBS}"));
+        assert_eq!(h.version, plain.handshake().version);
+        assert!(h.build.contains("verify over received TBS"), "{}", h.build);
+        let c = caps(received);
+        assert_eq!(c.validate(), Ok(()), "{lib}");
+        assert_eq!(c.ops.iter().copied().collect::<Vec<_>>(), [Op::Verify]);
+        assert!(c.fields.is_empty(), "{lib}");
+        assert_eq!(
+            c.features.iter().copied().collect::<Vec<_>>(),
+            [Feature::RejectsTrailingData]
+        );
+        let verify: Vec<_> = caps(plain)
+            .sig_algs
+            .iter()
+            .filter(|(k, _)| k.0 == Op::Verify)
+            .collect();
+        assert_eq!(c.sig_algs.iter().collect::<Vec<_>>(), verify, "{lib}");
+    });
+}
+
+/// A P-256 certificate whose TBS has the length form `length`, signed over
+/// exactly its octets, and the issuer SPKI.
+fn signed_with_tbs_length(length: LengthForm) -> (Vec<u8>, Vec<u8>) {
+    let pool = KeyPool::new(POOL_SEED);
+    let kind = KeyKind::Ecdsa(Curve::P256);
+    let mut tc = TestCase::random(5, Budget::default());
+    let issuer_index = key_indices().draw(&mut tc).expect("an index");
+    let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+        .draw(&mut tc)
+        .expect("parts");
+    let signer = pool.signer(kind, issuer_index).expect("a key");
+    let mut tbs = parts.tbs_node();
+    tbs.encoding.length = length;
+    let certificate = assemble(tbs, parts.tbs.signature_index(), signer).expect("signs");
+    (
+        encode(&certificate, &EncodeLimits::default()).expect("encodes"),
+        spki_of(signer),
+    )
+}
+
+/// The sibling verifies the octets it received: a TBS that is not DER and
+/// is signed over its own octets (non-minimal or indefinite length) is
+/// rejected by the flavour, which verifies over its re-encoding, and
+/// accepted by the sibling; the canonical certificate by both.
+#[test]
+fn a_tbs_signed_as_received_is_accepted_by_the_sibling_only() {
+    let (canonical, spki) = signed_with_tbs_length(LengthForm::Minimal);
+    let others = [
+        signed_with_tbs_length(LengthForm::Long { octets: 3 }),
+        signed_with_tbs_length(LengthForm::Indefinite { eoc: true }),
+    ];
+    each_pair(|lib, plain, received| {
+        assert_eq!(
+            verify_of(plain, &canonical, &spki),
+            Verdict::Accept(Response::Verified)
+        );
+        assert_eq!(
+            verify_of(received, &canonical, &spki),
+            Verdict::Accept(Response::Verified),
+            "{lib}"
+        );
+        for (der, same) in &others {
+            assert_eq!(&spki, same);
+            let Verdict::Reject(reject) = verify_of(plain, der, &spki) else {
+                panic!("{lib}: the flavour verified the received TBS");
+            };
+            assert_eq!(
+                reject.class,
+                RejectClass::Signature,
+                "{lib}: {}",
+                reject.detail
+            );
+            assert_eq!(
+                verify_of(received, der, &spki),
+                Verdict::Accept(Response::Verified),
+                "{lib}: {}",
+                hex(der)
+            );
+        }
+    });
+}
+
+/// The other way round, as the parse and verify differential finds it
+/// (findings where BC alone accepts): a certificate signed over its DER
+/// TBS, whose TBS is then sent with a non-minimal length and the stale
+/// signature, verifies on the flavour, whose DER re-encoding is exactly the
+/// signed octets, and not on the sibling, which takes the octets received.
+#[test]
+fn a_stale_signature_over_the_der_tbs_is_accepted_by_the_flavour_only() {
+    let (canonical, spki) = signed_with_tbs_length(LengthForm::Minimal);
+    let mut tree = parse(&canonical, Limits::default())
+        .expect("parses")
+        .to_node()
+        .expect("one root");
+    at(&mut tree, &[0]).encoding.length = LengthForm::Long { octets: 3 };
+    let stale = encode(&tree, &EncodeLimits::default()).expect("encodes");
+    assert_ne!(stale, canonical);
+    each_pair(|lib, plain, received| {
+        assert_eq!(
+            verify_of(plain, &stale, &spki),
+            Verdict::Accept(Response::Verified),
+            "{lib}: BC verifies over its re-encoding"
+        );
+        let Verdict::Reject(reject) = verify_of(received, &stale, &spki) else {
+            panic!("{lib}: the sibling verified a signature over other octets");
+        };
+        assert_eq!(
+            reject.class,
+            RejectClass::Signature,
+            "{lib}: {}",
+            reject.detail
+        );
+        assert!(
+            !reject.detail.starts_with(ADAPTER_DETAIL_PREFIX),
+            "{lib}: {}",
+            reject.detail
+        );
+    });
+}
+
+/// The sibling refuses what the flavour refuses before the signature:
+/// trailing data, an input that is not a certificate, and a TBS signature
+/// algorithm that is not the outer one, which X509Certificate.verify
+/// checks and the content verifier would not.
+#[test]
+fn the_sibling_rejects_what_the_flavour_rejects_before_the_signature() {
+    let (canonical, spki) = signed_with_tbs_length(LengthForm::Minimal);
+    let mut trailing = canonical.clone();
+    trailing.push(0);
+    // A TBS whose signature algorithm (TBS child 2) names another OID than
+    // the outer one, signed correctly over its own octets with the outer
+    // algorithm.
+    let mismatch = {
+        let pool = KeyPool::new(POOL_SEED);
+        let kind = KeyKind::Ecdsa(Curve::P256);
+        let mut tc = TestCase::random(5, Budget::default());
+        let issuer_index = key_indices().draw(&mut tc).expect("an index");
+        let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+            .draw(&mut tc)
+            .expect("parts");
+        let signer = pool.signer(kind, issuer_index).expect("a key");
+        let mut tbs = parts.tbs_node();
+        let Body::Primitive(oid) = &mut at(&mut tbs, &[2, 0]).body else {
+            panic!("the TBS signature OID is primitive");
+        };
+        *oid.last_mut().expect("an OID") ^= 1;
+        let certificate = assemble(tbs, parts.tbs.signature_index(), signer).expect("signs");
+        encode(&certificate, &EncodeLimits::default()).expect("encodes")
+    };
+    each_pair(|lib, plain, received| {
+        for (name, der) in [
+            ("trailing data", &trailing),
+            ("garbage", &vec![0x30, 0x03, 0x02, 0x01, 0x00]),
+            ("an algorithm mismatch", &mismatch),
+        ] {
+            let p = verify_of(plain, der, &spki);
+            let r = verify_of(received, der, &spki);
+            assert!(!accepted(&p), "{lib}: {name}");
+            assert!(!accepted(&r), "{lib}: {name}: {r:?}");
+        }
     });
 }
 
