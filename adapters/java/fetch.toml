@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The BouncyCastle jars under test, fetched by `cargo xtask fetch-java-libs`
+# into target/java/libs/<flavour>/<name>-<version>.jar, one directory per
+# flavour so that a worker's class path never mixes the FIPS and the regular
+# jars. They are downloaded at build time and never vendored or redistributed.
+# Bumping a version means fetching the new jar once, checking it against
+# Maven Central's .sha1 and recording its sha256 here.
+#
+# license is an SPDX identifier that must be on the allowlist of deny.toml:
+# every jar carries the MIT licence text (META-INF/LICENSE.md, and in bc-fips
+# also org/bouncycastle/LICENSE.class); the POMs call it "Bouncy Castle Licence".
+
+# The FIPS module: bc-fips 2.0.0 is the certified one (certificate #4743);
+# bcutil-fips and bcpkix-fips are outside the module, so their newest 2.0
+# releases are taken.
+[[jar]]
+name = "bc-fips"
+flavour = "bc-fips"
+version = "2.0.0"
+url = "https://repo1.maven.org/maven2/org/bouncycastle/bc-fips/2.0.0/bc-fips-2.0.0.jar"
+sha256 = "f6a25fd5744e91cc019a9f79733ae757da6648a80946fad9932041ad05695240"
+license = "MIT"
+
+[[jar]]
+name = "bcutil-fips"
+flavour = "bc-fips"
+version = "2.0.8"
+url = "https://repo1.maven.org/maven2/org/bouncycastle/bcutil-fips/2.0.8/bcutil-fips-2.0.8.jar"
+sha256 = "5a3fa9480e5133904d750f0e3206a08c9a536081c24f3701975cc55272d25ff4"
+license = "MIT"
+
+[[jar]]
+name = "bcpkix-fips"
+flavour = "bc-fips"
+version = "2.0.13"
+url = "https://repo1.maven.org/maven2/org/bouncycastle/bcpkix-fips/2.0.13/bcpkix-fips-2.0.13.jar"
+sha256 = "7018118d8d6e36784aca36357518eb080759c2d35485a5cec6374b58c9ddc586"
+license = "MIT"
+
+[[jar]]
+name = "bcprov-jdk18on"
+flavour = "bcprov"
+version = "1.87"
+url = "https://repo1.maven.org/maven2/org/bouncycastle/bcprov-jdk18on/1.87/bcprov-jdk18on-1.87.jar"
+sha256 = "12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa"
+license = "MIT"
+
+[[jar]]
+name = "bcutil-jdk18on"
+flavour = "bcprov"
+version = "1.87"
+url = "https://repo1.maven.org/maven2/org/bouncycastle/bcutil-jdk18on/1.87/bcutil-jdk18on-1.87.jar"
+sha256 = "af46dd381553fdc466cd0c18f8bf2144c7dbcb7337eee3e16cab15e96613ddf0"
+license = "MIT"
+
+[[jar]]
+name = "bcpkix-jdk18on"
+flavour = "bcprov"
+version = "1.87"
+url = "https://repo1.maven.org/maven2/org/bouncycastle/bcpkix-jdk18on/1.87/bcpkix-jdk18on-1.87.jar"
+sha256 = "a44be2660d72ed88673372b8cc2d53a25a5aaf27122fb803ed93f07147536aa1"
+license = "MIT"

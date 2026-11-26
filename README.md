@@ -178,11 +178,11 @@ replayable example each. The profiles are `rfc5280`, `br-leaf`, `br-intermediate
 ```
 crates/certfuzz          the library: asn1, engine, pki, driver, diff; io (planned) and cli (placeholder)
 crates/certfuzz-adapter  the adapter contract and the wire protocol codec
-xtask                    cargo xtask: CI, layering checks, Duvet gate, spec and C library fetching, C and Java builds
+xtask                    cargo xtask: CI, layering checks, Duvet gate, spec, C library and jar fetching, C and Java builds
 spec/adapter-protocol.md normative wire protocol specification
 adapters/rust            separate workspace: the Rust adapters and the certfuzz-rust runner
 adapters/c               C ABI header, generic C worker, dummy shim, AWS-LC/OpenSSL/BoringSSL shims, probe
-adapters/java            the JVM worker and the dummy Java adapter
+adapters/java            the pinned BouncyCastle jars (fetch.toml), the JVM worker and the dummy Java adapter
 .duvet                   Duvet configuration, pinned specification texts and snapshot
 docs/prior-work.md       the survey of prior work the design is based on
 ```
@@ -355,6 +355,15 @@ about 3 minutes; warm: under a second).
 `build-c-adapters` also builds the worker of each built library with cmake and ninja (`-Wall -Wextra -Werror
 -std=c11`) into `target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan)
 variant; `ci` runs it as the `c-adapters` step before the tests.
+
+`cargo xtask fetch-java-libs` downloads the BouncyCastle jars pinned in `adapters/java/fetch.toml` (name, flavour,
+version, url, sha256, licence) from Maven Central into `target/java/libs/<flavour>/<name>-<version>.jar`: bc-fips
+2.0.0, bcutil-fips 2.0.8 and bcpkix-fips 2.0.13 for the `bc-fips` flavour, bcprov, bcutil and bcpkix-jdk18on 1.87 for
+`bcprov`. A jar whose sha256 differs is deleted and the command fails; a verified jar is not fetched again. Each
+licence must be an SPDX identifier on the `[licenses] allow` list of `deny.toml` (all six are MIT). A flavour's
+directory holds exactly its pinned jars: anything else in it, such as an older version or a jar of the other flavour,
+is removed, so a class path built from it never mixes the two. It needs network access and curl, and `ci` never runs
+it. The Java workers that use the jars are not built yet.
 
 `crates/certfuzz/tests/c_worker.rs` (feature `driver-subprocess`) runs the dummy worker through `driver::subprocess`,
 feeds the sanitized worker every truncation and single-octet mutation of a session, and compares what it does with the
@@ -621,8 +630,8 @@ certfuzz is licensed under the Apache License 2.0; see [LICENSE](LICENSE) and [N
 `.duvet/specifications/` holds third-party specification texts, unmodified and under their own terms, which NOTICE
 lists: the CA/Browser Forum Baseline Requirements (CC BY 4.0) and several RFCs (under the IETF Trust Legal Provisions
 or, for older RFCs, their own copyright statements). The ITU-T X.680 and X.690 texts are not redistributed;
-`cargo xtask fetch-specs` downloads them locally. The C libraries under test are downloaded at build time and are not
-part of the repository.
+`cargo xtask fetch-specs` downloads them locally. The C libraries and the BouncyCastle jars under test are downloaded
+at build time and are not part of the repository.
 
 ## Contributing
 

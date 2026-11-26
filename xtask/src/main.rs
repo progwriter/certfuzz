@@ -12,6 +12,7 @@ mod ci;
 mod duvet;
 mod fetch;
 mod java_adapters;
+mod java_libs;
 mod labels;
 mod layers;
 mod pinned;
@@ -63,6 +64,10 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     (
         "fetch-c-libs",
         "download, verify and extract the pinned C libraries",
+    ),
+    (
+        "fetch-java-libs",
+        "download and verify the pinned BouncyCastle jars",
     ),
     ("ci", "run the full local CI pipeline"),
 ];
@@ -130,6 +135,7 @@ fn main() -> ExitCode {
         Some("build-c-adapters") => report(c_adapters::run(&repo_root())),
         Some("fetch-c-libs") => report(c_libs::run(&repo_root())),
         Some("build-java-adapters") => report(java_adapters::run(&repo_root())),
+        Some("fetch-java-libs") => report(java_libs::run(&repo_root())),
         Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");
