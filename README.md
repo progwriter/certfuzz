@@ -433,8 +433,9 @@ and the module's self-tests are paid before the handshake.
 Both declare Parse, Verify and Path, the fields Serial, Issuer, Subject, Validity and Extensions, and
 `RejectsTrailingData`.
 Parse is `CertificateFactory.generateCertificate`, then the accessors (bc-fips decodes lazily, so an accessor can
-throw); the adapter refuses an input that does not start with 0x30 (`generateCertificate` would read it as PEM) and
-octets after the certificate, which `generateCertificate` leaves in the stream. The names are BC's DER re-encoding
+throw); the adapter refuses an input that does not start with 0x30 (`generateCertificate` would read it as PEM), a
+SEQUENCE whose first element is a SignedData content type (it would return the first certificate inside) and octets
+after the certificate, which `generateCertificate` leaves in the stream. The names are BC's DER re-encoding
 (`Provenance::Reencoded`); the SPKI is not declared, since BC only gives a re-encoding of it and the protocol gives the
 field no provenance. Verify builds the issuer key with the `KeyFactory` that the SPKI's algorithm OID names and calls
 `X509Certificate.verify`, which, like BC's path validator, checks the signature over BC's DER re-encoding of the TBS,
@@ -485,11 +486,11 @@ be octet for octet those of the C worker with its dummy shim.
 
 `adapters/rust/runner/tests/java_targets.rs` runs both flavours as the runner starts them, like `c_targets.rs`: the
 declarations, the field view of every key kind against `certfuzz::asn1`, serials, extensions, times and re-encoded
-names, trailing data, PEM and other input that does not start with a SEQUENCE, every declared algorithm and the RSA
-bounds, the failed verify of a TBS that is not DER and the siblings' answers to it and to a stale signature, a
-multi-valued RDN that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500 per
-base certificate) that must not crash or restart a worker, and the differential over every built target, which must
-have no crash, timeout, resource kill or contract violation. It skips a flavour that is not built.
+names, trailing data, PEM and other input that does not start with a SEQUENCE, a SignedData that holds a certificate,
+every declared algorithm and the RSA bounds, the failed verify of a TBS that is not DER and the siblings' answers to it
+and to a stale signature, a multi-valued RDN that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`,
+default 1500 per base certificate) that must not crash or restart a worker, and the differential over every built
+target, which must have no crash, timeout, resource kill or contract violation. It skips a flavour that is not built.
 `adapters/rust/runner/tests/java_path.rs` pins the path declaration like `c_path.rs`: generated chains against the
 generator, each defect's class, the purposes, MaxDepth (and bc-fips's extra intermediate),
 policies and their mapping, times, the five kinds of name constraints, the anchors, the BetterTLS cases, that the

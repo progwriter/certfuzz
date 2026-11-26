@@ -803,6 +803,57 @@ fn an_input_that_does_not_start_with_a_sequence_is_refused_by_the_adapter() {
     });
 }
 
+/// `CertificateFactory` reads a SEQUENCE whose first element is the
+/// content type of a SignedData (PKCS#7, and for bcprov the SM2 one) as a
+/// SignedData and returns its first certificate, which a certificate
+/// parser asked for one certificate must not: the adapter refuses it.
+#[test]
+fn a_signed_data_that_holds_a_certificate_is_refused_by_the_adapter() {
+    use certfuzz::asn1::{integer_u64, oid, sequence, set, set_of};
+    let pool = KeyPool::new(POOL_SEED);
+    let (case, spki) = conforming(&pool, KeyKind::Ed25519, 1);
+    let certificate = parse(&case.der, Limits::default())
+        .expect("parses")
+        .to_node()
+        .expect("one root");
+    let context = |number: u32| Tag {
+        class: Class::ContextSpecific,
+        constructed: true,
+        number,
+    };
+    let signed_data = |content_type: &[u64]| {
+        let content = sequence(vec![
+            integer_u64(1),
+            set(Vec::new()),
+            sequence(vec![oid(&[1, 2, 840, 113_549, 1, 7, 1])]),
+            certfuzz::asn1::implicit(context(0), set_of(vec![certificate.clone()])),
+            set(Vec::new()),
+        ]);
+        let info = sequence(vec![
+            oid(content_type),
+            certfuzz::asn1::explicit(context(0), content),
+        ]);
+        encode(&info, &EncodeLimits::default()).expect("encodes")
+    };
+    let pkcs7 = signed_data(&[1, 2, 840, 113_549, 1, 7, 2]);
+    let sm2 = signed_data(&[1, 2, 156, 10197, 6, 1, 4, 2, 2]);
+    each_lib(|lib, driver| {
+        for der in [&pkcs7, &sm2] {
+            for v in [parse_of(driver, der), verify_of(driver, der, &spki)] {
+                let Verdict::Reject(reject) = v else {
+                    panic!("{lib}: accepted the SignedData of {} octets", der.len());
+                };
+                assert_eq!(reject.class, RejectClass::Structure, "{lib}");
+                assert!(
+                    reject.detail.starts_with("shim: a SignedData"),
+                    "{lib}: {}",
+                    reject.detail
+                );
+            }
+        }
+    });
+}
+
 #[test]
 fn garbage_is_rejected_with_a_class_and_bcs_text() {
     each_lib(|lib, driver| {

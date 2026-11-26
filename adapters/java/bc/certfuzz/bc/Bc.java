@@ -38,6 +38,7 @@ import java.util.Date;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.bouncycastle.asn1.ASN1InputStream;
@@ -265,6 +266,33 @@ public final class Bc implements Adapter {
     }
 
     /** A reject decided inside a step, with the class of that step. */
+    /**
+     * The content types that bcprov's {@code CertificateFactory} reads as a SignedData: PKCS#7 and SM2
+     * ({@code jcajce/provider/asymmetric/x509/CertificateFactory.getCertificate}); bc-fips reads the first only, and
+     * neither is a certificate.
+     */
+    private static final Set<String> SIGNED_DATA = Set.of("1.2.840.113549.1.7.2", "1.2.156.10197.6.1.4.2.2");
+
+    /**
+     * The dotted OID that is the first element of the SEQUENCE {@code der} starts with, read by BC's reader, or null
+     * if that element is not an OBJECT IDENTIFIER or cannot be read.
+     */
+    private static String firstOid(byte[] der) {
+        // A SEQUENCE's identifier is one octet; its length is one octet, or one plus the count the first gives
+        // (0x80, indefinite, has none).
+        int header = 2 + (der.length > 1 && (der[1] & 0xff) > 0x80 ? der[1] & 0x7f : 0);
+        // Only an OBJECT IDENTIFIER is read: a certificate's first element, its TBS, is not.
+        if (der.length <= header || der[header] != 0x06) {
+            return null;
+        }
+        try (ASN1InputStream r = new ASN1InputStream(
+                new ByteArrayInputStream(der, header, der.length - header), der.length)) {
+            return r.readObject() instanceof ASN1ObjectIdentifier o ? o.getId() : null;
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
     static final class Refused extends Exception {
         private static final long serialVersionUID = 1L;
         final transient Verdict.Reject reject;
@@ -281,13 +309,19 @@ public final class Bc implements Adapter {
 
     /**
      * The certificate of {@code der} as {@code CertificateFactory} decodes it. {@code generateCertificate} reads
-     * anything that does not start with a SEQUENCE as PEM, and leaves octets after the certificate in the stream:
-     * both are refused here.
+     * anything that does not start with a SEQUENCE as PEM, reads a SEQUENCE whose first element is a SignedData
+     * content type as a SignedData and returns its first certificate, and leaves octets after the certificate in
+     * the stream: all three are refused here.
      */
     X509Certificate decode(byte[] der) throws Refused {
         if (der.length == 0 || der[0] != 0x30) {
             throw new Refused(RejectClass.ENCODING,
                     "shim: the input does not start with a SEQUENCE (0x30), which CertificateFactory would read as PEM");
+        }
+        String contentType = firstOid(der);
+        if (contentType != null && SIGNED_DATA.contains(contentType)) {
+            throw new Refused(RejectClass.STRUCTURE, "shim: a SignedData (content type " + contentType
+                    + "), whose first certificate CertificateFactory would return");
         }
         ByteArrayInputStream in = new ByteArrayInputStream(der);
         Certificate c;
