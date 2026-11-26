@@ -25,8 +25,9 @@ use crate::asn1::{Body, Class, Label, Node, collect_labels};
 /// name that decides from the tree.
 type Rule = fn(&mut Node) -> Result<(), ViolationError>;
 
+/// Every rule but [`label_missing_aki`], which only a certificate that is
+/// not self-signed must meet and [`apply_rules`] calls on its own.
 const RULES: &[Rule] = &[
-    label_missing_aki,
     label_noncritical_san,
     label_name_constraints_in_end_entity,
     label_ca_not_critical,
@@ -73,10 +74,14 @@ fn label_rules(tbs: &mut Node, same_key: Option<bool>) {
             .is_some_and(|(issuer, subject)| der(issuer) == der(subject))
     });
     let self_signed = self_issued && same_key != Some(false);
-    for (index, rule) in RULES.iter().enumerate() {
-        if index == 0 && self_signed {
-            continue;
-        }
+    apply_rules(tbs, self_signed, RULES);
+}
+
+fn apply_rules(tbs: &mut Node, self_signed: bool, rules: &[Rule]) {
+    if !self_signed {
+        let _ = label_missing_aki(tbs);
+    }
+    for rule in rules {
         let _ = rule(tbs);
     }
 }
@@ -523,6 +528,43 @@ mod tests {
             "{:?}",
             ids(&check_certificate(&cert))
         );
+    }
+
+    #[test]
+    fn the_order_of_the_rules_does_not_change_the_labels() {
+        let pool = KeyPool::new(1);
+        let (mut tc, mut parts) = conforming(&pool, 3);
+        parts.tbs.issuer = parts.tbs.subject.clone();
+        parts.tbs.extensions.retain(|e| {
+            crate::pki::tbs_view::extension_flags(e, crate::pki::oid::AUTHORITY_KEY_IDENTIFIER)
+                .is_none()
+        });
+        let (certificate, _) = sign_parts_node(&mut tc, &pool, KIND, &parts).expect("signs");
+        let Body::Constructed(fields) = &certificate.body else {
+            panic!("a certificate is a SEQUENCE");
+        };
+        let mut tbs = fields.first().expect("a TBSCertificate").clone();
+        strip_labels(&mut tbs);
+        let labels = |self_signed: bool, rules: &[Rule]| {
+            let mut tbs = tbs.clone();
+            apply_rules(&mut tbs, self_signed, rules);
+            ids(&collect_labels(&tbs)
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect::<Vec<_>>())
+        };
+        let reversed: Vec<Rule> = RULES.iter().rev().copied().collect();
+        for self_signed in [false, true] {
+            assert_eq!(
+                labels(self_signed, RULES),
+                labels(self_signed, &reversed),
+                "self-signed {self_signed}"
+            );
+            assert_eq!(
+                labels(self_signed, RULES).contains("pki.aki.missing"),
+                !self_signed
+            );
+        }
     }
 
     #[test]
