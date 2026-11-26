@@ -415,7 +415,7 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 4  | PeerNameEmail                | the target checks a PeerName item of kind Email                                                                   |
 | 5  | PurposeCheck                 | the target checks a Purpose item of kind ServerAuth, ClientAuth or Any                                            |
 | 6  | PurposeOid                   | the target checks a Purpose item of kind Oid                                                                      |
-| 7  | KeyUsageCheck                | the target checks keyUsage along the path (keyCertSign on every CA, and on the leaf what the purpose needs)       |
+| 7  | KeyUsageCheck                | the target checks keyCertSign in the keyUsage of every CA of the path                                             |
 | 8  | MaxDepth                     | the target limits the depth of a path as the MaxDepth item asks                                                   |
 | 9  | PolicyCheck                  | the target evaluates certificate policies as the Policy item asks                                                 |
 | 10 | NameConstraintsDns           | the target enforces nameConstraints on dNSName names                                                              |
@@ -442,7 +442,8 @@ does not, both answers are expected (many targets trust an anchor as given). `An
 a certificate whose index is in both lists of a request; `CaCertAsAnchor` (18) about an anchor whose certificate is not
 self-signed. `AkidIssuerMatching` (21) is about a certificate whose authorityKeyIdentifier names another key of its
 issuer's name: a target that declares it does not take the issuer that signed it, and one that matches by name alone
-may.
+may. `KeyUsageCheck` (7) is about the CAs of a path only: whether a target checks the leaf's keyUsage against the
+purpose (digitalSignature for server authentication, say) is not declared, and both answers are expected.
 
 ### 6.6 Reject classes
 

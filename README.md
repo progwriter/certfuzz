@@ -465,20 +465,20 @@ extended key usage (the JDK's `X509CertSelector`; Any sets none), the request's 
 (explicit, inhibit any, inhibit mapping, the initial set) and `setMaxPathLength` (no limit without a MaxDepth item; the
 JDK's default is 5). Each pool certificate must pass the Parse op's acceptance; an intermediate or anchor that does not
 is left out, a leaf that does not is the Parse op's reject. The chain is mapped back to the pool by object identity and
-reported up to its first anchor. Both flavours declare the purposes, keyUsage, policies, the five kinds of name
-constraints, `AnchorOfferedAsIntermediate`, `CaCertAsAnchor`, `BacktrackingPathBuilder` and `ReportsChain`, not the peer
-names (PKIX has none) or the anchor checks (BC takes a `TrustAnchor` as given). Both declare MaxDepth, which is
-`setMaxPathLength`: bcprov leaves out self-issued intermediates, and bc-fips 2.0.0 accepts one intermediate more than
-asked (it prunes at `tbvPath.size() - 1 > max`), a finding that the classifier explains as `depth-rule`. bc-fips also
-declares `AkidIssuerMatching` (which it does not apply to an anchor). BC processes policies on every path, so a
-requireExplicitPolicy binds without a Policy item (the build string says "policy constraints always enforced"). bcprov
-bounds its search at 262144 nodes; bc-fips 2.0.0 has no bound and no setting for one, so an adversarial pool ends at the
-request timeout. bc-fips 2.0.0 has no ML-DSA key factory: it refuses every path to a leaf with an ML-DSA key (the JDK's
-`PKIXCertPathValidatorResult` refuses the null key), and takes an ML-DSA anchor that names an issuer without verifying
-it, then fails on its key; next to an anchor that does verify, which one it meets first is the identity-hash order of
-the JDK's set of anchors, so its answer changes from one request to the next. The `+received-tbs` siblings do not
-declare Path: the builder verifies every signature with `X509Certificate.verify`, over BC's DER re-encoding, and has no
-hook for the received octets.
+reported up to its first anchor. Both flavours declare the purposes, keyUsage (keyCertSign on the CAs: BC does not check
+the leaf's keyUsage against the purpose), policies, the five kinds of name constraints, `AnchorOfferedAsIntermediate`,
+`CaCertAsAnchor`, `BacktrackingPathBuilder` and `ReportsChain`, not the peer names (PKIX has none) or the anchor checks
+(BC takes a `TrustAnchor` as given). Both declare MaxDepth, which is `setMaxPathLength`: bcprov leaves out self-issued
+intermediates, and bc-fips 2.0.0 accepts one intermediate more than asked (it prunes at `tbvPath.size() - 1 > max`), a
+finding that the classifier explains as `depth-rule`. bc-fips also declares `AkidIssuerMatching` (which it does not
+apply to an anchor). BC processes policies on every path, so a requireExplicitPolicy binds without a Policy item (the
+build string says "policy constraints always enforced"). bcprov bounds its search at 262144 nodes; bc-fips 2.0.0 has no
+bound and no setting for one, so an adversarial pool ends at the request timeout. bc-fips 2.0.0 has no ML-DSA key
+factory: it refuses every path to a leaf with an ML-DSA key (the JDK's `PKIXCertPathValidatorResult` refuses the null
+key), and takes an ML-DSA anchor that names an issuer without verifying it, then fails on its key; next to an anchor
+that does verify, which one it meets first is the identity-hash order of the JDK's set of anchors, so its answer changes
+from one request to the next. The `+received-tbs` siblings do not declare Path: the builder verifies every signature
+with `X509Certificate.verify`, over BC's DER re-encoding, and has no hook for the received octets.
 
 `crates/certfuzz/tests/java_worker.rs` (feature `driver-subprocess`) runs the dummy through `driver::subprocess` and
 over raw streams: the tables against the Rust ones, the views, rejects and exceptions, crashes and their replays, a
@@ -496,11 +496,11 @@ that comes back sorted, a mutation loop (`CERTFUZZ_JAVA_MUTATIONS`, default 1500
 crash or restart a worker, and the differential over every built target, which must have no crash, timeout, resource
 kill or contract violation. It skips a flavour that is not built.
 `adapters/rust/runner/tests/java_path.rs` pins the path declaration like `c_path.rs`: generated chains against the
-generator, each defect's class, the purposes, MaxDepth (and bc-fips's extra intermediate),
-policies and their mapping, times, the five kinds of name constraints, the anchors, the BetterTLS cases, that the
-order of the intermediates does not decide, the AKI matching of bc-fips, the re-encoded signatures along a path,
-bc-fips with ML-DSA leaves and anchors, malformed and mutated pools (`CERTFUZZ_JAVA_PATH_MUTATIONS`); the classifier's
-model of BC must predict each flavour's verdict on the generated chains.
+generator, each defect's class, the purposes, a leaf keyUsage BC does not check, MaxDepth (and bc-fips's extra
+intermediate), policies and their mapping, times, the five kinds of name constraints, the anchors, the BetterTLS
+cases, that the order of the intermediates does not decide, the AKI matching of bc-fips, the re-encoded signatures
+along a path, bc-fips with ML-DSA leaves and anchors, malformed and mutated pools (`CERTFUZZ_JAVA_PATH_MUTATIONS`);
+the classifier's model of BC must predict each flavour's verdict on the generated chains.
 
 ### Adapter protocol
 

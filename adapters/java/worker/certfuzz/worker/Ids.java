@@ -143,7 +143,7 @@ public final class Ids {
         PURPOSE_CHECK(5),
         /** Checks a Purpose of kind Oid. */
         PURPOSE_OID(6),
-        /** Checks keyUsage along the path. */
+        /** Checks keyCertSign in the keyUsage of every CA of the path. */
         KEY_USAGE_CHECK(7),
         /** Limits the depth of a path. */
         MAX_DEPTH(8),

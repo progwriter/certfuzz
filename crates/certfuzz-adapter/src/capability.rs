@@ -224,8 +224,9 @@ pub enum Feature {
     PurposeCheck,
     /// The target checks a purpose given as an OID ([`Purpose::Oid`]).
     PurposeOid,
-    /// The target checks keyUsage along the path (keyCertSign on every CA,
-    /// and on the leaf what the purpose needs).
+    /// The target checks keyCertSign in the keyUsage of every CA of the
+    /// path. Whether it checks the leaf's keyUsage against the purpose is
+    /// not declared (spec 6.5).
     KeyUsageCheck,
     /// The target limits the depth of the path as asked
     /// ([`PathContext::max_depth`]).

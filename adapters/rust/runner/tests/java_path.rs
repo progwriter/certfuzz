@@ -25,7 +25,7 @@ use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::generate::sign_parts;
 use certfuzz::pki::{
     AkiMode, BetterTlsCase, CertificatePolicies, ChainProfile, Curve, EdgeDefect, Expectation,
-    Extension, GeneralName, GeneralSubtree, InvalidReason, KeyKind, KeyPool, Level,
+    Extension, GeneralName, GeneralSubtree, InvalidReason, KeyKind, KeyPool, KeyUsage, Level,
     NameConstraints, PathCase, PolicyInformation, Role, SubjectAltName, TrustGraph, assemble,
     bettertls_cases, deviate_signed,
 };
@@ -532,6 +532,50 @@ fn purposes_check_the_leafs_extended_key_usage() {
             other => panic!("{lib}: {other:?}"),
         }
     });
+}
+
+/// `KeyUsageCheck` is keyCertSign on every CA (spec 6.5): BC checks the
+/// leaf's keyUsage against no purpose, so a leaf whose keyUsage is
+/// keyCertSign or cRLSign alone is accepted for server and client
+/// authentication.
+#[test]
+fn the_leafs_key_usage_is_not_checked_against_the_purpose() {
+    // extnID keyUsage (2.5.29.15), after the SEQUENCE header.
+    const KU_OID: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x0f];
+    let case = plain_case(1);
+    let at = usize::try_from(case.leaf).expect("an index");
+    let edge = &case.graph.edges[case.graph.leaf];
+    let pool = KeyPool::new(POOL_SEED);
+    let issuer = case.graph.entities[edge.issuer].key.0;
+    let with_usage = |usage: KeyUsage| {
+        let mut parts = edge.parts.clone();
+        parts.tbs.extensions.retain(|ext| {
+            let der = encode(ext, &EncodeLimits::default()).expect("encodes");
+            der.get(2..2 + KU_OID.len()) != Some(KU_OID)
+        });
+        parts
+            .tbs
+            .extensions
+            .push(usage.to_extension().to_node().expect("encodes"));
+        let mut out = case.clone();
+        let mut tc = TestCase::random(0, Budget::default());
+        out.certs[at] = sign_parts(&mut tc, &pool, issuer, &parts).expect("signs").0;
+        out
+    };
+    let path = reachable(&case).expect("a path").to_vec();
+    for usage in [KeyUsage::KEY_CERT_SIGN, KeyUsage::CRL_SIGN] {
+        let leaf = with_usage(usage);
+        each_lib(|lib, driver| {
+            for purpose in [Purpose::ServerAuth, Purpose::ClientAuth] {
+                let context = with(&leaf, |c| c.purpose = Some(purpose.clone()));
+                assert_eq!(
+                    ask_in(driver, &leaf, &context),
+                    Answer::Accepted(path.clone()),
+                    "{lib} {usage:?} {purpose:?}"
+                );
+            }
+        });
+    }
 }
 
 /// `setMaxPathLength` with the request's MaxDepth: bcprov counts the
