@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{Outcome, adapters, c_adapters, duvet, layers, release};
+use crate::{Outcome, adapters, c_adapters, duvet, java_adapters, layers, release};
 
 const MSRV_TOOLCHAIN: &str = "1.98";
 
@@ -16,6 +16,7 @@ enum Action {
     },
     Adapters,
     CAdapters,
+    JavaAdapters,
     Layers,
     Duvet,
     ReleaseCheck,
@@ -107,10 +108,15 @@ fn steps(nextest: bool) -> Vec<Step> {
             ],
         ),
     ];
-    // Before the tests: the process tests run the dummy C worker it builds.
+    // Before the tests: the process tests run the dummy C and Java workers
+    // these build.
     v.push(Step {
         name: "c-adapters".to_owned(),
         action: Action::CAdapters,
+    });
+    v.push(Step {
+        name: "java-adapters".to_owned(),
+        action: Action::JavaAdapters,
     });
     v.extend(test_steps(nextest));
     // The digests of generated certificates must not depend on the features
@@ -222,6 +228,7 @@ fn execute(step: &Step, root: &Path) -> Result<Outcome, String> {
         }
         Action::Adapters => adapters::run(root),
         Action::CAdapters => c_adapters::run(root),
+        Action::JavaAdapters => java_adapters::run(root),
         Action::Layers => layers::run(root).map(|()| Outcome::Ran),
         Action::Duvet => duvet::run(root, false),
         Action::ReleaseCheck => release::run(root),
@@ -438,6 +445,16 @@ mod tests {
         let build = n.iter().position(|s| s == "c-adapters").unwrap();
         let tests = n.iter().position(|s| s.starts_with("tests")).unwrap();
         assert!(build < tests);
+    }
+
+    #[test]
+    fn java_adapters_are_built_after_the_c_ones_and_before_the_tests() {
+        let n = names(false);
+        let c = n.iter().position(|s| s == "c-adapters").unwrap();
+        let java = n.iter().position(|s| s == "java-adapters").unwrap();
+        let tests = n.iter().position(|s| s.starts_with("tests")).unwrap();
+        assert_eq!(java, c + 1);
+        assert!(java < tests);
     }
 
     #[test]

@@ -750,6 +750,12 @@ fn the_golden_session_is_answered_exactly() {
         );
         assert_eq!(run.frames[10], Message::BatchEnd);
         assert_eq!(run.frames.len(), 11);
+        // Octet for octet what the Rust encoder makes of the same messages.
+        let mut encoded = codec::encode_preamble().to_vec();
+        for message in &run.frames {
+            codec::encode_message(message, STREAM_LIMITS, &mut encoded).expect("encodes");
+        }
+        assert_eq!(run.stdout, encoded);
     });
 }
 

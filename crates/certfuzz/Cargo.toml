@@ -78,6 +78,11 @@ required-features = ["driver-subprocess"]
 name = "c_worker"
 required-features = ["driver-subprocess"]
 
+# Runs the JVM worker that `cargo xtask build-java-adapters` builds, if it is there.
+[[test]]
+name = "java_worker"
+required-features = ["driver-subprocess"]
+
 [dependencies]
 thiserror = "2"
 certfuzz-adapter = { path = "../certfuzz-adapter", version = "0.0.0" }

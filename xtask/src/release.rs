@@ -18,7 +18,7 @@ const SPDX_HEADER_CMAKE: &str = "# SPDX-License-Identifier: Apache-2.0";
 /// The first line a tracked file must have, by its name.
 fn required_header(file: &str) -> Option<&'static str> {
     let name = file.rsplit('/').next().unwrap_or(file);
-    if file.ends_with(".rs") {
+    if file.ends_with(".rs") || file.ends_with(".java") {
         Some(SPDX_HEADER)
     } else if file.ends_with(".c") || file.ends_with(".h") {
         Some(SPDX_HEADER_C)
@@ -164,6 +164,11 @@ mod tests {
             required_header("adapters/c/CMakeLists.txt"),
             Some(SPDX_HEADER_CMAKE)
         );
+        assert_eq!(
+            required_header("adapters/java/worker/certfuzz/worker/Worker.java"),
+            Some(SPDX_HEADER)
+        );
+        assert_eq!(required_header("adapters/java/worker.args"), None);
         assert_eq!(required_header("README.md"), None);
         assert_eq!(required_header("docs/CMakeLists.txt.md"), None);
         // A C file with the Rust style, or a CMake file with the C style, fails.

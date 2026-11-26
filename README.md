@@ -178,10 +178,11 @@ replayable example each. The profiles are `rfc5280`, `br-leaf`, `br-intermediate
 ```
 crates/certfuzz          the library: asn1, engine, pki, driver, diff; io (planned) and cli (placeholder)
 crates/certfuzz-adapter  the adapter contract and the wire protocol codec
-xtask                    cargo xtask: CI, layering checks, Duvet gate, spec and C library fetching, C builds
+xtask                    cargo xtask: CI, layering checks, Duvet gate, spec and C library fetching, C and Java builds
 spec/adapter-protocol.md normative wire protocol specification
 adapters/rust            separate workspace: the Rust adapters and the certfuzz-rust runner
 adapters/c               C ABI header, generic C worker, dummy shim, AWS-LC/OpenSSL/BoringSSL shims, probe
+adapters/java            the JVM worker and the dummy Java adapter
 .duvet                   Duvet configuration, pinned specification texts and snapshot
 docs/prior-work.md       the survey of prior work the design is based on
 ```
@@ -214,11 +215,16 @@ and `cli` may use everything.
   running them. Building the libraries also needs perl and make (OpenSSL), and fetching them needs network access,
   curl and tar; without perl or make that library is skipped with a notice. A compiler that cannot link the sanitizers
   makes it skip the `asan` variant with a notice, and the tests that need it pass without running.
+- Optional, for the JVM workers of `adapters/java`: a JDK 21 or later (`java` and `javac`; no build tool, no Java
+  library). Without it, or with an older one, `cargo xtask build-java-adapters` skips with a reason and `ci` prints
+  `SKIP (... not installed)` or `SKIP (... is older than 21)` for the `java-adapters` step; the tests that run the
+  workers then pass without running.
 
 ### Running the checks
 
 ```
-cargo xtask ci            # fmt, clippy, tests, docs, deny, adapters, c-adapters, layers, MSRV, release-check, duvet
+cargo xtask ci            # fmt, clippy, tests, docs, deny, adapters, c-adapters, java-adapters, layers, MSRV,
+                          # release-check, duvet
 cargo xtask adapters      # fmt, clippy, tests and deny for adapters/rust; no panic = "abort" in any profile
 cargo xtask check-layers  # module and crate dependency rules
 cargo xtask release-check # SPDX headers and, with a local .release-check-patterns file, forbidden patterns
@@ -233,7 +239,8 @@ system one: `adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`. `
 to the clippy and test steps and fails if another `AWS_LC_SYS_*` variable is set in the environment; a manual `cargo`
 run picks the file up from `adapters/rust` or below, not from the repository root.
 
-`release-check` requires the SPDX line of AGENTS.md on the first line of every tracked `.rs` (`// SPDX-...`), `.c` and
+`release-check` requires the SPDX line of AGENTS.md on the first line of every tracked `.rs` and `.java`
+(`// SPDX-...`), `.c` and
 `.h` (`/* SPDX-... */`) file and every `CMakeLists.txt` or `.cmake` file (`# SPDX-...`). Maintainers may keep a local,
 untracked `.release-check-patterns` file that `cargo xtask release-check` reads; without it the pattern gate is
 skipped and `ci` prints `SKIP (.release-check-patterns not found)`.
@@ -359,6 +366,40 @@ on chain cases: the declaration, 1000 generated chains against the generator's e
 AKIs that name a decoy counted, the rest asserted; `--nocapture` prints the numbers), each edge defect, each context
 item, the anchor checks, issuer matching by key identifier, BetterTLS's explicit path-building cases (none accepted
 that BetterTLS expects to fail) and the effect of the order of the intermediates. All three skip what is not built.
+
+### Java adapters
+
+`adapters/java/worker` is the JVM side of the process transport, in the JDK alone (package `certfuzz.worker`): the
+framing loop in `Worker`, the verdict encoder in `Sink`, the request decoder in `Batches`, the byte primitives in
+`Wire`, the id tables in `Ids`, and `Adapter`, the interface an adapter implements (`handshake()` once, then `run` per
+request with a `Request`, answered with a `Verdict`). The worker validates every BATCH whole before the first request
+runs, as the C worker does, and refuses a verdict it cannot encode, also one whose reading throws (an `ERROR` that
+names the adapter's bug). An exception thrown by `run` is a Reject of class Other whose detail names the exception's
+class and message and those of its causes; an `Error` (a stack overflow, a linkage error) is a crash: the stack trace
+goes to standard error, the worker sends ERROR and exits with status 70. Frames go to descriptor 1 directly and
+`System.out` to standard error; the stderr marker of spec section 9 precedes every frame. With `--no-core-dumps` the
+worker refuses to start unless the JVM was started with `-XX:-CreateCoredumpOnCrash` (it cannot call `prctl`; spec
+section 9). `dummy/` is an adapter that wraps no library and answers every request as `adapters/c/dummy/shim.c` does,
+plus the ways a JVM fails (an exception, an `Error`, a stack overflow, an exhausted heap, a fatal error of the JVM).
+
+`cargo xtask build-java-adapters` compiles the worker into `target/java/worker` and each adapter into
+`target/java/<name>/classes` with `javac --release 21 -Xlint:all -Werror`, and writes `target/java/<name>/worker.args`,
+a `java @argfile` with the class path, the fixed JVM flags and the main class: `-XX:+UseSerialGC`,
+`-XX:+ExitOnOutOfMemoryError -XX:+DisplayVMOutputToStderr` (an exhausted heap ends the JVM at once with its message on
+standard error, which the driver reads as an allocation failure under `MemoryLimit::Worker`),
+`-Xlog:disable -Xlog:all=warning:stderr -XX:-UsePerfData` (the JVM's log warnings go to standard output by default,
+among them one about an hsperfdata file of a reused pid),
+`-XX:ErrorFile=target/java/crash/hs_err_pid%p.log`, `-Xss4m` and the UTC time zone and `en_US` locale. The flags of a
+run go before the argfile: `java -Xmx<N>m -XX:-CreateCoredumpOnCrash @target/java/dummy/worker.args`, in an
+environment without `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and `CLASSPATH`. `ci` runs it as the
+`java-adapters` step, after `c-adapters` and before the tests.
+
+`crates/certfuzz/tests/java_worker.rs` (feature `driver-subprocess`) runs the dummy through `driver::subprocess` and
+over raw streams: the tables against the Rust ones, the views, rejects and exceptions, crashes and their replays, a
+hang, an exhausted heap, a fatal error of the JVM (a protocol violation: the JVM writes its report's header to
+standard output), the stderr markers, every truncation and single-octet mutation of a session and the crafted
+violations of `c_worker.rs` against the Rust codec's reading of the same bytes, and random sessions whose answers must
+be octet for octet those of the C worker with its dummy shim.
 
 ### Adapter protocol
 

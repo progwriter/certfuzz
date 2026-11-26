@@ -11,6 +11,7 @@ mod c_libs;
 mod ci;
 mod duvet;
 mod fetch;
+mod java_adapters;
 mod labels;
 mod layers;
 mod release;
@@ -53,6 +54,10 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     (
         "build-c-adapters",
         "build the C workers of adapters/c and the fetched C libraries",
+    ),
+    (
+        "build-java-adapters",
+        "build the JVM worker and the dummy Java adapter of adapters/java",
     ),
     (
         "fetch-c-libs",
@@ -123,6 +128,7 @@ fn main() -> ExitCode {
         Some("adapters") => report(adapters::run(&repo_root())),
         Some("build-c-adapters") => report(c_adapters::run(&repo_root())),
         Some("fetch-c-libs") => report(c_libs::run(&repo_root())),
+        Some("build-java-adapters") => report(java_adapters::run(&repo_root())),
         Some("ci") => report(ci::run(&repo_root())),
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");

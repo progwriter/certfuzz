@@ -192,6 +192,8 @@ pub fn model(input: &[u8]) -> Model {
 /// What a worker did with one stream.
 pub struct Run {
     pub code: i32,
+    /// What the worker wrote to standard output, preamble included.
+    pub stdout: Vec<u8>,
     pub frames: Vec<Message<'static>>,
     pub stderr: String,
 }
@@ -217,7 +219,8 @@ pub fn run_raw(mut cmd: Command, input: &[u8]) -> Run {
     let preamble: [u8; codec::PREAMBLE_LEN] = stdout[..codec::PREAMBLE_LEN].try_into().unwrap();
     assert_eq!(
         codec::decode_preamble(preamble),
-        Ok(codec::PROTOCOL_VERSION)
+        Ok(codec::PROTOCOL_VERSION),
+        "{cmd:?}: {stdout:02x?}"
     );
     let mut frames = Vec::new();
     let mut at = codec::PREAMBLE_LEN;
@@ -229,6 +232,7 @@ pub fn run_raw(mut cmd: Command, input: &[u8]) -> Run {
     }
     Run {
         code,
+        stdout,
         frames,
         stderr,
     }
