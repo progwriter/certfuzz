@@ -854,6 +854,34 @@ fn a_signed_data_that_holds_a_certificate_is_refused_by_the_adapter() {
     });
 }
 
+/// 20000 nested indefinite-length SEQUENCEs (`30 80`), each closed by its
+/// end-of-contents: bc-fips 2.0.0's reader recurses once per level and
+/// overflows the worker's stack (`-Xss4m`), a `StackOverflowError` and so
+/// a crash of the worker; bcprov stops at its nesting limit ("maximum
+/// nested construction level reached") and rejects. A finding of bc-fips.
+/// Unclosed, the same 20000 levels are a reject of bc-fips too (an
+/// `IllegalStateException`); 200000 overflow it either way.
+#[test]
+fn deeply_nested_indefinite_lengths_overflow_the_stack_of_bc_fips() {
+    let mut der = [0x30, 0x80].repeat(20_000);
+    der.extend([0x00, 0x00].repeat(20_000));
+    each_lib(|lib, driver| {
+        let outcome = run1(driver, Request::Parse { der: &der });
+        if lib == "bc-fips" {
+            assert!(
+                matches!(&outcome, Outcome::Crash { detail } if detail.contains("StackOverflowError")),
+                "{lib}: {outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(&outcome, Outcome::Returned(Verdict::Reject(r))
+                    if r.detail.contains("maximum nested construction level reached")),
+                "{lib}: {outcome:?}"
+            );
+        }
+    });
+}
+
 #[test]
 fn garbage_is_rejected_with_a_class_and_bcs_text() {
     each_lib(|lib, driver| {
