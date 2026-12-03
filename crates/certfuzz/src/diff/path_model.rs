@@ -126,9 +126,10 @@ pub enum Undetermined {
     /// where bcprov's budget runs out, and whether bc-fips, which has none,
     /// ends in time, depends on the hash order of its candidates.
     SearchBound,
-    /// A certificate of the pool has a stale signature and a TBS that is
-    /// not DER for another reason than a length: whether BC's re-encoding
-    /// gives back the octets that were signed depends on the deviation.
+    /// A certificate of the pool has a TBS that is not DER for another
+    /// reason than a length and a stale signature, or, for bc-fips, one
+    /// made over it as received: whether BC's re-encoding gives back the
+    /// octets that were signed depends on the deviation.
     ReEncoding,
     /// The target rejected where the model predicts an accept, or for a
     /// reason the model does not give, and a certificate the model's path
@@ -271,6 +272,7 @@ const NOT_YET_VALID: &str = pki::NOT_YET_VALID.id;
 const EKU_MISSING_SERVER_AUTH: &str = pki::EKU_MISSING_SERVER_AUTH.id;
 const NOT_CA: &str = pki::NOT_CA.id;
 const NO_BASIC_CONSTRAINTS: &str = pki::NO_BASIC_CONSTRAINTS.id;
+const EXPLICIT_POLICY_UNMET: &str = pki::EXPLICIT_POLICY_UNMET.id;
 
 /// How a greedy builder picks one issuer among the matching candidates of
 /// a list.
@@ -334,11 +336,48 @@ struct Prediction {
 struct Reason {
     class: RejectClass,
     texts: &'static [&'static str],
+    /// The id of the rule of the graph it is the reject for, if any (else
+    /// a reject for want of an issuer, or of a rule of the library's own).
+    rule: Option<&'static str>,
 }
 
 impl Reason {
     const fn class(class: RejectClass) -> Self {
-        Self { class, texts: &[] }
+        Self {
+            class,
+            texts: &[],
+            rule: None,
+        }
+    }
+
+    const fn texts(class: RejectClass, texts: &'static [&'static str]) -> Self {
+        Self {
+            class,
+            texts,
+            rule: None,
+        }
+    }
+
+    /// This reason for the rule `rule` (a label id).
+    const fn of_rule(self, rule: &'static str) -> Self {
+        Self {
+            rule: Some(rule),
+            ..self
+        }
+    }
+
+    /// Whether `reject` is of this reason as the library of `family`
+    /// reports it: a Path reason without texts allows only that library's
+    /// text of its rule ([`rule_texts`]), or, with no rule, a refusal's
+    /// ([`REFUSAL_TEXTS`]).
+    fn allows_as(self, reject: &Reject, family: Family) -> bool {
+        if self.class != RejectClass::Path || !self.texts.is_empty() {
+            return self.allows(reject);
+        }
+        let texts = self
+            .rule
+            .map_or(REFUSAL_TEXTS, |rule| rule_texts(rule, family));
+        Self::texts(self.class, texts).allows(reject) && !texts.is_empty()
     }
 
     /// Whether `reject` is of this reason. A reason without texts does not
@@ -369,7 +408,7 @@ static STRICT_TEXTS: [&str; 4] = [
 /// shims map its errors (`VERIFY_ERRORS` in adapters/c/common/ossl.c): a
 /// CA without keyCertSign is not found as an issuer or is not a CA (Path),
 /// or is refused for its keyUsage (Usage).
-fn label_reasons(id: &str) -> Vec<Reason> {
+fn label_reasons(id: &'static str) -> Vec<Reason> {
     let classes: &[RejectClass] = match id {
         BAD_SIGNATURE => &[RejectClass::Signature],
         EXPIRED | NOT_YET_VALID => &[RejectClass::Time],
@@ -378,7 +417,47 @@ fn label_reasons(id: &str) -> Vec<Reason> {
         PEER_NAME_MISMATCH => &[RejectClass::Name],
         _ => &[RejectClass::Path],
     };
-    classes.iter().map(|&c| Reason::class(c)).collect()
+    classes
+        .iter()
+        .map(|&c| Reason::class(c).of_rule(id))
+        .collect()
+}
+
+/// The libraries whose reject texts the classifier tells apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Family {
+    Webpki,
+    Bc,
+    /// OpenSSL, AWS-LC and BoringSSL, through the C shims.
+    Ossl,
+}
+
+/// The texts of a Path reject for the rule `rule` (a label id) by a library
+/// of `family`, as the path targets gave them for chains that this rule
+/// alone made unreachable (no violation, one defect, 4000 chains each of
+/// straight, deep and BR chains); none for a rule a library reports as no
+/// issuer.
+fn rule_texts(rule: &str, family: Family) -> &'static [&'static str] {
+    use Family::{Bc, Ossl, Webpki};
+    match (rule, family) {
+        (PATH_LEN_EXCEEDED, Ossl) => &["path length constraint exceeded"],
+        (PATH_LEN_EXCEEDED, Webpki) => &["PathLenConstraintViolated"],
+        (PATH_LEN_EXCEEDED, Bc) => &["Max path length not greater than zero"],
+        (NAME_CONSTRAINTS_EXCLUDE, Ossl) => &["excluded subtree violation"],
+        (NAME_CONSTRAINTS_EXCLUDE, Webpki) => &["NameConstraintViolation"],
+        (NAME_CONSTRAINTS_EXCLUDE, Bc) => &["Subtree check for certificate"],
+        (EXPLICIT_POLICY_UNMET, Ossl) => &["no explicit policy"],
+        (EXPLICIT_POLICY_UNMET, Bc) => &[
+            "No valid policy tree found when one expected",
+            "Path processing failed on policy",
+        ],
+        (NOT_CA | NO_BASIC_CONSTRAINTS | NO_KEY_CERT_SIGN, Ossl) => &["invalid CA certificate"],
+        (NOT_CA | NO_BASIC_CONSTRAINTS, Webpki) => &["EndEntityUsedAsCa"],
+        (NOT_CA, Bc) => &["Not a CA certificate"],
+        (NO_BASIC_CONSTRAINTS, Bc) => &["Intermediate certificate lacks BasicConstraints"],
+        (MAX_DEPTH_EXCEEDED, Ossl) => &["certificate chain too long"],
+        _ => &[],
+    }
 }
 
 /// The name whose model a target of handshake name `name` has: every
@@ -525,25 +604,33 @@ impl TargetModel {
                 .is_some_and(|flavour| bc::within_depth(case, chain, flavour.depth()))
         {
             Explanation::of(vec![PathClass::DepthRule])
+        } else if let Some(class) = only(BAD_SIGNATURE)
+            .then_some(self.bc)
+            .flatten()
+            .and_then(|flavour| bc::reencoded_chain(case, chain, flavour))
+        {
+            Explanation::of(vec![class])
         } else {
             Explanation::Unexplained
         }
     }
 
     /// Whether a violation on a certificate the model's builder uses could
-    /// explain `reject` (`None`: an accept) of `case`: of a class the
+    /// explain `reject` (`None`: an accept) of `case`. A reject: one the
     /// violation could cause ([`violation_on`]), or one the model gives for
-    /// the case with those certificates left out of the pool, as a library
-    /// that refuses them builds without them and reports what the other
-    /// paths break.
+    /// the case with those certificates (all, or one of them) left out of
+    /// the pool, as a library that refuses them builds without them and
+    /// reports what the other paths break, or with those it uses refused:
+    /// their signature broken where the violation could make a library
+    /// refuse it ([`RejectClass::Signature`]), else their path broken,
+    /// which a Path reject then names ([`REFUSAL_TEXTS`]). A Path reason
+    /// the model gives for such a case counts in the library's words
+    /// ([`Reason::allows_as`]): for a rule left, that rule's text, for no
+    /// issuer left, a refusal's. An accept: one the model gives for the
+    /// case with those certificates left out, as a library that refuses
+    /// them builds another path.
     fn violation_explains(&self, case: &PathCase, reject: Option<&Reject>) -> bool {
         let used = self.used_edges(case);
-        if violation_on(case, &used, reject) {
-            return true;
-        }
-        let Some(reject) = reject else {
-            return false;
-        };
         let violated: Vec<u32> = used
             .iter()
             .filter(|&&e| {
@@ -557,23 +644,89 @@ impl TargetModel {
             .filter_map(|&e| case.graph.pool.iter().position(|&p| p == e))
             .filter_map(|at| u32::try_from(at).ok())
             .collect();
-        if violated.is_empty() {
-            return false;
+        // The library may refuse all of them or only one.
+        let left_out = |out: &[u32]| {
+            let mut without = case.clone();
+            without.intermediates.retain(|at| !out.contains(at));
+            without.anchors.retain(|at| !out.contains(at));
+            without
+        };
+        let mut withouts: Vec<PathCase> = Vec::new();
+        if !violated.is_empty() {
+            withouts.push(left_out(&violated));
         }
-        let mut without = case.clone();
-        without.intermediates.retain(|at| !violated.contains(at));
-        without.anchors.retain(|at| !violated.contains(at));
-        self.predict(&without)
-            .is_some_and(|p| p.accept == Some(false) && p.reasons.iter().any(|r| r.allows(reject)))
+        if violated.len() > 1 {
+            withouts.extend(violated.iter().map(|&at| left_out(&[at])));
+        }
+        let Some(reject) = reject else {
+            return withouts.iter().any(|without| {
+                self.predict(without)
+                    .is_some_and(|p| p.accept == Some(true))
+            });
+        };
+        if violation_on(case, &used, Some(reject)) {
+            return true;
+        }
+        // What the model gives for a case changed so is the reject of a
+        // rule of what is left, as the library words it, or of no issuer
+        // left: an untexted Path reason for any rule would explain any
+        // Path reject.
+        let family = if self.webpki {
+            Family::Webpki
+        } else if self.bc.is_some() {
+            Family::Bc
+        } else {
+            Family::Ossl
+        };
+        let gives = |case: &PathCase| {
+            self.predict(case).is_some_and(|p| {
+                p.accept == Some(false) && p.reasons.iter().any(|r| r.allows_as(reject, family))
+            })
+        };
+        if withouts.iter().any(gives) {
+            return true;
+        }
+        // A library that refuses a certificate for its violation while it
+        // builds goes on to the other branches and may report what one of
+        // them breaks: refusing its signature (BC verifies none whose TBS
+        // signature algorithm is not the outer one) is a bad signature,
+        // which sends the search to the other issuers of the certificate;
+        // refusing it in the validation of a path (an unhandled critical
+        // extension), a defect that blocks every path through it with a
+        // reject of class Path (not a CA: `edge_blocks` does not ask
+        // whether the certificate is an issuer), which explains a Path
+        // reject only with a refusal's text.
+        let broken = |defect: EdgeDefect, refuses: &dyn Fn(CertViolation) -> bool| {
+            let mut broken = case.clone();
+            let mut any = false;
+            for &e in &used {
+                if let Some(edge) = broken.graph.edges.get_mut(e)
+                    && !edge.defects.contains(&defect)
+                    && edge.violations.iter().any(|&v| refuses(v))
+                {
+                    edge.defects.push(defect);
+                    any = true;
+                }
+            }
+            any && gives(&broken)
+        };
+        let refusal = Reason::texts(RejectClass::Path, REFUSAL_TEXTS);
+        broken(EdgeDefect::BadSignature, &|v| {
+            violation_classes(v, &[]).contains(&RejectClass::Signature)
+        }) || ((reject.class != RejectClass::Path || refusal.allows(reject))
+            && broken(EdgeDefect::NotCa, &|_| true))
     }
 
     /// The certificates (edges) the model's builder uses on `case`: for
-    /// webpki every certificate its search enters, for a modelled greedy
-    /// builder the chains it builds, else every certificate.
+    /// webpki and BC every certificate their search enters, for a modelled
+    /// greedy builder the chains it builds, else every certificate.
     fn used_edges(&self, case: &PathCase) -> BTreeSet<usize> {
         let every = || (0..case.graph.edges.len()).collect();
         if self.webpki {
             return webpki_search(case).entered;
+        }
+        if let Some(flavour) = self.bc {
+            return self.bc_entered(case, flavour);
         }
         let Builder::Greedy(Some(selection)) = self.builder else {
             return every();
@@ -704,10 +857,7 @@ impl TargetModel {
                 reasons
             }
             Some(search) => match search.end {
-                SearchEnd::Budget(budget) => vec![Reason {
-                    class: RejectClass::Path,
-                    texts: budget.error(),
-                }],
+                SearchEnd::Budget(budget) => vec![Reason::texts(RejectClass::Path, budget.error())],
                 SearchEnd::Found => label_reasons(PEER_NAME_MISMATCH),
                 SearchEnd::LeafUndecodable => vec![Reason::class(RejectClass::Encoding)],
                 SearchEnd::Exhausted | SearchEnd::ComparisonsUnbounded => {
@@ -951,10 +1101,11 @@ impl TargetModel {
             }
         }
         if trusted && self.strict {
-            reasons.extend(strict_texts(case, chain).into_iter().map(|texts| Reason {
-                class: RejectClass::Policy,
-                texts,
-            }));
+            reasons.extend(
+                strict_texts(case, chain)
+                    .into_iter()
+                    .map(|texts| Reason::texts(RejectClass::Policy, texts)),
+            );
         }
         let strict_bad = trusted && self.strict && strict_rejected(case, chain);
         if strict_bad {
@@ -969,10 +1120,7 @@ impl TargetModel {
             && explicit_policy_unmet(&case.graph, chain, &[]);
         if policy_bad {
             causes.push(PathClass::PolicyConstraintsAlways);
-            reasons.push(Reason {
-                class: RejectClass::Path,
-                texts: &["explicit policy"],
-            });
+            reasons.push(Reason::texts(RejectClass::Path, &["explicit policy"]));
         }
         (
             valid && !anchor_bad && !strict_bad && !policy_bad,
@@ -1138,11 +1286,8 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
         .flat_map(|class| {
             if class == RejectClass::Path {
                 vec![
-                    Reason {
-                        class,
-                        texts: REFUSAL_TEXTS,
-                    },
-                    Reason { class, texts: own },
+                    Reason::texts(class, REFUSAL_TEXTS),
+                    Reason::texts(class, own),
                 ]
                 .into_iter()
                 .filter(|r| !r.texts.is_empty())
@@ -1789,7 +1934,14 @@ mod tests {
         // accept, and a library that enforces the rule rejects.
         let case = violated("pki.aia.critical", reachable);
         let reject = rejected(RejectClass::Path, "unhandled critical extension");
-        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+        for model in [
+            webpki(),
+            aws_lc(),
+            openssl(),
+            boringssl(),
+            bcprov(),
+            bc_fips(),
+        ] {
             assert_eq!(model.predicts_accept(&case), Some(true));
             assert_eq!(model.explain_verdict(&case, Some(&reject)), undetermined);
             assert!(undetermined.is_flagged());
@@ -1808,7 +1960,14 @@ mod tests {
         for edge in &mut plain.graph.edges {
             edge.violations.clear();
         }
-        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+        for model in [
+            webpki(),
+            aws_lc(),
+            openssl(),
+            boringssl(),
+            bcprov(),
+            bc_fips(),
+        ] {
             assert_eq!(
                 model.explain_verdict(&plain, Some(&reject)),
                 Explanation::Unexplained
@@ -1822,7 +1981,15 @@ mod tests {
             rejected(RejectClass::Name, "peer name mismatch"),
             rejected(RejectClass::Time, "certificate has expired"),
         ] {
-            for model in [webpki(), aws_lc(), openssl(), boringssl(), other.clone()] {
+            for model in [
+                webpki(),
+                aws_lc(),
+                openssl(),
+                boringssl(),
+                bcprov(),
+                bc_fips(),
+                other.clone(),
+            ] {
                 assert_eq!(
                     model.explain_verdict(&case, Some(&unrelated)),
                     Explanation::Unexplained,
@@ -1838,7 +2005,14 @@ mod tests {
         let blocked = violated("pki.signature.stale", |c| !reachable(c));
         let unread = rejected(RejectClass::Policy, "signature algorithm mismatch");
         let unrelated = rejected(RejectClass::Encoding, "not DER");
-        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+        for model in [
+            webpki(),
+            aws_lc(),
+            openssl(),
+            boringssl(),
+            bcprov(),
+            bc_fips(),
+        ] {
             assert_eq!(model.predicts_accept(&blocked), Some(false));
             assert_eq!(
                 model.explain_verdict(&blocked, None),
@@ -1865,7 +2039,14 @@ mod tests {
         let undetermined = expected(&[PathClass::ModelUndetermined(
             Undetermined::CertificateViolation,
         )]);
-        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+        for model in [
+            webpki(),
+            aws_lc(),
+            openssl(),
+            boringssl(),
+            bcprov(),
+            bc_fips(),
+        ] {
             // A reachable case the model accepts with a certificate its
             // builder does not use.
             let case = find(4, 0, 2, |c| {
@@ -3122,6 +3303,482 @@ mod tests {
         }
         for name in ["bcprov+received-tbs", "bc", "bc-fips-2.0.2"] {
             assert!(!bc(name).is_modelled(), "{name}");
+        }
+    }
+
+    /// A straight chain with one violation drawn, `entry` (an encoding
+    /// deviation if `None`), on a certificate `keep` keeps (given its pool
+    /// index and edge), and that edge.
+    fn one_violation(
+        entry: Option<&str>,
+        keep: impl Fn(&PathCase, usize, usize) -> bool,
+    ) -> (PathCase, usize) {
+        let pool = KeyPool::new(41);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_defects_max(0)
+            .with_extras_max(0)
+            .with_violations_max(1);
+        let violation = entry.map_or(crate::pki::CertViolation::Encoding, |id| {
+            crate::pki::catalog()
+                .iter()
+                .position(|e| e.label.id == id)
+                .map(crate::pki::CertViolation::Entry)
+                .expect("an entry")
+        });
+        (0..40_000)
+            .filter_map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .ok()
+            })
+            .find_map(|case| {
+                if case.context.purpose.is_some()
+                    || case.context.peer_name.is_some()
+                    || case.context.max_depth.is_some()
+                    || case.context.policy.is_some()
+                {
+                    return None;
+                }
+                let (_, &edge) = case.graph.pool.iter().enumerate().find(|&(at, &edge)| {
+                    case.graph.edges[edge].violations == [violation] && keep(&case, at, edge)
+                })?;
+                Some((case, edge))
+            })
+            .expect("a case")
+    }
+
+    /// The pool indices of the path the generic rules find in `case` once
+    /// `edge`'s signature is good again.
+    fn path_with_good_signature(case: &PathCase, edge: usize) -> Vec<u32> {
+        let mut good = case.clone();
+        good.graph.edges[edge]
+            .defects
+            .retain(|d| *d != EdgeDefect::BadSignature);
+        let path = good.graph.reachable(&good.context).expect("a path");
+        path.iter()
+            .map(|e| {
+                let at = good.graph.pool.iter().position(|p| p == e).expect("pooled");
+                u32::try_from(at).expect("fits")
+            })
+            .collect()
+    }
+
+    /// An encoding deviation made after signing leaves a stale signature,
+    /// a bad one for the generic rules; when its deviations are all
+    /// lengths, BC reads the certificate, re-encodes the TBS to the DER
+    /// that was signed and verifies it, so it accepts the chain. Not when
+    /// a catalog entry broke the signature itself.
+    #[test]
+    fn bc_verifies_a_stale_signature_its_reencoding_gives_back() {
+        const LENGTHS: [&str; 3] = [
+            "asn1.length.long-form-short",
+            "asn1.length.non-minimal",
+            "asn1.length.indefinite",
+        ];
+        let (case, edge) = one_violation(None, |case, at, edge| {
+            let ids: Vec<&str> = case.labels[at].iter().map(|l| l.id).collect();
+            let asn1: Vec<&str> = ids
+                .iter()
+                .copied()
+                .filter(|i| i.starts_with("asn1."))
+                .collect();
+            !case.graph.edges[edge].signature_intact()
+                && ids.contains(&pki::SIGNATURE_STALE.id)
+                && !asn1.is_empty()
+                && asn1.iter().all(|i| LENGTHS.contains(i))
+        });
+        assert!(matches!(&case.expected, Expectation::Unreachable(l)
+            if l.len() == 1 && l[0].id == BAD_SIGNATURE));
+        let chain = path_with_good_signature(&case, edge);
+        let reencoded = expected(&[PathClass::ReEncodedSignature]);
+        for model in [bcprov(), bc_fips()] {
+            assert_eq!(model.predicts_accept(&case), Some(true));
+            assert_eq!(model.explain_verdict(&case, None), reencoded);
+            assert_eq!(
+                model.explain_chain(&case, &chain, &[BAD_SIGNATURE]),
+                reencoded
+            );
+        }
+        assert_eq!(webpki().predicts_accept(&case), Some(false));
+        assert_eq!(
+            webpki().explain_chain(&case, &chain, &[BAD_SIGNATURE]),
+            Explanation::Unexplained
+        );
+        // A signature flipped after signing, of a certificate the root
+        // issued: the root's key no longer verifies it, so BC does not take
+        // the root as its anchor and finds no other issuer ("No issuer
+        // certificate", Path), and does not validate a path to the root.
+        let (flipped, edge) = one_violation(Some(pki::SIGNATURE_STALE.id), |case, _, edge| {
+            let root = case.graph.anchors[0].edge();
+            !case.graph.edges[edge].signature_intact()
+                && case.graph.edges[edge].issuer == case.graph.edges[root].subject
+        });
+        let chain = path_with_good_signature(&flipped, edge);
+        for model in [bcprov(), bc_fips()] {
+            assert_eq!(model.predicts_accept(&flipped), Some(false));
+            let reasons = model.predict(&flipped).expect("a prediction").reasons;
+            assert_eq!(reasons, [Reason::class(RejectClass::Path)]);
+            assert_eq!(
+                model.explain_chain(&flipped, &chain, &[BAD_SIGNATURE]),
+                Explanation::Unexplained
+            );
+        }
+    }
+
+    /// A certificate signed as received over a TBS with an encoding
+    /// deviation (`pki.chain.tbs-encoding-deviation`) is on a valid path for
+    /// the generic rules. BC verifies its DER re-encoding: a length in a
+    /// longer form than needed is re-encoded, so the signature fails for
+    /// both flavours and the certificate has no issuer; bcprov re-encodes
+    /// or refuses other deviations the reader sees too, while whether
+    /// bc-fips keeps them depends on the deviation; a deviation inside an
+    /// extnValue, which BC keeps as received, verifies.
+    #[test]
+    fn bc_refuses_a_signature_over_a_tbs_with_a_deviation() {
+        const LENGTHS: [&str; 3] = [
+            "asn1.length.long-form-short",
+            "asn1.length.non-minimal",
+            "asn1.length.indefinite",
+        ];
+        let received = |pick: fn(&[&str]) -> bool| {
+            one_violation(None, move |case, at, _| {
+                let ids: Vec<&str> = case.labels[at].iter().map(|l| l.id).collect();
+                ids.contains(&pki::TBS_ENCODING_DEVIATION.id) && pick(&ids)
+            })
+            .0
+        };
+        let lengths = received(|ids| {
+            let found: Vec<String> = ids
+                .iter()
+                .filter(|i| i.starts_with("asn1."))
+                .map(|i| (*i).to_owned())
+                .collect();
+            !found.is_empty() && found.iter().all(|i| LENGTHS.contains(&i.as_str()))
+        });
+        let utc = received(|ids| ids.contains(&"asn1.time.utc-fraction"));
+        let unseen = received(|ids| ids.contains(&"pki.sequence.trailing-element"));
+        let reencoded = |model: &TargetModel, case: &PathCase| {
+            model.explain_verdict(case, Some(&predicted(model, case)))
+        };
+        for case in [&lengths, &utc, &unseen] {
+            assert!(reachable(case));
+            assert_eq!(webpki().predicts_accept(case), Some(true));
+        }
+        for model in [bcprov(), bc_fips()] {
+            assert_eq!(model.predicts_accept(&lengths), Some(false));
+            assert_eq!(
+                reencoded(&model, &lengths),
+                expected(&[PathClass::ReEncodedSignature])
+            );
+            assert_eq!(model.predicts_accept(&unseen), Some(true));
+        }
+        assert_eq!(bcprov().predicts_accept(&utc), Some(false));
+        assert_eq!(
+            reencoded(&bcprov(), &utc),
+            expected(&[PathClass::ReEncodedSignature])
+        );
+        assert_eq!(bc_fips().predicts_accept(&utc), None);
+        assert_eq!(
+            bc_fips().explain_verdict(&utc, None),
+            expected(&[PathClass::ModelUndetermined(Undetermined::ReEncoding)])
+        );
+    }
+
+    /// The model's reject for the case with a violated intermediate left
+    /// out explains a Path reject only as the library words the rule that
+    /// stops what is left: with nothing left, a refusal's text, not a
+    /// pathLen one; with a pathLen defect left, that library's pathLen
+    /// text, not another library's.
+    #[test]
+    fn a_path_reject_without_the_violated_names_the_rule_left() {
+        let crl = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == "pki.crl-dp.empty-point")
+            .map(CertViolation::Entry)
+            .expect("an entry");
+        let undetermined = expected(&[PathClass::ModelUndetermined(
+            Undetermined::CertificateViolation,
+        )]);
+        let model = aws_lc();
+        let ossl = rejected(RejectClass::Path, "path length constraint exceeded");
+        let webpki_text = rejected(RejectClass::Path, "PathLenConstraintViolated");
+        let refusal = rejected(RejectClass::Path, "unable to get local issuer certificate");
+        let left = |case: &PathCase, edge: usize| {
+            let at = case.graph.pool.iter().position(|&e| e == edge);
+            let mut without = case.clone();
+            without
+                .intermediates
+                .retain(|&i| usize::try_from(i).ok() != at);
+            model.predict(&without)
+        };
+        let (mut nothing, mut path_len) = (None, None);
+        for seed in 0..4000 {
+            if nothing.is_some() && path_len.is_some() {
+                break;
+            }
+            let Some(case) = find_seeded(seed, 4, 2, 2) else {
+                continue;
+            };
+            if !reachable(&case) || model.predicts_accept(&case) != Some(true) {
+                continue;
+            }
+            for edge in model.used_edges(&case) {
+                if edge == case.graph.leaf || case.graph.is_anchor(edge) {
+                    continue;
+                }
+                let Some(p) = left(&case, edge) else { continue };
+                if p.accept != Some(false) {
+                    continue;
+                }
+                let mut violated = case.clone();
+                violated.graph.edges[edge].violations = vec![crl];
+                if p.reasons.iter().all(|r| r.rule.is_none()) {
+                    nothing.get_or_insert(violated);
+                } else if p.reasons.iter().any(|r| r.rule == Some(PATH_LEN_EXCEEDED)) {
+                    path_len.get_or_insert(violated);
+                }
+            }
+        }
+        let nothing = nothing.expect("a case with no path left");
+        assert_eq!(
+            model.explain_verdict(&nothing, Some(&ossl)),
+            Explanation::Unexplained
+        );
+        assert_eq!(
+            model.explain_verdict(&nothing, Some(&refusal)),
+            undetermined
+        );
+        let path_len = path_len.expect("a case with a pathLen defect left");
+        assert_eq!(model.explain_verdict(&path_len, Some(&ossl)), undetermined);
+        assert_eq!(
+            model.explain_verdict(&path_len, Some(&webpki_text)),
+            Explanation::Unexplained
+        );
+    }
+
+    /// A library may refuse one of two violated certificates and keep the
+    /// other: webpki refused an intermediate with a fractional-seconds
+    /// time and reported the name-constraint violation of the branch
+    /// through a violated bridge. A rule left with only one of them out
+    /// explains the reject though nothing is left with both out.
+    #[test]
+    fn a_path_reject_with_one_violated_certificate_out_is_explained() {
+        let crl = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == "pki.crl-dp.empty-point")
+            .map(CertViolation::Entry)
+            .expect("an entry");
+        let model = aws_lc();
+        let ossl = rejected(RejectClass::Path, "path length constraint exceeded");
+        let out = |case: &PathCase, edges: &[usize]| {
+            let ats: Vec<u32> = edges
+                .iter()
+                .filter_map(|&e| case.graph.pool.iter().position(|&p| p == e))
+                .filter_map(|at| u32::try_from(at).ok())
+                .collect();
+            let mut without = case.clone();
+            without.intermediates.retain(|i| !ats.contains(i));
+            model.predict(&without)
+        };
+        let rule_left = |p: Option<Prediction>, rule: &str| {
+            p.is_some_and(|p| {
+                p.accept == Some(false) && p.reasons.iter().any(|r| r.rule == Some(rule))
+            })
+        };
+        let violated = (0..4000)
+            .find_map(|seed| {
+                let case = find_seeded(seed, 4, 2, 2)?;
+                if !reachable(&case) || model.predicts_accept(&case) != Some(true) {
+                    return None;
+                }
+                let used: Vec<usize> = model
+                    .used_edges(&case)
+                    .into_iter()
+                    .filter(|&e| e != case.graph.leaf && !case.graph.is_anchor(e))
+                    .collect();
+                used.iter().find_map(|&a| {
+                    used.iter().find_map(|&b| {
+                        (a != b
+                            && rule_left(out(&case, &[a]), PATH_LEN_EXCEEDED)
+                            && !rule_left(out(&case, &[a, b]), PATH_LEN_EXCEEDED)
+                            && !rule_left(out(&case, &[b]), PATH_LEN_EXCEEDED))
+                        .then(|| {
+                            let mut violated = case.clone();
+                            violated.graph.edges[a].violations = vec![crl];
+                            violated.graph.edges[b].violations = vec![crl];
+                            violated
+                        })
+                    })
+                })
+            })
+            .expect("a case");
+        assert_eq!(
+            model.explain_verdict(&violated, Some(&ossl)),
+            expected(&[PathClass::ModelUndetermined(
+                Undetermined::CertificateViolation
+            )])
+        );
+    }
+
+    /// An accept the model contradicts is spared only when the model
+    /// accepts the case with the violated certificates it uses left out:
+    /// BC accepting a chain whose intermediate was signed as received over a
+    /// TBS with a non-minimal length is a model mismatch (nothing else
+    /// leads to the root), while a greedy builder that accepts where its
+    /// model takes a certificate whose signature a violation broke may have
+    /// refused it and built through another.
+    #[test]
+    fn an_accept_is_spared_only_where_the_model_accepts_without_the_violated() {
+        const LENGTHS: [&str; 3] = [
+            "asn1.length.long-form-short",
+            "asn1.length.non-minimal",
+            "asn1.length.indefinite",
+        ];
+        let (case, _) = one_violation(None, |case, at, edge| {
+            let ids: Vec<&str> = case.labels[at].iter().map(|l| l.id).collect();
+            let asn1: Vec<&str> = ids
+                .iter()
+                .copied()
+                .filter(|i| i.starts_with("asn1."))
+                .collect();
+            edge != case.graph.leaf
+                && ids.contains(&pki::TBS_ENCODING_DEVIATION.id)
+                && !asn1.is_empty()
+                && asn1.iter().all(|i| LENGTHS.contains(i))
+        });
+        assert!(reachable(&case));
+        for model in [bcprov(), bc_fips()] {
+            assert_eq!(model.predicts_accept(&case), Some(false));
+            assert!(model.contradicts(&case, None));
+        }
+        let stale = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == pki::SIGNATURE_STALE.id)
+            .map(CertViolation::Entry)
+            .expect("an entry");
+        let model = aws_lc();
+        let (broken, plain) = (0..4000)
+            .find_map(|seed| {
+                let case = find_seeded(seed, 4, 0, 2)?;
+                model.used_edges(&case).into_iter().find_map(|edge| {
+                    if edge == case.graph.leaf || case.graph.is_anchor(edge) {
+                        return None;
+                    }
+                    let mut plain = case.clone();
+                    plain.graph.edges[edge]
+                        .defects
+                        .push(EdgeDefect::BadSignature);
+                    let plain = reexpected(plain);
+                    let mut broken = plain.clone();
+                    broken.graph.edges[edge].violations = vec![stale];
+                    (reachable(&plain)
+                        && model.predicts_accept(&plain) == Some(false)
+                        && model.contradicts(&plain, None)
+                        && !model.contradicts(&broken, None))
+                    .then_some((broken, plain))
+                })
+            })
+            .expect("a case");
+        assert!(model.contradicts(&plain, None));
+        assert!(!model.contradicts(&broken, None));
+    }
+
+    /// A refused certificate explains a Path reject only with a refusal's
+    /// text: a reject for a pathLen or a name constraint of a case whose
+    /// only violation is on the leaf's crlDistributionPoints stays
+    /// unexplained for every model, while "no issuer" is the violation's.
+    #[test]
+    fn a_fake_path_reject_past_a_violated_leaf_is_unexplained() {
+        let crl = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == "pki.crl-dp.empty-point")
+            .map(CertViolation::Entry)
+            .expect("an entry");
+        let undetermined = expected(&[PathClass::ModelUndetermined(
+            Undetermined::CertificateViolation,
+        )]);
+        for model in [
+            webpki(),
+            aws_lc(),
+            openssl(),
+            boringssl(),
+            bcprov(),
+            bc_fips(),
+        ] {
+            let case = find(4, 0, 2, |c| {
+                reachable(c) && model.predicts_accept(c) == Some(true)
+            });
+            let mut violated = case.clone();
+            violated.graph.edges[violated.graph.leaf].violations = vec![crl];
+            for text in [
+                "path length constraint exceeded",
+                "PathLenConstraintViolated",
+            ] {
+                assert_eq!(
+                    model.explain_verdict(&violated, Some(&rejected(RejectClass::Path, text))),
+                    Explanation::Unexplained,
+                    "{text}"
+                );
+            }
+            for text in ["unable to get local issuer certificate", "UnknownIssuer"] {
+                assert_eq!(
+                    model.explain_verdict(&violated, Some(&rejected(RejectClass::Path, text))),
+                    undetermined,
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// A library that refuses a certificate for its violation goes on to
+    /// the other branches of its search and may report what one of them
+    /// breaks: BC refused a leaf with a critical authorityInfoAccess while
+    /// it validated the path through its issuer and reported the bad
+    /// signature of the branch through a same-name decoy, and refused the
+    /// signature of a leaf whose TBS signature algorithm is not the outer
+    /// one and reported the missing keyCertSign of the decoy it tried
+    /// next. The reject is explained though the violation could not cause
+    /// its class, and not without the violation.
+    #[test]
+    fn a_reject_from_another_branch_past_a_refused_certificate_is_undetermined() {
+        let undetermined = expected(&[PathClass::ModelUndetermined(
+            Undetermined::CertificateViolation,
+        )]);
+        for (id, class) in [
+            ("pki.aia.critical", RejectClass::Signature),
+            ("pki.algorithm.mismatch", RejectClass::Usage),
+        ] {
+            let violation = crate::pki::catalog()
+                .iter()
+                .position(|e| e.label.id == id)
+                .map(CertViolation::Entry)
+                .expect("an entry");
+            assert!(!violation_classes(violation, &[]).contains(&class), "{id}");
+            let reject = rejected(class, "x");
+            let model = bcprov();
+            let (case, violated) = (0..4000)
+                .find_map(|seed| {
+                    let case = find_seeded(seed, 4, 2, 2)?;
+                    if !reachable(&case) || model.predicts_accept(&case) != Some(true) {
+                        return None;
+                    }
+                    let mut violated = case.clone();
+                    violated.graph.edges[violated.graph.leaf].violations = vec![violation];
+                    (model.explain_verdict(&violated, Some(&reject)) == undetermined)
+                        .then_some((case, violated))
+                })
+                .expect("a case");
+            assert_eq!(
+                model.explain_verdict(&case, Some(&reject)),
+                Explanation::Unexplained,
+                "{id}"
+            );
+            assert_eq!(
+                model.explain_verdict(&violated, Some(&rejected(RejectClass::Name, "x"))),
+                Explanation::Unexplained,
+                "{id}"
+            );
         }
     }
 

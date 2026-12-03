@@ -70,7 +70,7 @@ pub enum CertViolation {
 /// signature covers: it verifies over the octets received, not over their
 /// DER re-encoding (RFC 5280 4.1.1.3 signs the DER), so a validator that
 /// re-encodes before it verifies, or refuses what is not DER, fails it.
-pub(super) const TBS_ENCODING_DEVIATION: Label = Label {
+pub(crate) const TBS_ENCODING_DEVIATION: Label = Label {
     id: "pki.chain.tbs-encoding-deviation",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3"],
     kind: LabelKind::ValidDer,

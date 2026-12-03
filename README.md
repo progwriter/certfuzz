@@ -310,22 +310,23 @@ The unexplained divergences come first, then the flagged ones: a target without 
 name, whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell
 says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint comparisons,
 which the model bounds rather than counts, may run out, a BC search past the 262144 calls the model walks, a stale
-signature over a TBS whose deviation BC's re-encoding may not undo, or a reject by a library that may enforce a
-certificate violation: one on a certificate the model's builder uses, of a class that violation could cause or that the
-model gives without it). The webpki model follows webpki's search in its order and counts its signature checks and
-path-building calls exactly; the BC model (`path_model::bc`) follows BC's depth-first search over every name match,
-which ends a branch at the first anchor that verifies it. A reject is explained only for a reason its model gives (the
-class, and the library's text where the model knows it). The model-mismatch section lists the verdicts that agree with
-the expectation but not with the target's model: the other verdict, or a reject for a reason the model does not give;
-each is a finding about the model. `--stats` adds each target's accept, reject and gated counts and its findings by kind
-and class; `--der-out DIR` writes for each example a replay file, every certificate of the pool (`NNN.K.der`) and a
-sidecar (`NNN.case.txt`: the leaf, the intermediates, the anchors, the context, the expectation, each certificate's
-labels and each target's answer); `--replay FILE` replays a chain from its configuration and choices and a BetterTLS
-case from its configuration alone. The test `adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains
-of three profiles (`CERTFUZZ_PATH_CASES` sets the number) and the BetterTLS cases through webpki, the C libraries and
-the BouncyCastle flavours and fails on any unexplained divergence and on any model mismatch;
-`adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's signature and
-path-building budgets.
+signature (or, for bc-fips, one as received) over a TBS whose deviation BC's re-encoding may or may not undo, or a
+reject by a library that may enforce a certificate violation: one on a certificate the model's builder uses (the chains
+a greedy builder builds, every certificate webpki's or BC's search enters), of a class that violation could cause, or
+that the model gives without that certificate or with it refused). The webpki model follows webpki's search in its order
+and counts its signature checks and path-building calls exactly; the BC model (`path_model::bc`) follows BC's
+depth-first search over every name match, which ends a branch at the first anchor that verifies it. A reject is
+explained only for a reason its model gives (the class, and the library's text where the model knows it). The
+model-mismatch section lists the verdicts that agree with the expectation but not with the target's model: the other
+verdict, or a reject for a reason the model does not give; each is a finding about the model. `--stats` adds each
+target's accept, reject and gated counts and its findings by kind and class; `--der-out DIR` writes for each example a
+replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the
+anchors, the context, the expectation, each certificate's labels and each target's answer); `--replay FILE` replays a
+chain from its configuration and choices and a BetterTLS case from its configuration alone. The test
+`adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles (`CERTFUZZ_PATH_CASES`
+sets the number) and the BetterTLS cases through webpki, the C libraries and the BouncyCastle flavours and fails on any
+unexplained divergence and on any model mismatch; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop
+at and just short of webpki's signature and path-building budgets.
 
 ### C adapters
 

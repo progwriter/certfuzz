@@ -186,7 +186,7 @@ fn class_text(class: PathClass) -> &'static str {
             "model-undetermined (the search passes the nodes the model walks)"
         }
         PathClass::ModelUndetermined(Undetermined::ReEncoding) => {
-            "model-undetermined (a stale signature over a TBS BC may not re-encode back)"
+            "model-undetermined (a signature over a TBS BC may not re-encode back)"
         }
         PathClass::ModelUndetermined(Undetermined::CertificateViolation) => {
             "model-undetermined (a certificate violation the library may enforce)"

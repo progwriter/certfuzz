@@ -117,7 +117,7 @@ pub(crate) const MAX_DEPTH_EXCEEDED: Label = Label {
 };
 /// The context asks for an explicit policy and no policy of the
 /// user-initial-policy-set is valid for the path (6.1.3 (f), 6.1.5 (g)).
-pub(super) const EXPLICIT_POLICY_UNMET: Label = Label {
+pub(crate) const EXPLICIT_POLICY_UNMET: Label = Label {
     id: "pki.chain.explicit-policy-unmet",
     clause: &[
         "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",

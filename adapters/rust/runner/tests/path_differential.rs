@@ -12,9 +12,11 @@
 
 use std::collections::BTreeMap;
 
-use certfuzz::diff::{Differential, Driver, Observed, PathKind, PathReport, TargetModel};
+use certfuzz::diff::{
+    Differential, Driver, Explanation, Observed, PathKind, PathReport, TargetModel,
+};
 use certfuzz::engine::{Budget, TestCase};
-use certfuzz::pki::{ChainProfile, KeyKind, KeyPool, PathCase, bettertls_cases};
+use certfuzz::pki::{ChainProfile, Expectation, KeyKind, KeyPool, PathCase, bettertls_cases};
 use certfuzz_adapter::{Outcome, Verdict};
 use certfuzz_rust::{
     Options, Stats, Unreproduced, differential_for, explanation_text, export_path, plan, run_path,
@@ -112,10 +114,22 @@ fn run(
     for (case, result) in cases.iter().zip(differential.run_path_cases(cases)) {
         report.add(&result);
         // Which certificates with a violation a library reads and takes is
-        // what its model does not know.
-        if case.graph.edges.iter().any(|e| !e.violations.is_empty()) {
-            continue;
-        }
+        // what its model does not know. Where it predicts a verdict, a
+        // different one must be the violation's: a divergence from the
+        // expectation the classifier explains; an expected accept that the
+        // model gives once the violated certificates (but the leaf) are left
+        // out of the pool, as a library that refused them builds; or an
+        // expected reject that the classifier does not count as a model
+        // mismatch.
+        let violated: Vec<u32> = (0..case.graph.edges.len())
+            .filter(|&e| e != case.graph.leaf && !case.graph.edges[e].violations.is_empty())
+            .filter_map(|e| case.graph.pool.iter().position(|&p| p == e))
+            .map(|at| u32::try_from(at).expect("fits"))
+            .collect();
+        let has_violations = case.graph.edges.iter().any(|e| !e.violations.is_empty());
+        let mut without = case.clone();
+        without.intermediates.retain(|at| !violated.contains(at));
+        without.anchors.retain(|at| !violated.contains(at));
         for (target, (name, target_model)) in result.targets.iter().zip(&models) {
             let accepted = match &target.observed {
                 Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => true,
@@ -123,8 +137,31 @@ fn run(
                 _ => continue,
             };
             let entry = model.predicted.entry(name.clone()).or_default();
+            let violation_explains = || {
+                let of_target = |kind: PathKind| {
+                    result.findings.iter().filter(move |f| {
+                        f.kind == kind && f.targets.iter().any(|t| &t.target == name)
+                    })
+                };
+                match (matches!(case.expected, Expectation::Reachable(_)), accepted) {
+                    (true, true) => {
+                        !violated.is_empty() && target_model.predicts_accept(&without) == Some(true)
+                    }
+                    (false, false) => of_target(PathKind::ModelMismatch).next().is_none(),
+                    _ => of_target(PathKind::VsExpectation).any(|f| {
+                        f.targets.iter().any(|t| {
+                            &t.target == name
+                                && t.explanation
+                                    .as_ref()
+                                    .is_some_and(|e| *e != Explanation::Unexplained)
+                        })
+                    }),
+                }
+            };
             match target_model.predicts_accept(case) {
                 Some(predicted) if predicted == accepted => entry.0 += 1,
+                Some(_) if has_violations && violation_explains() => {}
+                None if has_violations => {}
                 Some(_) => model.wrong.push(format!(
                     "{name}: {} choices {:?}: {}",
                     case.profile,

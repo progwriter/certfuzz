@@ -65,8 +65,11 @@ use super::{
     Prediction, Reason, TargetModel, Undetermined, explicit_policy_unmet,
 };
 use crate::asn1::{DerVerdict, LabelKind, Limits, parse};
-use crate::pki::{self, AkiMode, ChainContext, ChainGraph, KeyKind, PathCase};
+use crate::pki::{
+    self, AkiMode, CertViolation, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase,
+};
 use certfuzz_adapter::RejectClass;
+use std::collections::BTreeSet;
 
 /// The handshake name of the bcprov target.
 pub(super) const BCPROV: &str = "bcprov";
@@ -155,8 +158,9 @@ pub(super) enum Depth {
 /// from the expectation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Rules {
-    /// Signatures are verified over the DER re-encoding of the TBS.
-    pub(super) reencoding: bool,
+    /// Signatures are verified over the DER re-encoding of the TBS, as
+    /// this flavour re-encodes it.
+    pub(super) reencoding: Option<Bc>,
     /// A certificate's requireExplicitPolicy binds without a policy input.
     pub(super) policy_always: bool,
     /// The count against a MaxDepth.
@@ -269,10 +273,9 @@ pub(super) enum End {
     /// The walk went past [`NODES`] calls: where bcprov's budget runs out,
     /// and whether bc-fips ends, depends on the order of its candidates.
     Bound,
-    /// A certificate of the pool has a signature made over its DER before
-    /// a deviation inside its TBS other than a length: whether BC's
-    /// re-encoding gives the signed octets back depends on the deviation.
-    Stale,
+    /// A certificate of the pool has a signature that BC's re-encoding of
+    /// its TBS may or may not give back ([`Signed::Undecided`]).
+    ReEncoding,
     /// Anchors that verify a certificate and anchors whose key the flavour
     /// cannot read name its issuer: which `findTrustAnchor` meets first,
     /// the identity hashes of the JDK's set decide.
@@ -289,6 +292,8 @@ pub(super) struct Search {
     calls: u64,
     /// The most calls it walks.
     limit: u64,
+    /// The certificates (edges) the search entered, the leaf first.
+    pub(super) entered: BTreeSet<usize>,
 }
 
 /// How the signature of a certificate relates to BC's re-encoding of it.
@@ -300,19 +305,27 @@ enum Signed {
     /// Its TBS is not DER and was signed as received (certfuzz signs what
     /// it emits): BC's re-encoding is not what was signed.
     Received,
-    /// Its TBS is not DER for other reasons than [`REENCODED_LENGTHS`], and
-    /// its signature is stale.
-    Stale,
+    /// Whether BC's re-encoding gives back what was signed depends on the
+    /// deviation: a stale signature over a TBS that is not DER for another
+    /// reason than [`REENCODED_LENGTHS`], or, for bc-fips, a signature as
+    /// received over such a TBS (bc-fips kept an OID with a leading 0x80
+    /// and a UTCTime with a fraction as received and verified them, where
+    /// bcprov refused the OID and re-encoded the time).
+    Undecided,
 }
 
 /// How the certificate of `edge` was signed, by what the reader finds in
-/// the TBS of its octets in `case`. A stale signature over a TBS whose
-/// deviations are only [`REENCODED_LENGTHS`] was made over the DER that
-/// BC's re-encoding gives back.
-fn signed(case: &PathCase, edge: usize) -> Signed {
+/// the TBS of its octets in `case`, as `flavour` re-encodes it. A
+/// deviation the reader does not see (inside an OCTET STRING, such as an
+/// extnValue, whose contents BC keeps as received) leaves the TBS DER as
+/// far as BC re-encodes it. A stale signature over a TBS whose deviations
+/// are only [`REENCODED_LENGTHS`] was made over the DER that BC's
+/// re-encoding gives back.
+fn signed(case: &PathCase, edge: usize, flavour: Bc) -> Signed {
     let Some(at) = case.graph.pool.iter().position(|&e| e == edge) else {
         return Signed::Der;
     };
+    let labels = case.labels.get(at).map(Vec::as_slice).unwrap_or_default();
     let Some(der) = case.certs.get(at) else {
         return Signed::Der;
     };
@@ -327,10 +340,7 @@ fn signed(case: &PathCase, edge: usize) -> Signed {
     if tbs.framing_and_universal_der_verdict() != DerVerdict::NotDer {
         return Signed::Der;
     }
-    let stale = case
-        .labels
-        .get(at)
-        .is_some_and(|labels| labels.iter().any(|l| l.id == STALE));
+    let stale = labels.iter().any(|l| l.id == STALE);
     let lengths_only = tbs
         .nodes()
         .iter()
@@ -338,10 +348,76 @@ fn signed(case: &PathCase, edge: usize) -> Signed {
         .filter(|f| matches!(f.kind, LabelKind::BerNotDer | LabelKind::InvalidBer))
         .all(|f| REENCODED_LENGTHS.contains(&f.id));
     match (stale, lengths_only) {
-        (false, _) => Signed::Received,
+        (false, true) => Signed::Received,
+        (false, false) if flavour == Bc::Prov => Signed::Received,
         (true, true) => Signed::Der,
-        (true, false) => Signed::Stale,
+        (false | true, false) => Signed::Undecided,
     }
+}
+
+/// Whether the signature of the certificate of `edge` in `case`, which an
+/// encoding deviation made after signing left stale (an
+/// [`EdgeDefect::BadSignature`] of the generic rules), verifies for BC: the
+/// deviations of the certificate are all [`REENCODED_LENGTHS`], which BC's
+/// reader and its DER re-encoding of the TBS undo, so it verifies the DER
+/// that was signed.
+fn restored(case: &PathCase, edge: usize) -> bool {
+    let graph = &case.graph;
+    let Some(certificate) = graph.edges.get(edge) else {
+        return false;
+    };
+    if certificate.signature_intact() || !certificate.violations.contains(&CertViolation::Encoding)
+    {
+        return false;
+    }
+    let der = graph
+        .pool
+        .iter()
+        .position(|&e| e == edge)
+        .and_then(|at| case.certs.get(at));
+    let Some(parsed) = der.and_then(|der| parse(der, Limits::default()).ok()) else {
+        return false;
+    };
+    let mut deviations = parsed
+        .nodes()
+        .iter()
+        .flat_map(|node| &node.facts)
+        .filter(|f| matches!(f.kind, LabelKind::BerNotDer | LabelKind::InvalidBer))
+        .peekable();
+    deviations.peek().is_some() && deviations.all(|f| REENCODED_LENGTHS.contains(&f.id))
+}
+
+/// Why BC can accept the chain `chain` (indices into the pool of `case`)
+/// whose only broken rule is a bad signature: each certificate on it with
+/// a bad signature has a stale one over an encoding deviation, which BC's
+/// re-encoding undoes ([`PathClass::ReEncodedSignature`]) or may undo
+/// ([`Undetermined::ReEncoding`]). `None` if one was signed with another
+/// key.
+pub(super) fn reencoded_chain(case: &PathCase, chain: &[u32], flavour: Bc) -> Option<PathClass> {
+    let graph = &case.graph;
+    let mut undetermined = false;
+    for &at in chain {
+        let edge = usize::try_from(at)
+            .ok()
+            .and_then(|at| graph.pool.get(at).copied())?;
+        let certificate = graph.edges.get(edge)?;
+        if !certificate.defects.contains(&EdgeDefect::BadSignature) {
+            continue;
+        }
+        if certificate.signature_intact() {
+            return None;
+        }
+        if signed(case, edge, flavour) == Signed::Undecided {
+            undetermined = true;
+        } else if !restored(case, edge) {
+            return None;
+        }
+    }
+    Some(if undetermined {
+        PathClass::ModelUndetermined(Undetermined::ReEncoding)
+    } else {
+        PathClass::ReEncodedSignature
+    })
 }
 
 /// The class BC's reject has for a rule a path breaks, as `BcPath.classOf`
@@ -349,19 +425,31 @@ fn signed(case: &PathCase, edge: usize) -> Signed {
 /// permit key signing") and the target constraints Usage, a signature
 /// Signature, the rest (basicConstraints, pathLen, name constraints,
 /// policies) Path.
-fn reason(id: &str) -> Reason {
+fn reason(id: &'static str) -> Reason {
     Reason::class(match id {
         BAD_SIGNATURE => RejectClass::Signature,
         EXPIRED | NOT_YET_VALID => RejectClass::Time,
         NO_KEY_CERT_SIGN | EKU_MISSING_SERVER_AUTH => RejectClass::Usage,
         _ => RejectClass::Path,
     })
+    .of_rule(id)
 }
 
 /// BC's search of `case` under `rules`, over the anchors and the
 /// intermediates of the request, each once, giving up after `limit` calls.
 pub(super) fn search_within(case: &PathCase, rules: Rules, limit: u64) -> Search {
-    let graph = &case.graph;
+    let restored_graph = rules.reencoding.map(|_| {
+        let mut graph = case.graph.clone();
+        for edge in 0..graph.edges.len() {
+            if restored(case, edge)
+                && let Some(e) = graph.edges.get_mut(edge)
+            {
+                e.defects.retain(|d| *d != EdgeDefect::BadSignature);
+            }
+        }
+        graph
+    });
+    let graph = restored_graph.as_ref().unwrap_or(&case.graph);
     let edges = |list: &[u32]| -> Vec<usize> {
         let mut edges: Vec<usize> = Vec::new();
         for edge in list.iter().filter_map(|&at| {
@@ -375,15 +463,22 @@ pub(super) fn search_within(case: &PathCase, rules: Rules, limit: u64) -> Search
         }
         edges
     };
-    let signed: Vec<Signed> = (0..graph.edges.len()).map(|e| signed(case, e)).collect();
+    let signed: Vec<Signed> = (0..graph.edges.len())
+        .map(|e| {
+            rules
+                .reencoding
+                .map_or(Signed::Der, |flavour| signed(case, e, flavour))
+        })
+        .collect();
     let mut search = Search {
         end: End::Exhausted,
         reasons: Vec::new(),
         calls: 0,
         limit,
+        entered: BTreeSet::new(),
     };
-    if rules.reencoding && signed.contains(&Signed::Stale) {
-        search.end = End::Stale;
+    if signed.contains(&Signed::Undecided) {
+        search.end = End::ReEncoding;
         return search;
     }
     let walk = Walk {
@@ -464,6 +559,7 @@ impl Walk<'_> {
             return End::Exhausted;
         }
         path.push(head);
+        search.entered.insert(head);
         let end = self.from(path, search);
         path.pop();
         end
@@ -499,10 +595,10 @@ impl Walk<'_> {
             chain.push(anchor);
             let mut reasons = self.check(&chain);
             if reasons.is_empty() && path.first().copied().is_some_and(keyless) {
-                reasons.push(Reason {
-                    class: RejectClass::Path,
-                    texts: &["subjectPublicKey must be non-null"],
-                });
+                reasons.push(Reason::texts(
+                    RejectClass::Path,
+                    &["subjectPublicKey must be non-null"],
+                ));
             }
             if reasons.is_empty() {
                 return End::Found;
@@ -566,7 +662,8 @@ impl Walk<'_> {
         let signed_by = key(certificate.issuer).map(|k| (k.0, certificate.parts.issuer_index));
         signed_by.is_some()
             && signed_by == key(signer.subject)
-            && !(self.rules.reencoding && self.signed.get(edge) == Some(&Signed::Received))
+            && certificate.signature_intact()
+            && self.signed.get(edge) != Some(&Signed::Received)
     }
 
     /// Whether bc-fips's issuer selector takes `candidate` for the
@@ -595,26 +692,39 @@ impl Walk<'_> {
             Err(labels) => labels.iter().map(|l| reason(l.id)).collect(),
         };
         let below_anchor = &chain[..chain.len().saturating_sub(1)];
-        if self.rules.reencoding
-            && below_anchor
-                .iter()
-                .any(|&e| self.signed.get(e) == Some(&Signed::Received))
+        if below_anchor
+            .iter()
+            .any(|&e| self.signed.get(e) == Some(&Signed::Received))
         {
             reasons.push(Reason::class(RejectClass::Signature));
         }
         if self.rules.policy_always && explicit_policy_unmet(self.graph, chain, &self.initial) {
             // "No valid policy tree found when one expected." or "Path
             // processing failed on policy."
-            reasons.push(Reason {
-                class: RejectClass::Path,
-                texts: &["policy"],
-            });
+            reasons.push(Reason::texts(RejectClass::Path, &["policy"]));
         }
         reasons
     }
 }
 
 impl TargetModel {
+    /// The rules of BC's search for `flavour`.
+    fn bc_rules(&self, flavour: Bc) -> Rules {
+        Rules {
+            reencoding: Some(flavour),
+            policy_always: self.policy_always,
+            depth: flavour.depth(),
+            akid: self.akid,
+            leaf_anchor_signs: true,
+            missing_keys: Some(flavour),
+        }
+    }
+
+    /// The certificates (edges) BC's search of `case` enters.
+    pub(super) fn bc_entered(&self, case: &PathCase, flavour: Bc) -> BTreeSet<usize> {
+        search_within(case, self.bc_rules(flavour), NODES).entered
+    }
+
     /// The verdict of BC's search, and, when it is not the expectation, the
     /// rules of BC that make it differ: each one alone that, turned off,
     /// gives the expectation back, else all of them if together they do.
@@ -630,14 +740,7 @@ impl TargetModel {
         flavour: Bc,
         limit: u64,
     ) -> Prediction {
-        let rules = Rules {
-            reencoding: true,
-            policy_always: self.policy_always,
-            depth: flavour.depth(),
-            akid: self.akid,
-            leaf_anchor_signs: true,
-            missing_keys: Some(flavour),
-        };
+        let rules = self.bc_rules(flavour);
         let full = search_within(case, rules, limit);
         let undetermined = |why| Prediction {
             accept: None,
@@ -648,7 +751,7 @@ impl TargetModel {
             End::Found => true,
             End::Exhausted => false,
             End::Bound => return undetermined(Undetermined::SearchBound),
-            End::Stale => return undetermined(Undetermined::ReEncoding),
+            End::ReEncoding => return undetermined(Undetermined::ReEncoding),
             End::AnchorOrder => return undetermined(Undetermined::SeveralAnchors),
         };
         let mut causes = Vec::new();
@@ -656,10 +759,10 @@ impl TargetModel {
             let gives_expected = |rules: Rules| match search_within(case, rules, limit).end {
                 End::Found => expected,
                 End::Exhausted => !expected,
-                End::Bound | End::Stale | End::AnchorOrder => false,
+                End::Bound | End::ReEncoding | End::AnchorOrder => false,
             };
             let generic = Rules {
-                reencoding: false,
+                reencoding: None,
                 policy_always: false,
                 depth: Depth::All,
                 akid: false,
@@ -696,5 +799,71 @@ impl TargetModel {
             causes,
             reasons: full.reasons,
         }
+    }
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use super::*;
+    use crate::engine::{Budget, TestCase};
+    use crate::pki::{ChainProfile, KeyPool};
+
+    /// Chains with up to two violations on their certificates.
+    fn violated_cases() -> Vec<PathCase> {
+        let pool = KeyPool::new(41);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_violations_max(2);
+        (0..1500)
+            .filter_map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .ok()
+            })
+            .collect()
+    }
+
+    /// A certificate the reader finds not signed over DER (as received,
+    /// or undecided) carries the generator's label of a signature over a
+    /// TBS with a deviation, or a stale signature. The label covers more:
+    /// deviations the reader does not see (inside an extnValue), which BC
+    /// keeps as received, so those read as DER. A certificate whose stale
+    /// signature BC's re-encoding gives back is one an encoding deviation
+    /// broke after signing.
+    #[test]
+    fn what_bc_verifies_agrees_with_the_generators_labels() {
+        let (mut labelled, mut unseen, mut restorable) = (0_u32, 0_u32, 0_u32);
+        for case in violated_cases() {
+            for (at, &edge) in case.graph.pool.iter().enumerate() {
+                let has = |id: &str| case.labels[at].iter().any(|l| l.id == id);
+                let received = has(pki::TBS_ENCODING_DEVIATION.id);
+                let stale = has(STALE);
+                for flavour in [Bc::Prov, Bc::Fips] {
+                    let read = signed(&case, edge, flavour);
+                    if read != Signed::Der {
+                        assert!(received || stale, "{:?}", case.labels[at]);
+                    }
+                    if read == Signed::Received {
+                        assert!(received, "{:?}", case.labels[at]);
+                    }
+                }
+                if received {
+                    labelled += 1;
+                    unseen += u32::from(signed(&case, edge, Bc::Prov) == Signed::Der);
+                }
+                if restored(&case, edge) {
+                    restorable += 1;
+                    let certificate = &case.graph.edges[edge];
+                    assert!(!received);
+                    assert!(!certificate.signature_intact());
+                    assert!(certificate.violations.contains(&CertViolation::Encoding));
+                    assert_eq!(signed(&case, edge, Bc::Prov), Signed::Der);
+                }
+            }
+        }
+        assert!(
+            labelled > unseen && unseen > 0 && restorable > 0,
+            "{labelled} {unseen} {restorable}"
+        );
     }
 }
