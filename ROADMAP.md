@@ -7,7 +7,7 @@ not a commitment. Nothing here has been released.
 
 - [x] Workspace layout, licence and NOTICE, local CI (`cargo xtask ci`: fmt, clippy, tests, docs, cargo-deny, MSRV)
 - [x] Layering checks between modules and crates (`cargo xtask check-layers`)
-- [x] Survey of prior work ([docs/prior-work.md](docs/prior-work.md))
+- [x] Survey of prior work
 
 ## ASN.1 layer
 

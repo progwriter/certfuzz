@@ -1,0 +1,90 @@
+# Rust adapters and the certfuzz-rust runner
+
+A separate Cargo workspace (the root workspace excludes it) with the in-process Rust adapters (`webpki`,
+`x509-parser`, `x509-cert`) and `certfuzz-rust` (`runner/`), the command-line runner for the parse, verify and
+path differentials over these adapters, the C workers and the JVM workers.
+
+## Parse and verify
+
+`certfuzz-rust` (`adapters/rust/runner`) runs the parse and verify differential over the Rust adapters and, with
+`--targets`, the C workers and the BouncyCastle JVM workers:
+
+```
+cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
+    --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000
+```
+
+Options:
+
+- `--profile rfc5280|br-leaf|br-intermediate|br-root`, `--kind KEY_KIND`, `--seed N`, `--cases N`. Case `i` is drawn
+  from seed `N + i` and the key pool from seed `N`, so runs with nearby seeds draw the same choices for the cases they
+  share (only the keys differ): give separate runs seed bases at least `--cases` apart. The path profiles below seed
+  the same way.
+- `--violations never|random|entry=N`. With `random`, a third of the cases are conforming, a third carry one violation
+  of the profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS
+  before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
+  the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last
+  deviation is a configuration error.
+- `--targets T,...` (default `rust`) picks the targets: `rust`, `c`, `java`, `all`, a C library (`aws-lc`,
+  `aws-lc-5.12`, `aws-lc-fips-3.6`, `openssl`, `boringssl`) or a JVM target (`bc-fips`, `bc-fips+received-tbs`,
+  `bcprov`, `bcprov+received-tbs`; a `+received-tbs` target is its flavour's worker started with
+  `--verify=received-tbs`); `c`, `java` and `all` skip a worker that is not built, with a note on stderr, and naming a
+  library is an error when its worker is missing. The C workers are read from `target/c/<lib>/plain/certfuzz-worker`,
+  or `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`; the JVM workers are started as `java -Xmx<MIB>m
+  -XX:-CreateCoredumpOnCrash @target/java/<lib>/worker.args` (`--java-workers DIR` for another directory, `--java PATH`
+  for another `java`) in an environment without `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and
+  `CLASSPATH`. `--request-timeout SECS` (5, per verdict; a C worker's start has 10 s, a JVM worker's 30 s) and
+  `--memory-mib MIB` (1024, 0 for none) limit each worker: an address-space limit for a C worker, `-Xmx` for a JVM
+  worker, whose exhausted heap the driver reads as a resource kill (`MemoryLimit::Worker`).
+- `--show-choices`, `--list-targets`, and `--stats`, which prints the batches, requests and time per request of every
+  target on stderr, and for a JVM worker how many of its rejects an unchecked exception made.
+- `--der-out DIR` writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each
+  example; `--replay FILE` runs one. An unknown flag prints the usage.
+
+After the groups it lists the panics that a replay did not reproduce (a batch that panicked while its requests one at
+a time did not, or a factory that panicked during the replay); the report counts those batches as returned. Its
+`parity` test checks that generation there matches `crates/certfuzz/tests/parity.golden`; after an intended change to
+generation run `cargo test -p certfuzz --all-features --test parity -- --ignored bless` and commit the file.
+
+## Path
+
+`--profile chain`, `br-chain` (Baseline Requirements certificates) or `bettertls` (the 36 BetterTLS explicit
+path-building cases; `--cases` is not used), each with `--kind` for every key, or a chain configuration such as
+`chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256` (`chain;profile=br;...` for BR certificates),
+runs the path differential instead, over the targets that declare the path operation (the others are left out). A
+trailing `;violations-max=V` also puts up to V single-certificate violations (catalog entries and encoding deviations)
+on the certificates below the anchors: one that breaks a rule of RFC 5280 section 6 counts as the edge defect of that
+rule, any other is labelled and leaves the expectation as it was.
+
+```
+cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
+    --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
+```
+
+A target that declares the signatures and the context items a case needs gets it; the others count it as skipped
+(gated). The report lists splits of accept against reject, each verdict that is not the case's expectation and each
+accepted chain that is not a valid path of the case's graph, every one classified by a model of the target's path
+builder (`diff::path_model`: greedy issuer choice, an AKI that names a decoy, keyUsage ignored, webpki's depth cap and
+budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's and BC's policy constraints, a leaf that is an anchor, BC's
+signatures over the DER re-encoding of each TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory).
+The unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake
+name, whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell
+says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint comparisons,
+which the model bounds rather than counts, may run out, a BC search past the 262144 calls the model walks, a stale
+signature (or, for bc-fips, one as received) over a TBS whose deviation BC's re-encoding may or may not undo, or a
+reject by a library that may enforce a certificate violation: one on a certificate the model's builder uses (the chains
+a greedy builder builds, every certificate webpki's or BC's search enters), of a class that violation could cause, or
+that the model gives without that certificate or with it refused). The webpki model follows webpki's search in its order
+and counts its signature checks and path-building calls exactly; the BC model (`path_model::bc`) follows BC's
+depth-first search over every name match, which ends a branch at the first anchor that verifies it. A reject is
+explained only for a reason its model gives (the class, and the library's text where the model knows it). The
+model-mismatch section lists the verdicts that agree with the expectation but not with the target's model: the other
+verdict, or a reject for a reason the model does not give; each is a finding about the model. `--stats` adds each
+target's accept, reject and gated counts and its findings by kind and class; `--der-out DIR` writes for each example a
+replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the
+anchors, the context, the expectation, each certificate's labels and each target's answer); `--replay FILE` replays a
+chain from its configuration and choices and a BetterTLS case from its configuration alone. The test
+`adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles (`CERTFUZZ_PATH_CASES`
+sets the number) and the BetterTLS cases through webpki, the C libraries and the BouncyCastle flavours and fails on any
+unexplained divergence and on any model mismatch; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop
+at and just short of webpki's signature and path-building budgets.
