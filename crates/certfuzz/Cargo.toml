@@ -83,6 +83,12 @@ required-features = ["driver-subprocess"]
 name = "java_worker"
 required-features = ["driver-subprocess"]
 
+# The code of docs/tutorial.md; `test = true` makes `cargo test` run it.
+[[example]]
+name = "tutorial"
+required-features = ["ed25519"]
+test = true
+
 [dependencies]
 thiserror = "2"
 certfuzz-adapter = { path = "../certfuzz-adapter", version = "0.0.0" }
