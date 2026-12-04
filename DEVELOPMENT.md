@@ -57,9 +57,9 @@ cargo xtask               # list every subcommand
 `cargo xtask ci` runs fmt, clippy with all features, check-layers and the unit tests (`--lib --bins --examples`) with
 all features, without the tests marked ``#[ignore = "slow ..."]``. Warm, it takes well under a minute.
 
-`cargo xtask ci --full` runs, in order: fmt, clippy (with all features and with none), building the C and Java workers,
-every test with all features (the slow ones included), the generation parity test, docs, cargo-deny, the adapters
-workspace, check-layers, Duvet, the MSRV build and release-check. A warm run takes a few minutes.
+`cargo xtask ci --full` runs, in order: fmt, clippy (with all, the default and no features), building the C and Java
+workers, every test with all features (the slow ones included), the generation parity test, docs, cargo-deny, the
+adapters workspace, check-layers, Duvet, the MSRV build and release-check. A warm run takes a few minutes.
 
 Both print one `PASS`, `FAIL` or `SKIP` line per step. A unit test that takes a second or more in a debug build gets
 ``#[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]``; run them alone with

@@ -740,13 +740,15 @@ mod tests {
         ] {
             assert!(profile_from_config(config).is_err(), "{config}");
         }
-        let mut ranges = vec![("rfc5280", "ed25519", catalog().len() + deviations().len())];
-        #[cfg(feature = "ec")]
-        ranges.push((
-            "br-leaf",
-            "ecdsa-p256",
-            br_catalog().len() + deviations().len(),
-        ));
+        let ranges = [
+            ("rfc5280", "ed25519", catalog().len() + deviations().len()),
+            #[cfg(feature = "ec")]
+            (
+                "br-leaf",
+                "ecdsa-p256",
+                br_catalog().len() + deviations().len(),
+            ),
+        ];
         for (id, kind, last) in ranges {
             let config =
                 |n: usize| format!("{id};subject={kind};issuer={kind};violations=entry={n}");

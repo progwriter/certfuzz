@@ -146,6 +146,20 @@ fn full_steps(nextest: bool) -> Vec<Step> {
     let mut v = vec![
         cargo("fmt", &["fmt", "--all", "--check"]),
         clippy_all_features(),
+        // Code behind features compiles differently with the default ones
+        // than with all or none: a `mut` used only by a feature-gated push
+        // warns only here.
+        cargo(
+            "clippy (default features)",
+            &[
+                "clippy",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
         cargo(
             "clippy (no default features)",
             &[
@@ -577,6 +591,25 @@ mod tests {
         let args = args_of(&nextest[0]);
         assert!(args.windows(2).any(|w| w == ["--run-ignored", "all"]));
         assert!(!args.iter().any(|a| a == "--lib"));
+    }
+
+    #[test]
+    fn the_full_tier_runs_clippy_with_all_default_and_no_features() {
+        let plan = steps(Tier::Full, false);
+        let features = |name: &str| -> Vec<String> {
+            let step = plan.iter().find(|s| s.name == name).expect(name);
+            args_of(step)
+                .iter()
+                .filter(|a| a.ends_with("-features"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(features("clippy (all features)"), ["--all-features"]);
+        assert!(features("clippy (default features)").is_empty());
+        assert_eq!(
+            features("clippy (no default features)"),
+            ["--no-default-features"]
+        );
     }
 
     #[test]
