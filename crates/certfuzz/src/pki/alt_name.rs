@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `GeneralName`s and the subjectAltName extension (RFC 5280 4.2.1.6), and
-//! the labels of the certificate-level rules about it.
+//! `GeneralName`s, the subjectAltName extension (RFC 5280 4.2.1.6) and the
+//! issuerAltName extension (4.2.1.7), and the labels of the
+//! certificate-level rules about the subjectAltName.
 //!
 //! The labels that follow from a name or from the list (an IP address of
 //! the wrong length, a dNSName outside IA5String, an empty list) are added
@@ -210,6 +211,36 @@ impl SubjectAltName {
         //# contains an empty sequence, then the issuing CA MUST include a
         //# subjectAltName extension that is marked as critical.
         Extension::new(oid::SUBJECT_ALT_NAME, subject_is_empty, self.value())
+    }
+}
+
+/// The value of an issuerAltName extension: `GeneralNames`, built as a
+/// subjectAltName's. The names carry the labels of
+/// [`GeneralName::to_node`]; an empty list is not conforming and carries no
+/// label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuerAltName {
+    /// The names in order.
+    pub names: Vec<GeneralName>,
+}
+
+impl IssuerAltName {
+    /// The `GeneralNames` SEQUENCE.
+    pub fn value(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.7
+        //= type=implementation
+        //# Issuer alternative
+        //# name MUST be encoded as in 4.2.1.6.
+        sequence(self.names.iter().map(GeneralName::to_node).collect())
+    }
+
+    /// The extension, not critical.
+    pub fn to_extension(&self) -> Extension {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.7
+        //= type=implementation
+        //# Where present, conforming CAs SHOULD mark this extension as non-
+        //# critical.
+        Extension::new(oid::ISSUER_ALT_NAME, false, self.value())
     }
 }
 
@@ -493,5 +524,43 @@ mod tests {
             );
             assert!(ids(&node).is_empty());
         }
+    }
+
+    fn unhex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    // The golden was produced by python `cryptography` 36
+    // (`IssuerAlternativeName.public_bytes`).
+    #[test]
+    fn issuer_alt_name_is_general_names_and_not_critical() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.7
+        //= type=test
+        //# Issuer alternative
+        //# name MUST be encoded as in 4.2.1.6.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.7
+        //= type=test
+        //# Where present, conforming CAs SHOULD mark this extension as non-
+        //# critical.
+        let names = vec![
+            GeneralName::dns("a.example"),
+            GeneralName::uri("http://a.example/"),
+        ];
+        let issuer = IssuerAltName {
+            names: names.clone(),
+        };
+        assert_eq!(
+            der(&issuer.value()),
+            unhex("301e8209612e6578616d706c658611687474703a2f2f612e6578616d706c652f")
+        );
+        assert_eq!(der(&issuer.value()), der(&SubjectAltName { names }.value()));
+        assert_der_round_trip(&issuer.value());
+        let extension = issuer.to_extension();
+        assert!(!extension.critical);
+        assert_eq!(extension.oid, oid::ISSUER_ALT_NAME);
+        assert_der_round_trip(&extension.to_node().expect("encodes"));
     }
 }

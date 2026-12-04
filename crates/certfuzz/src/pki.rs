@@ -58,6 +58,14 @@
 //!   cRLDistributionPoints ([`CrlDistributionPoints`], `pki.crl-dp.*`) and
 //!   authorityInfoAccess ([`AuthorityInfoAccess`], `pki.aia.*`), and
 //!   generators for them;
+//! - issuerAltName ([`IssuerAltName`]), policyMappings ([`PolicyMappings`]),
+//!   policyConstraints ([`PolicyConstraints`]), inhibitAnyPolicy
+//!   ([`InhibitAnyPolicy`]), subjectDirectoryAttributes
+//!   ([`SubjectDirectoryAttributes`]), subjectInfoAccess
+//!   ([`SubjectInfoAccess`]) and freshestCRL
+//!   ([`CrlDistributionPoints::to_freshest_crl_extension`]), with the
+//!   criticality a conforming CA uses and no labels yet, and generators for
+//!   them;
 //! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
 //!   replace, and [`Extension`], with the labels that follow from the fields
 //!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`);
@@ -134,6 +142,7 @@ mod chain_fixture;
 mod chain_reach;
 mod chain_violation;
 mod crl_dp;
+mod directory_attributes;
 #[cfg(feature = "dsa")]
 mod dsa;
 #[cfg(feature = "ec")]
@@ -143,6 +152,7 @@ mod ed25519;
 mod encoding;
 mod extensions;
 pub mod generate;
+mod inhibit_any_policy;
 mod key_id;
 mod keys;
 #[cfg(feature = "ml-dsa")]
@@ -151,6 +161,8 @@ mod name;
 mod name_constraints;
 pub mod oid;
 mod policies;
+mod policy_constraints;
+mod policy_mappings;
 mod profile;
 mod rng;
 #[cfg(feature = "rsa")]
@@ -165,12 +177,16 @@ mod time;
 
 #[cfg(feature = "ed25519")]
 pub use agreement::{AgreementCurve, AgreementKey};
-pub use aia::{AccessDescription, AuthorityInfoAccess, AuthorityInfoAccessViolation};
+pub use aia::{
+    AccessDescription, AuthorityInfoAccess, AuthorityInfoAccessViolation, SubjectInfoAccess,
+};
 pub use algorithm::{
     Curve, Hash, Level, PublicKeyAlgorithm, SignatureAlgorithm, public_key_algorithm,
     signature_algorithm,
 };
-pub use alt_name::{GeneralName, SubjectAltName, label_missing_san, label_noncritical_san};
+pub use alt_name::{
+    GeneralName, IssuerAltName, SubjectAltName, label_missing_san, label_noncritical_san,
+};
 pub use br::{
     BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrEdge, BrError, BrInput, BrIntermediate, BrLeaf, BrParts,
     BrRoot, LeafNames, ca_name, check_key_kind, generate_parts, label_br, leaf_validity_days,
@@ -199,6 +215,7 @@ pub use chain_fixture::{
 pub use chain_reach::SEARCH_LIMIT;
 pub use chain_violation::CertViolation;
 pub use crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
+pub use directory_attributes::{DirectoryAttribute, SubjectDirectoryAttributes};
 #[cfg(feature = "dsa")]
 pub use dsa::{DsaParameters, DsaSignature, DsaSigner};
 #[cfg(feature = "ec")]
@@ -210,6 +227,7 @@ pub use extensions::{
     BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
     label_ca_not_critical, label_cert_sign_without_ca, label_pathlen_without_key_cert_sign,
 };
+pub use inhibit_any_policy::InhibitAnyPolicy;
 pub use key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
     SubjectKeyIdentifierViolation, key_identifier, label_aki_without_key_id, label_missing_aki,
@@ -227,6 +245,8 @@ pub use policies::{
     CertificatePolicies, DisplayText, NoticeReference, PolicyInformation, PolicyQualifier,
     UserNotice,
 };
+pub use policy_constraints::PolicyConstraints;
+pub use policy_mappings::{PolicyMapping, PolicyMappings};
 pub use profile::{
     Case, ConfigError, KeyPair, Profile, RFC5280, Rfc5280, Violations, profile_from_config,
 };

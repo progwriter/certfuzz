@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The cRLDistributionPoints extension (RFC 5280 4.2.1.13) and the labels
-//! of the rules about it. The labels follow from the fields, so the
-//! builders add them.
+//! of the rules about it, and the freshestCRL extension (4.2.1.15), which
+//! has the same syntax. The labels follow from the fields, so the builders
+//! add them.
 
 use super::alt_name::{GeneralName, context};
 use super::certificate::Extension;
@@ -201,6 +202,18 @@ impl CrlDistributionPoints {
         //# The extension SHOULD be non-critical, but this profile
         //# RECOMMENDS support for this extension by CAs and applications.
         Extension::new(oid::CRL_DISTRIBUTION_POINTS, false, self.value())
+    }
+
+    /// The points as a freshestCRL extension, not critical.
+    pub fn to_freshest_crl_extension(&self) -> Extension {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15
+        //= type=implementation
+        //# The extension MUST be marked as non-critical by conforming
+        //# CAs.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15
+        //= type=implementation
+        //# FreshestCRL ::= CRLDistributionPoints
+        Extension::new(oid::FRESHEST_CRL, false, self.value())
     }
 }
 
@@ -437,6 +450,33 @@ mod tests {
             points: vec![DistributionPoint::full_name(vec![url()])],
         };
         assert!(!value.to_extension().critical);
+    }
+
+    // The golden was produced by python `cryptography` 36
+    // (`FreshestCRL.public_bytes`).
+    #[test]
+    fn a_freshest_crl_has_the_syntax_of_the_distribution_points() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15
+        //= type=test
+        //# The extension MUST be marked as non-critical by conforming
+        //# CAs.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15
+        //= type=test
+        //# FreshestCRL ::= CRLDistributionPoints
+        let value = CrlDistributionPoints {
+            points: vec![DistributionPoint::full_name(vec![GeneralName::uri(
+                "http://a.example/d.crl",
+            )])],
+        };
+        let extension = value.to_freshest_crl_extension();
+        assert!(!extension.critical);
+        assert_eq!(extension.oid, oid::FRESHEST_CRL);
+        assert_eq!(
+            der(&extension.value),
+            unhex("301e301ca01aa0188616687474703a2f2f612e6578616d706c652f642e63726c")
+        );
+        assert_eq!(der(&extension.value), der(&value.value()));
+        assert_der_round_trip(&extension.to_node().expect("encodes"));
     }
 
     #[test]

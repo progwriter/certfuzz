@@ -3,12 +3,14 @@
 //! certificates: conforming values only; violations are applied to them
 //! afterwards.
 
-use super::aia::{AccessDescription, AuthorityInfoAccess};
+use super::aia::{AccessDescription, AuthorityInfoAccess, SubjectInfoAccess};
 use super::algorithm::{SignatureAlgorithm, signature_algorithm};
-use super::alt_name::{GeneralName, SubjectAltName};
+use super::alt_name::{GeneralName, IssuerAltName, SubjectAltName};
 use super::certificate::{Extension, Tbs, assemble};
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName};
+use super::directory_attributes::{DirectoryAttribute, SubjectDirectoryAttributes};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
+use super::inhibit_any_policy::InhibitAnyPolicy;
 use super::key_id::{
     AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier, same_public_key,
 };
@@ -19,6 +21,8 @@ use super::oid::{self, Arcs};
 use super::policies::{
     CertificatePolicies, DisplayText, PolicyInformation, PolicyQualifier, UserNotice,
 };
+use super::policy_constraints::PolicyConstraints;
+use super::policy_mappings::{PolicyMapping, PolicyMappings};
 use super::rules::label_certificate_rules_with_keys;
 use super::serial::Serial;
 use super::signer::{KeySigner, Signer};
@@ -46,6 +50,13 @@ const CERTIFICATE_POLICIES: SpanLabel = SpanLabel::from_name("pki.certificate-po
 const NAME_CONSTRAINTS: SpanLabel = SpanLabel::from_name("pki.name-constraints");
 const CRL_DISTRIBUTION_POINTS: SpanLabel = SpanLabel::from_name("pki.crl-dp");
 const AUTHORITY_INFO_ACCESS: SpanLabel = SpanLabel::from_name("pki.authority-info-access");
+const ISSUER_ALT_NAME: SpanLabel = SpanLabel::from_name("pki.issuer-alt-name");
+const POLICY_MAPPINGS: SpanLabel = SpanLabel::from_name("pki.policy-mappings");
+const POLICY_CONSTRAINTS: SpanLabel = SpanLabel::from_name("pki.policy-constraints");
+const INHIBIT_ANY_POLICY: SpanLabel = SpanLabel::from_name("pki.inhibit-any-policy");
+const SUBJECT_DIRECTORY_ATTRIBUTES: SpanLabel =
+    SpanLabel::from_name("pki.subject-directory-attributes");
+const SUBJECT_INFO_ACCESS: SpanLabel = SpanLabel::from_name("pki.subject-info-access");
 const TBS: SpanLabel = SpanLabel::from_name("pki.tbs");
 const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 
@@ -966,6 +977,149 @@ pub fn authority_info_access() -> impl Generator<AuthorityInfoAccess> {
             });
         }
         Ok(AuthorityInfoAccess { descriptions })
+    })
+}
+
+/// issuerAltName values of one to three [`general_names`].
+pub fn issuer_alt_names() -> impl Generator<IssuerAltName> {
+    labeled(ISSUER_ALT_NAME, |tc: &mut TestCase| {
+        Ok(IssuerAltName {
+            names: vec(1..=3, general_names()).draw(tc)?,
+        })
+    })
+}
+
+/// The policies a mapping maps from and to: the [`POLICIES`] other than
+/// anyPolicy, and a second private one.
+const MAPPED_POLICIES: &[Arcs] = &[
+    &[2, 23, 140, 1, 2, 1],
+    &[2, 23, 140, 1, 2, 2],
+    &[1, 3, 6, 1, 4, 1, 32473, 3],
+    &[1, 3, 6, 1, 4, 1, 32473, 5],
+];
+
+fn mapped_policy() -> impl Generator<Vec<u64>> {
+    |tc: &mut TestCase| {
+        let last = u64::try_from(MAPPED_POLICIES.len() - 1).map_err(|_| Stop::Invalid)?;
+        let index = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        MAPPED_POLICIES
+            .get(index)
+            .map(|arcs| arcs.to_vec())
+            .ok_or(Stop::Invalid)
+    }
+}
+
+/// policyMappings values of one or two mappings between four policies,
+/// two of the CA/Browser Forum and two private ones, never anyPolicy; a
+/// policy may map to itself.
+pub fn policy_mappings() -> impl Generator<PolicyMappings> {
+    labeled(POLICY_MAPPINGS, |tc: &mut TestCase| {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
+        //= type=implementation
+        //# Policies MUST NOT be mapped either to or from the
+        //# special value anyPolicy (Section 4.2.1.4).
+        let mappings = vec(1..=2, |tc: &mut TestCase| {
+            Ok(PolicyMapping {
+                issuer_domain_policy: mapped_policy().draw(tc)?,
+                subject_domain_policy: mapped_policy().draw(tc)?,
+            })
+        })
+        .draw(tc)?;
+        Ok(PolicyMappings { mappings })
+    })
+}
+
+/// policyConstraints values with requireExplicitPolicy, inhibitPolicyMapping
+/// or both, each a SkipCerts of 0 to 10. Shrinks to requireExplicitPolicy
+/// 0 alone.
+pub fn policy_constraints() -> impl Generator<PolicyConstraints> {
+    labeled(POLICY_CONSTRAINTS, |tc: &mut TestCase| {
+        let fields = integers(0..=2).draw(tc)?;
+        let require = integers(0..=10).draw(tc)?;
+        let inhibit = integers(0..=10).draw(tc)?;
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11
+        //= type=implementation
+        //# That is, either the inhibitPolicyMapping field
+        //# or the requireExplicitPolicy field MUST be present.
+        Ok(PolicyConstraints {
+            require_explicit_policy: (fields != 1).then_some(require),
+            inhibit_policy_mapping: (fields != 0).then_some(inhibit),
+        })
+    })
+}
+
+/// inhibitAnyPolicy values of 0 to 10.
+pub fn inhibit_any_policies() -> impl Generator<InhibitAnyPolicy> {
+    labeled(INHIBIT_ANY_POLICY, |tc: &mut TestCase| {
+        Ok(InhibitAnyPolicy(integers(0..=10).draw(tc)?))
+    })
+}
+
+/// The type of a subjectDirectoryAttributes attribute with a UTF8String
+/// value, under the documentation arc of RFC 5612.
+const DIRECTORY_ATTRIBUTE: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 6];
+
+/// subjectDirectoryAttributes values of one or two attributes of distinct
+/// types: title and pseudonym (X520Title, X520Pseudonym of RFC 5280
+/// appendix A.1, so a UTF8String or a PrintableString of their upper bound
+/// or less) and a private type with a UTF8String; each with one or two
+/// values.
+pub fn subject_directory_attributes() -> impl Generator<SubjectDirectoryAttributes> {
+    labeled(SUBJECT_DIRECTORY_ATTRIBUTES, |tc: &mut TestCase| {
+        let types: [(Arcs, usize); 3] = [
+            (oid::TITLE, 64),
+            (oid::PSEUDONYM, 128),
+            (DIRECTORY_ATTRIBUTE, 64),
+        ];
+        let mut attributes: Vec<DirectoryAttribute> = Vec::new();
+        for _ in 0..integers(1..=2).draw(tc)? {
+            let index = usize::try_from(integers(0..=2).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            let &(arcs, longest) = types.get(index).ok_or(Stop::Invalid)?;
+            let mut values = Vec::new();
+            for _ in 0..integers(1..=2).draw(tc)? {
+                let value = text(1..=longest, ALPHABET).draw(tc)?;
+                let printable = booleans().draw(tc)?;
+                values.push(if printable && arcs != DIRECTORY_ATTRIBUTE {
+                    crate::asn1::printable(value.as_bytes())
+                } else {
+                    crate::asn1::utf8(&value)
+                });
+            }
+            if !attributes.iter().any(|a| a.attribute_type == arcs) {
+                attributes.push(DirectoryAttribute {
+                    attribute_type: arcs.to_vec(),
+                    values,
+                });
+            }
+        }
+        Ok(SubjectDirectoryAttributes { attributes })
+    })
+}
+
+/// subjectInfoAccess values of one or two descriptions with an HTTP URI:
+/// id-ad-caRepository for a CA's subject, id-ad-timeStamping for an end
+/// entity.
+pub fn subject_info_access(ca: bool) -> impl Generator<SubjectInfoAccess> {
+    labeled(SUBJECT_INFO_ACCESS, move |tc: &mut TestCase| {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2
+        //= type=implementation
+        //# This profile defines one access method to be used when the subject is
+        //# a CA and one access method to be used when the subject is an end
+        //# entity.
+        let method = if ca {
+            oid::AD_CA_REPOSITORY
+        } else {
+            oid::AD_TIME_STAMPING
+        };
+        let descriptions = vec(1..=2, http_uri())
+            .draw(tc)?
+            .into_iter()
+            .map(|location| AccessDescription {
+                method: method.to_vec(),
+                location,
+            })
+            .collect();
+        Ok(SubjectInfoAccess { descriptions })
     })
 }
 
@@ -1983,6 +2137,125 @@ mod tests {
             assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
         }
         assert!(ocsp && issuers);
+    }
+
+    #[test]
+    fn generated_issuer_alt_names_are_not_empty_and_round_trip() {
+        for seed in 0..SEEDS {
+            let value = issuer_alt_names().draw(&mut case(seed)).expect("draws");
+            assert!((1..=3).contains(&value.names.len()), "seed {seed}");
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+    }
+
+    #[test]
+    fn generated_policy_mappings_never_map_any_policy_and_round_trip() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
+        //= type=test
+        //# Policies MUST NOT be mapped either to or from the
+        //# special value anyPolicy (Section 4.2.1.4).
+        let mut pairs = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS {
+            let value = policy_mappings().draw(&mut case(seed)).expect("draws");
+            assert!((1..=2).contains(&value.mappings.len()), "seed {seed}");
+            for mapping in &value.mappings {
+                assert_ne!(mapping.issuer_domain_policy, oid::ANY_POLICY);
+                assert_ne!(mapping.subject_domain_policy, oid::ANY_POLICY);
+                pairs.insert((
+                    mapping.issuer_domain_policy.clone(),
+                    mapping.subject_domain_policy.clone(),
+                ));
+            }
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+        assert_eq!(pairs.len(), MAPPED_POLICIES.len() * MAPPED_POLICIES.len());
+    }
+
+    #[test]
+    fn generated_policy_constraints_have_a_field_and_round_trip() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11
+        //= type=test
+        //# That is, either the inhibitPolicyMapping field
+        //# or the requireExplicitPolicy field MUST be present.
+        let mut forms = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS {
+            let value = policy_constraints().draw(&mut case(seed)).expect("draws");
+            let form = (
+                value.require_explicit_policy.is_some(),
+                value.inhibit_policy_mapping.is_some(),
+            );
+            assert_ne!(form, (false, false), "seed {seed}");
+            forms.insert(form);
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+        assert_eq!(forms.len(), 3);
+        assert_eq!(
+            policy_constraints().draw(&mut simplest()).expect("draws"),
+            PolicyConstraints {
+                require_explicit_policy: Some(0),
+                inhibit_policy_mapping: None,
+            }
+        );
+    }
+
+    #[test]
+    fn generated_inhibit_any_policies_round_trip() {
+        let mut values = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS {
+            let value = inhibit_any_policies().draw(&mut case(seed)).expect("draws");
+            values.insert(value.0);
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+        assert_eq!(values, (0..=10).collect());
+    }
+
+    #[test]
+    fn generated_subject_directory_attributes_round_trip() {
+        let mut types = std::collections::BTreeSet::new();
+        let mut value_counts = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS {
+            let value = subject_directory_attributes()
+                .draw(&mut case(seed))
+                .expect("draws");
+            assert!((1..=2).contains(&value.attributes.len()), "seed {seed}");
+            let distinct: std::collections::BTreeSet<_> =
+                value.attributes.iter().map(|a| &a.attribute_type).collect();
+            assert_eq!(distinct.len(), value.attributes.len(), "seed {seed}");
+            for attribute in &value.attributes {
+                types.insert(attribute.attribute_type.clone());
+                value_counts.insert(attribute.values.len());
+            }
+            assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+        }
+        assert_eq!(types.len(), 3);
+        assert_eq!(value_counts, [1, 2].into());
+    }
+
+    #[test]
+    fn generated_subject_info_access_uses_the_method_of_the_subject() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2
+        //= type=test
+        //# This profile defines one access method to be used when the subject is
+        //# a CA and one access method to be used when the subject is an end
+        //# entity.
+        for seed in 0..SEEDS {
+            for (ca, method) in [
+                (true, oid::AD_CA_REPOSITORY),
+                (false, oid::AD_TIME_STAMPING),
+            ] {
+                let value = subject_info_access(ca)
+                    .draw(&mut case(seed))
+                    .expect("draws");
+                assert!((1..=2).contains(&value.descriptions.len()), "seed {seed}");
+                for description in &value.descriptions {
+                    assert_eq!(description.method, method);
+                    assert!(
+                        matches!(&description.location, GeneralName::Uri(u) if u.starts_with(b"http://"))
+                    );
+                }
+                assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
+            }
+        }
     }
 
     #[test]

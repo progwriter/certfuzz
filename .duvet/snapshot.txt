@@ -162,6 +162,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:         bmpString        BMPString      (SIZE (1..200)),
     TEXT[implementation,test]:         utf8String       UTF8String     (SIZE (1..200)) }
 
+  SECTION: [Policy Mappings](#section-4.2.1.5)
+    TEXT[implementation,test]: Policies MUST NOT be mapped either to or from the
+    TEXT[implementation,test]:    special value anyPolicy (Section 4.2.1.4).
+    TEXT[implementation,test]:    Conforming CAs SHOULD mark this extension as critical.
+    TEXT[implementation,test]:    PolicyMappings ::= SEQUENCE SIZE (1..MAX) OF SEQUENCE {
+    TEXT[implementation,test]:         issuerDomainPolicy      CertPolicyId,
+    TEXT[implementation,test]:         subjectDomainPolicy     CertPolicyId }
+
   SECTION: [Subject Alternative Name](#section-4.2.1.6)
     TEXT[test]:    The subject alternative name extension allows identities to be bound
     TEXT[test]:    to the subject of the certificate.
@@ -177,6 +185,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    If the subjectAltName extension is present, the sequence MUST contain
     TEXT[test]:    at least one entry.
     TEXT[implementation,test]:    GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+
+  SECTION: [Issuer Alternative Name](#section-4.2.1.7)
+    TEXT[implementation,test]: Issuer alternative
+    TEXT[implementation,test]:    name MUST be encoded as in 4.2.1.6.
+    TEXT[implementation,test]:    Where present, conforming CAs SHOULD mark this extension as non-
+    TEXT[implementation,test]:    critical.
+
+  SECTION: [Subject Directory Attributes](#section-4.2.1.8)
+    TEXT[implementation,test]:    Conforming CAs MUST mark this extension as non-critical.
+    TEXT[implementation,test]:    SubjectDirectoryAttributes ::= SEQUENCE SIZE (1..MAX) OF Attribute
 
   SECTION: [Basic Constraints](#section-4.2.1.9)
     TEXT[test]: If the cA boolean is not asserted,
@@ -211,6 +229,14 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    MUST contain 32 octets similarly encoded.
     TEXT[implementation]:       GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
 
+  SECTION: [Policy Constraints](#section-4.2.1.11)
+    TEXT[implementation,test]: That is, either the inhibitPolicyMapping field
+    TEXT[implementation,test]:    or the requireExplicitPolicy field MUST be present.
+    TEXT[implementation,test]:    Conforming CAs MUST mark this extension as critical.
+    TEXT[implementation,test]:    PolicyConstraints ::= SEQUENCE {
+    TEXT[implementation,test]:         requireExplicitPolicy           [0] SkipCerts OPTIONAL,
+    TEXT[implementation,test]:         inhibitPolicyMapping            [1] SkipCerts OPTIONAL }
+
   SECTION: [Extended Key Usage](#section-4.2.1.12)
     TEXT[implementation,test]:    ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
     TEXT[test]:    If the extension is present, then the certificate MUST only be used
@@ -243,11 +269,29 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    then conforming CAs MUST include the distributionPoint field.
     TEXT[implementation,test]:    CRLDistributionPoints ::= SEQUENCE SIZE (1..MAX) OF DistributionPoint
 
+  SECTION: [Inhibit anyPolicy](#section-4.2.1.14)
+    TEXT[implementation,test]:    Conforming CAs MUST mark this extension as critical.
+    TEXT[implementation,test]:    InhibitAnyPolicy ::= SkipCerts
+
+  SECTION: [Freshest CRL (a.k.a. Delta CRL Distribution Point)](#section-4.2.1.15)
+    TEXT[implementation,test]: The extension MUST be marked as non-critical by conforming
+    TEXT[implementation,test]:    CAs.
+    TEXT[implementation,test]:    FreshestCRL ::= CRLDistributionPoints
+
   SECTION: [Authority Information Access](#section-4.2.2.1)
     TEXT[implementation,test]: Conforming CAs MUST mark this
     TEXT[implementation,test]:    extension as non-critical.
     TEXT[implementation,test]:    AuthorityInfoAccessSyntax  ::=
     TEXT[implementation,test]:            SEQUENCE SIZE (1..MAX) OF AccessDescription
+
+  SECTION: [Subject Information Access](#section-4.2.2.2)
+    TEXT[implementation,test]: Conforming CAs MUST mark
+    TEXT[implementation,test]:    this extension as non-critical.
+    TEXT[implementation,test]:    SubjectInfoAccessSyntax  ::=
+    TEXT[implementation,test]:            SEQUENCE SIZE (1..MAX) OF AccessDescription
+    TEXT[implementation,test]:    This profile defines one access method to be used when the subject is
+    TEXT[implementation,test]:    a CA and one access method to be used when the subject is an end
+    TEXT[implementation,test]:    entity.
 
   SECTION: [Certification Path Validation](#section-6)
     TEXT[test]: In addition, different applications may rely on different

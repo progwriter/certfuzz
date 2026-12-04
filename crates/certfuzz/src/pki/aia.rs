@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The authorityInfoAccess extension (RFC 5280 4.2.2.1) and the labels of
-//! the rules about it.
+//! the rules about it, and the subjectInfoAccess extension (4.2.2.2), which
+//! has the same syntax.
 
 use super::alt_name::GeneralName;
 use super::certificate::Extension;
@@ -23,7 +24,9 @@ pub(super) const EMPTY: Label = Label {
 /// An `AccessDescription`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessDescription {
-    /// The `accessMethod` arcs, [`oid::AD_OCSP`] or [`oid::AD_CA_ISSUERS`].
+    /// The `accessMethod` arcs: [`oid::AD_OCSP`] or [`oid::AD_CA_ISSUERS`]
+    /// in an authorityInfoAccess, [`oid::AD_CA_REPOSITORY`] or
+    /// [`oid::AD_TIME_STAMPING`] in a subjectInfoAccess.
     pub method: Vec<u64>,
     /// The `accessLocation`.
     pub location: GeneralName,
@@ -42,6 +45,22 @@ impl AccessDescription {
     pub fn ca_issuers(uri: &str) -> Self {
         Self {
             method: oid::AD_CA_ISSUERS.to_vec(),
+            location: GeneralName::uri(uri),
+        }
+    }
+
+    /// An `id-ad-caRepository` description of the repository at `uri`.
+    pub fn ca_repository(uri: &str) -> Self {
+        Self {
+            method: oid::AD_CA_REPOSITORY.to_vec(),
+            location: GeneralName::uri(uri),
+        }
+    }
+
+    /// An `id-ad-timeStamping` description of the service at `uri`.
+    pub fn time_stamping(uri: &str) -> Self {
+        Self {
+            method: oid::AD_TIME_STAMPING.to_vec(),
             location: GeneralName::uri(uri),
         }
     }
@@ -84,6 +103,39 @@ impl AuthorityInfoAccess {
         //# Conforming CAs MUST mark this
         //# extension as non-critical.
         Extension::new(oid::AUTHORITY_INFO_ACCESS, false, self.value())
+    }
+}
+
+/// The value of a subjectInfoAccess extension. An empty list is not
+/// conforming and carries no label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubjectInfoAccess {
+    /// The descriptions in order.
+    pub descriptions: Vec<AccessDescription>,
+}
+
+impl SubjectInfoAccess {
+    /// The `SubjectInfoAccessSyntax` SEQUENCE.
+    pub fn value(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2
+        //= type=implementation
+        //# SubjectInfoAccessSyntax  ::=
+        //#         SEQUENCE SIZE (1..MAX) OF AccessDescription
+        sequence(
+            self.descriptions
+                .iter()
+                .map(AccessDescription::node)
+                .collect(),
+        )
+    }
+
+    /// The extension, not critical.
+    pub fn to_extension(&self) -> Extension {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2
+        //= type=implementation
+        //# Conforming CAs MUST mark
+        //# this extension as non-critical.
+        Extension::new(oid::SUBJECT_INFO_ACCESS, false, self.value())
     }
 }
 
@@ -191,6 +243,48 @@ mod tests {
         assert_eq!(ids(&node), ["pki.aia.empty"]);
         assert_eq!(der(&node), [0x30, 0x00]);
         assert_eq!(facts(&node), 0);
+    }
+
+    // The golden was produced by python `cryptography` 36
+    // (`SubjectInformationAccess.public_bytes`).
+    #[test]
+    fn subject_info_access_golden_encoding_and_criticality() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2
+        //= type=test
+        //# SubjectInfoAccessSyntax  ::=
+        //#         SEQUENCE SIZE (1..MAX) OF AccessDescription
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2
+        //= type=test
+        //# Conforming CAs MUST mark
+        //# this extension as non-critical.
+        let value = SubjectInfoAccess {
+            descriptions: vec![AccessDescription::ca_repository("http://a.example/r")],
+        };
+        assert_eq!(
+            der(&value.value()),
+            unhex(concat!(
+                "3020301e06082b060105050730058612687474703a2f2f612e6578616d706c65",
+                "2f72"
+            ))
+        );
+        let stamping = AccessDescription::time_stamping("http://a.example/t");
+        assert_eq!(stamping.method, [1, 3, 6, 1, 5, 5, 7, 48, 3]);
+        for value in [
+            value,
+            SubjectInfoAccess {
+                descriptions: vec![stamping],
+            },
+        ] {
+            let extension = value.to_extension();
+            assert!(!extension.critical);
+            assert_eq!(extension.oid, oid::SUBJECT_INFO_ACCESS);
+            let node = extension.to_node().expect("encodes");
+            assert!(collect_labels(&node).is_empty());
+            let bytes = der(&node);
+            let parsed = parse(&bytes, Limits::default()).expect("parses");
+            assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+            assert_eq!(der(&parsed.to_node().expect("one root")), bytes);
+        }
     }
 
     #[test]

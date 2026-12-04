@@ -91,6 +91,10 @@ pub const ORGANIZATIONAL_UNIT_NAME: Arcs = &[2, 5, 4, 11];
 pub const BUSINESS_CATEGORY: Arcs = &[2, 5, 4, 15];
 /// id-at-postalCode.
 pub const POSTAL_CODE: Arcs = &[2, 5, 4, 17];
+/// id-at-title (RFC 5280 appendix A.1).
+pub const TITLE: Arcs = &[2, 5, 4, 12];
+/// id-at-pseudonym (RFC 5280 appendix A.1).
+pub const PSEUDONYM: Arcs = &[2, 5, 4, 65];
 /// id-at-organizationIdentifier.
 pub const ORGANIZATION_IDENTIFIER: Arcs = &[2, 5, 4, 97];
 /// id-domainComponent (RFC 4519 2.4; RFC 5280 appendix A.1 lists it).
@@ -105,14 +109,19 @@ pub const JURISDICTION_STATE_OR_PROVINCE: Arcs = &[1, 3, 6, 1, 4, 1, 311, 60, 2,
 /// jurisdictionCountryName (EV guidelines).
 pub const JURISDICTION_COUNTRY: Arcs = &[1, 3, 6, 1, 4, 1, 311, 60, 2, 1, 3];
 
-/// id-ce-subjectKeyIdentifier. The `id-ce` identifiers through
-/// [`EXT_KEY_USAGE`] and [`ANY_POLICY`] are from RFC 5280 4.2.1 (appendix
-/// A.2), [`AUTHORITY_INFO_ACCESS`] from 4.2.2.1.
+/// id-ce-subjectDirectoryAttributes. The `id-ce` identifiers through
+/// [`INHIBIT_ANY_POLICY`] and [`ANY_POLICY`] are from RFC 5280 4.2.1
+/// (appendix A.2), [`AUTHORITY_INFO_ACCESS`] and [`SUBJECT_INFO_ACCESS`]
+/// from 4.2.2.
+pub const SUBJECT_DIRECTORY_ATTRIBUTES: Arcs = &[2, 5, 29, 9];
+/// id-ce-subjectKeyIdentifier.
 pub const SUBJECT_KEY_IDENTIFIER: Arcs = &[2, 5, 29, 14];
 /// id-ce-keyUsage.
 pub const KEY_USAGE: Arcs = &[2, 5, 29, 15];
 /// id-ce-subjectAltName.
 pub const SUBJECT_ALT_NAME: Arcs = &[2, 5, 29, 17];
+/// id-ce-issuerAltName.
+pub const ISSUER_ALT_NAME: Arcs = &[2, 5, 29, 18];
 /// id-ce-basicConstraints.
 pub const BASIC_CONSTRAINTS: Arcs = &[2, 5, 29, 19];
 /// id-ce-nameConstraints.
@@ -121,14 +130,22 @@ pub const NAME_CONSTRAINTS: Arcs = &[2, 5, 29, 30];
 pub const CRL_DISTRIBUTION_POINTS: Arcs = &[2, 5, 29, 31];
 /// id-ce-certificatePolicies.
 pub const CERTIFICATE_POLICIES: Arcs = &[2, 5, 29, 32];
+/// id-ce-policyMappings.
+pub const POLICY_MAPPINGS: Arcs = &[2, 5, 29, 33];
 /// id-ce-authorityKeyIdentifier.
 pub const AUTHORITY_KEY_IDENTIFIER: Arcs = &[2, 5, 29, 35];
 /// id-ce-policyConstraints.
 pub const POLICY_CONSTRAINTS: Arcs = &[2, 5, 29, 36];
 /// id-ce-extKeyUsage.
 pub const EXT_KEY_USAGE: Arcs = &[2, 5, 29, 37];
+/// id-ce-freshestCRL.
+pub const FRESHEST_CRL: Arcs = &[2, 5, 29, 46];
+/// id-ce-inhibitAnyPolicy.
+pub const INHIBIT_ANY_POLICY: Arcs = &[2, 5, 29, 54];
 /// id-pe-authorityInfoAccess.
 pub const AUTHORITY_INFO_ACCESS: Arcs = &[1, 3, 6, 1, 5, 5, 7, 1, 1];
+/// id-pe-subjectInfoAccess.
+pub const SUBJECT_INFO_ACCESS: Arcs = &[1, 3, 6, 1, 5, 5, 7, 1, 11];
 /// anyPolicy.
 pub const ANY_POLICY: Arcs = &[2, 5, 29, 32, 0];
 /// id-qt-cps, the CPS pointer qualifier (RFC 5280 4.2.1.4 and appendix
@@ -140,6 +157,10 @@ pub const QT_UNOTICE: Arcs = &[1, 3, 6, 1, 5, 5, 7, 2, 2];
 pub const AD_OCSP: Arcs = &[1, 3, 6, 1, 5, 5, 7, 48, 1];
 /// id-ad-caIssuers.
 pub const AD_CA_ISSUERS: Arcs = &[1, 3, 6, 1, 5, 5, 7, 48, 2];
+/// id-ad-timeStamping (RFC 5280 4.2.2.2).
+pub const AD_TIME_STAMPING: Arcs = &[1, 3, 6, 1, 5, 5, 7, 48, 3];
+/// id-ad-caRepository (RFC 5280 4.2.2.2).
+pub const AD_CA_REPOSITORY: Arcs = &[1, 3, 6, 1, 5, 5, 7, 48, 5];
 
 /// id-kp-serverAuth. The key purposes are from RFC 5280 4.2.1.12.
 pub const KP_SERVER_AUTH: Arcs = &[1, 3, 6, 1, 5, 5, 7, 3, 1];
@@ -196,6 +217,8 @@ mod tests {
         ("ORGANIZATIONAL_UNIT_NAME", ORGANIZATIONAL_UNIT_NAME),
         ("BUSINESS_CATEGORY", BUSINESS_CATEGORY),
         ("POSTAL_CODE", POSTAL_CODE),
+        ("TITLE", TITLE),
+        ("PSEUDONYM", PSEUDONYM),
         ("ORGANIZATION_IDENTIFIER", ORGANIZATION_IDENTIFIER),
         ("DOMAIN_COMPONENT", DOMAIN_COMPONENT),
         ("EMAIL_ADDRESS", EMAIL_ADDRESS),
@@ -205,22 +228,30 @@ mod tests {
             JURISDICTION_STATE_OR_PROVINCE,
         ),
         ("JURISDICTION_COUNTRY", JURISDICTION_COUNTRY),
+        ("SUBJECT_DIRECTORY_ATTRIBUTES", SUBJECT_DIRECTORY_ATTRIBUTES),
         ("SUBJECT_KEY_IDENTIFIER", SUBJECT_KEY_IDENTIFIER),
         ("KEY_USAGE", KEY_USAGE),
         ("SUBJECT_ALT_NAME", SUBJECT_ALT_NAME),
+        ("ISSUER_ALT_NAME", ISSUER_ALT_NAME),
         ("BASIC_CONSTRAINTS", BASIC_CONSTRAINTS),
         ("NAME_CONSTRAINTS", NAME_CONSTRAINTS),
         ("CRL_DISTRIBUTION_POINTS", CRL_DISTRIBUTION_POINTS),
         ("CERTIFICATE_POLICIES", CERTIFICATE_POLICIES),
+        ("POLICY_MAPPINGS", POLICY_MAPPINGS),
         ("AUTHORITY_KEY_IDENTIFIER", AUTHORITY_KEY_IDENTIFIER),
         ("POLICY_CONSTRAINTS", POLICY_CONSTRAINTS),
         ("EXT_KEY_USAGE", EXT_KEY_USAGE),
+        ("FRESHEST_CRL", FRESHEST_CRL),
+        ("INHIBIT_ANY_POLICY", INHIBIT_ANY_POLICY),
         ("AUTHORITY_INFO_ACCESS", AUTHORITY_INFO_ACCESS),
+        ("SUBJECT_INFO_ACCESS", SUBJECT_INFO_ACCESS),
         ("ANY_POLICY", ANY_POLICY),
         ("QT_CPS", QT_CPS),
         ("QT_UNOTICE", QT_UNOTICE),
         ("AD_OCSP", AD_OCSP),
         ("AD_CA_ISSUERS", AD_CA_ISSUERS),
+        ("AD_TIME_STAMPING", AD_TIME_STAMPING),
+        ("AD_CA_REPOSITORY", AD_CA_REPOSITORY),
         ("KP_SERVER_AUTH", KP_SERVER_AUTH),
         ("KP_CLIENT_AUTH", KP_CLIENT_AUTH),
         ("KP_CODE_SIGNING", KP_CODE_SIGNING),
