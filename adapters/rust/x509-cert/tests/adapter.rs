@@ -21,6 +21,9 @@ use certfuzz_adapter::{
 use certfuzz_adapter_x509_cert::X509CertAdapter;
 use rand_core::SeedableRng as _;
 
+mod common;
+use common::unreadable;
+
 const POOL_SEED: u64 = 1;
 
 fn run(request: Request<'_>) -> Verdict {
@@ -36,17 +39,6 @@ fn caps() -> Capabilities {
 
 fn spki_of(signer: &KeySigner) -> Vec<u8> {
     encode(&signer.subject_public_key_info(), &EncodeLimits::default()).expect("encodes")
-}
-
-/// What x509-cert cannot read in a conforming certificate, if `der` has
-/// it: a UniversalString value (its DirectoryString has none).
-/// `conforming_forms_x509_cert_cannot_read_are_rejected` pins it.
-fn unreadable(der: &[u8]) -> Option<&'static str> {
-    let parsed = parse(der, Limits::default()).ok()?;
-    parsed.nodes().iter().find_map(|n| {
-        let universal = n.tag.class == Class::Universal && !n.tag.constructed;
-        (universal && n.tag.number == 28).then_some("UniversalString")
-    })
 }
 
 /// The conforming case of the first seed from `seed` on that x509-cert can
@@ -562,8 +554,10 @@ fn an_unknown_signature_algorithm_is_rejected() {
 fn conforming_forms_x509_cert_cannot_read_are_rejected() {
     let pool = KeyPool::new(POOL_SEED);
     let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
-    let forms: &[(&str, RejectClass)] = &[("UniversalString", RejectClass::Structure)];
-    for &(form, class) in forms {
+    for (form, class) in [
+        ("UniversalString", RejectClass::Structure),
+        ("a time before 1970", RejectClass::Time),
+    ] {
         let case = (0..300)
             .map(|seed| {
                 profile

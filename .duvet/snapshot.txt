@@ -74,11 +74,16 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    validity dates through the year 2049 as UTCTime;
     TEXT[implementation,test]: certificate validity
     TEXT[implementation,test]:    dates in 2050 or later MUST be encoded as GeneralizedTime.
+    TEXT[implementation]:    To indicate that a certificate has no well-defined expiration date,
+    TEXT[implementation]:    the notAfter SHOULD be assigned the GeneralizedTime value of
+    TEXT[implementation]:    99991231235959Z.
 
   SECTION: [UTCTime](#section-4.1.2.5.1)
     TEXT[implementation]:    For the purposes of this profile, UTCTime values MUST be expressed in
     TEXT[implementation]:    Greenwich Mean Time (Zulu) and MUST include seconds (i.e., times are
     TEXT[implementation]:    YYMMDDHHMMSSZ), even where the number of seconds is zero.
+    TEXT[implementation]:       Where YY is greater than or equal to 50, the year SHALL be
+    TEXT[implementation]:       interpreted as 19YY; and
 
   SECTION: [GeneralizedTime](#section-4.1.2.5.2)
     TEXT[implementation]:    For the purposes of this profile, GeneralizedTime values MUST be

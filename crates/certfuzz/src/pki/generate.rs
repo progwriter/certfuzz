@@ -21,7 +21,7 @@ use super::policies::{
 use super::rules::label_certificate_rules_with_keys;
 use super::serial::Serial;
 use super::signer::Signer;
-use super::time::{Time, Validity};
+use super::time::{Time, Validity, days_in_month};
 use crate::asn1::{CivilTime, EncodeLimits, Label, Node, collect_labels, encode, octet_string};
 use crate::engine::{
     Generator, SpanLabel, Stop, TestCase, booleans, bytes, integers, labeled, vec,
@@ -288,21 +288,113 @@ pub fn names() -> impl Generator<Name> {
     })
 }
 
-/// Times from 1990 to 2100, which cover the change from UTCTime to
-/// GeneralizedTime in 2050, without fractional seconds.
-pub fn times() -> impl Generator<Time> {
-    labeled(TIME, |tc: &mut TestCase| {
+/// Times of the years `years`, on any day of their month, whole seconds,
+/// shrinking to the first second of the first year.
+pub(super) fn times_of_years(years: std::ops::RangeInclusive<u64>) -> impl Generator<Time> {
+    move |tc: &mut TestCase| {
         let mut field = |lo: u64, hi: u64| integers(lo..=hi).draw(tc);
+        let narrow = |value: u64| u8::try_from(value).map_err(|_| Stop::Invalid);
+        let year =
+            u16::try_from(field(*years.start(), *years.end())?).map_err(|_| Stop::Invalid)?;
+        let month = narrow(field(1, 12)?)?;
         let civil = CivilTime {
-            year: u16::try_from(field(1990, 2100)?).map_err(|_| Stop::Invalid)?,
-            month: u8::try_from(field(1, 12)?).map_err(|_| Stop::Invalid)?,
-            day: u8::try_from(field(1, 28)?).map_err(|_| Stop::Invalid)?,
-            hour: u8::try_from(field(0, 23)?).map_err(|_| Stop::Invalid)?,
-            minute: u8::try_from(field(0, 59)?).map_err(|_| Stop::Invalid)?,
-            second: u8::try_from(field(0, 59)?).map_err(|_| Stop::Invalid)?,
+            year,
+            month,
+            day: narrow(field(1, u64::from(days_in_month(year, month)))?)?,
+            hour: narrow(field(0, 23)?)?,
+            minute: narrow(field(0, 59)?)?,
+            second: narrow(field(0, 59)?)?,
             nanos: 0,
         };
-        Time::new(civil).map_err(|_| tc.reject())
+        Time::new(civil).map_err(|_| Stop::Invalid)
+    }
+}
+
+/// The time `year-month-day hour:minute:second`, UTC.
+///
+/// # Errors
+///
+/// [`Stop::Invalid`] if there is no such time.
+pub(super) fn time_at(
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Result<Time, Stop> {
+    Time::new(CivilTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        nanos: 0,
+    })
+    .map_err(|_| Stop::Invalid)
+}
+
+/// The last time RFC 5280 encodes as UTCTime, 2049-12-31T23:59:59Z.
+pub(super) fn last_utc_time() -> Result<Time, Stop> {
+    time_at(2049, 12, 31, 23, 59, 59)
+}
+
+/// The first time RFC 5280 encodes as GeneralizedTime,
+/// 2050-01-01T00:00:00Z.
+pub(super) fn first_generalized_time() -> Result<Time, Stop> {
+    time_at(2050, 1, 1, 0, 0, 0)
+}
+
+/// The notAfter of a certificate with no well-defined expiration date,
+/// 99991231235959Z.
+pub(super) fn no_expiration() -> Result<Time, Stop> {
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5
+    //= type=implementation
+    //# To indicate that a certificate has no well-defined expiration date,
+    //# the notAfter SHOULD be assigned the GeneralizedTime value of
+    //# 99991231235959Z.
+    time_at(9999, 12, 31, 23, 59, 59)
+}
+
+/// A time on 29 February of a leap year from 1952 to 2096.
+pub(super) fn leap_days() -> impl Generator<Time> {
+    |tc: &mut TestCase| {
+        let mut field = |lo: u64, hi: u64| integers(lo..=hi).draw(tc);
+        let narrow = |value: u64| u8::try_from(value).map_err(|_| Stop::Invalid);
+        let year = u16::try_from(1952 + 4 * field(0, 36)?).map_err(|_| Stop::Invalid)?;
+        time_at(
+            year,
+            2,
+            29,
+            narrow(field(0, 23)?)?,
+            narrow(field(0, 59)?)?,
+            narrow(field(0, 59)?)?,
+        )
+    }
+}
+
+/// Times from 1950 to 9999 without fractional seconds: mostly from 1990 to
+/// 2100, which cover the change from UTCTime to GeneralizedTime in 2050,
+/// and one time in 26 each a year from 1950 to 1989 (UTCTime `YY` of 50 or
+/// more), a year from 2101 to 9999, 29 February of a leap year, the last
+/// UTCTime, the first GeneralizedTime and 99991231235959Z. Any day of a
+/// month comes up. Shrinks to 1990-01-01T00:00:00Z.
+pub fn times() -> impl Generator<Time> {
+    labeled(TIME, |tc: &mut TestCase| {
+        match integers(0..=25).draw(tc)? {
+            0..=19 => times_of_years(1990..=2100).draw(tc),
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.1
+            //= type=implementation
+            //# Where YY is greater than or equal to 50, the year SHALL be
+            //# interpreted as 19YY; and
+            20 => times_of_years(1950..=1989).draw(tc),
+            21 => times_of_years(2101..=9999).draw(tc),
+            22 => leap_days().draw(tc),
+            23 => last_utc_time(),
+            24 => first_generalized_time(),
+            _ => no_expiration(),
+        }
     })
 }
 
@@ -1157,6 +1249,41 @@ mod tests {
         let v = validities().draw(&mut simplest()).expect("draws");
         assert_eq!(v.not_before, v.not_after);
         assert_eq!(v.not_before.civil().year, 1990);
+    }
+
+    #[test]
+    fn times_reach_every_year_range_day_and_boundary() {
+        let fields = |t: &Time| {
+            let c = t.civil();
+            (c.year, c.month, c.day, c.hour, c.minute, c.second)
+        };
+        let (mut early, mut late, mut leap, mut day_31) = (false, false, false, false);
+        let (mut last_utc, mut first_generalized, mut forever) = (false, false, false);
+        for seed in 0..SEEDS {
+            let time = times().draw(&mut case(seed)).expect("draws");
+            let (year, month, day, ..) = fields(&time);
+            early |= year < 1990;
+            late |= year > 2100 && year < 9999;
+            leap |= month == 2 && day == 29;
+            day_31 |= day == 31;
+            last_utc |= fields(&time) == (2049, 12, 31, 23, 59, 59);
+            first_generalized |= fields(&time) == (2050, 1, 1, 0, 0, 0);
+            forever |= fields(&time) == (9999, 12, 31, 23, 59, 59);
+        }
+        assert!(early && late && leap && day_31);
+        assert!(last_utc && first_generalized && forever);
+    }
+
+    #[test]
+    fn the_boundary_times_encode_as_rfc_5280_asks() {
+        let der = |t: Result<Time, Stop>| {
+            encode(&t.expect("a time").to_node(), &EncodeLimits::default()).expect("encodes")
+        };
+        assert_eq!(der(last_utc_time()), b"\x17\x0d491231235959Z");
+        assert_eq!(der(first_generalized_time()), b"\x18\x0f20500101000000Z");
+        assert_eq!(der(no_expiration()), b"\x18\x0f99991231235959Z");
+        assert_eq!(der(time_at(1950, 1, 1, 0, 0, 0)), b"\x17\x0d500101000000Z");
+        assert_eq!(time_at(2100, 2, 29, 0, 0, 0), Err(Stop::Invalid));
     }
 
     #[test]

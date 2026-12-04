@@ -4,12 +4,11 @@
 //! violations, must find the splits that review found by hand
 //! (`docs/design/findings.md`) among the ones the generator can make.
 
-use certfuzz::asn1::{Class, Limits, parse};
 use certfuzz::diff::{CaseResult, Finding, Kind, Observed, Report};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
 use certfuzz_adapter::{Op, Outcome, Verdict};
-use certfuzz_rust::differential;
+use certfuzz_rust::{differential, x509_cert_reads};
 
 const WEBPKI: &str = "rustls-webpki";
 const PARSER: &str = "x509-parser";
@@ -105,20 +104,6 @@ fn parse_of(result: &CaseResult) -> [Said; 3] {
 /// What the three targets said to the verification.
 fn verify_of(result: &CaseResult) -> [Said; 3] {
     [0, 1, 2].map(|i| result.targets[i].verify.as_ref().map_or(O, said))
-}
-
-/// Whether x509-cert can read the conforming forms of `der`: it has no
-/// UniversalString, so a case with one splits whatever its violation
-/// (x509-cert's tests/adapter.rs pins it). A tree the reader of
-/// `certfuzz::asn1` cannot read counts as readable.
-fn x509_cert_reads(der: &[u8]) -> bool {
-    let Ok(parsed) = parse(der, Limits::default()) else {
-        return true;
-    };
-    !parsed
-        .nodes()
-        .iter()
-        .any(|n| n.tag.class == Class::Universal && !n.tag.constructed && n.tag.number == 28)
 }
 
 /// The cases of seeds `seeds` of `config`, with what the targets said.

@@ -53,7 +53,10 @@ use super::tbs_view::{basic_constraints, der, extension_flags};
 use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
 use super::{name_constraints as nc, policies, serial, time};
-use crate::asn1::{Body, CivilTime, Label, Node, Path, octet_string, oid as oid_node, sequence};
+use crate::asn1::{
+    Body, CivilTime, Label, Node, Path, TimeKind, decode_time, octet_string, oid as oid_node,
+    sequence,
+};
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers, map, weighted};
 
 /// The part of a certificate a violation is in.
@@ -456,6 +459,61 @@ fn set_validity(parts: &mut CertParts, index: usize, time: Node) -> Result<(), V
     Ok(())
 }
 
+/// The `notBefore` (index 0) or `notAfter` (1) of the validity as RFC
+/// 5280 reads it (4.1.2.5.1: a UTCTime `YY` of 50 or more is 19YY); `None`
+/// if it is not a time the reader decodes.
+pub(super) fn validity_bound(parts: &CertParts, index: usize) -> Option<CivilTime> {
+    let Body::Constructed(children) = &parts.tbs.validity.body else {
+        return None;
+    };
+    let node = children.get(index)?;
+    let Body::Primitive(contents) = &node.body else {
+        return None;
+    };
+    let kind = match node.tag.number {
+        23 => TimeKind::Utc,
+        24 => TimeKind::Generalized,
+        _ => return None,
+    };
+    let mut civil = decode_time(contents, kind).fields?.time;
+    if kind == TimeKind::Utc {
+        civil.year += if civil.year >= 50 { 1900 } else { 2000 };
+    }
+    Some(civil)
+}
+
+/// The fields of `civil` in the order they compare.
+pub(super) fn instant(civil: &CivilTime) -> (u16, u8, u8, u8, u8, u8, u32) {
+    let c = civil;
+    (c.year, c.month, c.day, c.hour, c.minute, c.second, c.nanos)
+}
+
+/// `time` for the bound at `index`, or, if it would cross the other bound,
+/// that bound's instant with the fraction of `time`: a time violation
+/// breaks its one rule, not also the order of the validity. A bound the
+/// reader cannot decode does not count.
+fn within_validity(parts: &CertParts, index: usize, time: Time) -> Result<Time, ViolationError> {
+    let other_index = if index == 0 { 1 } else { 0 };
+    let Some(other) = validity_bound(parts, other_index) else {
+        return Ok(time);
+    };
+    let (new, bound) = (instant(time.civil()), instant(&other));
+    if (index == 0 && new <= bound) || (index == 1 && bound <= new) {
+        return Ok(time);
+    }
+    let moved = Time::new(CivilTime {
+        nanos: time.civil().nanos,
+        ..other
+    })
+    .map_err(|_| ViolationError::NotApplicable)?;
+    let new = instant(moved.civil());
+    if (index == 0 && new <= bound) || (index == 1 && bound <= new) {
+        Ok(moved)
+    } else {
+        Err(ViolationError::NotApplicable)
+    }
+}
+
 /// A time of a year in `years`, whole seconds, or with `fraction`
 /// nanoseconds.
 fn time_in(
@@ -652,19 +710,24 @@ static CATALOG: &[CatalogEntry] = &[
         p.tbs.serial = SerialViolation::Zero.apply(&serials().draw(tc)?);
         Ok(())
     }),
+    // A UTCTime notAfter in 2061 to 2100 reads as 1961 to 2000 (RFC 5280
+    // 4.1.2.5.1), so this one may reverse the validity as read; that comes
+    // with the violation and is not checked.
     parts(time::UTC_AFTER_2049, TBS, |p, tc| {
         let node = time_in(tc, 2061..=2100, false)?.to_node_with(TimeViolation::UtcAfter2049)?;
         set_validity(p, 1, node)
     }),
     parts(time::GENERALIZED_BEFORE_2050, TBS, |p, tc| {
-        let node =
-            time_in(tc, 1990..=1999, false)?.to_node_with(TimeViolation::GeneralizedBefore2050)?;
-        set_validity(p, 0, node)
+        let time = within_validity(p, 0, time_in(tc, 1990..=1999, false)?)?;
+        set_validity(
+            p,
+            0,
+            time.to_node_with(TimeViolation::GeneralizedBefore2050)?,
+        )
     }),
     parts(time::FRACTIONAL_SECONDS, TBS, |p, tc| {
-        let node =
-            time_in(tc, 2061..=2100, true)?.to_node_with(TimeViolation::FractionalSeconds)?;
-        set_validity(p, 1, node)
+        let time = within_validity(p, 1, time_in(tc, 2061..=2100, true)?)?;
+        set_validity(p, 1, time.to_node_with(TimeViolation::FractionalSeconds)?)
     }),
     parts(name::EMPTY_ISSUER, TBS, |p, _| {
         p.tbs.issuer = empty_issuer();

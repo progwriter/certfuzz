@@ -14,12 +14,15 @@ use super::br::{BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrError, BrIntermediate, BrLe
 use super::br_catalog::br_catalog;
 use super::catalog::{Built, catalog};
 use super::encoding::{build as build_encoded, deviations};
-use super::generate::{sign_parts_node, tbs_parts};
+use super::generate::{
+    first_generalized_time, last_utc_time, leap_days, no_expiration, sign_parts_node, tbs_parts,
+    times_of_years, validities,
+};
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::rules::check_certificate;
 use super::signer::SignedWith;
 use super::time::{Time, Validity};
-use crate::asn1::{CivilTime, EncodeLimits, Label, Node, Path, collect_labels, encode};
+use crate::asn1::{EncodeLimits, Label, Node, Path, collect_labels, encode};
 use crate::engine::{Choice, Generator, Stop, TestCase, integers, just, map, weighted};
 
 /// The profile id of [`Rfc5280`].
@@ -339,8 +342,9 @@ pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError
     })
 }
 
-/// The generic profile of RFC 5280: a v3 certificate whose validity starts
-/// at a signing time drawn from the case (never the clock), with a random
+/// The generic profile of RFC 5280: a v3 certificate whose validity is
+/// drawn from the case, never the clock (mostly a period from a signing
+/// time, sometimes a boundary of RFC 5280 4.1.2.5), with a random
 /// set of extensions that fit together, and at most one violation, of the
 /// [`catalog`](super::catalog) or an encoding deviation
 /// ([`deviations`](super::deviations)).
@@ -386,23 +390,49 @@ impl Rfc5280 {
     }
 }
 
-/// Signing times of the years `years`, whole seconds, shrinking to the
-/// first second of the first year. Years from 2050 make a GeneralizedTime
-/// notAfter.
+/// Signing times of the years `years`, on any day of their month, whole
+/// seconds, shrinking to the first second of the first year. Years from
+/// 2050 make a GeneralizedTime notAfter.
 pub(super) fn signing_times(years: std::ops::RangeInclusive<u64>) -> impl Generator<Time> {
-    move |tc: &mut TestCase| {
-        let mut field = |lo: u64, hi: u64| integers(lo..=hi).draw(tc);
-        let narrow = |value: u64| u8::try_from(value).map_err(|_| Stop::Invalid);
-        let civil = CivilTime {
-            year: u16::try_from(field(*years.start(), *years.end())?).map_err(|_| Stop::Invalid)?,
-            month: narrow(field(1, 12)?)?,
-            day: narrow(field(1, 28)?)?,
-            hour: narrow(field(0, 23)?)?,
-            minute: narrow(field(0, 59)?)?,
-            second: narrow(field(0, 59)?)?,
-            nanos: 0,
-        };
-        Time::new(civil).map_err(|_| Stop::Invalid)
+    times_of_years(years)
+}
+
+/// The validity of an [`Rfc5280`] certificate. Fifteen times in twenty it
+/// is 1 to 825 days from a signing time of 2000 to 2060; one time in
+/// twenty each, a period from a signing time of 1950 to 1999 (UTCTime
+/// `YY` of 50 or more), a notAfter of 99991231235959Z, the one second from
+/// the last UTCTime to the first GeneralizedTime, a period from 29
+/// February of a leap year, and two [`validities`] times of 1950 to 9999.
+fn rfc5280_validity(tc: &mut TestCase) -> Result<Validity, Stop> {
+    let period = |tc: &mut TestCase, signing: Time| {
+        let days = u32::try_from(integers(1..=825).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        Ok(Validity {
+            not_before: signing,
+            not_after: signing.add_days(days).map_err(|_| tc.reject())?,
+        })
+    };
+    match integers(0..=19).draw(tc)? {
+        0..=14 => {
+            let signing = signing_times(2000..=2060).draw(tc)?;
+            period(tc, signing)
+        }
+        15 => {
+            let signing = signing_times(1950..=1999).draw(tc)?;
+            period(tc, signing)
+        }
+        16 => Ok(Validity {
+            not_before: signing_times(2000..=2060).draw(tc)?,
+            not_after: no_expiration()?,
+        }),
+        17 => Ok(Validity {
+            not_before: last_utc_time()?,
+            not_after: first_generalized_time()?,
+        }),
+        18 => {
+            let signing = leap_days().draw(tc)?;
+            period(tc, signing)
+        }
+        _ => validities().draw(tc),
     }
 }
 
@@ -418,15 +448,9 @@ impl Profile for Rfc5280 {
     fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
         let issuer_index = key_indices().draw(tc)?;
         let mut parts = tbs_parts(pool, self.subject, (self.issuer, issuer_index)).draw(tc)?;
-        // The validity is relative to a signing time of the case, not the
-        // one tbs_parts drew, whose two times are unrelated.
-        let signing = signing_times(2000..=2060).draw(tc)?;
-        let days = u32::try_from(integers(1..=825).draw(tc)?).map_err(|_| Stop::Invalid)?;
-        let validity = Validity {
-            not_before: signing,
-            not_after: signing.add_days(days).map_err(|_| tc.reject())?,
-        };
-        parts.tbs.validity = validity.to_node();
+        // The validity is mostly relative to a signing time of the case,
+        // not the one tbs_parts drew, whose two times are unrelated.
+        parts.tbs.validity = rfc5280_validity(tc)?.to_node();
         // No violation of the catalog changes which keys the parts name.
         let keys = (
             (self.subject, parts.subject_index),
@@ -528,6 +552,79 @@ mod tests {
 
     fn claimed(case: &Case) -> BTreeSet<&'static str> {
         case.labels.iter().map(|(_, l)| l.id).collect()
+    }
+
+    #[test]
+    fn rfc5280_validities_reach_every_form_and_stay_ordered() {
+        let fields = |t: &Time| {
+            let c = t.civil();
+            (c.year, c.month, c.day, c.hour, c.minute, c.second)
+        };
+        let (mut nineteen, mut forever, mut boundary, mut leap, mut wide) =
+            (false, false, false, false, false);
+        for seed in 0..SEEDS {
+            let v =
+                rfc5280_validity(&mut TestCase::random(seed, Budget::default())).expect("draws");
+            let (before, after) = (fields(&v.not_before), fields(&v.not_after));
+            assert!(before <= after, "seed {seed}");
+            nineteen |= before.0 < 2000;
+            forever |= after == (9999, 12, 31, 23, 59, 59);
+            boundary |= before == (2049, 12, 31, 23, 59, 59) && after == (2050, 1, 1, 0, 0, 0);
+            leap |= (before.1, before.2) == (2, 29);
+            wide |= after.0 > 2063 && after.0 < 9999;
+        }
+        assert!(nineteen && forever && boundary && leap && wide);
+        let simplest = rfc5280_validity(&mut TestCase::replay(
+            Vec::new(),
+            Tail::Simplest,
+            Budget::default(),
+        ))
+        .expect("draws");
+        assert_eq!(fields(&simplest.not_before), (2000, 1, 1, 0, 0, 0));
+        assert_eq!(fields(&simplest.not_after), (2000, 1, 2, 0, 0, 0));
+    }
+
+    /// A time violation of the catalog breaks its one rule and keeps
+    /// notBefore no later than notAfter, except `utc-after-2049`, whose
+    /// UTCTime reads a century early.
+    #[test]
+    fn a_time_violation_does_not_also_reverse_the_validity() {
+        use crate::pki::catalog::{Apply, instant, validity_bound};
+
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ed25519;
+        for entry in catalog().iter().filter(|e| {
+            e.label.id.starts_with("pki.time.") && e.label.id != "pki.time.utc-after-2049"
+        }) {
+            let Apply::Parts(apply) = entry.apply else {
+                panic!("{} changes the parts", entry.label.id);
+            };
+            let mut applied = 0;
+            for seed in 0..1000 {
+                let mut tc = TestCase::random(seed, Budget::default());
+                let issuer = key_indices().draw(&mut tc).expect("draws");
+                let mut parts = tbs_parts(&pool, kind, (kind, issuer))
+                    .draw(&mut tc)
+                    .expect("draws");
+                parts.tbs.validity = rfc5280_validity(&mut tc).expect("draws").to_node();
+                if apply(&mut parts, &mut tc).is_err() {
+                    continue;
+                }
+                applied += 1;
+                let before = validity_bound(&parts, 0).expect("notBefore reads");
+                let after = validity_bound(&parts, 1).expect("notAfter reads");
+                assert!(
+                    instant(&before) <= instant(&after),
+                    "{} seed {seed}",
+                    entry.label.id
+                );
+            }
+            assert!(
+                applied > 900,
+                "{} applied {applied} of 1000",
+                entry.label.id
+            );
+        }
     }
 
     fn conforming(kind: KeyKind) {

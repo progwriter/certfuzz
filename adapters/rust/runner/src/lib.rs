@@ -129,18 +129,31 @@ impl Driver for SubprocessDriver {
 
 /// Whether x509-cert can read the conforming forms of `der`. It cannot
 /// read a UniversalString value (a finding of M16: RFC 5280 4.1.2.4 lets
-/// an issuer keep the type), so a case with one splits x509-cert from the
-/// other targets whatever else it holds; `conforming_forms_x509_cert_\
-/// cannot_read_are_rejected` in x509-cert's tests pins it. Tests that
-/// expect no split skip such cases for x509-cert alone. A tree the reader
-/// of `certfuzz::asn1` cannot read counts as readable.
+/// an issuer keep the type) or a time before 1970 (finding C1, a limit
+/// the der crate documents), so a case with either splits x509-cert from
+/// the other targets whatever else it holds;
+/// `conforming_forms_x509_cert_cannot_read_are_rejected` in x509-cert's
+/// tests pins both. Tests that expect no split skip such cases for
+/// x509-cert alone. A tree the reader of `certfuzz::asn1` cannot read
+/// counts as readable.
 #[must_use]
 pub fn x509_cert_reads(der: &[u8]) -> bool {
-    let Ok(parsed) = certfuzz::asn1::parse(der, certfuzz::asn1::Limits::default()) else {
+    use certfuzz::asn1::{Class, Limits, parse};
+
+    let Ok(parsed) = parse(der, Limits::default()) else {
         return true;
     };
     !parsed.nodes().iter().any(|n| {
-        n.tag.class == certfuzz::asn1::Class::Universal && !n.tag.constructed && n.tag.number == 28
+        n.tag.class == Class::Universal
+            && !n.tag.constructed
+            && match n.tag.number {
+                28 => true,
+                23 => parsed
+                    .bytes(&n.contents)
+                    .get(..2)
+                    .is_some_and(|yy| (&b"50"[..]..=&b"69"[..]).contains(&yy)),
+                _ => false,
+            }
     })
 }
 
@@ -1465,9 +1478,6 @@ mod tests {
         let text = render(&options, &report, false);
         assert!(text.contains("4 cases"), "{text}");
         assert!(text.contains("x509-parser"), "{text}");
-        // Conforming cases may split (x509-cert reads no UniversalString),
-        // but never crash or break the contract.
-        assert!(text.contains("divergences: "), "{text}");
         assert!(text.contains("divergences: 0 groups"), "{text}");
     }
 
