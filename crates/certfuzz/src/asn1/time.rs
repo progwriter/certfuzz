@@ -8,6 +8,7 @@
 //! [`deviate_time_as`] takes the type as a [`TimeKind`] and also accepts an
 //! implicitly tagged node (see [`implicit`](super::implicit)).
 
+use super::content::TIME_MALFORMED;
 use super::deviation::{
     DeviationError, contents_as, contents_of, number, primitive, replace_contents,
 };
@@ -167,6 +168,8 @@ pub enum TimeDeviation {
     /// Not applicable to GeneralizedTime, whose string follows ISO 8601
     /// (X.680 46.3) and so can carry a leap second. The fraction is kept.
     Second60,
+    /// Replace the month by `13`, which is no month (X.680 46.3, 47.3).
+    Malformed,
 }
 
 impl TimeDeviation {
@@ -228,6 +231,7 @@ impl TimeDeviation {
             //~ type=test
             //% 2) the six digits hhmmss where hh and mm are as in 1) above, and ss is seconds (00 to 59); and
             TimeDeviation::Second60 => SECOND_60,
+            TimeDeviation::Malformed => TIME_MALFORMED,
         }
     }
 }
@@ -386,6 +390,12 @@ fn apply_time(
         TimeDeviation::Second60 if is_utc => {
             [date_time.get(..seconds_at).unwrap_or_default(), b"60", rest].concat()
         }
+        TimeDeviation::Malformed => {
+            let month = seconds_at - 8;
+            let mut contents = current.to_vec();
+            contents.splice(month..month + 2, *b"13");
+            contents
+        }
         _ => return Err(DeviationError::NotApplicable),
     };
     replace_contents(node, contents, deviation.label(kind))?;
@@ -520,6 +530,13 @@ mod tests {
         assert_eq!(deviated(TimeDeviation::LowercaseZ), "920520000000z");
         assert_eq!(deviated(TimeDeviation::UtcFraction), "920520000000.5Z");
         assert_eq!(deviated(TimeDeviation::Second60), "920520000060Z");
+        assert_eq!(deviated(TimeDeviation::Malformed), "921320000000Z");
+        assert_eq!(
+            utc_time_with(&time(1992, 5, 20, 0, 0, 0), TimeDeviation::Malformed)
+                .unwrap()
+                .content_labels,
+            [TIME_MALFORMED]
+        );
     }
 
     #[test]
@@ -574,6 +591,15 @@ mod tests {
         );
         assert_eq!(
             generalized(5, TimeDeviation::Second60),
+            Err(DeviationError::NotApplicable)
+        );
+        assert_eq!(
+            generalized(0, TimeDeviation::Malformed).unwrap(),
+            "19921322132100Z"
+        );
+        let mut thirteen = generalized_time(&time(1992, 13, 22, 13, 21, 0));
+        assert_eq!(
+            deviate_time(&mut thirteen, TimeDeviation::Malformed),
             Err(DeviationError::NotApplicable)
         );
     }

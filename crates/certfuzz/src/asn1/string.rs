@@ -15,6 +15,7 @@
 //! an implicitly tagged node (see [`implicit`](super::implicit)), whose tag
 //! no longer says which string it is.
 
+use super::content::STRING_WRONG_SEGMENT_TYPE;
 use super::deviation::{
     DeviationError, contents_as, contents_of, number, primitive, replace_contents, segment,
 };
@@ -170,6 +171,15 @@ pub enum StringDeviation {
     /// repertoires exclude NUL): insert a NUL octet in the middle of the
     /// contents.
     EmbeddedNul,
+    /// Constructed form as [`Self::Constructed`], but the segments carry
+    /// the string's own universal tag instead of OCTET STRING (X.690
+    /// 8.23.3). The node carries the label of the constructed form and this
+    /// one. Not applicable to OCTET STRING, whose segments have its tag, or
+    /// to an empty string, which has no segments.
+    WrongSegmentType {
+        /// Largest segment, in octets; 0 is treated as 1.
+        max_segment: usize,
+    },
 }
 
 impl StringDeviation {
@@ -226,6 +236,7 @@ impl StringDeviation {
             //~ type=test
             //% Table 10 lists the characters which can appear in the PrintableString type and PrintableString character abstract syntax.
             StringDeviation::EmbeddedNul => EMBEDDED_NUL,
+            StringDeviation::WrongSegmentType { .. } => STRING_WRONG_SEGMENT_TYPE,
         }
     }
 }
@@ -327,6 +338,17 @@ fn apply_string(
                 .map(|chunk| primitive(number::OCTET_STRING, chunk.to_vec()))
                 .collect();
             segment(node, segments, deviation.label());
+            return Ok(());
+        }
+        StringDeviation::WrongSegmentType { max_segment }
+            if kind != StringKind::OctetString && !current.is_empty() =>
+        {
+            let segments = current
+                .chunks(max_segment.max(1))
+                .map(|chunk| primitive(kind.number(), chunk.to_vec()))
+                .collect();
+            segment(node, segments, STRING_CONSTRUCTED);
+            node.content_labels.push(deviation.label());
             return Ok(());
         }
         StringDeviation::Utf8Overlong if kind == StringKind::Utf8 => appended(&[0xC0, 0x80]),
@@ -450,6 +472,29 @@ mod tests {
         let node =
             string_with(ia5(b"ab"), StringDeviation::Constructed { max_segment: 0 }).unwrap();
         assert_eq!(der(&node), [0x36, 0x06, 0x04, 0x01, b'a', 0x04, 0x01, b'b']);
+    }
+
+    #[test]
+    fn wrong_segment_type_uses_the_strings_own_tag_for_its_segments() {
+        let node = string_with(
+            printable(b"abc"),
+            StringDeviation::WrongSegmentType { max_segment: 2 },
+        )
+        .unwrap();
+        assert_eq!(
+            der(&node),
+            [0x33, 0x07, 0x13, 0x02, b'a', b'b', 0x13, 0x01, b'c'][..]
+        );
+        assert_eq!(
+            node.content_labels,
+            [STRING_CONSTRUCTED, STRING_WRONG_SEGMENT_TYPE]
+        );
+        for node in [octet_string(b"ab"), utf8("")] {
+            assert_eq!(
+                string_with(node, StringDeviation::WrongSegmentType { max_segment: 1 }),
+                Err(DeviationError::NotApplicable)
+            );
+        }
     }
 
     #[test]

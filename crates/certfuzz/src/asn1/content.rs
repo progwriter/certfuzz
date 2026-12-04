@@ -5,41 +5,28 @@
 //! Every rule reuses the label constants of the constructor that records
 //! the deviation, so a node built with a deviation and parsed back carries
 //! that label. Clause numbers are in the labels. The checks cover exactly
-//! the deviations of `primitive.rs`, `string.rs` and `time.rs`, plus a few
-//! facts that no constructor produces yet (`BIT_STRING_MISSING_INITIAL_OCTET`,
-//! `BIT_STRING_UNUSED_IN_NON_FINAL`, `STRING_WRONG_SEGMENT_TYPE`,
-//! `TIME_MALFORMED`); nothing else about a value is validated here.
+//! the deviations of `primitive.rs`, `string.rs` and `time.rs`, plus
+//! `asn1.form.wrong-for-type`, which follows from the identifier
+//! ([`form_fact`]); nothing else about a value is validated here.
 
 use super::deviation::number;
 use super::label::{Label, LabelKind, Visibility};
 use super::primitive::{
-    BIT_STRING_CONSTRUCTED, BIT_STRING_NON_ZERO_PADDING, BIT_STRING_UNUSED_ON_EMPTY,
-    BIT_STRING_UNUSED_TOO_LARGE, BOOLEAN_NON_FF_TRUE, BOOLEAN_WRONG_LENGTH, INTEGER_EMPTY,
-    INTEGER_REDUNDANT_LEADING, NULL_NON_EMPTY, OID_EMPTY, OID_LEADING_0X80, OID_UNTERMINATED,
+    BIT_STRING_CONSTRUCTED, BIT_STRING_MISSING_INITIAL_OCTET, BIT_STRING_NON_ZERO_PADDING,
+    BIT_STRING_UNUSED_IN_NON_FINAL, BIT_STRING_UNUSED_ON_EMPTY, BIT_STRING_UNUSED_TOO_LARGE,
+    BOOLEAN_NON_FF_TRUE, BOOLEAN_WRONG_LENGTH, INTEGER_EMPTY, INTEGER_REDUNDANT_LEADING,
+    NULL_NON_EMPTY, OID_EMPTY, OID_LEADING_0X80, OID_UNTERMINATED,
 };
 use super::string::{
     BMP_ODD_LENGTH, EMBEDDED_NUL, OUTSIDE_ALPHABET, STRING_CONSTRUCTED, StringKind,
     UNIVERSAL_BAD_LENGTH, UTF8_INVALID, UTF8_OVERLONG, UTF8_SURROGATE,
 };
+use super::tag::{Class, Tag};
 use super::time::{
     COMMA_SEPARATOR, FRACTION_TRAILING_ZERO, HOUR_24, LOWERCASE_Z, MISSING_SECONDS, NO_ZONE,
     OFFSET_INSTEAD_OF_Z, SECOND_60, UTC_FRACTION, UTC_NO_ZONE,
 };
 
-pub(super) const BIT_STRING_MISSING_INITIAL_OCTET: Label = Label {
-    id: "asn1.bit-string.missing-initial-octet",
-    clause: &[".duvet/specifications/itu/x690.md#8-6-2"],
-    kind: LabelKind::InvalidBer,
-    visibility: Visibility::Bytes,
-};
-/// Reported on a primitive segment of a constructed BIT STRING that has
-/// unused bits although another segment follows it.
-pub(super) const BIT_STRING_UNUSED_IN_NON_FINAL: Label = Label {
-    id: "asn1.bit-string.unused-in-non-final-segment",
-    clause: &[".duvet/specifications/itu/x690.md#8-6-4"],
-    kind: LabelKind::InvalidBer,
-    visibility: Visibility::Bytes,
-};
 /// Reported on a constructed string (or BIT STRING) with a component that
 /// is not a segment of the right universal type: OCTET STRING (4) for
 /// OCTET STRING, the restricted character strings and the useful types,
@@ -202,6 +189,17 @@ pub(super) fn universal_form(tag_number: u32) -> Option<Form> {
         number::SEQUENCE | number::SET => Some(Form::Constructed),
         _ => None,
     }
+}
+
+/// `asn1.form.wrong-for-type` if `tag` is universal, its type has a fixed
+/// form ([`universal_form`]) and an identifier whose constructed bit is
+/// `constructed` has the other form. A built node whose emitted bit is
+/// wrong carries it among its content labels, where the reader puts it.
+pub(super) fn form_fact(tag: &Tag, constructed: bool) -> Option<Label> {
+    let wrong = tag.class == Class::Universal
+        && universal_form(tag.number)
+            .is_some_and(|form| (form == Form::Constructed) != constructed);
+    wrong.then_some(FORM_WRONG_FOR_TYPE)
 }
 
 /// Facts about the contents octets of a primitive universal node with tag

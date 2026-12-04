@@ -24,7 +24,7 @@ use super::deviation::{
     replace_contents, rewrite_contents, segment,
 };
 use super::label::{Label, LabelKind, Visibility};
-use super::node::Node;
+use super::node::{Body, Node};
 
 pub(super) const BOOLEAN_NON_FF_TRUE: Label = Label {
     id: "asn1.boolean.non-ff-true",
@@ -89,6 +89,20 @@ pub(super) const BIT_STRING_NON_ZERO_PADDING: Label = Label {
 pub(super) const BIT_STRING_UNUSED_ON_EMPTY: Label = Label {
     id: "asn1.bit-string.unused-on-empty",
     clause: &[".duvet/specifications/itu/x690.md#8-6-2-3"],
+    kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
+};
+pub(super) const BIT_STRING_MISSING_INITIAL_OCTET: Label = Label {
+    id: "asn1.bit-string.missing-initial-octet",
+    clause: &[".duvet/specifications/itu/x690.md#8-6-2"],
+    kind: LabelKind::InvalidBer,
+    visibility: Visibility::Bytes,
+};
+/// Reported on a primitive segment of a constructed BIT STRING that has
+/// unused bits although another segment follows it.
+pub(super) const BIT_STRING_UNUSED_IN_NON_FINAL: Label = Label {
+    id: "asn1.bit-string.unused-in-non-final-segment",
+    clause: &[".duvet/specifications/itu/x690.md#8-6-4"],
     kind: LabelKind::InvalidBer,
     visibility: Visibility::Bytes,
 };
@@ -251,6 +265,21 @@ pub enum BitStringDeviation {
         /// Largest segment, in data octets; 0 is treated as 1.
         max_segment: usize,
     },
+    /// No contents at all, not even the unused-bits octet. Not applicable
+    /// if the contents are already empty. Replaces earlier content labels.
+    MissingInitialOctet,
+    /// Constructed form as [`Self::Constructed`], but the first segment
+    /// claims `unused` unused bits although another segment follows, and
+    /// those bits of its last octet are cleared. The node carries the label
+    /// of the constructed form, the first segment this one. Not applicable
+    /// unless `unused` is 1..=7 and the data makes at least two segments,
+    /// or under the conditions of [`Self::Constructed`].
+    UnusedInNonFinalSegment {
+        /// Largest segment, in data octets; 0 is treated as 1.
+        max_segment: usize,
+        /// The unused-bits octet of the first segment.
+        unused: u8,
+    },
 }
 
 impl BitStringDeviation {
@@ -273,6 +302,8 @@ impl BitStringDeviation {
             //~ type=test
             //% For bitstring, octetstring and restricted character string types, the constructed form of encoding shall not be used.
             BitStringDeviation::Constructed { .. } => BIT_STRING_CONSTRUCTED,
+            BitStringDeviation::MissingInitialOctet => BIT_STRING_MISSING_INITIAL_OCTET,
+            BitStringDeviation::UnusedInNonFinalSegment { .. } => BIT_STRING_UNUSED_IN_NON_FINAL,
         }
     }
 }
@@ -618,25 +649,62 @@ fn apply_bit_string(node: &mut Node, deviation: BitStringDeviation) -> Result<()
             if data.is_empty() && unused != 0 {
                 return Err(DeviationError::NotApplicable);
             }
-            let size = max_segment.max(1);
-            let count = data.chunks(size).count();
-            let mut segments: Vec<Node> = data
-                .chunks(size)
-                .enumerate()
-                .map(|(index, chunk)| {
-                    let last = index + 1 == count;
-                    let mut contents = vec![if last { unused } else { 0 }];
-                    contents.extend_from_slice(chunk);
-                    primitive(number::BIT_STRING, contents)
-                })
-                .collect();
-            if let Some(last) = segments.last_mut() {
-                last.content_labels = std::mem::take(&mut node.content_labels);
-            }
+            let mut segments = bit_string_segments(unused, data, max_segment);
+            move_labels_to_last(node, &mut segments);
             segment(node, segments, deviation.label());
             Ok(())
         }
+        BitStringDeviation::MissingInitialOctet => {
+            rewrite_contents(node, Vec::new(), deviation.label())
+        }
+        BitStringDeviation::UnusedInNonFinalSegment {
+            max_segment,
+            unused: first_unused,
+        } if unused <= 7 && (1..=7).contains(&first_unused) && data.len() > max_segment.max(1) => {
+            let mut segments = bit_string_segments(unused, data, max_segment);
+            move_labels_to_last(node, &mut segments);
+            if let Some(Body::Primitive(contents)) =
+                segments.first_mut().map(|first| &mut first.body)
+            {
+                if let Some(initial) = contents.first_mut() {
+                    *initial = first_unused;
+                }
+                if let Some(last) = contents.last_mut() {
+                    *last = clear_low_bits(*last, first_unused);
+                }
+            }
+            if let Some(first) = segments.first_mut() {
+                first.content_labels.push(deviation.label());
+            }
+            segment(node, segments, BIT_STRING_CONSTRUCTED);
+            Ok(())
+        }
         _ => Err(DeviationError::NotApplicable),
+    }
+}
+
+/// The primitive segments of the constructed form of a BIT STRING whose
+/// unused-bits octet is `unused`: `data` in chunks of at most
+/// `max_segment` octets (at least one), the unused bits in the last.
+fn bit_string_segments(unused: u8, data: &[u8], max_segment: usize) -> Vec<Node> {
+    let size = max_segment.max(1);
+    let count = data.chunks(size).count();
+    data.chunks(size)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let last = index + 1 == count;
+            let mut contents = vec![if last { unused } else { 0 }];
+            contents.extend_from_slice(chunk);
+            primitive(number::BIT_STRING, contents)
+        })
+        .collect()
+}
+
+/// Moves the content labels of `node`, which describe the unused bits, to
+/// the last of its `segments`.
+fn move_labels_to_last(node: &mut Node, segments: &mut [Node]) {
+    if let Some(last) = segments.last_mut() {
+        last.content_labels = std::mem::take(&mut node.content_labels);
     }
 }
 
@@ -920,6 +988,73 @@ mod tests {
         assert_eq!(node.content_labels, [BIT_STRING_CONSTRUCTED]);
         assert_eq!(BIT_STRING_CONSTRUCTED.kind, LabelKind::BerNotDer);
         assert_eq!(node.tag.class, Class::Universal);
+    }
+
+    #[test]
+    fn missing_initial_octet_empties_the_contents() {
+        let mut node = bit_string_with(&[0xF0], 4, BitStringDeviation::NonZeroPadding).unwrap();
+        deviate_bit_string(&mut node, BitStringDeviation::MissingInitialOctet).unwrap();
+        assert_eq!(der(&node), [0x03, 0x00]);
+        assert_eq!(node.content_labels, [BIT_STRING_MISSING_INITIAL_OCTET]);
+        assert_eq!(
+            deviate_bit_string(&mut node, BitStringDeviation::MissingInitialOctet),
+            Err(DeviationError::NotApplicable)
+        );
+    }
+
+    #[test]
+    fn unused_bits_in_a_non_final_segment_are_labeled_on_that_segment() {
+        let node = bit_string_with(
+            &[0xFF, 0x02, 0x03],
+            4,
+            BitStringDeviation::UnusedInNonFinalSegment {
+                max_segment: 1,
+                unused: 3,
+            },
+        )
+        .unwrap();
+        // The first segment claims three unused bits, which are cleared.
+        assert_eq!(
+            der(&node),
+            [
+                0x23, 0x0C, 0x03, 0x02, 0x03, 0xF8, 0x03, 0x02, 0x00, 0x02, 0x03, 0x02, 0x04, 0x00
+            ]
+        );
+        assert_eq!(node.content_labels, [BIT_STRING_CONSTRUCTED]);
+        let Body::Constructed(segments) = &node.body else {
+            panic!("constructed");
+        };
+        assert_eq!(segments[0].content_labels, [BIT_STRING_UNUSED_IN_NON_FINAL]);
+        assert!(segments[1].content_labels.is_empty());
+        for (data, deviation) in [
+            (
+                &[0x01][..],
+                BitStringDeviation::UnusedInNonFinalSegment {
+                    max_segment: 1,
+                    unused: 3,
+                },
+            ),
+            (
+                &[0x01, 0x02][..],
+                BitStringDeviation::UnusedInNonFinalSegment {
+                    max_segment: 1,
+                    unused: 0,
+                },
+            ),
+            (
+                &[0x01, 0x02][..],
+                BitStringDeviation::UnusedInNonFinalSegment {
+                    max_segment: 1,
+                    unused: 8,
+                },
+            ),
+        ] {
+            assert_eq!(
+                bit_string_with(data, 0, deviation),
+                Err(DeviationError::NotApplicable),
+                "{data:?} {deviation:?}"
+            );
+        }
     }
 
     #[test]

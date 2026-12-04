@@ -49,7 +49,7 @@
 use std::ops::Range;
 
 use super::content::{
-    FORM_WRONG_FOR_TYPE, Form, STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact,
+    Form, STRING_WRONG_SEGMENT_TYPE, bit_string_segment, constructed_fact, form_fact,
     is_octet_segmented, needs_joined, primitive_facts, universal_form,
 };
 use super::encoding::{ConstructedBit, Encoding, Order};
@@ -1028,11 +1028,10 @@ impl Parser<'_> {
         // Reported whatever the body is, so it comes before the cases that
         // skip a node's content.
         for node in &mut self.nodes {
-            let wrong_form = node.tag.class == Class::Universal
-                && universal_form(node.tag.number)
-                    .is_some_and(|form| (form == Form::Constructed) != node.tag.constructed);
-            if wrong_form && node.kind != ParsedKind::Raw {
-                node.facts.push(FORM_WRONG_FOR_TYPE);
+            if node.kind != ParsedKind::Raw
+                && let Some(fact) = form_fact(&node.tag, node.tag.constructed)
+            {
+                node.facts.push(fact);
             }
         }
         let mut inside = vec![false; self.nodes.len()];
@@ -1520,6 +1519,16 @@ mod tests {
                 BitStringDeviation::Constructed { max_segment: 2 },
             )
             .expect("ok"),
+            bit_string_with(&[0xAA], 3, BitStringDeviation::MissingInitialOctet).expect("ok"),
+            bit_string_with(
+                &[0xFF, 2, 3, 4, 5],
+                2,
+                BitStringDeviation::UnusedInNonFinalSegment {
+                    max_segment: 2,
+                    unused: 3,
+                },
+            )
+            .expect("ok"),
         ]);
         let strings = [
             (utf8("abc"), StringDeviation::Constructed { max_segment: 2 }),
@@ -1546,6 +1555,14 @@ mod tests {
                 StringDeviation::OutsideAlphabet,
             ),
             (printable(b"abc"), StringDeviation::EmbeddedNul),
+            (
+                printable(b"abc"),
+                StringDeviation::WrongSegmentType { max_segment: 2 },
+            ),
+            (
+                utf8("abc"),
+                StringDeviation::WrongSegmentType { max_segment: 1 },
+            ),
         ];
         nodes.extend(
             strings
@@ -1560,6 +1577,7 @@ mod tests {
             TimeDeviation::UtcFraction,
             TimeDeviation::Hour24,
             TimeDeviation::Second60,
+            TimeDeviation::Malformed,
         ];
         nodes.extend(utc.map(|d| utc_time_with(&t, d).expect("applies")));
         let generalized = [
@@ -1570,6 +1588,7 @@ mod tests {
             TimeDeviation::TrailingFractionZero,
             TimeDeviation::CommaSeparator,
             TimeDeviation::Hour24,
+            TimeDeviation::Malformed,
         ];
         nodes.extend(generalized.map(|d| generalized_time_with(&t, d).expect("applies")));
         nodes
@@ -3111,7 +3130,7 @@ mod tests {
             all.extend(labels.iter().map(|(_, label)| label.id));
             assert_bytes_labels_covered(node);
         }
-        assert_eq!(all.len(), 30, "{all:?}");
+        assert_eq!(all.len(), 34, "{all:?}");
     }
 
     #[test]
