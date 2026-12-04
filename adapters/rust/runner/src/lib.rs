@@ -127,6 +127,23 @@ impl Driver for SubprocessDriver {
     }
 }
 
+/// Whether x509-cert can read the conforming forms of `der`. It cannot
+/// read a UniversalString value (a finding of M16: RFC 5280 4.1.2.4 lets
+/// an issuer keep the type), so a case with one splits x509-cert from the
+/// other targets whatever else it holds; `conforming_forms_x509_cert_\
+/// cannot_read_are_rejected` in x509-cert's tests pins it. Tests that
+/// expect no split skip such cases for x509-cert alone. A tree the reader
+/// of `certfuzz::asn1` cannot read counts as readable.
+#[must_use]
+pub fn x509_cert_reads(der: &[u8]) -> bool {
+    let Ok(parsed) = certfuzz::asn1::parse(der, certfuzz::asn1::Limits::default()) else {
+        return true;
+    };
+    !parsed.nodes().iter().any(|n| {
+        n.tag.class == certfuzz::asn1::Class::Universal && !n.tag.constructed && n.tag.number == 28
+    })
+}
+
 /// The differential over the adapters of [`factories`].
 ///
 /// # Errors
@@ -1421,8 +1438,24 @@ mod tests {
 
     #[test]
     fn a_small_run_reports_every_target() {
+        // The first run of four conforming cases that x509-cert can read
+        // ([`x509_cert_reads`]), so that no target may split.
+        let profile =
+            profile_from_config("rfc5280;subject=ed25519;issuer=ed25519;violations=never")
+                .expect("a profile");
+        let seed = (1..=200)
+            .find(|&seed| {
+                let pool = KeyPool::new(seed);
+                (seed..seed + 4).all(|case| {
+                    profile
+                        .generate(&mut TestCase::random(case, Budget::default()), &pool)
+                        .is_ok_and(|c| x509_cert_reads(&c.der))
+                })
+            })
+            .expect("no run of four readable cases from seeds 1 to 200");
         let options = Options {
             cases: 4,
+            seed,
             violations: "never".to_owned(),
             ..Options::default()
         };
@@ -1432,6 +1465,9 @@ mod tests {
         let text = render(&options, &report, false);
         assert!(text.contains("4 cases"), "{text}");
         assert!(text.contains("x509-parser"), "{text}");
+        // Conforming cases may split (x509-cert reads no UniversalString),
+        // but never crash or break the contract.
+        assert!(text.contains("divergences: "), "{text}");
         assert!(text.contains("divergences: 0 groups"), "{text}");
     }
 

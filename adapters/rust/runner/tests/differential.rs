@@ -4,6 +4,7 @@
 //! violations, must find the splits that review found by hand
 //! (`docs/design/findings.md`) among the ones the generator can make.
 
+use certfuzz::asn1::{Class, Limits, parse};
 use certfuzz::diff::{CaseResult, Finding, Kind, Observed, Report};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
@@ -55,15 +56,37 @@ fn run_entry(kind: KeyKind, label: &str, cases: u64) -> Report {
     run(kind, &format!("entry={}", entry_index(label)), cases)
 }
 
-/// What a target said: a verdict, or something else (not asked, a crash).
+/// What a target said: a verdict, or something else (not asked, a crash),
+/// or, for x509-cert on a case it cannot read ([`x509_cert_reads`]), a
+/// rejection that says nothing about the deviation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said {
     Accept,
     Reject,
     Other,
+    Gap,
 }
 
-use Said::{Accept as A, Other as O, Reject as R};
+use Said::{Accept as A, Gap, Other as O, Reject as R};
+
+/// Whether `got` is `want`, where a [`Gap`] stands for any verdict.
+fn fits(got: [Said; 3], want: [Said; 3]) -> bool {
+    got.iter().zip(want).all(|(&g, w)| g == Gap || g == w)
+}
+
+/// The most of a set of cases x509-cert may be unable to read: one in
+/// five. The generator draws such a case at most one time in twenty (on
+/// 5000 Ed25519 seeds, 2.6% have a UniversalString and 2.7% a time before
+/// 1970, 5.3% either); a predicate that matches too much fails the test
+/// instead of emptying it.
+const MAX_GAPS: (usize, usize) = (1, 5);
+
+fn assert_few_gaps(gaps: usize, cases: usize, at: &str) {
+    assert!(
+        gaps * MAX_GAPS.1 <= cases * MAX_GAPS.0,
+        "{at}: x509-cert cannot read {gaps} of {cases} cases"
+    );
+}
 
 fn said(observed: &Observed) -> Said {
     match observed {
@@ -84,14 +107,25 @@ fn verify_of(result: &CaseResult) -> [Said; 3] {
     [0, 1, 2].map(|i| result.targets[i].verify.as_ref().map_or(O, said))
 }
 
-/// `cases` cases of seeds 1.. of the profile with the violation `entry=N`, with
-/// what the targets said.
-fn forced(kind: KeyKind, entry: usize, cases: u64) -> Vec<(Case, CaseResult)> {
-    let name = kind.config_name();
-    let config = format!("rfc5280;subject={name};issuer={name};violations=entry={entry}");
-    let profile = profile_from_config(&config).expect("a profile");
+/// Whether x509-cert can read the conforming forms of `der`: it has no
+/// UniversalString, so a case with one splits whatever its violation
+/// (x509-cert's tests/adapter.rs pins it). A tree the reader of
+/// `certfuzz::asn1` cannot read counts as readable.
+fn x509_cert_reads(der: &[u8]) -> bool {
+    let Ok(parsed) = parse(der, Limits::default()) else {
+        return true;
+    };
+    !parsed
+        .nodes()
+        .iter()
+        .any(|n| n.tag.class == Class::Universal && !n.tag.constructed && n.tag.number == 28)
+}
+
+/// The cases of seeds `seeds` of `config`, with what the targets said.
+fn generated(config: &str, seeds: std::ops::RangeInclusive<u64>) -> Vec<(Case, CaseResult)> {
+    let profile = profile_from_config(config).expect("a profile");
     let pool = KeyPool::new(1);
-    let made: Vec<Case> = (1..=cases)
+    let made: Vec<Case> = seeds
         .filter_map(|seed| {
             profile
                 .generate(&mut TestCase::random(seed, Budget::default()), &pool)
@@ -104,22 +138,39 @@ fn forced(kind: KeyKind, entry: usize, cases: u64) -> Vec<(Case, CaseResult)> {
     made.into_iter().zip(results).collect()
 }
 
+/// `cases` cases of seeds 1.. of the profile with the violation `entry=N`,
+/// with what the targets said.
+fn forced(kind: KeyKind, entry: usize, cases: u64) -> Vec<(Case, CaseResult)> {
+    let name = kind.config_name();
+    let config = format!("rfc5280;subject={name};issuer={name};violations=entry={entry}");
+    generated(&config, 1..=cases)
+}
+
 /// What the three targets said to every case that has `label` at a node whose
-/// path satisfies `at`, as `(parse, verify)`, without repeats.
+/// path satisfies `at`, as `(parse, verify)`, without repeats. On a case
+/// x509-cert cannot read, it must reject the parse, and it says [`Gap`].
 fn said_at(
     cases: &[(Case, CaseResult)],
     label: &str,
     at: impl Fn(&[usize]) -> bool,
 ) -> Vec<([Said; 3], [Said; 3])> {
     let mut found = Vec::new();
+    let (mut matched, mut gaps) = (0, 0);
     for (case, result) in cases {
         if case.labels.iter().any(|(p, l)| l.id == label && at(&p.0)) {
-            let said = (parse_of(result), verify_of(result));
-            if !found.contains(&said) {
-                found.push(said);
+            let (mut parse, mut verify) = (parse_of(result), verify_of(result));
+            matched += 1;
+            if !x509_cert_reads(&case.der) {
+                gaps += 1;
+                assert_eq!(parse[2], R, "{label}: x509-cert read a case it cannot");
+                (parse[2], verify[2]) = (Gap, Gap);
+            }
+            if !found.contains(&(parse, verify)) {
+                found.push((parse, verify));
             }
         }
     }
+    assert_few_gaps(gaps, matched, label);
     found
 }
 
@@ -260,7 +311,7 @@ fn assert_encoding_splits(kind: KeyKind) {
     let said = said_at(&trailing, label, |p| p.is_empty());
     assert!(!said.is_empty(), "{at}: no X1 case");
     assert!(
-        said.iter().all(|(parse, _)| *parse == [R, A, R]),
+        said.iter().all(|(parse, _)| fits(*parse, [R, A, R])),
         "{at} X1 {said:?}"
     );
     // X2: octets after the last element of a Name or an SPKI. x509-parser
@@ -269,7 +320,7 @@ fn assert_encoding_splits(kind: KeyKind) {
         let said = said_at(&trailing, label, |p| is(p, &field));
         assert!(!said.is_empty(), "{at}: no X2 case at the {what}");
         assert!(
-            said.iter().all(|(parse, _)| *parse == [A, A, R]),
+            said.iter().all(|(parse, _)| fits(*parse, [A, A, R])),
             "{at} X2 {what} {said:?}"
         );
     }
@@ -293,7 +344,8 @@ fn assert_encoding_splits(kind: KeyKind) {
         "{at} X3 {said:?}"
     );
     assert!(
-        said.iter().all(|(parse, _)| parse[0] == R && parse[2] == R),
+        said.iter()
+            .all(|(parse, _)| parse[0] == R && matches!(parse[2], R | Gap)),
         "{at} X3 {said:?}"
     );
 
@@ -302,7 +354,7 @@ fn assert_encoding_splits(kind: KeyKind) {
     let said = said_at(&empty, "pki.extensions.empty", |_| true);
     assert!(!said.is_empty(), "{at}: no X5 case");
     assert!(
-        said.iter().all(|(parse, _)| *parse == [A, A, A]),
+        said.iter().all(|(parse, _)| fits(*parse, [A, A, A])),
         "{at} X5 {said:?}"
     );
 
@@ -319,7 +371,7 @@ fn assert_encoding_splits(kind: KeyKind) {
         let said = said_at(&cases, label, |p| is(p, &SERIAL));
         assert!(!said.is_empty(), "{at}: no X6 case for {id}");
         assert!(
-            said.iter().all(|(parse, _)| *parse == [A, A, R]),
+            said.iter().all(|(parse, _)| fits(*parse, [A, A, R])),
             "{at} X6 {id} {said:?}"
         );
     }
@@ -330,7 +382,7 @@ fn assert_encoding_splits(kind: KeyKind) {
         let said = said_at(&high, "asn1.tag.high-form-low-number", |p| is(p, &field));
         assert!(!said.is_empty(), "{at}: no X7 case at the {what}");
         assert!(
-            said.iter().any(|(parse, _)| *parse == [R, A, R]),
+            said.iter().any(|(parse, _)| fits(*parse, [R, A, R])),
             "{at} X7 {what} {said:?}"
         );
     }
@@ -341,7 +393,7 @@ fn assert_encoding_splits(kind: KeyKind) {
     let said = said_at(&times, "asn1.time.missing-seconds", |_| true);
     assert!(!said.is_empty(), "{at}: no X8 case");
     assert!(
-        said.iter().all(|(parse, _)| *parse == [A, A, R]),
+        said.iter().all(|(parse, _)| fits(*parse, [A, A, R])),
         "{at} X8 {said:?}"
     );
 
@@ -350,7 +402,7 @@ fn assert_encoding_splits(kind: KeyKind) {
     let said = said_at(&booleans, "asn1.boolean.non-ff-true", |_| true);
     assert!(!said.is_empty(), "{at}: no X9 case");
     assert!(
-        said.iter().all(|(parse, _)| *parse == [R, A, R]),
+        said.iter().all(|(parse, _)| fits(*parse, [R, A, R])),
         "{at} X9 {said:?}"
     );
 }
@@ -426,16 +478,35 @@ fn rediscovers_the_algorithm_splits() {
 fn conforming_certificates_verify_against_the_recorded_issuer_key() {
     for kind in kinds() {
         let at = kind.config_name();
-        let report = run(kind, "never", 40);
-        assert_eq!(
-            report.groups.len(),
-            0,
-            "{at}: {:?}",
-            report.groups.keys().collect::<Vec<_>>()
-        );
-        for t in &report.targets[1..] {
-            assert_eq!(t.parse.accept, report.cases, "{at} {}", t.target);
-            assert_eq!(t.verify.accept, report.cases, "{at} {}", t.target);
+        let config = format!("rfc5280;subject={at};issuer={at};violations=never");
+        let cases = generated(&config, 1..=40);
+        assert_eq!(cases.len(), 40, "{at}");
+        let mut report = Report::new(&differential().expect("handshakes are valid").names());
+        let mut gaps = 0;
+        for (case, result) in &cases {
+            report.add(result);
+            let (parse, verify) = (parse_of(result), verify_of(result));
+            // webpki has no verify.
+            assert_eq!(
+                (parse[0], parse[1], verify[1]),
+                (A, A, A),
+                "{at}: {:?}",
+                case.choices
+            );
+            if x509_cert_reads(&case.der) {
+                assert_eq!((parse[2], verify[2]), (A, A), "{at}: {:?}", case.choices);
+            } else {
+                gaps += 1;
+                assert_eq!(parse[2], R, "{at}: {:?}", case.choices);
+            }
+        }
+        assert_few_gaps(gaps, cases.len(), &at);
+        // No field mismatch, and no split but x509-cert alone rejecting.
+        for (key, group) in &report.groups {
+            assert!(matches!(key.kind, Kind::Split(_)), "{at}: {key:?}");
+            for (_, finding) in group.partitions.values() {
+                assert_eq!(class(finding, 1), [CERT], "{at}: {key:?}");
+            }
         }
     }
 }

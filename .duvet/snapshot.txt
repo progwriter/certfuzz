@@ -61,6 +61,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    name (DN).
     TEXT[test]:    RelativeDistinguishedName ::=
     TEXT[test]:      SET SIZE (1..MAX) OF AttributeTypeAndValue
+    TEXT[implementation]: CAs
+    TEXT[implementation]:    conforming to this profile MUST use either the PrintableString or
+    TEXT[implementation]:    UTF8String encoding of DirectoryString, with two exceptions.  When
+    TEXT[implementation]:    CAs have previously issued certificates with issuer fields with
+    TEXT[implementation]:    attributes encoded using TeletexString, BMPString, or
+    TEXT[implementation]:    UniversalString, then the CA MAY continue to use these encodings of
+    TEXT[implementation]:    the DirectoryString to preserve backward compatibility.
 
   SECTION: [Validity](#section-4.1.2.5)
     TEXT[implementation,test]:    CAs conforming to this profile MUST always encode certificate
@@ -263,6 +270,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    If either (1) the value of explicit_policy variable is greater than
     TEXT[test]:    zero or (2) the valid_policy_tree is not NULL, then path processing
     TEXT[test]:    has succeeded.
+
+  SECTION: [Explicitly Tagged Module, 1988 Syntax](#appendix-A.1)
+    TEXT[implementation]: ub-common-name INTEGER ::= 64
+    TEXT[implementation]: ub-locality-name INTEGER ::= 128
+    TEXT[implementation]: ub-state-name INTEGER ::= 128
+    TEXT[implementation]: ub-organization-name INTEGER ::= 64
+    TEXT[implementation]: ub-organizational-unit-name INTEGER ::= 64
+    TEXT[implementation]: ub-serial-number INTEGER ::= 64
+    TEXT[implementation]: ub-emailaddress-length INTEGER ::= 255
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
   SECTION: [Unrestricted Algorithm Identifier and Parameters](#section-2.1.1)

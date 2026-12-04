@@ -304,14 +304,63 @@ fn tag(class: Class, constructed: bool, number: u32) -> Tag {
     }
 }
 
+/// The extensions of the base certificate, in order: basicConstraints,
+/// keyUsage, extKeyUsage, subjectKeyIdentifier, authorityKeyIdentifier,
+/// nameConstraints, authorityInfoAccess and the opaque private one, the
+/// rows of X4 in the `X_*` tables (as in webpki's behaviours test).
+const BASE_EXTENSIONS: &[&[u8]] = &[
+    &[0x55, 0x1d, 0x13],
+    &[0x55, 0x1d, 0x0f],
+    &[0x55, 0x1d, 0x25],
+    &[0x55, 0x1d, 0x0e],
+    &[0x55, 0x1d, 0x23],
+    &[0x55, 0x1d, 0x1e],
+    &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01],
+    &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x01],
+];
+
+/// The OID contents of each extension of `tree`, none if it has no
+/// extensions.
+fn extensions_of(tree: &mut Node) -> Vec<Vec<u8>> {
+    let Body::Constructed(tbs) = &at(tree, &[0]).body else {
+        return Vec::new();
+    };
+    if tbs.len() < 8 {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for extension in children(tree, &[0, 7, 0]) {
+        let Body::Constructed(parts) = &extension.body else {
+            panic!("extension");
+        };
+        let Body::Primitive(oid) = &parts[0].body else {
+            panic!("oid");
+        };
+        ids.push(oid.clone());
+    }
+    ids
+}
+
+/// The tree of the conforming Ed25519 certificate of the first seed from 1
+/// on with [`BASE_EXTENSIONS`], so that the inputs stay the same whatever
+/// else a change to generation does to the seeds.
+fn base() -> Node {
+    let pool = KeyPool::new(POOL_SEED);
+    (1..10_000)
+        .map(|seed| {
+            let (case, _) = conforming(&pool, KeyKind::Ed25519, seed);
+            parse(&case.der, Limits::default())
+                .expect("parses")
+                .to_node()
+                .expect("one root")
+        })
+        .find(|tree| extensions_of(&mut tree.clone()) == BASE_EXTENSIONS)
+        .expect("no certificate with the base extensions in seeds 1 to 9999")
+}
+
 /// A conforming Ed25519 certificate's tree, edited and re-encoded.
 fn edited(edit: impl FnOnce(&mut Node)) -> Vec<u8> {
-    let pool = KeyPool::new(POOL_SEED);
-    let (case, _) = conforming(&pool, KeyKind::Ed25519, 1);
-    let mut tree = parse(&case.der, Limits::default())
-        .expect("parses")
-        .to_node()
-        .expect("one root");
+    let mut tree = base();
     edit(&mut tree);
     encode(&tree, &EncodeLimits::default()).expect("encodes")
 }
@@ -340,23 +389,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The OID contents of each extension of the base certificate.
 fn extension_ids() -> Vec<Vec<u8>> {
-    let pool = KeyPool::new(POOL_SEED);
-    let (case, _) = conforming(&pool, KeyKind::Ed25519, 1);
-    let mut tree = parse(&case.der, Limits::default())
-        .expect("parses")
-        .to_node()
-        .expect("one root");
-    let mut ids = Vec::new();
-    for extension in children(&mut tree, &[0, 7, 0]) {
-        let Body::Constructed(parts) = &extension.body else {
-            panic!("extension");
-        };
-        let Body::Primitive(oid) = &parts[0].body else {
-            panic!("oid");
-        };
-        ids.push(oid.clone());
-    }
-    ids
+    extensions_of(&mut base())
 }
 
 /// Every (behaviour, variant, input) triple.

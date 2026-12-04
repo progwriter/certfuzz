@@ -52,23 +52,59 @@ const CERTIFICATE: SpanLabel = SpanLabel::from_name("pki.certificate");
 /// documentation, so that no profile or vendor gives it a meaning.
 pub(super) const OPAQUE_EXTENSION: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 1];
 
-/// The attribute types names are drawn from.
-const ATTRIBUTES: &[Arcs] = &[
-    oid::COMMON_NAME,
-    oid::COUNTRY_NAME,
-    oid::ORGANIZATION_NAME,
-    oid::ORGANIZATIONAL_UNIT_NAME,
-    oid::LOCALITY_NAME,
-    oid::STATE_OR_PROVINCE_NAME,
-    oid::SERIAL_NUMBER,
-    oid::DOMAIN_COMPONENT,
-    oid::EMAIL_ADDRESS,
-    oid::JURISDICTION_COUNTRY,
+/// The attribute types names are drawn from, each with the most characters
+/// its value may have: the upper bound of RFC 5280 appendix A.1 where it
+/// gives one, 63 for domainComponent (a DNS label), the bound of
+/// X520LocalityName and X520StateOrProvinceName for the jurisdiction
+/// attributes, which the EV Guidelines give their syntax, and 32 for the
+/// X.520 attributes that RFC 5280 does not define, which is below their
+/// X.520 bounds.
+const ATTRIBUTES: &[(Arcs, usize)] = &[
+    //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+    //= type=implementation
+    //# ub-common-name INTEGER ::= 64
+    //# ub-locality-name INTEGER ::= 128
+    //# ub-state-name INTEGER ::= 128
+    //# ub-organization-name INTEGER ::= 64
+    //# ub-organizational-unit-name INTEGER ::= 64
+    (oid::COMMON_NAME, 64),
+    (oid::COUNTRY_NAME, 2),
+    (oid::ORGANIZATION_NAME, 64),
+    (oid::ORGANIZATIONAL_UNIT_NAME, 64),
+    (oid::LOCALITY_NAME, 128),
+    (oid::STATE_OR_PROVINCE_NAME, 128),
+    //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+    //= type=implementation
+    //# ub-serial-number INTEGER ::= 64
+    (oid::SERIAL_NUMBER, 64),
+    (oid::DOMAIN_COMPONENT, 63),
+    //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+    //= type=implementation
+    //# ub-emailaddress-length INTEGER ::= 255
+    (oid::EMAIL_ADDRESS, 255),
+    (oid::JURISDICTION_COUNTRY, 2),
+    (oid::STREET_ADDRESS, 32),
+    (oid::BUSINESS_CATEGORY, 32),
+    (oid::POSTAL_CODE, 32),
+    (oid::ORGANIZATION_IDENTIFIER, 32),
+    (oid::JURISDICTION_LOCALITY, 128),
+    (oid::JURISDICTION_STATE_OR_PROVINCE, 128),
 ];
 
 /// Characters that every string type of an attribute can hold.
 pub(super) const ALPHABET: &[u8] =
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// Characters outside ASCII but inside the Basic Multilingual Plane, from
+/// Latin-1, Greek, Cyrillic, CJK and Hangul; `ß` and `Ω` fold differently
+/// under case-insensitive comparison.
+const BMP_CHARACTERS: &[char] = &[
+    '\u{e9}', '\u{df}', '\u{3a9}', '\u{416}', '\u{4e2d}', '\u{65e5}', '\u{ac00}',
+];
+
+/// Characters outside the Basic Multilingual Plane, which a BMPString
+/// cannot hold: an emoji, a Gothic letter and a CJK extension B ideograph.
+const ASTRAL_CHARACTERS: &[char] = &['\u{1f600}', '\u{10348}', '\u{20000}'];
 
 pub(super) fn text(
     len: std::ops::RangeInclusive<usize>,
@@ -84,44 +120,169 @@ pub(super) fn text(
     })
 }
 
-fn attribute() -> impl Generator<Attribute> {
-    labeled(ATTRIBUTE, |tc: &mut TestCase| {
+/// Text of `len` characters of [`ALPHABET`] and `extra`, drawn as one byte
+/// string, so that a long value costs one choice instead of two per
+/// character.
+fn wide_text(
+    tc: &mut TestCase,
+    len: std::ops::RangeInclusive<usize>,
+    extra: &[&'static [char]],
+) -> Result<String, Stop> {
+    let alphabet: Vec<char> = ALPHABET
+        .iter()
+        .map(|&b| char::from(b))
+        .chain(extra.iter().flat_map(|chars| chars.iter().copied()))
+        .collect();
+    Ok(bytes(len)
+        .draw(tc)?
+        .into_iter()
+        .filter_map(|b| alphabet.get(usize::from(b) % alphabet.len()))
+        .collect())
+}
+
+/// The string types of the DirectoryString values of a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Strings {
+    /// UTF8String or PrintableString, drawn per value, as RFC 5280 asks.
+    Modern,
+    /// One of the types RFC 5280 leaves to CAs that used them before, for
+    /// every value of the name.
+    Legacy(StringType),
+}
+
+/// The [`Strings`] of an issuer's name: one time in fifty each, all of its
+/// DirectoryString values are TeletexString, BMPString or
+/// UniversalString. Shrinks to [`Strings::Modern`].
+fn issuer_strings(tc: &mut TestCase) -> Result<Strings, Stop> {
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4
+    //= type=implementation
+    //# CAs
+    //# conforming to this profile MUST use either the PrintableString or
+    //# UTF8String encoding of DirectoryString, with two exceptions.  When
+    //# CAs have previously issued certificates with issuer fields with
+    //# attributes encoded using TeletexString, BMPString, or
+    //# UniversalString, then the CA MAY continue to use these encodings of
+    //# the DirectoryString to preserve backward compatibility.
+    Ok(match integers(0..=49).draw(tc)? {
+        47 => Strings::Legacy(StringType::Teletex),
+        48 => Strings::Legacy(StringType::Bmp),
+        49 => Strings::Legacy(StringType::Universal),
+        _ => Strings::Modern,
+    })
+}
+
+/// A value of at most `upper` characters for `string_type`: seven times in
+/// ten 1 to 12 letters and digits, else a longer value, a value of exactly
+/// `upper` characters, or, for the types that hold all of Unicode (BMPString
+/// only its first plane), a value with characters outside ASCII. A
+/// TeletexString stays ASCII, since what its other octets mean is up to the
+/// reader (RFC 5280 8). Shrinks to `a`.
+fn attribute_value(
+    tc: &mut TestCase,
+    string_type: StringType,
+    upper: usize,
+) -> Result<String, Stop> {
+    let short = 12.min(upper);
+    let unicode: &[&'static [char]] = match string_type {
+        StringType::Utf8 | StringType::Universal => &[BMP_CHARACTERS, ASTRAL_CHARACTERS],
+        StringType::Bmp => &[BMP_CHARACTERS],
+        _ => &[],
+    };
+    match integers(0..=9).draw(tc)? {
+        7 if upper > short + 1 => wide_text(tc, short + 1..=upper - 1, &[]),
+        8 => wide_text(tc, upper..=upper, &[]),
+        9 if !unicode.is_empty() => wide_text(tc, 1..=upper, unicode),
+        _ => text(1..=short, ALPHABET).draw(tc),
+    }
+}
+
+fn attribute(strings: Strings) -> impl Generator<Attribute> {
+    labeled(ATTRIBUTE, move |tc: &mut TestCase| {
         let last = u64::try_from(ATTRIBUTES.len() - 1).expect("a short list");
         let index = integers(0..=last).draw(tc)?;
-        let oid = usize::try_from(index)
+        let (oid, upper) = usize::try_from(index)
             .ok()
             .and_then(|i| ATTRIBUTES.get(i))
             .copied()
             .ok_or_else(|| tc.reject())?;
+        let preferred = preferred_string_type(oid);
+        // Only DirectoryString attributes may be of several types; the
+        // others (X520countryName, X520SerialNumber, jurisdictionCountry,
+        // the IA5String ones) have just one, and a different type would
+        // break the schema without a label.
+        let string_type = match strings {
+            _ if preferred != StringType::Utf8 => preferred,
+            Strings::Legacy(legacy) => legacy,
+            Strings::Modern if booleans().draw(tc)? => StringType::Printable,
+            Strings::Modern => StringType::Utf8,
+        };
         let country = oid == self::oid::COUNTRY_NAME || oid == self::oid::JURISDICTION_COUNTRY;
         let value = if country {
             text(2..=2, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ").draw(tc)?
         } else {
-            text(1..=12, ALPHABET).draw(tc)?
-        };
-        let preferred = preferred_string_type(oid);
-        // Only DirectoryString attributes may be either type; the others
-        // (X520countryName, X520SerialNumber, jurisdictionCountry, the
-        // IA5String ones) have just one, and a different type would break
-        // the schema without a label.
-        let string_type = if preferred == StringType::Utf8 && booleans().draw(tc)? {
-            StringType::Printable
-        } else {
-            preferred
+            attribute_value(tc, string_type, upper)?
         };
         Ok(Attribute::with_type(oid, string_type, &value))
     })
 }
 
-/// Names of one to four RDNs of one or two attributes each, so that the
-/// simplest name is `CN=a`.
+/// `name` with each value of a legacy DirectoryString type
+/// (TeletexString, BMPString, UniversalString) as a UTF8String of the same
+/// text.
+fn without_legacy_strings(name: &Name) -> Name {
+    let rdns = name.0.iter().map(|rdn| {
+        let attributes = rdn.attributes().iter().map(|a| {
+            let legacy = matches!(
+                a.string_type,
+                StringType::Teletex | StringType::Bmp | StringType::Universal
+            );
+            let string_type = if legacy {
+                StringType::Utf8
+            } else {
+                a.string_type
+            };
+            Attribute {
+                string_type,
+                ..a.clone()
+            }
+        });
+        Rdn::new(attributes.collect()).expect("an RDN of an RDN's attributes is not empty")
+    });
+    Name(rdns.collect())
+}
+
+/// Names of one to four RDNs of one to three attributes of distinct types
+/// each, whose DirectoryString values are UTF8String or PrintableString,
+/// so that the simplest name is `CN=a`: the names of [`names`] without the
+/// types only an issuer may use.
+pub fn plain_names() -> impl Generator<Name> {
+    crate::engine::map(names(), |name| without_legacy_strings(&name))
+}
+
+/// Names as an issuer may have them: one to four RDNs of one to three
+/// attributes of distinct types each, whose DirectoryString values are
+/// UTF8String or PrintableString, or, one time in fifty each, all
+/// TeletexString, BMPString or UniversalString, so that the simplest name
+/// is `CN=a`. An attribute whose type is already in
+/// its RDN is dropped, since an RDN holds one value of each type (X.501).
+/// Only the issuer and a CA's subject take them (RFC 5280 4.1.2.4); other
+/// names come from [`plain_names`].
 pub fn names() -> impl Generator<Name> {
     labeled(NAME, |tc: &mut TestCase| {
-        let rdn = labeled(RDN, vec(1..=2, attribute()));
+        let strings = issuer_strings(tc)?;
+        let rdn = labeled(RDN, vec(1..=3, attribute(strings)));
         let rdns = vec(1..=4, rdn).draw(tc)?;
         let rdns = rdns
             .into_iter()
-            .map(|attributes| Rdn::new(attributes).map_err(|_| Stop::Invalid))
+            .map(|attributes| {
+                let mut distinct: Vec<Attribute> = Vec::new();
+                for attribute in attributes {
+                    if !distinct.iter().any(|a| a.oid == attribute.oid) {
+                        distinct.push(attribute);
+                    }
+                }
+                Rdn::new(distinct).map_err(|_| Stop::Invalid)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Name(rdns))
     })
@@ -313,7 +474,7 @@ pub fn general_names() -> impl Generator<GeneralName> {
         let host = host_name().draw(tc)?;
         let local = text(1..=8, ALPHABET).draw(tc)?;
         let octets = bytes(16..=16).draw(tc)?;
-        let name = names().draw(tc)?;
+        let name = plain_names().draw(tc)?;
         let ipv6 = booleans().draw(tc)?;
         Ok(match kind {
             0 => GeneralName::dns(&host),
@@ -349,7 +510,7 @@ pub fn authority_key_identifiers() -> impl Generator<AuthorityKeyIdentifier> {
     labeled(AUTHORITY_KEY_IDENTIFIER, |tc: &mut TestCase| {
         let key_id = bytes(20..=20).draw(tc)?;
         let with_issuer = booleans().draw(tc)?;
-        let issuer = names().draw(tc)?;
+        let issuer = plain_names().draw(tc)?;
         let serial = serials().draw(tc)?;
         Ok(AuthorityKeyIdentifier {
             key_id: Some(key_id),
@@ -424,7 +585,7 @@ fn subtrees() -> impl Generator<GeneralSubtree> {
     |tc: &mut TestCase| {
         let kind = integers(0..=4).draw(tc)?;
         let host = host_name().draw(tc)?;
-        let name = names().draw(tc)?;
+        let name = plain_names().draw(tc)?;
         let octets = bytes(16..=16).draw(tc)?;
         let ipv6 = booleans().draw(tc)?;
         let prefix = integers(0..=128).draw(tc)?;
@@ -627,6 +788,19 @@ pub fn tbs_parts(
                 }
             }
         }
+        // Only a CA's subject, the issuer of what it signs, keeps a legacy
+        // DirectoryString type (RFC 5280 4.1.2.4); a self-issued
+        // certificate's issuer name follows its subject.
+        let mut subject = subject;
+        if !basic.is_some_and(|b| b.ca) {
+            let plain = without_legacy_strings(&subject);
+            if issuer_name == subject {
+                issuer_name = plain.clone();
+                tbs.issuer = issuer_name.to_node();
+            }
+            subject = plain;
+            tbs.subject = subject.to_node();
+        }
         // A CA certificate has a subjectKeyIdentifier, and every certificate
         // that is not self-signed has an authorityKeyIdentifier with the
         // key identifier of its issuer's key (4.2.1.1, 4.2.1.2); self-signed
@@ -770,10 +944,26 @@ mod tests {
         assert!(multi_valued, "the generator never made a multi-valued RDN");
     }
 
+    /// The tag numbers of the DirectoryString values of `name`.
+    fn directory_tags(name: &Name) -> Vec<u32> {
+        name.0
+            .iter()
+            .flat_map(Rdn::attributes)
+            .filter(|a| preferred_string_type(&a.oid) == StringType::Utf8)
+            .map(|a| {
+                let node = a.to_node();
+                let Body::Constructed(parts) = &node.body else {
+                    panic!("a SEQUENCE");
+                };
+                parts[1].tag.number
+            })
+            .collect()
+    }
+
     #[test]
     fn attributes_use_the_string_type_their_schema_allows() {
-        let (mut utf8, mut printable_cn) = (false, false);
-        for seed in 0..SEEDS {
+        let mut directory = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS * 10 {
             let name = names().draw(&mut case(seed)).expect("draws");
             for attribute in name.0.iter().flat_map(Rdn::attributes) {
                 let node = attribute.to_node();
@@ -793,13 +983,131 @@ mod tests {
                 } else if [oid::DOMAIN_COMPONENT, oid::EMAIL_ADDRESS].contains(&oid) {
                     assert_eq!(tag, 22, "seed {seed}: {oid:?}");
                 } else {
-                    assert!([12, 19].contains(&tag), "seed {seed}: {oid:?}");
-                    utf8 |= tag == 12;
-                    printable_cn |= tag == 19;
+                    // UTF8String, PrintableString, TeletexString,
+                    // UniversalString, BMPString.
+                    assert!([12, 19, 20, 28, 30].contains(&tag), "seed {seed}: {oid:?}");
+                    directory.insert(tag);
                 }
             }
         }
-        assert!(utf8 && printable_cn, "a DirectoryString type never came up");
+        assert_eq!(
+            directory.into_iter().collect::<Vec<_>>(),
+            [12, 19, 20, 28, 30],
+            "a DirectoryString type never came up"
+        );
+    }
+
+    #[test]
+    fn a_name_has_one_legacy_string_type_or_none_and_plain_names_have_none() {
+        let mut legacy = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS * 10 {
+            let tags = directory_tags(&names().draw(&mut case(seed)).expect("draws"));
+            let old: std::collections::BTreeSet<u32> = tags
+                .iter()
+                .copied()
+                .filter(|t| ![12, 19].contains(t))
+                .collect();
+            assert!(old.len() <= 1, "seed {seed}: {tags:?}");
+            if !old.is_empty() {
+                assert!(
+                    tags.iter().all(|t| old.contains(t)),
+                    "seed {seed}: {tags:?}"
+                );
+            }
+            legacy.extend(old);
+            let plain = plain_names().draw(&mut case(seed)).expect("draws");
+            assert!(
+                directory_tags(&plain).iter().all(|t| [12, 19].contains(t)),
+                "seed {seed}: {plain:?}"
+            );
+        }
+        assert_eq!(legacy.into_iter().collect::<Vec<_>>(), [20, 28, 30]);
+    }
+
+    #[test]
+    fn attribute_values_reach_their_upper_bound_and_never_pass_it() {
+        let mut at_bound = std::collections::BTreeSet::new();
+        let mut between = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS * 10 {
+            let attribute = attribute(Strings::Modern)
+                .draw(&mut case(seed))
+                .expect("draws");
+            let &(_, upper) = ATTRIBUTES
+                .iter()
+                .find(|(oid, _)| *oid == attribute.oid.as_slice())
+                .expect("a known type");
+            let length = attribute.value.chars().count();
+            assert!((1..=upper).contains(&length), "seed {seed}: {attribute:?}");
+            if length == upper {
+                at_bound.insert(attribute.oid.clone());
+            } else if length > 12 {
+                between.insert(attribute.oid.clone());
+            }
+        }
+        assert_eq!(at_bound.len(), ATTRIBUTES.len(), "{at_bound:?}");
+        assert_eq!(between.len(), ATTRIBUTES.len() - 2, "{between:?}");
+    }
+
+    #[test]
+    fn country_values_stay_two_letter_printable_strings() {
+        for seed in 0..SEEDS * 10 {
+            let attribute = attribute(Strings::Modern)
+                .draw(&mut case(seed))
+                .expect("draws");
+            let oid = attribute.oid.as_slice();
+            if oid == oid::COUNTRY_NAME || oid == oid::JURISDICTION_COUNTRY {
+                assert_eq!(attribute.string_type, StringType::Printable);
+                assert_eq!(attribute.value.len(), 2, "seed {seed}");
+                assert!(attribute.value.bytes().all(|b| b.is_ascii_uppercase()));
+            }
+        }
+    }
+
+    #[test]
+    fn values_outside_ascii_come_only_in_the_unicode_string_types() {
+        let mut seen = std::collections::BTreeSet::new();
+        let all = [
+            Strings::Modern,
+            Strings::Legacy(StringType::Teletex),
+            Strings::Legacy(StringType::Bmp),
+            Strings::Legacy(StringType::Universal),
+        ];
+        for (seed, strings) in (0..SEEDS * 10).flat_map(|seed| all.map(|s| (seed, s))) {
+            let attribute = attribute(strings).draw(&mut case(seed)).expect("draws");
+            if attribute.value.is_ascii() {
+                continue;
+            }
+            let astral = attribute.value.chars().any(|c| u32::from(c) > 0xffff);
+            match attribute.string_type {
+                StringType::Utf8 | StringType::Universal => {}
+                StringType::Bmp => assert!(!astral, "seed {seed}: {attribute:?}"),
+                other => panic!("seed {seed}: {other:?} outside ASCII"),
+            }
+            seen.insert((format!("{:?}", attribute.string_type), astral));
+            assert_round_trips_as_der(&attribute.to_node());
+        }
+        let want = [("Bmp", false), ("Universal", false), ("Universal", true)];
+        for (string_type, astral) in want.into_iter().chain([("Utf8", false), ("Utf8", true)]) {
+            assert!(
+                seen.contains(&(string_type.to_owned(), astral)),
+                "{string_type} astral={astral} never came up: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rdns_reach_three_attributes_of_distinct_types() {
+        let mut three = false;
+        for seed in 0..SEEDS {
+            let name = names().draw(&mut case(seed)).expect("draws");
+            for rdn in &name.0 {
+                let types: std::collections::BTreeSet<_> =
+                    rdn.attributes().iter().map(|a| &a.oid).collect();
+                assert_eq!(types.len(), rdn.attributes().len(), "seed {seed}");
+                three |= rdn.attributes().len() == 3;
+            }
+        }
+        assert!(three, "an RDN of three attributes never came up");
     }
 
     #[test]
@@ -1210,6 +1518,61 @@ mod tests {
             assert_round_trips_as_der(&ski.to_extension().to_node().expect("encodes"));
         }
         assert!(issuer);
+    }
+
+    /// Whether `node` has a TeletexString, BMPString or UniversalString.
+    fn has_legacy_string(node: &Node) -> bool {
+        let legacy = node.tag.class == crate::asn1::Class::Universal
+            && [20, 28, 30].contains(&node.tag.number);
+        legacy
+            || match &node.body {
+                Body::Constructed(children) => children.iter().any(has_legacy_string),
+                _ => false,
+            }
+    }
+
+    #[test]
+    fn legacy_string_types_are_only_in_issuers_and_ca_subjects() {
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        let (mut issuer, mut ca_subject) = (0, 0);
+        let cases = SEEDS * 4;
+        for seed in 0..cases {
+            let mut tc = case(seed);
+            let issuer_index = key_indices().draw(&mut tc).expect("draws");
+            let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+                .draw(&mut tc)
+                .expect("draws");
+            let ca = parts
+                .tbs
+                .extensions
+                .iter()
+                .filter_map(crate::pki::tbs_view::basic_constraints)
+                .any(|(ca, _)| ca);
+            let in_subject = has_legacy_string(&parts.tbs.subject);
+            assert!(ca || !in_subject, "seed {seed}: an end entity's subject");
+            for extension in &parts.tbs.extensions {
+                assert!(!has_legacy_string(extension), "seed {seed}: an extension");
+            }
+            issuer += usize::from(has_legacy_string(&parts.tbs.issuer));
+            ca_subject += usize::from(in_subject);
+        }
+        // Each legacy type is in one issuer name in fifty.
+        assert!(
+            issuer * 50 >= cases_usize(cases) * 2,
+            "{issuer} legacy issuers"
+        );
+        assert!(
+            issuer * 50 <= cases_usize(cases) * 6,
+            "{issuer} legacy issuers"
+        );
+        assert!(ca_subject > 0, "no CA subject with a legacy type");
+    }
+
+    fn cases_usize(cases: u64) -> usize {
+        usize::try_from(cases).expect("a few cases")
     }
 
     #[test]

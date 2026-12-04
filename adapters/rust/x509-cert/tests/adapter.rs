@@ -8,7 +8,7 @@ use certfuzz::asn1::{
     parse,
 };
 use certfuzz::engine::{Budget, Choice, Generator, Rng, TestCase};
-use certfuzz::pki::generate::tbs_parts;
+use certfuzz::pki::generate::{CertParts, tbs_parts};
 use certfuzz::pki::{
     Case, Curve, Hash, KeyKind, KeyPool, KeySigner, Level, Profile, Rfc5280, RsaSigner, SeedRng,
     SignatureAlgorithm, Signer, Violations, assemble, assemble_with, key_indices,
@@ -38,11 +38,30 @@ fn spki_of(signer: &KeySigner) -> Vec<u8> {
     encode(&signer.subject_public_key_info(), &EncodeLimits::default()).expect("encodes")
 }
 
+/// What x509-cert cannot read in a conforming certificate, if `der` has
+/// it: a UniversalString value (its DirectoryString has none).
+/// `conforming_forms_x509_cert_cannot_read_are_rejected` pins it.
+fn unreadable(der: &[u8]) -> Option<&'static str> {
+    let parsed = parse(der, Limits::default()).ok()?;
+    parsed.nodes().iter().find_map(|n| {
+        let universal = n.tag.class == Class::Universal && !n.tag.constructed;
+        (universal && n.tag.number == 28).then_some("UniversalString")
+    })
+}
+
+/// The conforming case of the first seed from `seed` on that x509-cert can
+/// read ([`unreadable`]), and its issuer's SPKI.
 fn conforming(pool: &KeyPool, kind: KeyKind, seed: u64) -> (Case, Vec<u8>) {
     let profile = Rfc5280::new(kind).with_violations(Violations::Never);
-    let case = profile
-        .generate(&mut TestCase::random(seed, Budget::default()), pool)
-        .expect("generates");
+    let case = (seed..)
+        .map(|seed| {
+            profile
+                .generate(&mut TestCase::random(seed, Budget::default()), pool)
+                .expect("generates")
+        })
+        .take(200)
+        .find(|case| unreadable(&case.der).is_none())
+        .unwrap_or_else(|| panic!("no case x509-cert can read in 200 seeds from {seed}"));
     // The first choice of the profile is the issuer's key index.
     let Some(Choice::Integer(index)) = case.choices.first() else {
         panic!("no issuer index");
@@ -52,6 +71,30 @@ fn conforming(pool: &KeyPool, kind: KeyKind, seed: u64) -> (Case, Vec<u8>) {
         .expect("a key");
     let spki = spki_of(issuer);
     (case, spki)
+}
+
+/// The parts drawn from the first seed from `seed` on whose TBS x509-cert
+/// can read ([`unreadable`]), with the issuer's key index the seed drew
+/// first when `issuer` is `None`.
+fn readable_parts(pool: &KeyPool, kind: KeyKind, issuer: Option<u8>, seed: u64) -> (CertParts, u8) {
+    (seed..)
+        .map(|seed| {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let index = match issuer {
+                Some(index) => index,
+                None => key_indices().draw(&mut tc).expect("an index"),
+            };
+            let parts = tbs_parts(pool, kind, (kind, index))
+                .draw(&mut tc)
+                .expect("parts");
+            (parts, index)
+        })
+        .take(200)
+        .find(|(parts, _)| {
+            let tbs = encode(&parts.tbs_node(), &EncodeLimits::default()).expect("encodes");
+            unreadable(&tbs).is_none()
+        })
+        .unwrap_or_else(|| panic!("no parts x509-cert can read in 200 seeds from {seed}"))
 }
 
 /// The key kinds to parse, one of each family and size the pool holds.
@@ -240,11 +283,7 @@ fn signed(
     algorithm: Option<SignatureAlgorithm>,
     seed: u64,
 ) -> (Vec<u8>, Vec<u8>) {
-    let mut tc = TestCase::random(seed, Budget::default());
-    let issuer_index = key_indices().draw(&mut tc).expect("an index");
-    let mut parts = tbs_parts(pool, kind, (kind, issuer_index))
-        .draw(&mut tc)
-        .expect("parts");
+    let (mut parts, issuer_index) = readable_parts(pool, kind, None, seed);
     let mut signer = pool.signer(kind, issuer_index).expect("a key").clone();
     if let (KeySigner::Rsa(key), Some(algorithm)) = (&signer, algorithm) {
         signer = KeySigner::Rsa(Box::new(key.as_ref().clone().with_algorithm(algorithm)));
@@ -384,14 +423,7 @@ fn pss_sha512_bound_is_exact() {
         let signer = KeySigner::Rsa(Box::new(
             key.with_algorithm(SignatureAlgorithm::RsaPss(Hash::Sha512)),
         ));
-        let mut tc = TestCase::random(3, Budget::default());
-        let mut parts = tbs_parts(
-            &KeyPool::new(POOL_SEED),
-            KeyKind::Ed25519,
-            (KeyKind::Ed25519, 0),
-        )
-        .draw(&mut tc)
-        .expect("parts");
+        let (mut parts, _) = readable_parts(&KeyPool::new(POOL_SEED), KeyKind::Ed25519, Some(0), 3);
         parts.tbs.signature = signer.signature_algorithm();
         let certificate = assemble(parts.tbs_node(), parts.tbs.signature_index(), &signer);
         let Ok(certificate) = certificate else {
@@ -414,10 +446,7 @@ fn pss_sha512_bound_is_exact() {
 /// the signature, and the signer's SPKI.
 fn claiming(signer: &KeySigner, kind: KeyKind, claimed: SignatureAlgorithm) -> (Vec<u8>, Vec<u8>) {
     let pool = KeyPool::new(POOL_SEED);
-    let mut tc = TestCase::random(3, Budget::default());
-    let mut parts = tbs_parts(&pool, kind, (kind, 0))
-        .draw(&mut tc)
-        .expect("parts");
+    let (mut parts, _) = readable_parts(&pool, kind, Some(0), 3);
     parts.tbs.signature = signature_algorithm(claimed);
     let certificate = assemble_with(
         parts.tbs_node(),
@@ -525,6 +554,42 @@ fn an_unknown_signature_algorithm_is_rejected() {
         panic!("accepted");
     };
     assert_eq!(reject.class, RejectClass::Algorithm, "{}", reject.detail);
+}
+
+/// The conforming forms [`unreadable`] skips elsewhere: x509-cert rejects
+/// them, which a differential reports as an unlabeled split.
+#[test]
+fn conforming_forms_x509_cert_cannot_read_are_rejected() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
+    let forms: &[(&str, RejectClass)] = &[("UniversalString", RejectClass::Structure)];
+    for &(form, class) in forms {
+        let case = (0..300)
+            .map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .expect("generates")
+            })
+            .find(|case| unreadable(&case.der) == Some(form))
+            .unwrap_or_else(|| panic!("no conforming case with {form}"));
+        assert!(case.labels.is_empty(), "{form}");
+        let Verdict::Reject(reject) = run(Request::Parse { der: &case.der }) else {
+            panic!("{form} accepted");
+        };
+        assert_eq!(reject.class, class, "{form}: {}", reject.detail);
+    }
+    // The generator draws such a case at most one time in twenty (5.3% of
+    // 5000 Ed25519 seeds); more than one in five means the predicate
+    // matches what x509-cert can read.
+    let unread = (0..300)
+        .filter(|&seed| {
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            unreadable(&case.der).is_some()
+        })
+        .count();
+    assert!(unread * 5 <= 300, "{unread} of 300 cases unreadable");
 }
 
 #[test]
@@ -820,10 +885,7 @@ fn with_identifiers(
     outer: Node,
 ) -> (Vec<u8>, Vec<u8>) {
     let pool = KeyPool::new(POOL_SEED);
-    let mut tc = TestCase::random(3, Budget::default());
-    let mut parts = tbs_parts(&pool, kind, (kind, 0))
-        .draw(&mut tc)
-        .expect("parts");
+    let (mut parts, _) = readable_parts(&pool, kind, Some(0), 3);
     parts.tbs.signature = inner;
     let certificate =
         assemble_with(parts.tbs_node(), parts.tbs.signature_index(), outer, signer).expect("signs");

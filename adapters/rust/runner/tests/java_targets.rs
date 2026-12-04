@@ -321,14 +321,40 @@ fn tag(class: Class, constructed: bool, number: u32) -> Tag {
     }
 }
 
+/// Whether `tree` can be the base of [`edited`]: at least two extensions,
+/// which the extension tests copy and reorder, and a first issuer
+/// attribute whose value is a UTF8String or PrintableString, to which
+/// the multi-valued RDN test gives two-octet values.
+fn is_base(tree: &Node) -> bool {
+    let node = |path: &[usize]| certfuzz::asn1::node_at(tree, &Path(path.to_vec()));
+    let extensions = match node(&[0, 7, 0]).map(|n| &n.body) {
+        Some(Body::Constructed(list)) => list.len(),
+        _ => 0,
+    };
+    let value = node(&[0, 3, 0, 0, 1]).map(|n| (n.tag.class, n.tag.number));
+    extensions >= 2 && matches!(value, Some((Class::Universal, 12 | 19)))
+}
+
+/// The tree of the conforming Ed25519 certificate of the first seed from 1
+/// on that [`is_base`], so that the inputs stay the same whatever else a
+/// change to generation does to the seeds.
+fn base() -> Node {
+    let pool = KeyPool::new(POOL_SEED);
+    (1..=200)
+        .map(|seed| {
+            let (case, _) = conforming(&pool, KeyKind::Ed25519, seed);
+            parse(&case.der, Limits::default())
+                .expect("parses")
+                .to_node()
+                .expect("one root")
+        })
+        .find(is_base)
+        .expect("no base certificate in seeds 1 to 200")
+}
+
 /// A conforming Ed25519 certificate's tree, edited and re-encoded.
 fn edited(edit: impl FnOnce(&mut Node)) -> Vec<u8> {
-    let pool = KeyPool::new(POOL_SEED);
-    let (case, _) = conforming(&pool, KeyKind::Ed25519, 1);
-    let mut tree = parse(&case.der, Limits::default())
-        .expect("parses")
-        .to_node()
-        .expect("one root");
+    let mut tree = base();
     edit(&mut tree);
     encode(&tree, &EncodeLimits::default()).expect("encodes")
 }

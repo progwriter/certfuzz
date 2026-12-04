@@ -671,7 +671,7 @@ static CATALOG: &[CatalogEntry] = &[
         restore_aki(p)
     }),
     parts(name::EMPTY_RDN, TBS, |p, tc| {
-        let name = super::generate::names().draw(tc)?;
+        let name = super::generate::plain_names().draw(tc)?;
         let at = usize::try_from(integers(0..=u64::try_from(name.0.len()).unwrap_or(0)).draw(tc)?)
             .map_err(|_| ViolationError::NotApplicable)?;
         p.tbs.subject = name.to_node_with_empty_rdn(at)?;
