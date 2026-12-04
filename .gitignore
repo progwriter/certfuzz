@@ -16,3 +16,4 @@ corpora/*
 *.swo
 *~
 .DS_Store
+docs/prior-work.md
