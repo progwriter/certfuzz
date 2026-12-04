@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Runs the same gate as local development, `cargo xtask ci`, with the C
+# libraries and BouncyCastle jars fetched so that their steps run instead of
+# printing SKIP.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (pinned toolchain and MSRV)
+        run: |
+          rustup toolchain install
+          rustup toolchain install 1.98 --profile minimal
+
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            adapters/rust -> adapters/rust/target
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-nextest
+
+      - name: Install Duvet
+        run: cargo install --locked duvet --version 0.4.3
+
+      # Downloads only; the libraries are rebuilt in each run.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            target/c/src/*.tar.gz
+            target/java/libs
+          key: target-sources-${{ hashFiles('adapters/c/fetch.toml', 'adapters/java/fetch.toml') }}
+
+      - name: Fetch the C libraries and the jars
+        run: |
+          cargo xtask fetch-c-libs
+          cargo xtask fetch-java-libs
+
+      - name: cargo xtask ci
+        run: cargo xtask ci
