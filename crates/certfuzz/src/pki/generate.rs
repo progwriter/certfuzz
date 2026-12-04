@@ -436,6 +436,32 @@ pub fn serials() -> impl Generator<Serial> {
     })
 }
 
+/// Serial numbers for the generic profile, which unlike the Baseline
+/// Requirements asks for no entropy: eight times in ten [`serials`], else
+/// a short INTEGER of 1 to 8 octets, or the longest one, of 20 octets, whose
+/// leading zero octet keeps a magnitude with its top bit set positive.
+/// Shrinks as [`serials`] does.
+pub fn rfc5280_serials() -> impl Generator<Serial> {
+    labeled(SERIAL, |tc: &mut TestCase| {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
+        //= type=implementation
+        //# The serial number MUST be a positive integer assigned by the CA to
+        //# each certificate.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
+        //= type=implementation
+        //# Conforming CAs MUST NOT
+        //# use serialNumber values longer than 20 octets.
+        let (first, rest) = match integers(0..=9).draw(tc)? {
+            8 => (integers(1..=0x7f).draw(tc)?, bytes(0..=7).draw(tc)?),
+            9 => (integers(0x80..=0xff).draw(tc)?, bytes(18..=18).draw(tc)?),
+            _ => return serials().draw(tc),
+        };
+        let mut magnitude = vec![u8::try_from(first).map_err(|_| Stop::Invalid)?];
+        magnitude.extend(rest);
+        Serial::from_magnitude(&magnitude).map_err(|_| tc.reject())
+    })
+}
+
 /// The type of an `otherName`, under the documentation arc of RFC 5612.
 const OTHER_NAME_TYPE: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 2];
 
@@ -802,7 +828,8 @@ impl CertParts {
     }
 }
 
-/// The parts of a conforming v3 certificate: a random serial number,
+/// The parts of a conforming v3 certificate: a serial number
+/// ([`rfc5280_serials`]),
 /// issuer, validity and subject, the subject's key of `subject_kind` from
 /// the pool, the signature algorithm of the `issuer` key, whose kind may
 /// differ from the subject's, and a random set of extensions, each at most
@@ -835,7 +862,7 @@ pub fn tbs_parts(
     labeled(TBS, move |tc: &mut TestCase| {
         let (subject_index, subject_key) = pool.draw(tc, subject_kind)?;
         let issuer_key = pool.signer(issuer.0, issuer.1).map_err(|_| tc.reject())?;
-        let serial = serials().draw(tc)?;
+        let serial = rfc5280_serials().draw(tc)?;
         let mut issuer_name = names().draw(tc)?;
         let validity = validities().draw(tc)?;
         let subject = names().draw(tc)?;
@@ -1330,6 +1357,28 @@ mod tests {
             assert!(contents.len() >= 9, "seed {seed}");
             assert_round_trips_as_der(&serial.to_node());
         }
+    }
+
+    #[test]
+    fn rfc5280_serials_reach_short_and_twenty_octet_values() {
+        let mut lengths = std::collections::BTreeSet::new();
+        let mut padded = false;
+        for seed in 0..SEEDS {
+            let serial = rfc5280_serials().draw(&mut case(seed)).expect("draws");
+            let contents = serial.contents();
+            assert!((1..=20).contains(&contents.len()), "seed {seed}");
+            assert!(contents[0] & 0x80 == 0, "seed {seed}: not positive");
+            assert!(contents[0] != 0 || contents[1] & 0x80 != 0, "seed {seed}");
+            lengths.insert(contents.len());
+            padded |= contents.len() == 20 && contents[0] == 0;
+            assert_round_trips_as_der(&serial.to_node());
+        }
+        assert!((1..=8).all(|n| lengths.contains(&n)), "{lengths:?}");
+        assert!(lengths.contains(&20) && padded, "{lengths:?}");
+        assert_eq!(
+            rfc5280_serials().draw(&mut simplest()).expect("draws"),
+            serials().draw(&mut simplest()).expect("draws")
+        );
     }
 
     #[test]

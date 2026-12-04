@@ -47,10 +47,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    (value is 2).
 
   SECTION: [Serial Number](#section-4.1.2.2)
-    TEXT[test]:    The serial number MUST be a positive integer assigned by the CA to
-    TEXT[test]:    each certificate.
-    TEXT[test]: Conforming CAs MUST NOT
-    TEXT[test]:    use serialNumber values longer than 20 octets.
+    TEXT[implementation,test]:    The serial number MUST be a positive integer assigned by the CA to
+    TEXT[implementation,test]:    each certificate.
+    TEXT[implementation,test]: Conforming CAs MUST NOT
+    TEXT[implementation,test]:    use serialNumber values longer than 20 octets.
 
   SECTION: [Signature](#section-4.1.2.3)
     TEXT[test]:    This field MUST contain the same algorithm identifier as the
