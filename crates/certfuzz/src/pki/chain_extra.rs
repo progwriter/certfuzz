@@ -868,6 +868,7 @@ print('OK', len(lines) // 2)
 ";
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn python_verifies_every_edge_of_a_graph_with_extras() {
         let pool = KeyPool::new(26);
         let profile = profile().with_extras_max(4);

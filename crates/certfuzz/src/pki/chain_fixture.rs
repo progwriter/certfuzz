@@ -579,6 +579,7 @@ print('OK', len(lines) // 2)
     /// the pool has one (another root has none), and the same pool gives
     /// the same bytes.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_edge_verifies_and_the_same_pool_gives_the_same_bytes() {
         let again = all();
         for ((case, reason, built), (_, _, other)) in all().iter().zip(&again) {

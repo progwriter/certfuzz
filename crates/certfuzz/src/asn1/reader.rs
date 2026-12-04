@@ -3037,6 +3037,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_content_deviation_in_every_framing_and_position_is_reported() {
         let tag_forms = [
             TagForm::Minimal,

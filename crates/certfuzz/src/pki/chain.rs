@@ -1600,6 +1600,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_validation_time_is_inside_every_validity_and_the_san_loads_in_python() {
         let pool = KeyPool::new(8);
         let profile = profile(kinds()).with_defects_max(0);
@@ -1764,6 +1765,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn each_defect_produces_its_label_and_the_expected_answer() {
         //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
         //= type=test
@@ -1904,6 +1906,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn python_loads_every_certificate_of_a_chain_with_defects() {
         let pool = KeyPool::new(13);
         let profile = profile(kinds()).with_defects_max(3);
@@ -1935,6 +1938,7 @@ else:
 ";
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_bad_signature_does_not_verify_with_the_issuer_key() {
         let pool = KeyPool::new(14);
         let profile = profile(kinds()).with_defects_max(1);
@@ -1958,6 +1962,7 @@ else:
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_case_with_defects_shrinks_to_one_defect_and_each_kind_to_itself() {
         let pool = KeyPool::new(15);
         let profile = profile(kinds()).with_defects_max(3);
@@ -2115,6 +2120,7 @@ print('OK', len(ders))
 ";
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_signature_verifies_with_the_parent_key_and_python_loads_the_chain() {
         let pool = KeyPool::new(5);
         let profile = straight(kinds()).with_defects_max(0);
@@ -2202,6 +2208,7 @@ print('OK', len(ders))
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_bad_signature_key_and_a_wrong_issuer_name_belong_to_no_entity() {
         let pool = KeyPool::new(14);
         let profile = profile(kinds())
@@ -2367,6 +2374,7 @@ print('OK', len(ders))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_certificate_of_a_br_chain_without_defects_or_extras_conforms() {
         let pool = KeyPool::new(21);
         let mut roles = std::collections::BTreeSet::new();
@@ -2399,6 +2407,7 @@ print('OK', len(ders))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_br_leaf_has_no_ip_address_and_a_br_context_no_ip_peer_name() {
         let pool = KeyPool::new(30);
         let ip = |case: &PathCase| {
@@ -2439,6 +2448,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_br_chain_meets_an_explicit_policy_that_a_minimal_one_cannot() {
         let pool = KeyPool::new(22);
         let (mut met, mut literal, mut unmet) = (0, 0, 0);
@@ -2481,6 +2491,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
     /// every drawn serial is the same.
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn no_issuer_repeats_a_serial_on_a_br_chain_even_shrunk() {
         let pool = KeyPool::new(9);
         let profile = br_profile(br_kinds())
@@ -2520,6 +2531,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn graph_extras_on_a_br_chain_break_only_the_rules_of_their_key_identifiers() {
         let pool = KeyPool::new(23);
         let profile = br_profile(br_kinds())
@@ -2557,6 +2569,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn each_defect_on_a_br_chain_produces_its_label_and_the_expected_answer() {
         let pool = KeyPool::new(24);
         let profile = br_profile(br_kinds())
@@ -2567,6 +2580,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_validity_defect_keeps_a_br_leaf_within_its_validity_rule() {
         let pool = KeyPool::new(25);
         let profile = br_profile(br_kinds())
@@ -2660,6 +2674,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_br_chain_is_replayed_from_its_configuration_and_bad_ones_are_refused() {
         let pool = KeyPool::new(26);
         let profile = br_profile(br_kinds())
@@ -2715,6 +2730,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_br_chain_shrinks_to_one_defect_and_to_exactly_two_intermediates() {
         let pool = KeyPool::new(27);
         let profile = br_profile(br_kinds()).with_defects_max(3);
@@ -2733,6 +2749,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_largest_br_chains_stay_within_the_choice_budget() {
         let pool = KeyPool::new(28);
         let profile = br_profile(br_kinds())
@@ -2772,6 +2789,7 @@ print('OK', len(ders))
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn python_verifies_every_signature_of_a_br_chain() {
         let pool = KeyPool::new(29);
         let profile = br_profile(br_kinds())

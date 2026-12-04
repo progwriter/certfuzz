@@ -3,7 +3,7 @@
 //! `driver::subprocess` and over raw streams, against the Rust codec.
 //!
 //! The worker is built by `cargo xtask build-c-adapters` (a step of
-//! `cargo xtask ci`) in a plain and in an AddressSanitizer + UBSan variant.
+//! `cargo xtask ci --full`) in a plain and in an AddressSanitizer + UBSan variant.
 //! A test whose binary is missing prints a note and passes, so `cargo test`
 //! works without cmake. The functional tests run on both variants; the
 //! streams of the codec checks run on the sanitized one when it exists, and

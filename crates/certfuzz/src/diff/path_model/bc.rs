@@ -831,6 +831,7 @@ mod tests {
     /// signature BC's re-encoding gives back is one an encoding deviation
     /// broke after signing.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn what_bc_verifies_agrees_with_the_generators_labels() {
         let (mut labelled, mut unseen, mut restorable) = (0_u32, 0_u32, 0_u32);
         for case in violated_cases() {

@@ -14,7 +14,7 @@
 //! and runs the probe (`adapters/c/probe`) against each. A library that has
 //! not been fetched, or whose build needs a tool that is not installed (Perl
 //! and make for OpenSSL, Go and Perl for the AWS-LC FIPS module), is skipped
-//! with a notice, so an offline `ci` still passes;
+//! with a notice, so an offline `ci --full` still passes;
 //! a library is rebuilt only when its tarball hash or its recipe changes.
 
 use std::fs;

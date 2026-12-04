@@ -2881,6 +2881,7 @@ mod tests {
     /// each certificate below their holder, as a bound; a bound that
     /// exceeds the budget leaves the model undetermined.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn name_constraint_comparisons_are_bounded() {
         use crate::pki::{GeneralName, GeneralSubtree, NameConstraints};
         let case = short();
@@ -2978,6 +2979,7 @@ mod tests {
     /// the cases that have a valid path with keyUsage ignored and at most
     /// six intermediates.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_search_agrees_with_reachability_within_the_budgets() {
         let pool = KeyPool::new(41);
         let mut budgets = 0;
@@ -3370,6 +3372,7 @@ mod tests {
     /// that was signed and verifies it, so it accepts the chain. Not when
     /// a catalog entry broke the signature itself.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn bc_verifies_a_stale_signature_its_reencoding_gives_back() {
         const LENGTHS: [&str; 3] = [
             "asn1.length.long-form-short",
@@ -3435,6 +3438,7 @@ mod tests {
     /// bc-fips keeps them depends on the deviation; a deviation inside an
     /// extnValue, which BC keeps as received, verifies.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn bc_refuses_a_signature_over_a_tbs_with_a_deviation() {
         const LENGTHS: [&str; 3] = [
             "asn1.length.long-form-short",
@@ -3629,6 +3633,7 @@ mod tests {
     /// model takes a certificate whose signature a violation broke may have
     /// refused it and built through another.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn an_accept_is_spared_only_where_the_model_accepts_without_the_violated() {
         const LENGTHS: [&str; 3] = [
             "asn1.length.long-form-short",

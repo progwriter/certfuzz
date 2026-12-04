@@ -1163,31 +1163,37 @@ print('OK', n)
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn conforming_certificates_of_p256_have_no_label_fact_or_check() {
         conforming(KeyKind::Ecdsa(Curve::P256));
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn conforming_certificates_of_p384_have_no_label_fact_or_check() {
         conforming(KeyKind::Ecdsa(Curve::P384));
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn conforming_certificates_of_p521_have_no_label_fact_or_check() {
         conforming(KeyKind::Ecdsa(Curve::P521));
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn conforming_certificates_of_rsa_2048_have_no_label_fact_or_check() {
         conforming(KeyKind::Rsa(2048));
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn conforming_certificates_of_rsa_3072_have_no_label_fact_or_check() {
         conforming(KeyKind::Rsa(3072));
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn conforming_certificates_of_rsa_4096_have_no_label_fact_or_check() {
         conforming(KeyKind::Rsa(4096));
     }
@@ -1314,11 +1320,13 @@ print('OK', n)
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_leaf_violation_yields_its_label_and_check_agrees() {
         forced(BrRole::Leaf);
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_br_case_is_replayed_from_its_profile_configuration_alone() {
         let pool = KeyPool::new(5);
         let (ec, rsa) = (KeyKind::Ecdsa(Curve::P256), KeyKind::Rsa(2048));
@@ -2186,6 +2194,7 @@ print('OK', n)
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_engine_runs_each_profile_and_a_conforming_case_passes_every_oracle() {
         let pool = KeyPool::new(7);
         for role in ROLES {
@@ -2232,6 +2241,7 @@ print('OK', n)
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn random_violations_come_up_for_each_profile_and_check_agrees_with_the_tree() {
         let pool = KeyPool::new(7);
         for role in ROLES {
@@ -2316,6 +2326,7 @@ print('OK', n)
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_failing_violation_shrinks_to_a_certificate_with_only_that_violation() {
         let pool = KeyPool::new(7);
         let kind = KeyKind::Ecdsa(Curve::P256);

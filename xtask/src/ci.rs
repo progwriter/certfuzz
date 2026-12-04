@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `ci`: the full local pipeline, stopping at the first failure.
+//! `ci`: the local pipeline, stopping at the first failure. The fast tier
+//! (`cargo xtask ci`) is the green build every commit passes; the full tier
+//! (`cargo xtask ci --full`) adds everything else and gates a branch tip.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -64,41 +66,86 @@ fn has_nextest() -> bool {
     crate::succeeds("cargo", &["nextest", "--version"])
 }
 
-fn test_steps(nextest: bool) -> Vec<Step> {
+/// Which checks a run makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    /// fmt, clippy, check-layers and the unit tests, without the ones marked
+    /// slow: what every commit passes, in a minute or two when warm.
+    Fast,
+    /// Every step, the slow tests included.
+    Full,
+}
+
+/// The unit tests of the fast tier, or every test of the full tier, the
+/// `#[ignore]`d slow ones included.
+fn test_steps(tier: Tier, nextest: bool) -> Vec<Step> {
+    let targets: &[&str] = match tier {
+        Tier::Fast => &["--lib", "--bins", "--examples"],
+        Tier::Full => &[],
+    };
     if nextest {
-        vec![
-            cargo(
-                "tests (cargo nextest)",
-                &["nextest", "run", "--workspace", "--all-features"],
-            ),
-            cargo(
+        let mut args = vec!["nextest", "run", "--workspace", "--all-features"];
+        args.extend_from_slice(targets);
+        if tier == Tier::Full {
+            args.extend_from_slice(&["--run-ignored", "all"]);
+        }
+        let mut v = vec![cargo("tests (cargo nextest)", &args)];
+        if tier == Tier::Full {
+            v.push(cargo(
                 "doctests",
                 &["test", "--workspace", "--all-features", "--doc"],
-            ),
-        ]
+            ));
+        }
+        v
     } else {
-        vec![cargo(
-            "tests (cargo test)",
-            &["test", "--workspace", "--all-features"],
-        )]
+        let mut args = vec!["test", "--workspace", "--all-features"];
+        args.extend_from_slice(targets);
+        if tier == Tier::Full {
+            args.extend_from_slice(&["--", "--include-ignored"]);
+        }
+        vec![cargo("tests (cargo test)", &args)]
     }
 }
 
-fn steps(nextest: bool) -> Vec<Step> {
+fn clippy_all_features() -> Step {
+    cargo(
+        "clippy (all features)",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )
+}
+
+fn layers_step() -> Step {
+    Step {
+        name: "check-layers".to_owned(),
+        action: Action::Layers,
+    }
+}
+
+fn steps(tier: Tier, nextest: bool) -> Vec<Step> {
+    if tier == Tier::Fast {
+        let mut v = vec![
+            cargo("fmt", &["fmt", "--all", "--check"]),
+            clippy_all_features(),
+            layers_step(),
+        ];
+        v.extend(test_steps(tier, nextest));
+        return v;
+    }
+    full_steps(nextest)
+}
+
+fn full_steps(nextest: bool) -> Vec<Step> {
     let mut v = vec![
         cargo("fmt", &["fmt", "--all", "--check"]),
-        cargo(
-            "clippy (all features)",
-            &[
-                "clippy",
-                "--workspace",
-                "--all-targets",
-                "--all-features",
-                "--",
-                "-D",
-                "warnings",
-            ],
-        ),
+        clippy_all_features(),
         cargo(
             "clippy (no default features)",
             &[
@@ -122,7 +169,7 @@ fn steps(nextest: bool) -> Vec<Step> {
         name: "java-adapters".to_owned(),
         action: Action::JavaAdapters,
     });
-    v.extend(test_steps(nextest));
+    v.extend(test_steps(Tier::Full, nextest));
     // The digests of generated certificates must not depend on the features
     // the crate is built with; the tests above build it with all of them.
     v.push(cargo(
@@ -139,10 +186,7 @@ fn steps(nextest: bool) -> Vec<Step> {
         name: "adapters".to_owned(),
         action: Action::Adapters,
     });
-    v.push(Step {
-        name: "check-layers".to_owned(),
-        action: Action::Layers,
-    });
+    v.push(layers_step());
     v.push(Step {
         name: "duvet".to_owned(),
         action: Action::Duvet,
@@ -255,8 +299,8 @@ fn summary_line(name: &str, status: &Status, took: Duration) -> String {
     }
 }
 
-pub fn run(root: &Path) -> Result<(), String> {
-    let plan = steps(has_nextest());
+pub fn run(root: &Path, tier: Tier) -> Result<(), String> {
+    let plan = steps(tier, has_nextest());
     let mut results: Vec<(String, Status, Duration)> = Vec::new();
     let mut failure = None;
 
@@ -275,7 +319,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         }
     }
 
-    println!("\nci summary");
+    println!("\nci summary ({tier:?} tier)");
     for (name, status, took) in &results {
         println!("{}", summary_line(name, status, *took));
     }
@@ -308,12 +352,15 @@ mod tests {
     use super::*;
 
     fn names(nextest: bool) -> Vec<String> {
-        steps(nextest).into_iter().map(|s| s.name).collect()
+        steps(Tier::Full, nextest)
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
     }
 
     #[test]
     fn parity_runs_without_all_features() {
-        let plan = steps(false);
+        let plan = steps(Tier::Full, false);
         let step = plan
             .iter()
             .find(|s| s.name == "parity (default features)")
@@ -335,7 +382,7 @@ mod tests {
     #[test]
     fn tests_and_doctests_use_all_features() {
         for nextest in [false, true] {
-            for step in test_steps(nextest) {
+            for step in test_steps(Tier::Full, nextest) {
                 let Action::Cargo { args, .. } = step.action else {
                     panic!("test step must be a cargo invocation");
                 };
@@ -373,7 +420,7 @@ mod tests {
 
     #[test]
     fn msrv_step_disables_rustup_auto_install() {
-        let step = steps(false)
+        let step = steps(Tier::Full, false)
             .into_iter()
             .find(|s| s.name.starts_with("msrv"))
             .unwrap();
@@ -408,7 +455,7 @@ mod tests {
     #[test]
     fn every_resolving_step_is_locked() {
         for nextest in [false, true] {
-            for step in steps(nextest) {
+            for step in steps(Tier::Full, nextest) {
                 let Action::Cargo { args, .. } = &step.action else {
                     continue;
                 };
@@ -474,5 +521,74 @@ mod tests {
             names(false).last().map(String::as_str),
             Some("release-check")
         );
+    }
+
+    fn args_of(step: &Step) -> &[String] {
+        let Action::Cargo { args, .. } = &step.action else {
+            panic!("{} is not a cargo step", step.name);
+        };
+        args
+    }
+
+    #[test]
+    fn the_fast_tier_is_fmt_clippy_layers_and_unit_tests() {
+        for nextest in [false, true] {
+            let names: Vec<String> = steps(Tier::Fast, nextest)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            let tests = if nextest {
+                "tests (cargo nextest)"
+            } else {
+                "tests (cargo test)"
+            };
+            assert_eq!(
+                names,
+                ["fmt", "clippy (all features)", "check-layers", tests]
+            );
+        }
+    }
+
+    #[test]
+    fn the_fast_tier_runs_unit_tests_without_the_slow_ones() {
+        for nextest in [false, true] {
+            for step in test_steps(Tier::Fast, nextest) {
+                let args = args_of(&step);
+                for target in ["--lib", "--bins", "--examples"] {
+                    assert!(args.iter().any(|a| a == target), "{}", step.name);
+                }
+                assert!(
+                    !args
+                        .iter()
+                        .any(|a| a == "--include-ignored" || a == "--run-ignored")
+                );
+                assert!(args.iter().any(|a| a == "--locked"), "{}", step.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_full_tier_runs_every_test_with_the_slow_ones() {
+        let plain = test_steps(Tier::Full, false);
+        let args = args_of(&plain[0]);
+        assert!(!args.iter().any(|a| a == "--lib"));
+        assert_eq!(&args[args.len() - 2..], ["--", "--include-ignored"]);
+        let nextest = test_steps(Tier::Full, true);
+        let args = args_of(&nextest[0]);
+        assert!(args.windows(2).any(|w| w == ["--run-ignored", "all"]));
+        assert!(!args.iter().any(|a| a == "--lib"));
+    }
+
+    #[test]
+    fn the_full_tier_is_a_superset_of_the_fast_one() {
+        for nextest in [false, true] {
+            let full: Vec<String> = steps(Tier::Full, nextest)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+            for step in steps(Tier::Fast, nextest) {
+                assert!(full.contains(&step.name), "{}", step.name);
+            }
+        }
     }
 }

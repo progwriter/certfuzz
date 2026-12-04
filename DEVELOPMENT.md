@@ -27,7 +27,7 @@ Required:
 
 - git and rustup. The toolchain pinned in `rust-toolchain.toml` installs itself on first use.
 - Rust 1.98, the minimum supported version, for the MSRV step: `rustup toolchain install 1.98 --profile minimal`.
-  `cargo xtask ci` never installs a toolchain.
+  `cargo xtask ci --full` never installs a toolchain.
 - cargo-deny: `cargo install --locked cargo-deny`.
 
 Optional. Each missing tool makes the step that needs it print `SKIP (<reason>)` instead of failing, and the tests that
@@ -45,7 +45,8 @@ need it pass without running:
 ## Checks
 
 ```
-cargo xtask ci            # every check; what each commit must pass
+cargo xtask ci            # the green build every commit passes: fmt, clippy, check-layers, unit tests
+cargo xtask ci --full     # every check; what a branch tip and GitHub Actions pass
 cargo xtask adapters      # fmt, clippy, tests and deny for adapters/rust
 cargo xtask check-layers  # module and crate dependency rules
 cargo xtask release-check # SPDX headers; forbidden patterns from a local .release-check-patterns file
@@ -53,9 +54,16 @@ cargo xtask duvet         # Duvet annotations against the pinned texts and the s
 cargo xtask               # list every subcommand
 ```
 
-`cargo xtask ci` runs, in order: fmt, clippy (with all features and with none), building the C and Java workers, the
-tests with all features, the generation parity test, docs, cargo-deny, the adapters workspace, check-layers, Duvet, the
-MSRV build and release-check. It prints one `PASS`, `FAIL` or `SKIP` line per step. A warm run takes a few minutes.
+`cargo xtask ci` runs fmt, clippy with all features, check-layers and the unit tests (`--lib --bins --examples`) with
+all features, without the tests marked ``#[ignore = "slow ..."]``. Warm, it takes well under a minute.
+
+`cargo xtask ci --full` runs, in order: fmt, clippy (with all features and with none), building the C and Java workers,
+every test with all features (the slow ones included), the generation parity test, docs, cargo-deny, the adapters
+workspace, check-layers, Duvet, the MSRV build and release-check. A warm run takes a few minutes.
+
+Both print one `PASS`, `FAIL` or `SKIP` line per step. A unit test that takes a second or more in a debug build gets
+``#[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]``; run them alone with
+`cargo test --workspace --all-features -- --ignored`.
 
 The adapters workspace always builds the AWS-LC source bundled with aws-lc-sys, never a system copy
 (`adapters/rust/.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM=0`); `cargo xtask adapters` fails if another
@@ -68,7 +76,7 @@ After an intended change to generation, re-bless the parity golden file and comm
 ## C and Java targets
 
 The libraries under test are downloaded from upstream at pinned versions and sha256 hashes and built locally; nothing
-of them is vendored. `ci` never downloads anything, so an offline run passes with those steps skipped.
+of them is vendored. `ci --full` never downloads anything, so an offline run passes with those steps skipped.
 
 ```
 cargo xtask fetch-c-libs        # adapters/c/fetch.toml -> target/c/src

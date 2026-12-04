@@ -36,13 +36,13 @@ ninja, OpenSSL with perl and `make`; the AWS-LC FIPS module also runs Go and Per
 `target/`, and is skipped without them), prints how long each took and records it, and runs `certfuzz-probe`
 (`adapters/c/probe/probe.c`: `d2i_X509` of an embedded certificate, with and without a trailing octet) against each,
 checking the version it prints against `probe-version` of the manifest. A library is rebuilt only when its tarball hash
-or build recipe changes. One that is not fetched is skipped with a notice, so an offline `ci` still passes: the
-`c-adapters` step then prints `SKIP`, and `cargo xtask fetch-c-libs` followed by `cargo xtask ci` builds them (cold:
-about 3 minutes; warm: under a second).
+or build recipe changes. One that is not fetched is skipped with a notice, so an offline `ci --full` still passes: the
+`c-adapters` step then prints `SKIP`, and `cargo xtask fetch-c-libs` followed by `cargo xtask ci --full` builds them
+(cold: about 3 minutes; warm: under a second).
 
 `build-c-adapters` also builds the worker of each built library with cmake and ninja (`-Wall -Wextra -Werror
 -std=c11`) into `target/c/<lib>/<variant>/certfuzz-worker`, in a `plain` and an `asan` (AddressSanitizer and UBSan)
-variant; `ci` runs it as the `c-adapters` step before the tests.
+variant; `ci --full` runs it as the `c-adapters` step before the tests.
 
 ## Tests
 

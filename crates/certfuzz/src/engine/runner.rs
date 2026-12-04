@@ -1007,6 +1007,7 @@ mod self_tests {
     ];
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn shrinking_never_returns_a_larger_sequence_and_keeps_the_failure() {
         let g = dependent();
         let traced = |tc: &mut TestCase| {

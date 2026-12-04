@@ -918,6 +918,7 @@ mod chain_tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_kind_goes_on_chain_edges_with_its_label_on_that_certificate() {
         let pool = KeyPool::new(9);
         let profile = profile(4);
@@ -1042,6 +1043,7 @@ mod chain_tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn what_a_violation_leaves_of_a_certificate_is_what_the_model_holds() {
         let pool = KeyPool::new(9);
         for profile in [
@@ -1117,6 +1119,7 @@ mod chain_tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_case_with_a_violation_shrinks_to_that_violation_alone() {
         let pool = KeyPool::new(9);
         let profile = profile(4);
@@ -1148,6 +1151,7 @@ mod chain_tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_violation_that_breaks_a_rule_of_section_6_blocks_the_path() {
         let pool = KeyPool::new(9);
         let profile = profile(1).with_defects_max(0).with_extras_max(0);
@@ -1217,6 +1221,7 @@ mod chain_tests {
 
     #[cfg(feature = "rsa")]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_pss_signature_with_other_parameters_goes_on_rsa_issued_certificates() {
         use crate::pki::SigScheme;
         let pool = KeyPool::new(9);

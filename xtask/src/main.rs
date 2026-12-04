@@ -69,7 +69,10 @@ const IMPLEMENTED: &[(&str, &str)] = &[
         "fetch-java-libs",
         "download and verify the pinned BouncyCastle jars (--from DIR: copy verified ones from DIR first)",
     ),
-    ("ci", "run the full local CI pipeline"),
+    (
+        "ci",
+        "run the green build: fmt, clippy, check-layers, unit tests (--full: every check)",
+    ),
 ];
 
 const PLANNED: &[(&str, &str)] = &[
@@ -145,7 +148,14 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Some("ci") => report(ci::run(&repo_root())),
+        Some("ci") => match (args.next().as_deref(), args.next()) {
+            (None, _) => report(ci::run(&repo_root(), ci::Tier::Fast)),
+            (Some("--full"), None) => report(ci::run(&repo_root(), ci::Tier::Full)),
+            _ => {
+                eprintln!("usage: cargo xtask ci [--full]");
+                ExitCode::FAILURE
+            }
+        },
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`\n");
             eprint!("{}", usage());

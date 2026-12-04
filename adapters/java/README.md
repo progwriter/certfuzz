@@ -27,7 +27,7 @@ standard error, which the driver reads as an allocation failure under `MemoryLim
 among them one about an hsperfdata file of a reused pid),
 `-XX:ErrorFile=target/java/crash/hs_err_pid%p.log`, `-Xss4m` and the UTC time zone and `en_US` locale. The flags of a
 run go before the argfile: `java -Xmx<N>m -XX:-CreateCoredumpOnCrash @target/java/dummy/worker.args`, in an
-environment without `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and `CLASSPATH`. `ci` runs it as the
+environment without `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and `CLASSPATH`. `ci --full` runs it as the
 `java-adapters` step, after `c-adapters` and before the tests.
 
 ## Fetching the jars

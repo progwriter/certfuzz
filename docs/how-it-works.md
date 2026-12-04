@@ -160,7 +160,7 @@ fn a_dns_name_outside_ia5_is_labeled() {
 }
 ```
 
-What `cargo xtask duvet` (part of `cargo xtask ci`) checks, and what that buys:
+What `cargo xtask duvet` (part of `cargo xtask ci --full`) checks, and what that buys:
 
 - **The quote is real.** Every `//#` line must occur in the cited section of the pinned text, so a citation cannot
   paraphrase or drift. The texts are committed with their sha256 sums (the ITU-T texts are fetched locally, since they

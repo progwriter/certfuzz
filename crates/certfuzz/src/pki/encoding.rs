@@ -541,6 +541,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_deviation_is_built_and_leaves_a_label_on_the_tree() {
         for (index, deviation) in deviations().iter().enumerate() {
             let results = built(index, 120);
@@ -622,6 +623,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_signature_is_stale_exactly_when_it_does_not_verify_over_the_tbs() {
         let pool = KeyPool::new(1);
         let (mut covered, mut stale, mut framing_at_signature) = (0, 0, 0);

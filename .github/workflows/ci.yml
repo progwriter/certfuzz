@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Runs the same gate as local development, `cargo xtask ci`, with the C
+# Runs the full local gate, `cargo xtask ci --full`, with the C
 # libraries and BouncyCastle jars fetched so that their steps run instead of
 # printing SKIP.
 
@@ -68,5 +68,5 @@ jobs:
           cargo xtask fetch-c-libs
           cargo xtask fetch-java-libs
 
-      - name: cargo xtask ci
-        run: cargo xtask ci
+      - name: cargo xtask ci --full
+        run: cargo xtask ci --full

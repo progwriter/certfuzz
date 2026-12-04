@@ -1378,18 +1378,21 @@ mod tests {
 
     #[cfg(feature = "ed25519")]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn every_entry_applies_to_generated_parts_and_its_label_follows() {
         every_entry_applies_to(KeyKind::Ed25519);
     }
 
     #[cfg(feature = "rsa")]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_entries_for_rsa_keys_apply_to_an_rsa_key() {
         every_entry_applies_to(KeyKind::Rsa(2048));
     }
 
     #[cfg(feature = "ec")]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_entries_for_ecdsa_keys_apply_to_an_ecdsa_key() {
         every_entry_applies_to(KeyKind::Ecdsa(crate::pki::Curve::P256));
         every_entry_applies_to(KeyKind::Ecdsa(crate::pki::Curve::P384));

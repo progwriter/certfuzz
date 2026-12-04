@@ -5,7 +5,7 @@
 //! shim, which answers every request the same way.
 //!
 //! Both are built by `cargo xtask build-java-adapters` and
-//! `cargo xtask build-c-adapters` (steps of `cargo xtask ci`). A test whose
+//! `cargo xtask build-c-adapters` (steps of `cargo xtask ci --full`). A test whose
 //! worker is missing prints a note and passes, so `cargo test` works without
 //! a JDK. The worker is started as the runner will start it: `java`, the
 //! per-run flags (`-Xmx`, `-XX:-CreateCoredumpOnCrash` unless core dumps

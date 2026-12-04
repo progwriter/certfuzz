@@ -21,7 +21,7 @@
 //!
 //! Everything is rebuilt every time (a few seconds). Without `java` or
 //! `javac`, or with one older than 21, the step is skipped with the reason,
-//! so `ci` passes without a JDK.
+//! so `ci --full` passes without a JDK.
 
 use std::fs;
 use std::path::{Path, PathBuf};

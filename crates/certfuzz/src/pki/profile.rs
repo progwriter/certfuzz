@@ -583,6 +583,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_case_is_replayed_from_its_profile_configuration_alone() {
         let pool = KeyPool::new(5);
         let all = kinds();
@@ -669,6 +670,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_issuer_key_may_be_of_another_kind_than_the_subjects() {
         let pool = KeyPool::new(1);
         let all = kinds();
@@ -783,11 +785,13 @@ mod tests {
                 use super::*;
 
                 #[test]
+                #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
                 fn conforming_certificates_load_in_python_and_have_no_label_fact_or_check() {
                     conforming($kind);
                 }
 
                 #[test]
+                #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
                 fn a_forced_violation_is_labeled_and_check_agrees_on_the_certificate_level() {
                     forced($kind, $seeds);
                 }
@@ -812,6 +816,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn random_violations_come_up_and_every_claimed_rule_of_the_tree_is_checked() {
         let pool = KeyPool::new(7);
         let profile = Rfc5280::new(kinds()[0]);
@@ -920,6 +925,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_failing_violation_shrinks_to_a_certificate_with_only_that_violation() {
         let pool = KeyPool::new(7);
         let profile = Rfc5280::new(KeyKind::Ed25519);

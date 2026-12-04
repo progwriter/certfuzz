@@ -6,7 +6,7 @@
 //! difference fails the run, so a changed annotation, spec text or
 //! requirement set is a visible diff. Duvet is an installed tool, not a
 //! dependency, pinned to [`DUVET_VERSION`]; without it the gate is skipped
-//! with a warning, and `ci` reports the step as skipped.
+//! with a warning, and `ci --full` reports the step as skipped.
 //!
 //! Before Duvet runs, [`annotations`] applies the annotation rules (see
 //! there), [`labels`] checks that every clause of every label has a

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `adapters`: the checks of the adapters workspace (`adapters/rust`).
 //!
-//! That workspace is excluded from the root one, so `cargo xtask ci`'s
+//! That workspace is excluded from the root one, so `cargo xtask ci --full`'s
 //! workspace-wide steps never see it; this subcommand runs the same gates
 //! there, with the policy in `adapters/rust/deny.toml`.
 
