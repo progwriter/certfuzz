@@ -267,14 +267,21 @@ pub(super) fn key_usage(extensions: &[Node]) -> Decoded<u16> {
 }
 
 /// The octets of a BIT STRING node, joined if it is constructed, and the
-/// number of unused bits of the last; `None` if it is not a BIT STRING or
-/// its segments are not well formed (an unused-bits octet of 8 or more, one
-/// before the last segment, or one on an empty segment).
+/// number of unused bits of the last; `None` if it is not a BIT STRING,
+/// its header does not match its body (a primitive body under a
+/// constructed bit or an indefinite length), or its segments are not well
+/// formed (an unused-bits octet of 8 or more, one before the last segment,
+/// or one on an empty segment).
 fn bit_string_octets(node: &Node) -> Option<(Vec<u8>, u8)> {
     if node.tag.class != Class::Universal || node.tag.number != 3 {
         return None;
     }
     let mut segments = node.segments(UniversalKind::BitString).peekable();
+    // Such a primitive body yields no segment, which would otherwise read as
+    // an empty BIT STRING.
+    if segments.peek().is_none() && !matches!(node.body, Body::Constructed(_)) {
+        return None;
+    }
     let mut octets = Vec::new();
     let mut unused = 0;
     while let Some(segment) = segments.next() {
@@ -385,6 +392,34 @@ impl super::Edge {
 mod tests {
     use super::*;
     use crate::pki::{CertificatePolicies, PolicyInformation};
+
+    #[test]
+    fn a_primitive_key_usage_under_a_constructed_bit_is_unreadable() {
+        // keyUsage, critical, whose BIT STRING 03 03 07 08 80 has the
+        // constructed bit set (0x23), as asn1.constructed-bit.mismatch does.
+        let der = [
+            0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x05, 0x23, 0x03,
+            0x07, 0x08, 0x80,
+        ];
+        let extension = parse(&der, Limits::default())
+            .ok()
+            .and_then(|p| p.to_node())
+            .expect("parses");
+        assert!(matches!(
+            key_usage(std::slice::from_ref(&extension)),
+            Decoded::Unreadable
+        ));
+        let mut fixed = der;
+        fixed[12] = 0x03;
+        let extension = parse(&fixed, Limits::default())
+            .ok()
+            .and_then(|p| p.to_node())
+            .expect("parses");
+        assert!(matches!(
+            key_usage(std::slice::from_ref(&extension)),
+            Decoded::Value(0x0110)
+        ));
+    }
 
     #[cfg(feature = "ed25519")]
     #[test]

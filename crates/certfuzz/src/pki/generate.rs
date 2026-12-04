@@ -7,7 +7,7 @@ use super::aia::{AccessDescription, AuthorityInfoAccess};
 use super::algorithm::{SignatureAlgorithm, signature_algorithm};
 use super::alt_name::{GeneralName, SubjectAltName};
 use super::certificate::{Extension, Tbs, assemble};
-use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
+use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName};
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::key_id::{
     AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier, same_public_key,
@@ -867,17 +867,82 @@ pub(super) fn http_uri() -> impl Generator<GeneralName> {
     }
 }
 
-/// cRLDistributionPoints values of one or two points, each with a
-/// `fullName` of one or two HTTP URIs and neither `reasons` nor
-/// `cRLIssuer`.
+/// A `DistributionPoint` whose name is a `fullName` of one or two HTTP
+/// URIs, half the time with a `cRLIssuer` of one directoryName, and never
+/// with `reasons`. Shrinks to a `fullName` alone.
+///
+/// RFC 5280 4.2.1.13 recommends against segmenting CRLs by reason code and
+/// says conforming CAs SHOULD NOT use `nameRelativeToCRLIssuer`, so neither
+/// is a conforming draw.
+fn distribution_points() -> impl Generator<DistributionPoint> {
+    |tc: &mut TestCase| {
+        let names = vec(1..=2, http_uri()).draw(tc)?;
+        let with_issuer = booleans().draw(tc)?;
+        let issuer = plain_names().draw(tc)?;
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=implementation
+        //# If the cRLIssuer field is included and the DN in that field does not
+        //# correspond to an X.500 or LDAP directory entry where CRL is located,
+        //# then conforming CAs MUST include the distributionPoint field.
+        Ok(DistributionPoint {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+            //= type=implementation
+            //# When the distributionPoint field is present, it contains either a
+            //# SEQUENCE of general names or a single value, nameRelativeToCRLIssuer.
+            name: Some(DistributionPointName::Full(names)),
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+            //= type=implementation
+            //# When a conforming
+            //# CA includes a cRLDistributionPoints extension in a certificate, it
+            //# MUST include at least one DistributionPoint that points to a CRL that
+            //# covers the certificate for all reasons.
+            reasons: None,
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+            //= type=implementation
+            //# If present, the cRLIssuer MUST only contain the distinguished name
+            //# (DN) from the issuer field of the CRL to which the DistributionPoint
+            //# is pointing.
+            crl_issuer: with_issuer.then(|| vec![GeneralName::Directory(issuer)]),
+        })
+    }
+}
+
+/// cRLDistributionPoints values of one or two distribution points, each a
+/// `fullName` of one or two HTTP URIs, half the time with a `cRLIssuer` of
+/// one directoryName, and none with `reasons`. Shrinks to one point with a
+/// `fullName` of one HTTP URI and no `cRLIssuer`.
+///
+/// A `cRLIssuer` is a name the generator draws, so it may happen to be the
+/// certificate's issuer name; [`tbs_parts`] then drops it.
 pub fn crl_distribution_points() -> impl Generator<CrlDistributionPoints> {
     labeled(CRL_DISTRIBUTION_POINTS, |tc: &mut TestCase| {
-        let mut points = Vec::new();
-        for names in vec(1..=2, vec(1..=2, http_uri())).draw(tc)? {
-            points.push(DistributionPoint::full_name(names));
-        }
+        let points = vec(1..=2, distribution_points()).draw(tc)?;
         Ok(CrlDistributionPoints { points })
     })
+}
+
+/// `points` without a `cRLIssuer` that names `issuer`, the certificate's
+/// issuer, which is then the CRL issuer as well.
+fn without_issuer_as_crl_issuer(
+    mut points: CrlDistributionPoints,
+    issuer: &Name,
+) -> CrlDistributionPoints {
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+    //= type=implementation
+    //# If the certificate issuer is also the CRL issuer,
+    //# then conforming CAs MUST omit the cRLIssuer field and MUST include
+    //# the distributionPoint field.
+    for point in &mut points.points {
+        let names_issuer = point
+            .crl_issuer
+            .iter()
+            .flatten()
+            .any(|name| matches!(name, GeneralName::Directory(n) if n == issuer));
+        if names_issuer {
+            point.crl_issuer = None;
+        }
+    }
+    points
 }
 
 /// authorityInfoAccess values of one to three descriptions, each an
@@ -977,7 +1042,10 @@ impl CertParts {
 /// together (keyCertSign comes with cA, a pathLenConstraint with cA and
 /// keyCertSign, so never without a keyUsage extension, a CA has a subject
 /// key identifier, a certificate that is not self-signed has an authority
-/// key identifier of its issuer's key), and a non-critical extension under
+/// key identifier of its issuer's key, half the time with the issuer name
+/// and a serial number of the issuer's certificate, which is this one if it
+/// is self-signed; a cRLIssuer is never the issuer name), and a
+/// non-critical extension under
 /// a private OID with an OCTET STRING value. The subject's key is an index
 /// shrinking to key 0. The issuer's key is given, not drawn, and the
 /// issuer name is drawn but may be replaced by the caller, for example with
@@ -1040,6 +1108,8 @@ pub fn tbs_parts(
         let with_aki = booleans().draw(tc)?;
         let opaque = booleans().draw(tc)?;
         let opaque_value = octet_string(&bytes(0..=8).draw(tc)?);
+        let aki_issuer = booleans().draw(tc)?;
+        let issuer_serial = rfc5280_serials().draw(tc)?;
         // A key that does not sign is not a CA's.
         if !subject_kind.signs() {
             basic = basic.map(|_| BasicConstraints::end_entity());
@@ -1078,8 +1148,23 @@ pub fn tbs_parts(
             .then(|| SubjectKeyIdentifier::from_spki(&subject_spki))
             .flatten();
         let self_signed = same_public_key(&issuer_spki, &subject_spki) && issuer_name == subject;
+        // The issuer's certificate is taken to be self-signed, so it is
+        // named and issued by the issuer name; a self-signed certificate is
+        // its own issuer's certificate, with its own serial number.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1
+        //= type=implementation
+        //# The identification MAY be based on either the
+        //# key identifier (the subject key identifier in the issuer's
+        //# certificate) or the issuer name and serial number.
+        let issuer_serial = if self_signed { serial } else { issuer_serial };
         let aki = (with_aki || !self_signed)
-            .then(|| key_identifier(&issuer_spki).map(AuthorityKeyIdentifier::from_key_id))
+            .then(|| {
+                key_identifier(&issuer_spki).map(|id| AuthorityKeyIdentifier {
+                    key_id: Some(id),
+                    issuer: aki_issuer.then(|| vec![GeneralName::Directory(issuer_name.clone())]),
+                    serial: aki_issuer.then_some(issuer_serial),
+                })
+            })
             .flatten();
         let mut extensions = Vec::new();
         extensions.extend(basic.map(|v| v.to_extension()));
@@ -1095,7 +1180,9 @@ pub fn tbs_parts(
                 .filter(|_| basic.is_some_and(|b| b.ca))
                 .map(|v| v.to_extension()),
         );
-        extensions.extend(crl_points.map(|v| v.to_extension()));
+        extensions.extend(
+            crl_points.map(|v| without_issuer_as_crl_issuer(v, &issuer_name).to_extension()),
+        );
         extensions.extend(access.map(|v| v.to_extension()));
         if opaque {
             extensions.push(Extension::new(OPAQUE_EXTENSION, false, opaque_value));
@@ -1792,13 +1879,36 @@ mod tests {
     }
 
     #[test]
-    fn generated_crl_distribution_points_are_http_names_and_round_trip() {
+    fn generated_crl_distribution_points_are_full_names_and_round_trip() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=test
+        //# When the distributionPoint field is present, it contains either a
+        //# SEQUENCE of general names or a single value, nameRelativeToCRLIssuer.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=test
+        //# If present, the cRLIssuer MUST only contain the distinguished name
+        //# (DN) from the issuer field of the CRL to which the DistributionPoint
+        //# is pointing.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=test
+        //# If the cRLIssuer field is included and the DN in that field does not
+        //# correspond to an X.500 or LDAP directory entry where CRL is located,
+        //# then conforming CAs MUST include the distributionPoint field.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=test
+        //# When a conforming
+        //# CA includes a cRLDistributionPoints extension in a certificate, it
+        //# MUST include at least one DistributionPoint that points to a CRL that
+        //# covers the certificate for all reasons.
+        let mut issuer = 0;
+        let mut points_seen = 0;
         for seed in 0..SEEDS {
             let value = crl_distribution_points()
                 .draw(&mut case(seed))
                 .expect("draws");
             assert!((1..=2).contains(&value.points.len()), "seed {seed}");
             for point in &value.points {
+                points_seen += 1;
                 let Some(DistributionPointName::Full(names)) = &point.name else {
                     panic!("seed {seed}: no full name");
                 };
@@ -1808,11 +1918,52 @@ mod tests {
                         .iter()
                         .all(|n| matches!(n, GeneralName::Uri(u) if u.starts_with(b"http://")))
                 );
-                assert!(point.reasons.is_none() && point.crl_issuer.is_none());
+                assert!(point.reasons.is_none(), "seed {seed}: reasons");
+                if let Some(names) = &point.crl_issuer {
+                    issuer += 1;
+                    assert!(matches!(names.as_slice(), [GeneralName::Directory(_)]));
+                }
             }
             assert_round_trips_as_der(&value.value());
             assert_round_trips_as_der(&value.to_extension().to_node().expect("encodes"));
         }
+        assert!(
+            issuer * 50 >= points_seen,
+            "cRLIssuer: {issuer} of {points_seen}"
+        );
+        let simplest = crl_distribution_points()
+            .draw(&mut simplest())
+            .expect("draws");
+        assert_eq!(
+            simplest.points,
+            [DistributionPoint::full_name(vec![GeneralName::uri(
+                "http://a/a"
+            )])]
+        );
+    }
+
+    #[test]
+    fn a_crl_issuer_that_is_the_certificate_issuer_is_dropped() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=test
+        //# If the certificate issuer is also the CRL issuer,
+        //# then conforming CAs MUST omit the cRLIssuer field and MUST include
+        //# the distributionPoint field.
+        let name = |value: &str| Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, value))]);
+        let point = |issuer: &str| DistributionPoint {
+            name: Some(DistributionPointName::Full(vec![GeneralName::uri(
+                "http://a/a",
+            )])),
+            reasons: None,
+            crl_issuer: Some(vec![GeneralName::Directory(name(issuer))]),
+        };
+        let points = CrlDistributionPoints {
+            points: vec![point("issuer"), point("other")],
+        };
+        let kept = without_issuer_as_crl_issuer(points, &name("issuer"));
+        assert_eq!(kept.points[0].crl_issuer, None);
+        assert!(kept.points[0].name.is_some());
+        assert_eq!(kept.points[1], point("other"));
     }
 
     #[test]
@@ -1983,9 +2134,12 @@ mod tests {
                 assert_eq!(&value[2..], want, "seed {seed}");
             }
             if let Some((_, value)) = found.iter().find(|(id, _)| *id == aki) {
-                assert_eq!(value.len(), 24, "seed {seed}: {value:x?}");
+                let parsed = parse(value, Limits::default()).expect("parses");
+                let root = parsed.node(parsed.roots()[0]).expect("a root");
+                let first = parsed.node(parsed.children(root)[0]).expect("a field");
+                assert_eq!(first.tag.number, 0, "seed {seed}: no keyIdentifier first");
                 let want = key_identifier(&issuer_spki).expect("an identifier");
-                assert_eq!(&value[4..], want, "seed {seed}");
+                assert_eq!(parsed.bytes(&first.contents), want, "seed {seed}");
             }
         }
         // The ten typed extensions and the opaque one.
@@ -1998,6 +2152,84 @@ mod tests {
             "no self-signed certificate lacked an AKI"
         );
         assert!(with_constraints, "no CA had name constraints");
+    }
+
+    /// The DER of the names in the authorityCertIssuer and the contents of
+    /// the authorityCertSerialNumber of the authorityKeyIdentifier among
+    /// `extensions`, if it has them.
+    fn aki_issuer_and_serial(extensions: &[Node]) -> Option<(Vec<Vec<u8>>, Vec<u8>)> {
+        use crate::pki::tbs_view::{find_extension, value_root};
+        let (extension, _) = find_extension(extensions, oid::AUTHORITY_KEY_IDENTIFIER)?;
+        let root = value_root(extension)?;
+        let Body::Constructed(fields) = &root.body else {
+            panic!("an AKI is a SEQUENCE");
+        };
+        let issuer = fields.iter().find(|f| f.tag.number == 1)?;
+        let serial = fields.iter().find(|f| f.tag.number == 2)?;
+        let (Body::Constructed(names), Body::Primitive(serial)) = (&issuer.body, &serial.body)
+        else {
+            panic!("authorityCertIssuer and authorityCertSerialNumber have their forms");
+        };
+        let names = names
+            .iter()
+            .map(|n| encode(n, &EncodeLimits::default()).expect("encodes"))
+            .collect();
+        Some((names, serial.clone()))
+    }
+
+    #[test]
+    fn the_authority_key_identifier_names_the_issuer_and_a_serial_at_times() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1
+        //= type=test
+        //# The identification MAY be based on either the
+        //# key identifier (the subject key identifier in the issuer's
+        //# certificate) or the issuer name and serial number.
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        let der = |node: &Node| encode(node, &EncodeLimits::default()).expect("encodes");
+        let (mut with, mut with_self_signed, mut with_aki) = (0, 0, 0);
+        for seed in 0..SEEDS {
+            let mut tc = case(seed);
+            let issuer_index = key_indices().draw(&mut tc).expect("draws");
+            let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+                .draw(&mut tc)
+                .expect("draws");
+            let extensions = &parts.tbs.extensions;
+            with_aki += usize::from(
+                crate::pki::tbs_view::find_extension(extensions, oid::AUTHORITY_KEY_IDENTIFIER)
+                    .is_some(),
+            );
+            let Some((names, serial)) = aki_issuer_and_serial(extensions) else {
+                continue;
+            };
+            with += 1;
+            // The issuer's certificate is named by the issuer name, inside a
+            // directoryName.
+            let want = der(&crate::asn1::explicit(
+                crate::pki::alt_name::context(4, true),
+                parts.tbs.issuer.clone(),
+            ));
+            assert_eq!(names, [want], "seed {seed}");
+            let self_signed = der(&parts.tbs.issuer) == der(&parts.tbs.subject)
+                && same_public_key(&parts.tbs.spki, &parts.issuer_spki);
+            if self_signed {
+                with_self_signed += 1;
+                let Body::Primitive(own) = &parts.tbs.serial.body else {
+                    panic!("a serial is primitive");
+                };
+                assert_eq!(&serial, own, "seed {seed}: not its own serial");
+            }
+            let mut tbs = parts.tbs_node();
+            label_certificate_rules_with_keys(&mut tbs, false);
+            assert!(collect_labels(&tbs).is_empty(), "seed {seed}");
+        }
+        assert!(with * 50 >= with_aki, "{with} of {with_aki}");
+        assert!(
+            with_self_signed > 0,
+            "no self-signed certificate named itself"
+        );
     }
 
     fn kinds() -> Vec<KeyKind> {
