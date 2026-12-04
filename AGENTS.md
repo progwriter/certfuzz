@@ -3,7 +3,7 @@
 Rules for AI agents working on certfuzz. They are strict on purpose: most of them exist because a review caught the
 problem once. `CLAUDE.md` imports this file; other agents should read it directly.
 
-Each rule is either **[enforced: <check>]**, meaning a command in `cargo xtask ci` fails when it is broken, or
+Each rule is either **[enforced: <check>]**, meaning a step of `cargo xtask ci --full` fails when it is broken, or
 **[review]**, meaning review agents and the maintainer check it. §8 lists both. If a rule conflicts with a request,
 stop and ask. If you think a rule is wrong, say so; change this file only with the maintainer's approval, in its own
 commit.
@@ -14,8 +14,8 @@ commit.
   and maintained by the maintainer; design decisions are recorded there, not re-litigated in code. [review]
 - Check that the toolchain you are about to use exists: `rustup toolchain list`. Never run `cargo +<version>` for a
   version that is not installed — rustup installs it silently. rustup installing the toolchain pinned in
-  `rust-toolchain.toml` on first use is expected and is the only automatic install allowed. `cargo xtask ci` never
-  installs anything: it detects the MSRV toolchain with `rustup toolchain list` and runs the MSRV step with
+  `rust-toolchain.toml` on first use is expected and is the only automatic install allowed. `cargo xtask ci --full`
+  never installs anything: it detects the MSRV toolchain with `rustup toolchain list` and runs the MSRV step with
   `RUSTUP_AUTO_INSTALL=0`. [review; enforced: ci for the MSRV toolchain]
 - Do not install, upgrade or uninstall tools or toolchains unless the task says so. [review]
 - Agents never modify git configuration, push, add remotes, amend, rebase, reset or force anything. History is only
@@ -94,6 +94,9 @@ commit.
 
 - Unit tests live in a `#[cfg(test)] mod tests` in the same file; integration tests in `crates/<crate>/tests/`. Test
   names describe the behaviour (`rejects_trailing_bytes`, not `test1`). [review]
+- A unit test that takes a second or more in a debug build is marked
+  ``#[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]``, so the fast tier stays fast; `--full` runs it.
+  [review]
 - Until the certfuzz engine exists, tests are plain example-based unit tests; no external property-testing crate. Once
   it exists, property tests use the engine itself. [review]
 
@@ -133,8 +136,9 @@ commit.
   line, then a body wrapped at 72 columns explaining what and why. [review]
 - No issue-tracker footers, internal links or references to non-public systems in commits or files. [enforced:
   release-check, when the maintainer's local `.release-check-patterns` file is present; review otherwise]
-- Every commit builds and passes `cargo xtask ci` on its own. Grow workspace members, lockfile entries and features
-  commit by commit so intermediate commits stay valid. [review]
+- Every commit builds and passes `cargo xtask ci` (the fast tier) on its own; the last commit of a branch also passes
+  `cargo xtask ci --full`. Grow workspace members, lockfile entries and features commit by commit so intermediate
+  commits stay valid. [review]
 - An MSRV bump is its own commit and updates both `rust-version` in `Cargo.toml` and `MSRV_TOOLCHAIN` in
   `xtask/src/ci.rs`. A new `xtask` subcommand updates `IMPLEMENTED` in `xtask/src/main.rs` and DEVELOPMENT.md. [review]
 - Planning and design documents (`PLAN.md`, `docs/design/`) stay local and are never committed; both are gitignored.
@@ -145,10 +149,11 @@ commit.
 - Changes requested in review are new commits on the same branch: `git commit --fixup=<sha>` for content,
   `git commit --fixup=reword:<sha>` for a message-only change, `git commit --fixup=amend:<sha>` for both. A change to
   dependencies is a single fixup commit, never a fixup of a fixup. [review]
-- Before handing fixups over, verify each autosquashed state without rebasing: for each original commit `<orig>`,
-  `git worktree add --detach /tmp/sq <orig>`, then `git -C /tmp/sq cherry-pick --no-commit <fixup>...` (its fixups in
-  order, plus those of earlier commits), then `cargo xtask ci` there, then `git worktree remove --force /tmp/sq`. The
-  last state's tree must equal the branch tip's (`git write-tree` vs `git rev-parse HEAD^{tree}`). [review]
+- Before handing fixups over, verify each autosquashed state without rebasing: for each original commit `<orig>`, `git
+  worktree add --detach /tmp/sq <orig>`, then `git -C /tmp/sq cherry-pick --no-commit <fixup>...` (its fixups in order,
+  plus those of earlier commits), then `cargo xtask ci` there (`--full` for the last state), then `git worktree remove
+  --force /tmp/sq`. The last state's tree must equal the branch tip's (`git write-tree` vs `git rev-parse HEAD^{tree}`).
+  [review]
 - The maintainer autosquashes (`git rebase -i --autosquash main`). If it stops on `Cargo.lock`, the maintainer resets it
   to one side (`git checkout --ours Cargo.lock` or `--theirs`; cargo cannot parse conflict markers), regenerates it
   with `cargo metadata --offline -q >/dev/null`, then runs `git add Cargo.lock && git rebase --continue`.
@@ -159,13 +164,15 @@ commit.
 - Each increment is reviewed by a review agent and then by the maintainer before it is merged to `main` with a
   fast-forward. Review agents are read-only: no edits, commits, merges, installs or config changes, and experiments only
   in throwaway worktrees. [review]
-- Before handing an increment over, run `cargo xtask ci` and report its summary, every deviation from the spec with the
-  reason, and anything that could not be verified. [review]
+- Before handing an increment over, run `cargo xtask ci --full` and report its summary, every deviation from the spec
+  with the reason, and anything that could not be verified. [review]
 
 ## 7. Running the checks
 
 ```
-cargo xtask ci            # fmt, clippy, tests, docs, deny, adapters, check-layers, MSRV, release-check
+cargo xtask ci            # fast tier, every commit: fmt, clippy (all features), check-layers, unit tests
+cargo xtask ci --full     # every step: also C/Java workers, all tests, parity, docs, deny, adapters, duvet, MSRV,
+                          # release-check
 cargo xtask adapters      # fmt, clippy, tests and deny for adapters/rust; no panic = "abort" in any profile
 cargo xtask check-layers
 cargo xtask release-check # also scans for patterns from an untracked local .release-check-patterns file, if present
@@ -173,7 +180,7 @@ cargo xtask release-check # also scans for patterns from an untracked local .rel
 
 ## 8. Enforcement summary
 
-| Enforced by `cargo xtask ci` | Review only |
+| Enforced by `cargo xtask ci --full` (the fast tier: rustfmt, all-features clippy, check-layers, unit tests) | Review only |
 |---|---|
 | rustfmt; SPDX header on `.rs`; MSRV build (never installs a toolchain); docs build; `Cargo.lock` in sync (`--locked`) | SPDX on `.toml`; no per-file copyright; Markdown style |
 | clippy: cast lints (including `cast_possible_wrap`), `unsafe_code`, `undocumented_unsafe_blocks`, `missing_docs` (library crates) | error style; no panics on input; no `todo!()`; no printing; `#[expect]` over `#[allow]`; `ffi`/`shm` placement and sign-off |
@@ -181,4 +188,4 @@ cargo xtask release-check # also scans for patterns from an untracked local .rel
 | deny: listed bans and wrappers (including the RustCrypto PKI codecs), license allowlist, sources, advisories | dependency justification; `[workspace.dependencies]` policy |
 | release-check: forbidden patterns (with the local patterns file) | determinism; encoding and signing order; test and checker rules |
 | adapters: fmt, clippy `-D warnings`, tests and deny (`adapters/rust/deny.toml`) on `adapters/rust`, all `--locked` except fmt (which resolves nothing); `panic = "abort"` in no profile and no `build`/`target.*` rustflags of either workspace; SKIP when the C compiler that aws-lc-sys or ring needs is missing | adapters workspace members have `publish = false` and a licence |
-| tests with all features | commit format; every commit passes CI; fixup workflow; branch naming |
+| tests with all features (the fast tier skips the slow ones and the integration tests) | commit format; every commit passes CI; fixup workflow; branch naming |
