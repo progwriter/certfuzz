@@ -35,13 +35,17 @@ fn cargo(name: &str, args: &[&str]) -> Step {
 const LOCKED_SUBCOMMANDS: &[&str] = &["build", "check", "clippy", "test", "doc", "nextest"];
 
 /// Inserts `--locked` after the subcommand (and any `+toolchain`) of the
-/// resolving subcommands, so a stale `Cargo.lock` fails the step.
+/// resolving subcommands, so a stale `Cargo.lock` fails the step. For
+/// `nextest` it goes after its own subcommand (`nextest run --locked`):
+/// `cargo nextest` takes the cargo options only there and rejects
+/// `cargo nextest --locked run`.
 fn with_locked(args: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = args.iter().map(|&a| a.to_owned()).collect();
     if let Some(i) = out.iter().position(|a| !a.starts_with('+'))
         && LOCKED_SUBCOMMANDS.contains(&out[i].as_str())
     {
-        out.insert(i + 1, "--locked".to_owned());
+        let at = if out[i] == "nextest" { i + 2 } else { i + 1 };
+        out.insert(at.min(out.len()), "--locked".to_owned());
     }
     out
 }
@@ -391,7 +395,7 @@ mod tests {
         );
         assert_eq!(
             with_locked(&["nextest", "run", "--workspace"]),
-            ["nextest", "--locked", "run", "--workspace"]
+            ["nextest", "run", "--locked", "--workspace"]
         );
     }
 
