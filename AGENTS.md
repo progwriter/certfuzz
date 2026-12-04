@@ -136,7 +136,7 @@ commit.
 - Every commit builds and passes `cargo xtask ci` on its own. Grow workspace members, lockfile entries and features
   commit by commit so intermediate commits stay valid. [review]
 - An MSRV bump is its own commit and updates both `rust-version` in `Cargo.toml` and `MSRV_TOOLCHAIN` in
-  `xtask/src/ci.rs`. A new `xtask` subcommand updates `IMPLEMENTED` in `xtask/src/main.rs` and the README. [review]
+  `xtask/src/ci.rs`. A new `xtask` subcommand updates `IMPLEMENTED` in `xtask/src/main.rs` and DEVELOPMENT.md. [review]
 - Planning and design documents (`PLAN.md`, `docs/design/`) stay local and are never committed; both are gitignored.
   [review]
 
