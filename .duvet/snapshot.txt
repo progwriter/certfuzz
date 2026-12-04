@@ -5,10 +5,19 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc3279
     TEXT[implementation,test]:               s       INTEGER  }
 
   SECTION: [DSA Signature Keys](#section-2.3.2)
+    TEXT[implementation,test]: When
+    TEXT[implementation,test]:    omitted, the parameters component MUST be omitted entirely.  That is,
+    TEXT[implementation,test]:    the AlgorithmIdentifier MUST be a SEQUENCE of one component: the
+    TEXT[implementation,test]:    OBJECT IDENTIFIER id-dsa.
     TEXT[implementation,test]:       Dss-Parms  ::=  SEQUENCE  {
     TEXT[implementation,test]:           p             INTEGER,
     TEXT[implementation,test]:           q             INTEGER,
     TEXT[implementation,test]:           g             INTEGER  }
+    TEXT[implementation,test]: If the DSA
+    TEXT[implementation,test]:    algorithm parameters are omitted from the subjectPublicKeyInfo
+    TEXT[implementation,test]:    AlgorithmIdentifier and the CA signed the subject certificate using
+    TEXT[implementation,test]:    DSA, then the certificate issuer's DSA parameters apply to the
+    TEXT[implementation,test]:    subject's DSA key.
     TEXT[implementation,test]:    The DSA public key MUST be ASN.1 DER encoded as an INTEGER; this
     TEXT[implementation,test]:    encoding shall be used as the contents (i.e., the value) of the
     TEXT[implementation,test]:    subjectPublicKey component (a BIT STRING) of the SubjectPublicKeyInfo
@@ -294,6 +303,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
     TEXT[implementation,test]:    Implementations of Elliptic Curve Cryptography according to this
     TEXT[implementation,test]:    document MUST support the uncompressed form and MAY support the
     TEXT[implementation,test]:    compressed form of the ECC public key.
+    TEXT[implementation,test]: The first octet of the OCTET STRING indicates whether the key is
+    TEXT[implementation,test]:         compressed or uncompressed.  The uncompressed form is indicated
+    TEXT[implementation,test]:         by 0x04 and the compressed form is indicated by either 0x02 or
+    TEXT[implementation,test]:         0x03 (see 2.3.3 in [SEC1]).
 
   SECTION: [Security Considerations](#section-4)
     TEXT[test]: It is recommended that the bits of

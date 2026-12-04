@@ -213,6 +213,25 @@ impl EcdsaSigner {
         on_key!(&self.key, key => key.verifying_key().to_sec1_point(false).as_bytes().to_vec())
     }
 
+    /// The public key as the compressed SEC1 point: `02 || X` for an even
+    /// `Y`, `03 || X` for an odd one.
+    pub fn compressed_point(&self) -> Vec<u8> {
+        on_key!(&self.key, key => key.verifying_key().to_sec1_point(true).as_bytes().to_vec())
+    }
+
+    /// The SubjectPublicKeyInfo of the key with the compressed point
+    /// ([`Self::compressed_point`]), which RFC 5480 section 2.2 permits
+    /// besides the uncompressed one of [`Signer::subject_public_key_info`].
+    pub fn compressed_public_key_info(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc5480#section-2.2
+        //= type=implementation
+        //# The first octet of the OCTET STRING indicates whether the key is
+        //# compressed or uncompressed.  The uncompressed form is indicated
+        //# by 0x04 and the compressed form is indicated by either 0x02 or
+        //# 0x03 (see 2.3.3 in [SEC1]).
+        spki(self.curve(), &self.compressed_point())
+    }
+
     /// The deterministic signature (RFC 6979) of `message`, as its two
     /// integers.
     ///
@@ -263,8 +282,7 @@ impl EcdsaSigner {
     }
 }
 
-/// The SubjectPublicKeyInfo of the uncompressed SEC1 point `point` on
-/// `curve`.
+/// The SubjectPublicKeyInfo of the SEC1 point `point` on `curve`.
 fn spki(curve: Curve, point: &[u8]) -> Node {
     //= https://www.rfc-editor.org/rfc/rfc5480#section-2.2
     //= type=implementation
@@ -526,6 +544,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_compressed_point_is_the_key_and_verifies_its_signatures() {
+        //= https://www.rfc-editor.org/rfc/rfc5480#section-2.2
+        //= type=test
+        //# The first octet of the OCTET STRING indicates whether the key is
+        //# compressed or uncompressed.  The uncompressed form is indicated
+        //# by 0x04 and the compressed form is indicated by either 0x02 or
+        //# 0x03 (see 2.3.3 in [SEC1]).
+        for v in vectors() {
+            let signer = signer(&v);
+            let point = signer.compressed_point();
+            let uncompressed = signer.public_point();
+            let width = uncompressed.len() / 2;
+            assert_eq!(point.len(), width + 1, "{:?}", v.curve);
+            assert_eq!(point[1..], uncompressed[1..=width]);
+            let odd = uncompressed.last().expect("Y") & 1;
+            assert_eq!(point[0], 2 + odd);
+            let spki = der(&signer.compressed_public_key_info());
+            let parsed = parse(&spki, Limits::default()).expect("parses");
+            assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+            let algorithm = |spki: Node| match &spki.body {
+                crate::asn1::Body::Constructed(children) => children[0].clone(),
+                _ => panic!("a SEQUENCE"),
+            };
+            assert_eq!(
+                algorithm(signer.compressed_public_key_info()),
+                algorithm(signer.subject_public_key_info())
+            );
+        }
+        let v = &vectors()[0];
+        let signer = signer(v);
+        let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&signer.compressed_point())
+            .expect("a point of the curve");
+        let sig = signer.sign_parts(b"sample").expect("signs");
+        let signature = p256::ecdsa::Signature::from_scalars(
+            <[u8; 32]>::try_from(sig.r).expect("32 octets"),
+            <[u8; 32]>::try_from(sig.s).expect("32 octets"),
+        )
+        .expect("a signature");
+        assert!(key.verify(b"sample", &signature).is_ok());
     }
 
     #[test]

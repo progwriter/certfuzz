@@ -600,6 +600,58 @@ pub fn issuer_algorithms(issuer: &KeySigner) -> impl Generator<Option<SignatureA
     }
 }
 
+/// The SubjectPublicKeyInfo of `subject` in a certificate that `issuer`, a
+/// key other than `subject`, signs, shrinking to the key's own. Only the
+/// keys that have another conforming form draw (one choice; other keys
+/// draw nothing), each other form 1 in 4:
+///
+/// - an ECDSA key: the compressed point (RFC 5480 section 2.2 permits it);
+/// - a DSA key signed by a DSA key: no domain parameters, which the
+///   issuer's then supply (RFC 3279 section 2.3.2); every DSA key of the
+///   pool has the same ones.
+///
+/// The issuer's own SubjectPublicKeyInfo, which a verifier is given, keeps
+/// its form, so only the subject's key differs; a key signing its own
+/// certificate keeps its form too, for its SubjectPublicKeyInfo is also
+/// the issuer's.
+#[cfg_attr(
+    not(any(feature = "ec", feature = "dsa")),
+    expect(unused_variables, reason = "only ECDSA and DSA keys have another form")
+)]
+#[cfg_attr(
+    all(feature = "ec", not(feature = "dsa")),
+    expect(unused_variables, reason = "only a DSA subject looks at its issuer")
+)]
+pub fn subject_key_forms<'a>(
+    subject: &'a KeySigner,
+    issuer: &'a KeySigner,
+) -> impl Generator<Node> + 'a {
+    move |tc: &mut TestCase| {
+        #[cfg(any(feature = "ec", feature = "dsa"))]
+        let mut other = || Ok::<bool, Stop>(integers(0..=3).draw(tc)? == 3);
+        #[cfg(feature = "ec")]
+        if let Some(ecdsa) = subject.ecdsa()
+            && other()?
+        {
+            return Ok(ecdsa.compressed_public_key_info());
+        }
+        //= https://www.rfc-editor.org/rfc/rfc3279#section-2.3.2
+        //= type=implementation
+        //# If the DSA
+        //# algorithm parameters are omitted from the subjectPublicKeyInfo
+        //# AlgorithmIdentifier and the CA signed the subject certificate using
+        //# DSA, then the certificate issuer's DSA parameters apply to the
+        //# subject's DSA key.
+        #[cfg(feature = "dsa")]
+        if let (Some(dsa), Some(_)) = (subject.dsa(), issuer.dsa())
+            && other()?
+        {
+            return Ok(dsa.inherited_public_key_info());
+        }
+        Ok(subject.subject_public_key_info())
+    }
+}
+
 /// extKeyUsage values of one to three distinct purposes, shrinking to
 /// serverAuth.
 pub fn ext_key_usages() -> impl Generator<ExtKeyUsage> {
@@ -938,16 +990,22 @@ pub fn tbs_parts(
         let issuer_spki = issuer_key.subject_public_key_info();
         // A key that signs itself usually names itself too, which makes the
         // certificate self-signed (RFC 5280 6.1).
-        if same_name && same_public_key(&issuer_spki, &subject_spki) {
+        let own_key = same_public_key(&issuer_spki, &subject_spki);
+        if same_name && own_key {
             issuer_name = subject.clone();
         }
+        let subject_spki = if own_key {
+            subject_spki
+        } else {
+            subject_key_forms(subject_key, issuer_key).draw(tc)?
+        };
         let mut tbs = Tbs::new(
             issuer_key.signature_algorithm(),
             serial.to_node(),
             issuer_name.to_node(),
             validity.to_node(),
             subject.to_node(),
-            subject_key.subject_public_key_info(),
+            subject_spki.clone(),
         );
         let mut basic = optional(tc, basic_constraints())?;
         let usage = optional(tc, key_usages(subject_kind))?;
@@ -1101,6 +1159,8 @@ mod tests {
         Body, EncodeLimits, Limits, Node, TimeKind, collect_labels, decode_time, encode, parse,
     };
     use crate::engine::Budget;
+    #[cfg(feature = "ec")]
+    use crate::pki::Curve;
     use crate::pki::DistributionPointName;
 
     const SEEDS: u64 = 300;
@@ -1930,6 +1990,125 @@ mod tests {
         ]
     }
 
+    /// The SubjectPublicKeyInfos of `key` that [`subject_key_forms`] makes.
+    fn key_forms(key: &KeySigner) -> Vec<Node> {
+        #[cfg_attr(
+            not(any(feature = "ec", feature = "dsa")),
+            expect(unused_mut, reason = "only ECDSA and DSA keys have another form")
+        )]
+        let mut forms = vec![key.subject_public_key_info()];
+        #[cfg(feature = "ec")]
+        forms.extend(key.ecdsa().map(|k| k.compressed_public_key_info()));
+        #[cfg(feature = "dsa")]
+        forms.extend(key.dsa().map(|k| k.inherited_public_key_info()));
+        forms
+    }
+
+    /// For seeds `0..seeds`, the conforming certificate that
+    /// [`certificates`]-like drawing gives for `kind`, its parts and the
+    /// SubjectPublicKeyInfos the subject's key and the issuer's key have,
+    /// checking that it is DER without labels and the same for the seed
+    /// each time.
+    #[cfg(any(feature = "ec", feature = "dsa"))]
+    fn drawn_parts(pool: &KeyPool, kind: KeyKind, seeds: u64) -> Vec<(CertParts, Node, Node)> {
+        let draw = |seed| {
+            let mut tc = case(seed);
+            let issuer_index = key_indices().draw(&mut tc).expect("draws");
+            let parts = tbs_parts(pool, kind, (kind, issuer_index))
+                .draw(&mut tc)
+                .expect("draws");
+            let (der, labels) = sign_parts(&mut tc, pool, kind, &parts).expect("signs");
+            (parts, der, labels)
+        };
+        (0..seeds)
+            .map(|seed| {
+                let (parts, der, labels) = draw(seed);
+                assert!(labels.is_empty(), "seed {seed}: {labels:?}");
+                let parsed = parse(&der, Limits::default()).expect("parses");
+                assert!(
+                    parsed.nodes().iter().all(|n| n.facts.is_empty()),
+                    "seed {seed}"
+                );
+                assert_eq!(draw(seed).1, der, "seed {seed}");
+                let subject = pool.signer(kind, parts.subject_index).expect("a key");
+                let issuer = pool.signer(kind, parts.issuer_index).expect("a key");
+                let own = subject.subject_public_key_info();
+                (parts, own, issuer.subject_public_key_info())
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "ec")]
+    #[test]
+    fn ecdsa_subjects_signed_by_another_key_have_compressed_points_at_times() {
+        let pool = KeyPool::new(1);
+        for curve in [Curve::P256, Curve::P384, Curve::P521] {
+            let kind = KeyKind::Ecdsa(curve);
+            let mut compressed = 0;
+            for (parts, own, issuer) in drawn_parts(&pool, kind, 40) {
+                let subject = pool.signer(kind, parts.subject_index).expect("a key");
+                let ecdsa = subject.ecdsa().expect("an ECDSA key");
+                if parts.tbs.spki == ecdsa.compressed_public_key_info() {
+                    compressed += 1;
+                    assert_ne!(own, issuer, "a key signing itself keeps its form");
+                } else {
+                    assert_eq!(parts.tbs.spki, own);
+                }
+                // The issuer's form, which a verifier is given, is its own.
+                assert_eq!(parts.issuer_spki, issuer);
+            }
+            assert!(compressed > 0, "{curve:?}");
+        }
+    }
+
+    #[cfg(feature = "dsa")]
+    #[test]
+    fn dsa_subjects_signed_by_another_dsa_key_inherit_its_parameters_at_times() {
+        //= https://www.rfc-editor.org/rfc/rfc3279#section-2.3.2
+        //= type=test
+        //# If the DSA
+        //# algorithm parameters are omitted from the subjectPublicKeyInfo
+        //# AlgorithmIdentifier and the CA signed the subject certificate using
+        //# DSA, then the certificate issuer's DSA parameters apply to the
+        //# subject's DSA key.
+        let pool = KeyPool::new(1);
+        let mut inherited = 0;
+        for (parts, own, issuer) in drawn_parts(&pool, KeyKind::Dsa, 40) {
+            let subject = pool
+                .signer(KeyKind::Dsa, parts.subject_index)
+                .expect("a key");
+            let dsa = subject.dsa().expect("a DSA key");
+            if parts.tbs.spki == dsa.inherited_public_key_info() {
+                inherited += 1;
+                assert_ne!(own, issuer, "a key signing itself keeps its parameters");
+            } else {
+                assert_eq!(parts.tbs.spki, own);
+            }
+            assert_eq!(parts.issuer_spki, issuer);
+        }
+        assert!(inherited > 0);
+    }
+
+    #[cfg(all(feature = "dsa", feature = "ed25519"))]
+    #[test]
+    fn a_dsa_subject_of_another_kind_of_issuer_keeps_its_parameters() {
+        let pool = KeyPool::new(1);
+        for seed in 0..40 {
+            let mut tc = case(seed);
+            let parts = tbs_parts(&pool, KeyKind::Dsa, (KeyKind::Ed25519, 0))
+                .draw(&mut tc)
+                .expect("draws");
+            let subject = pool
+                .signer(KeyKind::Dsa, parts.subject_index)
+                .expect("a key");
+            assert_eq!(
+                parts.tbs.spki,
+                subject.subject_public_key_info(),
+                "seed {seed}"
+            );
+        }
+    }
+
     #[test]
     fn generated_certificates_parse_back_with_no_facts_and_no_labels() {
         let pool = KeyPool::new(1);
@@ -1972,7 +2151,10 @@ mod tests {
                 let signer = parts.issuer_signer(&pool, kind).expect("a key");
                 assert_eq!(parts.tbs.signature, signer.signature_algorithm());
                 let subject = pool.signer(kind, parts.subject_index).expect("a key");
-                assert_eq!(parts.tbs.spki, subject.subject_public_key_info());
+                assert!(
+                    key_forms(subject).contains(&parts.tbs.spki),
+                    "{kind:?} seed {seed}"
+                );
                 assert_eq!(sign_parts(&mut tc, &pool, kind, &parts), Ok(whole));
             }
         }

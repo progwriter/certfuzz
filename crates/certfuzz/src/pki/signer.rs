@@ -148,6 +148,24 @@ impl KeySigner {
         None
     }
 
+    /// The DSA key, if this is one.
+    #[cfg(feature = "dsa")]
+    pub fn dsa(&self) -> Option<&super::dsa::DsaSigner> {
+        match self {
+            Self::Dsa(key) => Some(key),
+            #[cfg_attr(
+                not(any(
+                    feature = "ed25519",
+                    feature = "ec",
+                    feature = "rsa",
+                    feature = "ml-dsa"
+                )),
+                expect(unreachable_patterns, reason = "DSA is the only family")
+            )]
+            _ => None,
+        }
+    }
+
     /// The ECDSA key, if this is one.
     #[cfg(feature = "ec")]
     pub fn ecdsa(&self) -> Option<&super::ecdsa::EcdsaSigner> {

@@ -228,12 +228,25 @@ impl DsaSigner {
     }
 }
 
-impl Signer for DsaSigner {
-    fn signature_algorithm(&self) -> Node {
-        signature_algorithm(SignatureAlgorithm::Dsa)
+impl DsaSigner {
+    /// The SubjectPublicKeyInfo of the key without its domain parameters:
+    /// the AlgorithmIdentifier is `id-dsa` alone, and a verifier takes the
+    /// parameters of the issuer, which must be a DSA key with the same
+    /// parameters (every key of the pool has [`DsaParameters::standard`]).
+    pub fn inherited_public_key_info(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc3279#section-2.3.2
+        //= type=implementation
+        //# When
+        //# omitted, the parameters component MUST be omitted entirely.  That is,
+        //# the AlgorithmIdentifier MUST be a SEQUENCE of one component: the
+        //# OBJECT IDENTIFIER id-dsa.
+        sequence(vec![
+            sequence(vec![oid_node(oid::DSA)]),
+            self.public_key_bits(),
+        ])
     }
 
-    fn subject_public_key_info(&self) -> Node {
+    fn public_key_bits(&self) -> Node {
         //= https://www.rfc-editor.org/rfc/rfc3279#section-2.3.2
         //= type=implementation
         //# The DSA public key MUST be ASN.1 DER encoded as an INTEGER; this
@@ -242,9 +255,19 @@ impl Signer for DsaSigner {
         //# data element.
         let public_key = encode(&unsigned(&self.public_key()), &EncodeLimits::default())
             .expect("an INTEGER is far below the default limit");
+        bit_string(&public_key, 0)
+    }
+}
+
+impl Signer for DsaSigner {
+    fn signature_algorithm(&self) -> Node {
+        signature_algorithm(SignatureAlgorithm::Dsa)
+    }
+
+    fn subject_public_key_info(&self) -> Node {
         sequence(vec![
             sequence(vec![oid_node(oid::DSA), self.parameters().to_node()]),
-            bit_string(&public_key, 0),
+            self.public_key_bits(),
         ])
     }
 
@@ -417,6 +440,47 @@ mod tests {
         .expect("non-zero");
         assert!(public.verify(b"sample", &signature).is_ok());
         assert!(public.verify(b"samples", &signature).is_err());
+    }
+
+    #[test]
+    fn the_inherited_public_key_info_omits_only_the_parameters() {
+        //= https://www.rfc-editor.org/rfc/rfc3279#section-2.3.2
+        //= type=test
+        //# When
+        //# omitted, the parameters component MUST be omitted entirely.  That is,
+        //# the AlgorithmIdentifier MUST be a SEQUENCE of one component: the
+        //# OBJECT IDENTIFIER id-dsa.
+        let key = rfc_key();
+        let inherited = der(&key.inherited_public_key_info());
+        let full = der(&key.subject_public_key_info());
+        // SEQUENCE { SEQUENCE { id-dsa }, BIT STRING }.
+        assert_eq!(inherited[4..15], hex("300906072a8648ce380401")[..]);
+        let bits = |spki: &[u8]| {
+            let parsed = parse(spki, Limits::default()).expect("parses");
+            assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+            let root = parsed.nodes().first().expect("a root");
+            let key = parsed.node(parsed.children(root)[1]).expect("a BIT STRING");
+            parsed.bytes(&key.contents).to_vec()
+        };
+        assert_eq!(bits(&inherited), bits(&full));
+        // The public value with the issuer's parameters, which every key of
+        // the pool shares, is the key: it verifies the key's signatures.
+        let y = &bits(&inherited)[1..];
+        let integer_y = parse(y, Limits::default()).expect("an INTEGER");
+        let root = integer_y.nodes().first().expect("a root");
+        let issuer = DsaParameters::standard();
+        let public = VerifyingKey::from_components(
+            issuer.components().expect("valid"),
+            integer(integer_y.bytes(&root.contents)).expect("integer"),
+        )
+        .expect("a key");
+        let parts = key.sign_parts(b"sample").expect("signs");
+        let signature = ::dsa::Signature::from_components(
+            integer(&parts.r).expect("integer"),
+            integer(&parts.s).expect("integer"),
+        )
+        .expect("non-zero");
+        assert!(public.verify(b"sample", &signature).is_ok());
     }
 
     #[test]
