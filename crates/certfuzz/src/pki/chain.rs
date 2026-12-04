@@ -322,10 +322,14 @@ impl ChainProfile {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::NoKinds`] if `kinds` is empty.
+    /// [`ConfigError::NoKinds`] if `kinds` is empty,
+    /// [`ConfigError::NotASigner`] if a kind does not sign.
     pub fn new(kinds: Vec<KeyKind>) -> Result<Self, ConfigError> {
         if kinds.is_empty() {
             return Err(ConfigError::NoKinds);
+        }
+        if let Some(kind) = kinds.iter().find(|kind| !kind.signs()) {
+            return Err(ConfigError::NotASigner(kind.config_name()));
         }
         Ok(Self {
             kinds,
@@ -1472,6 +1476,21 @@ mod tests {
         assert_eq!((case.leaf, case.anchors.clone()), (1, vec![0]));
         assert_eq!(case.expected, Expectation::Reachable(vec![1, 0]));
         assert_eq!(case.requirements.len(), 2);
+    }
+
+    #[test]
+    fn a_chain_of_keys_that_do_not_sign_is_refused() {
+        for kinds in [vec![KeyKind::X25519], vec![KeyKind::Ed25519, KeyKind::X448]] {
+            let name = kinds[kinds.len() - 1].config_name();
+            assert_eq!(
+                ChainProfile::new(kinds).err(),
+                Some(ConfigError::NotASigner(name))
+            );
+        }
+        assert!(
+            ChainProfile::from_config("chain;depth-max=1;defects-max=0;extras-max=0;kinds=x25519")
+                .is_err()
+        );
     }
 
     #[cfg(feature = "rsa")]

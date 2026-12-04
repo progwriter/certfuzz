@@ -709,8 +709,14 @@ impl Options {
     /// kind the profile does not allow.
     pub fn profile(&self) -> Result<Box<dyn Profile>, String> {
         let kind = self.kind.config_name();
+        // A key that does not sign (X25519, X448) is signed by Ed25519.
+        let issuer = if self.kind.signs() {
+            kind.clone()
+        } else {
+            KeyKind::Ed25519.config_name()
+        };
         let config = format!(
-            "{};subject={kind};issuer={kind};violations={}",
+            "{};subject={kind};issuer={issuer};violations={}",
             self.profile, self.violations
         );
         profile_from_config(&config).map_err(|e| e.to_string())

@@ -20,6 +20,8 @@ const CONFIGS: &[&str] = &[
     "rfc5280;subject=ecdsa-p256;issuer=ecdsa-p256;violations=random",
     "rfc5280;subject=rsa-2048;issuer=rsa-2048;violations=random",
     "rfc5280;subject=ed25519;issuer=ecdsa-p256;violations=random",
+    "rfc5280;subject=x25519;issuer=ed25519;violations=random",
+    "rfc5280;subject=x448;issuer=ed25519;violations=random",
     "br-leaf;subject=ecdsa-p256;issuer=ecdsa-p256;violations=random",
     "br-leaf;subject=rsa-2048;issuer=rsa-2048;violations=random",
     "br-root;subject=ecdsa-p256;issuer=ecdsa-p256;violations=random",

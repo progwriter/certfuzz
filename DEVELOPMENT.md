@@ -109,7 +109,8 @@ The main options:
 - `--profile`: `rfc5280`, `br-leaf`, `br-intermediate`, `br-root` (parse and verify); `chain`, `br-chain`,
   `bettertls`, or a chain configuration such as `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256`
   (path).
-- `--kind`: `ed25519`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`, `rsa-2048`, `ml-dsa-44`, `dsa-2048-256` and others.
+- `--kind`: `ed25519`, `ecdsa-p256`, `ecdsa-p384`, `ecdsa-p521`, `rsa-2048`, `ml-dsa-44`, `dsa-2048-256` and others;
+  `x25519` and `x448` (`rfc5280` only) are subject keys signed by Ed25519.
 - `--violations never|random|entry=N`: conforming cases only, a mix of conforming cases, catalog violations and
   encoding deviations, or one forced entry.
 - `--targets`: `rust` (default), `c`, `java`, `all`, or target names.

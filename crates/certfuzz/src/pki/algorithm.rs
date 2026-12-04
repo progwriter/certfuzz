@@ -91,6 +91,12 @@ pub enum PublicKeyAlgorithm {
     Ecdsa(Curve),
     /// Ed25519 (RFC 8410), which the Baseline Requirements do not list.
     Ed25519,
+    /// X25519 (RFC 8410), a key-agreement key, which the Baseline
+    /// Requirements do not list.
+    X25519,
+    /// X448 (RFC 8410), a key-agreement key, which the Baseline
+    /// Requirements do not list.
+    X448,
     /// ML-DSA (RFC 9881), which the Baseline Requirements do not list.
     MlDsa(Level),
 }
@@ -170,6 +176,14 @@ fn ed25519() -> Node {
     sequence(vec![oid_node(oid::ED25519)])
 }
 
+fn x25519() -> Node {
+    sequence(vec![oid_node(oid::X25519)])
+}
+
+fn x448() -> Node {
+    sequence(vec![oid_node(oid::X448)])
+}
+
 //= https://www.rfc-editor.org/rfc/rfc9881#section-3
 //= type=implementation
 //# The parameters of these signature
@@ -192,12 +206,14 @@ fn dsa_sha256() -> Node {
 }
 
 /// The `AlgorithmIdentifier` of a SubjectPublicKeyInfo (BR 7.1.3.1; RFC 8410
-/// section 3 for Ed25519; RFC 9881 section 4 for ML-DSA).
+/// section 3 for Ed25519, X25519 and X448; RFC 9881 section 4 for ML-DSA).
 pub fn public_key_algorithm(algorithm: PublicKeyAlgorithm) -> Node {
     match algorithm {
         PublicKeyAlgorithm::Rsa => rsa_key(),
         PublicKeyAlgorithm::Ecdsa(curve) => ecdsa_key(curve),
         PublicKeyAlgorithm::Ed25519 => ed25519(),
+        PublicKeyAlgorithm::X25519 => x25519(),
+        PublicKeyAlgorithm::X448 => x448(),
         PublicKeyAlgorithm::MlDsa(level) => ml_dsa(level),
     }
 }

@@ -1747,6 +1747,10 @@ fn key_type(kind: KeyKind) -> KeyKind {
         KeyKind::MlDsa(level) => KeyKind::MlDsa(level),
         #[cfg(feature = "dsa")]
         KeyKind::Dsa => KeyKind::Dsa,
+        #[cfg(feature = "ed25519")]
+        KeyKind::X25519 => KeyKind::X25519,
+        #[cfg(feature = "ed25519")]
+        KeyKind::X448 => KeyKind::X448,
     }
 }
 

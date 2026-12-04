@@ -2,6 +2,8 @@
 //! The key pool: a case picks a key by index, and the pool derives and keeps
 //! the key.
 
+#[cfg(feature = "ed25519")]
+use super::agreement::{AgreementCurve, AgreementKey};
 #[cfg(feature = "ec")]
 use super::algorithm::Curve;
 #[cfg(feature = "ml-dsa")]
@@ -17,7 +19,8 @@ use super::ml_dsa::MlDsaSigner;
 use super::rng::SeedRng;
 #[cfg(feature = "rsa")]
 use super::rsa::RsaSigner;
-use super::signer::KeySigner;
+use super::signer::{KeySigner, Signer};
+use crate::asn1::Node;
 use crate::engine::Rng;
 use crate::engine::{Generator, SpanLabel, Stop, TestCase, integers, labeled};
 use rand_core::SeedableRng;
@@ -66,6 +69,15 @@ pub enum KeyKind {
     /// with SHA-256.
     #[cfg(feature = "dsa")]
     Dsa,
+    /// X25519 (RFC 8410), a key-agreement key that does not sign
+    /// ([`AgreementKey`]): a subject key only.
+    #[cfg(feature = "ed25519")]
+    X25519,
+    /// X448 (RFC 8410), a key-agreement key that does not sign
+    /// ([`AgreementKey`]): a subject key only. Its public key is octets of
+    /// the seed, not computed from a private key.
+    #[cfg(feature = "ed25519")]
+    X448,
 }
 
 impl KeyKind {
@@ -103,6 +115,22 @@ impl KeyKind {
         Self::Dsa,
     ];
 
+    /// The kinds whose keys do not sign: a certificate can hold one, and is
+    /// signed by a key of another kind. [`KeyPool::signer`] has none of
+    /// them; [`KeyPool::public_key_info`] has them all.
+    pub const SUBJECT_ONLY: &[Self] = &[
+        #[cfg(feature = "ed25519")]
+        Self::X25519,
+        #[cfg(feature = "ed25519")]
+        Self::X448,
+    ];
+
+    /// Whether keys of the kind sign, which those of
+    /// [`KeyKind::SUBJECT_ONLY`] do not.
+    pub fn signs(self) -> bool {
+        !Self::SUBJECT_ONLY.contains(&self)
+    }
+
     /// The name of the kind in a [`Case`](super::Case)'s profile
     /// configuration: [`KeyKind::from_config_name`] reads it back, for
     /// every kind including sizes that have no key in the pool.
@@ -129,7 +157,11 @@ impl KeyKind {
         if let Some(bits) = name.strip_prefix("rsa-") {
             return bits.parse().ok().map(Self::Rsa);
         }
-        Self::ALL.iter().copied().find(|kind| kind.name() == name)
+        Self::ALL
+            .iter()
+            .chain(Self::SUBJECT_ONLY)
+            .copied()
+            .find(|kind| kind.name() == name)
     }
 
     /// A stable name, which keys are derived from: it changes only with the
@@ -170,6 +202,10 @@ impl KeyKind {
             Self::MlDsa(Level::L87) => "ml-dsa-87",
             #[cfg(feature = "dsa")]
             Self::Dsa => "dsa-2048-256",
+            #[cfg(feature = "ed25519")]
+            Self::X25519 => "x25519",
+            #[cfg(feature = "ed25519")]
+            Self::X448 => "x448",
         }
     }
 }
@@ -183,6 +219,9 @@ pub enum PoolError {
     /// The pool holds no keys of this kind.
     #[error("the pool holds no keys of kind {0:?}")]
     UnknownKind(KeyKind),
+    /// Keys of this kind do not sign ([`KeyKind::SUBJECT_ONLY`]).
+    #[error("keys of kind {0:?} do not sign")]
+    SubjectOnly(KeyKind),
 }
 
 /// Generates key indices, shrinking to 0.
@@ -221,10 +260,14 @@ fn key_seed(pool_seed: u64, kind: KeyKind, index: u8) -> [u8; 32] {
         feature = "ml-dsa",
         feature = "dsa"
     )),
-    expect(unused_variables, reason = "without a family there is no key to make")
+    expect(
+        unused_variables,
+        unreachable_code,
+        reason = "without a family there is no key to make"
+    )
 )]
-fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
-    match kind {
+fn derive(kind: KeyKind, rng: &mut SeedRng) -> Option<KeySigner> {
+    Some(match kind {
         #[cfg(feature = "ed25519")]
         KeyKind::Ed25519 => KeySigner::Ed25519(Box::new(Ed25519Signer::generate(rng))),
         #[cfg(feature = "ec")]
@@ -240,7 +283,19 @@ fn derive(kind: KeyKind, rng: &mut SeedRng) -> KeySigner {
             DsaSigner::generate(rng)
                 .expect("the standard parameters are valid and SeedRng does not fail"),
         )),
-    }
+        #[cfg(feature = "ed25519")]
+        KeyKind::X25519 | KeyKind::X448 => return None,
+    })
+}
+
+#[cfg(feature = "ed25519")]
+fn derive_agreement(kind: KeyKind, rng: &mut SeedRng) -> Option<AgreementKey> {
+    let curve = match kind {
+        KeyKind::X25519 => AgreementCurve::X25519,
+        KeyKind::X448 => AgreementCurve::X448,
+        _ => return None,
+    };
+    Some(AgreementKey::generate(curve, rng))
 }
 
 /// An RSA key of a size in [`KeyKind::ALL`]. With `weak-crypto` every key
@@ -283,6 +338,18 @@ fn rsa_key(bits: u16, exponent: u32, rng: &mut SeedRng) -> RsaSigner {
 pub struct KeyPool {
     seed: u64,
     slots: BTreeMap<KeyKind, Box<[OnceCell<KeySigner>]>>,
+    #[cfg(feature = "ed25519")]
+    agreement: BTreeMap<KeyKind, Box<[OnceCell<AgreementKey>]>>,
+}
+
+fn empty_slots<T>(kinds: &[KeyKind]) -> BTreeMap<KeyKind, Box<[OnceCell<T>]>> {
+    kinds
+        .iter()
+        .map(|&kind| {
+            let slots = (0..KEY_SLOTS).map(|_| OnceCell::new()).collect();
+            (kind, slots)
+        })
+        .collect()
 }
 
 impl KeyPool {
@@ -290,13 +357,9 @@ impl KeyPool {
     pub fn new(seed: u64) -> Self {
         Self {
             seed,
-            slots: KeyKind::ALL
-                .iter()
-                .map(|&kind| {
-                    let slots = (0..KEY_SLOTS).map(|_| OnceCell::new()).collect();
-                    (kind, slots)
-                })
-                .collect(),
+            slots: empty_slots(KeyKind::ALL),
+            #[cfg(feature = "ed25519")]
+            agreement: empty_slots(KeyKind::SUBJECT_ONLY),
         }
     }
 
@@ -310,18 +373,53 @@ impl KeyPool {
     /// # Errors
     ///
     /// [`PoolError::Index`] if `index` is not below [`KEY_SLOTS`];
+    /// [`PoolError::SubjectOnly`] if keys of `kind` do not sign;
     /// [`PoolError::UnknownKind`] if the pool has no keys of `kind`.
     pub fn signer(&self, kind: KeyKind, index: u8) -> Result<&KeySigner, PoolError> {
+        if !kind.signs() {
+            return Err(PoolError::SubjectOnly(kind));
+        }
         let slot = self
             .slots
             .get(&kind)
             .ok_or(PoolError::UnknownKind(kind))?
             .get(usize::from(index))
             .ok_or(PoolError::Index(index))?;
-        Ok(slot.get_or_init(|| {
+        let key = slot.get_or_init(|| {
             let mut rng = SeedRng::from_seed(key_seed(self.seed, kind, index));
-            derive(kind, &mut rng)
-        }))
+            derive(kind, &mut rng).expect("the slots are of signing kinds")
+        });
+        Ok(key)
+    }
+
+    /// The SubjectPublicKeyInfo of key `(kind, index)`, of any kind,
+    /// including [`KeyKind::SUBJECT_ONLY`], derived on first use.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError::Index`] if `index` is not below [`KEY_SLOTS`];
+    /// [`PoolError::UnknownKind`] if the pool has no keys of `kind`.
+    pub fn public_key_info(&self, kind: KeyKind, index: u8) -> Result<Node, PoolError> {
+        if kind.signs() {
+            return Ok(self.signer(kind, index)?.subject_public_key_info());
+        }
+        #[cfg(feature = "ed25519")]
+        {
+            let slot = self
+                .agreement
+                .get(&kind)
+                .ok_or(PoolError::UnknownKind(kind))?
+                .get(usize::from(index))
+                .ok_or(PoolError::Index(index))?;
+            if let Some(key) = slot.get() {
+                return Ok(key.subject_public_key_info());
+            }
+            let mut rng = SeedRng::from_seed(key_seed(self.seed, kind, index));
+            let key = derive_agreement(kind, &mut rng).ok_or(PoolError::UnknownKind(kind))?;
+            Ok(slot.get_or_init(|| key).subject_public_key_info())
+        }
+        #[cfg(not(feature = "ed25519"))]
+        Err(PoolError::UnknownKind(kind))
     }
 
     /// The key of `kind` that `tc` picks, with its index: it draws only the
@@ -355,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_kind_is_read_back_from_its_config_name() {
-        for kind in KeyKind::ALL {
+        for kind in KeyKind::ALL.iter().chain(KeyKind::SUBJECT_ONLY) {
             assert_eq!(KeyKind::from_config_name(&kind.config_name()), Some(*kind));
         }
         #[cfg(feature = "rsa")]
@@ -427,6 +525,52 @@ mod tests {
             concat!(
                 "302a300506032b657003210011b95a4d7faee25147c4145e48f1843c49c068ea",
                 "a694847988ce87da00a129da"
+            )
+        );
+    }
+
+    #[test]
+    fn subject_only_kinds_have_public_keys_and_no_signers() {
+        let pool = KeyPool::new(0);
+        for kind in KeyKind::SUBJECT_ONLY {
+            assert!(!kind.signs());
+            assert_eq!(
+                pool.signer(*kind, 0).err(),
+                Some(PoolError::SubjectOnly(*kind))
+            );
+            let spki = |pool: &KeyPool, index| {
+                let node = pool.public_key_info(*kind, index).expect("in range");
+                encode(&node, &EncodeLimits::default()).expect("encodes")
+            };
+            assert_eq!(spki(&pool, 3), spki(&KeyPool::new(0), 3), "{kind:?}");
+            assert_eq!(spki(&pool, 3), spki(&pool, 3));
+            assert_ne!(spki(&pool, 3), spki(&pool, 4));
+            assert_ne!(spki(&pool, 3), spki(&KeyPool::new(1), 3));
+            assert_eq!(
+                pool.public_key_info(*kind, KEY_SLOTS).err(),
+                Some(PoolError::Index(KEY_SLOTS))
+            );
+        }
+        assert!(KeyKind::ALL.iter().all(|kind| kind.signs()));
+        // A signing kind's public key is its signer's.
+        assert_eq!(
+            pool.public_key_info(KeyKind::Ed25519, 2).expect("in range"),
+            pool.signer(KeyKind::Ed25519, 2)
+                .expect("in range")
+                .subject_public_key_info()
+        );
+    }
+
+    #[test]
+    fn x25519_key_zero_of_pool_zero_is_pinned() {
+        // As `ed25519_key_zero_of_pool_zero_is_pinned`.
+        let pool = KeyPool::new(0);
+        let node = pool.public_key_info(KeyKind::X25519, 0).expect("in range");
+        assert_eq!(
+            hex(&encode(&node, &EncodeLimits::default()).expect("encodes")),
+            concat!(
+                "302a300506032b656e03210098ea858051ef049a9ea16d52b84c14285c3c2e93",
+                "da782a5ecc233dde88522d02"
             )
         );
     }

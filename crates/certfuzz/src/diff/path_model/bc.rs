@@ -130,6 +130,9 @@ impl Bc {
             KeyKind::RsaExponent3(_) => false,
             #[cfg(feature = "dsa")]
             KeyKind::Dsa => false,
+            // Chains hold no subject-only keys.
+            #[cfg(feature = "ed25519")]
+            KeyKind::X25519 | KeyKind::X448 => false,
         }
     }
 

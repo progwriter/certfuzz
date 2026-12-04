@@ -399,9 +399,28 @@ fn drop_path_len(parts: &mut CertParts) -> Result<(), ViolationError> {
     Ok(())
 }
 
+/// Whether the subject's key is one that does not sign (X25519, X448),
+/// which cannot be a CA's and whose keyUsage has keyAgreement (RFC 8410
+/// 5): an entry that would break those rules too does not apply.
+fn agreement_key(parts: &CertParts) -> bool {
+    let Body::Constructed(fields) = &parts.tbs.spki.body else {
+        return false;
+    };
+    let Some(algorithm) = fields.first().and_then(der) else {
+        return false;
+    };
+    [PublicKeyAlgorithm::X25519, PublicKeyAlgorithm::X448]
+        .into_iter()
+        .any(|key| der(&public_key_algorithm(key)).as_ref() == Some(&algorithm))
+}
+
 /// A CA: basicConstraints with cA and `path_len` (critical or not) and a
-/// subjectKeyIdentifier. A keyUsage the parts have stays.
+/// subjectKeyIdentifier. A keyUsage the parts have stays. Not applicable
+/// to a key that does not sign.
 fn ca(parts: &mut CertParts, path_len: Option<u64>, critical: bool) -> Result<(), ViolationError> {
+    if agreement_key(parts) {
+        return Err(ViolationError::NotApplicable);
+    }
     let value = BasicConstraints::ca(path_len).value();
     set(
         parts,
@@ -833,7 +852,12 @@ static CATALOG: &[CatalogEntry] = &[
         Scope::Extension(oid::KEY_USAGE),
         |p, _| {
             drop_path_len(p)?;
-            let node = KeyUsageViolation::TrailingZeroBits.apply(KeyUsage::DIGITAL_SIGNATURE)?;
+            let usage = if agreement_key(p) {
+                KeyUsage::KEY_AGREEMENT
+            } else {
+                KeyUsage::DIGITAL_SIGNATURE
+            };
+            let node = KeyUsageViolation::TrailingZeroBits.apply(usage)?;
             set_node(p, oid::KEY_USAGE, node);
             Ok(())
         },
@@ -842,6 +866,9 @@ static CATALOG: &[CatalogEntry] = &[
         extensions::CERT_SIGN_WITHOUT_CA,
         Scope::Extension(oid::KEY_USAGE),
         |p, _| {
+            if agreement_key(p) {
+                return Err(ViolationError::NotApplicable);
+            }
             end_entity(p);
             let usage = KeyUsage::DIGITAL_SIGNATURE | KeyUsage::KEY_CERT_SIGN;
             set(p, &Extension::new(oid::KEY_USAGE, true, usage.value()))

@@ -232,6 +232,10 @@ pub enum ConfigError {
     /// A key kind that this build does not have.
     #[error("{0:?} is not a key kind of this build")]
     KeyKind(String),
+    /// A key kind that does not sign ([`KeyKind::SUBJECT_ONLY`]) where a
+    /// key must sign: an issuer, or an entity of a chain.
+    #[error("{0:?} keys do not sign")]
+    NotASigner(String),
     /// A root is signed by its own key.
     #[error("the issuer of a root is its subject")]
     RootIssuer,
@@ -308,6 +312,9 @@ pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError
         KeyKind::from_config_name(name).ok_or_else(|| ConfigError::KeyKind(name.to_owned()))
     };
     let (subject, issuer) = (kind(subject)?, kind(issuer)?);
+    if !issuer.signs() {
+        return Err(ConfigError::NotASigner(issuer.config_name()));
+    }
     let violations = Violations::from_config(violations).ok_or_else(malformed)?;
     if let Violations::Entry(index) = violations {
         let catalog_len = match id {
@@ -368,16 +375,22 @@ pub struct Rfc5280 {
 
 impl Rfc5280 {
     /// The profile for keys of `kind`, subject and issuer, with a random
-    /// violation.
+    /// violation. A kind that does not sign ([`KeyKind::SUBJECT_ONLY`]) is
+    /// the subject's only, and Ed25519 the issuer's.
     pub fn new(kind: KeyKind) -> Self {
+        #[cfg(feature = "ed25519")]
+        let issuer = if kind.signs() { kind } else { KeyKind::Ed25519 };
+        #[cfg(not(feature = "ed25519"))]
+        let issuer = kind;
         Self {
             subject: kind,
-            issuer: kind,
+            issuer,
             violations: Violations::Random,
         }
     }
 
-    /// The same profile with an issuer key of another kind.
+    /// The same profile with an issuer key of another kind, which must
+    /// sign: with a [`KeyKind::SUBJECT_ONLY`] one every case is rejected.
     #[must_use]
     pub fn with_issuer(self, issuer: KeyKind) -> Self {
         Self { issuer, ..self }
@@ -720,6 +733,8 @@ mod tests {
             "rfc5280;issuer=ed25519;subject=ed25519;violations=never",
             "x509;subject=ed25519;issuer=ed25519;violations=never",
             "rfc5280;subject=ed448;issuer=ed25519;violations=never",
+            "rfc5280;subject=x25519;issuer=x25519;violations=never",
+            "rfc5280;subject=ed25519;issuer=x448;violations=never",
             "rfc5280;subject=ed25519;issuer=ed25519;violations=entry=x",
         ] {
             assert!(profile_from_config(config).is_err(), "{config}");
@@ -744,6 +759,17 @@ mod tests {
                 "{id}"
             );
         }
+        assert_eq!(
+            profile_from_config("rfc5280;subject=x25519;issuer=x25519;violations=never").err(),
+            Some(ConfigError::NotASigner("x25519".to_owned()))
+        );
+        // A key that does not sign is the subject's only.
+        let profile = Rfc5280::new(KeyKind::X448);
+        assert_eq!(
+            profile.config(),
+            "rfc5280;subject=x448;issuer=ed25519;violations=random"
+        );
+        assert!(profile_from_config(&profile.config()).is_ok());
         let config = "rfc5280;subject=ed25519;issuer=ed25519;violations=entry=7";
         let profile = profile_from_config(config).expect("valid");
         assert_eq!(profile.config(), config);
@@ -813,16 +839,81 @@ mod tests {
     }
 
     /// Every entry, forced, on `seeds` seeds of keys of `kind`.
+    /// The entries that would make the key of a subject that does not sign
+    /// a CA's, or leave keyAgreement out of its keyUsage (RFC 8410 5).
+    const NOT_FOR_SUBJECT_ONLY: &[&str] = &[
+        "pki.basic-constraints.ca-not-critical",
+        "pki.basic-constraints.pathlen-without-key-cert-sign",
+        "pki.key-usage.cert-sign-without-ca",
+        "pki.name-constraints.empty",
+        "pki.name-constraints.empty-subtrees",
+        "pki.name-constraints.ip-bad-length",
+        "pki.name-constraints.ip-host-bits-set",
+        "pki.name-constraints.ip-mask-non-contiguous",
+        "pki.name-constraints.maximum-present",
+        "pki.name-constraints.minimum-non-zero",
+        "pki.name-constraints.minimum-zero-explicit",
+        "pki.name-constraints.not-critical",
+        "pki.ski.missing-in-ca",
+    ];
+
+    #[test]
+    fn random_cases_of_keys_that_do_not_sign_keep_key_agreement_and_are_no_cas() {
+        use crate::pki::KeyUsage;
+        use crate::pki::tbs_view::{Decoded, ca_asserted, extension_list, key_usage};
+        let pool = KeyPool::new(1);
+        for &kind in KeyKind::SUBJECT_ONLY {
+            let profile = Rfc5280::new(kind).with_violations(Violations::Random);
+            let (mut cases, mut usages) = (0, 0);
+            for seed in 0..400 {
+                let Ok(case) = case_of(&profile, &pool, seed) else {
+                    continue;
+                };
+                let at = format!("{kind:?} seed {seed}: {:?}", claimed(&case));
+                // Trailing octets (an encoding deviation) leave no single root.
+                let Some(certificate) = parse(&case.der, Limits::default())
+                    .ok()
+                    .and_then(|parsed| parsed.to_node())
+                else {
+                    continue;
+                };
+                let crate::asn1::Body::Constructed(children) = &certificate.body else {
+                    continue;
+                };
+                let Some(extensions) = children.first().and_then(extension_list) else {
+                    continue;
+                };
+                cases += 1;
+                assert_ne!(ca_asserted(extensions), Some(true), "{at}");
+                if let Decoded::Value(bits) = key_usage(extensions) {
+                    usages += 1;
+                    if !claimed(&case).contains("pki.key-usage.empty") {
+                        assert_ne!(bits & KeyUsage::KEY_AGREEMENT.bits(), 0, "{at}");
+                    }
+                }
+            }
+            assert!(cases > 300 && usages > 50, "{kind:?}: {cases} {usages}");
+        }
+    }
+
     fn forced(kind: KeyKind, seeds: u64) {
         let pool = KeyPool::new(1);
-        for (index, entry) in catalog().iter().enumerate() {
+        let mut refused = BTreeSet::new();
+        'entries: for (index, entry) in catalog().iter().enumerate() {
             if !entry.keys.fits(kind) {
                 continue;
             }
             let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
             for seed in 0..seeds {
                 let at = format!("{kind:?} {} seed {seed}", entry.label.id);
-                let case = case_of(&profile, &pool, seed).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let case = match case_of(&profile, &pool, seed) {
+                    Ok(case) => case,
+                    Err(_) if !kind.signs() => {
+                        refused.insert(entry.label.id);
+                        continue 'entries;
+                    }
+                    Err(e) => panic!("{at}: {e:?}"),
+                };
                 assert!(claimed(&case).contains(entry.label.id), "{at}");
                 // The profile's own checker finds the certificate-level
                 // labels, and only those the tree claims.
@@ -834,6 +925,12 @@ mod tests {
                 assert_eq!(found, wanted, "{at}");
             }
         }
+        let expected: BTreeSet<&str> = if kind.signs() {
+            BTreeSet::new()
+        } else {
+            NOT_FOR_SUBJECT_ONLY.iter().copied().collect()
+        };
+        assert_eq!(refused, expected, "{kind:?}");
     }
 
     /// The engine runs 30 cases of keys of `kind`.
@@ -910,6 +1007,8 @@ mod tests {
         ml_dsa_44: KeyKind::MlDsa(crate::pki::Level::L44), 2, #[cfg(feature = "ml-dsa")];
         ml_dsa_87: KeyKind::MlDsa(crate::pki::Level::L87), 2, #[cfg(feature = "ml-dsa")];
         dsa: KeyKind::Dsa, 2, #[cfg(feature = "dsa")];
+        x25519: KeyKind::X25519, 6;
+        x448: KeyKind::X448, 6;
     }
 
     #[test]

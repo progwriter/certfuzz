@@ -367,6 +367,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8410
     TEXT[implementation,test]:       algorithms defined in this document always encode the public key
     TEXT[implementation,test]:       as an exact multiple of 8 bits.
 
+  SECTION: [Key Usage Bits](#section-5)
+    TEXT[implementation,test]:    If the keyUsage extension is present in a certificate that indicates
+    TEXT[implementation,test]:    id-X25519 or id-X448 in SubjectPublicKeyInfo, then the following MUST
+    TEXT[implementation,test]:    be present:
+    TEXT[implementation,test]:            keyAgreement;
+
   SECTION: [EdDSA Signatures](#section-6)
     TEXT[implementation]:    The same algorithm identifiers are used for signatures as are used
     TEXT[implementation]:    for public keys.  When used to identify signature algorithms, the

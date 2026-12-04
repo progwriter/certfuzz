@@ -494,8 +494,8 @@ pub fn basic_constraints() -> impl Generator<BasicConstraints> {
 
 /// The keyUsage bits a key of `kind` may assert: no keyEncipherment or
 /// dataEncipherment for an algorithm that cannot encrypt (RFC 5480 3, RFC
-/// 8410 5, RFC 9881 5), and keyAgreement, encipherOnly and decipherOnly
-/// only for EC keys.
+/// 8410 5, RFC 9881 5); keyAgreement, encipherOnly and decipherOnly for
+/// EC keys, and only those for X25519 and X448 keys, which do not sign.
 fn allowed_usage(kind: KeyKind) -> u16 {
     let signing = (KeyUsage::DIGITAL_SIGNATURE
         | KeyUsage::NON_REPUDIATION
@@ -510,13 +510,16 @@ fn allowed_usage(kind: KeyKind) -> u16 {
         signing | encryption
     } else if name.starts_with("ecdsa") {
         signing | agreement
+    } else if !kind.signs() {
+        agreement
     } else {
         signing
     }
 }
 
 /// keyUsage values for a certificate of a key of `kind`, with at least one
-/// bit set, shrinking to digitalSignature. Only bits the algorithm allows
+/// bit set, shrinking to digitalSignature (keyAgreement for X25519 and
+/// X448). Only bits the algorithm allows
 /// are drawn, encipherOnly and decipherOnly come only with keyAgreement
 /// (their meaning is undefined without it, RFC 5280 4.2.1.3, and some
 /// readers reject it) and never both (RFC 5480 3), and an Ed25519 value
@@ -526,11 +529,23 @@ fn allowed_usage(kind: KeyKind) -> u16 {
 /// An EC value follows RFC 5480 3: keyCertSign is what makes a certificate
 /// a CA here (`tbs_parts` gives it cA), a CA has no keyAgreement,
 /// encipherOnly or decipherOnly (a SHOULD NOT), and an end-entity
-/// certificate has none of keyCertSign and cRLSign.
+/// certificate has none of keyCertSign and cRLSign. An X25519 or X448
+/// value has keyAgreement, and at times one of encipherOnly and
+/// decipherOnly (RFC 8410 5).
 pub fn key_usages(kind: KeyKind) -> impl Generator<KeyUsage> {
     labeled(KEY_USAGE, move |tc: &mut TestCase| {
         let drawn = u16::try_from(integers(1..=0x1ff).draw(tc)?).map_err(|_| Stop::Invalid)?;
         let mut bits = drawn & allowed_usage(kind);
+        //= https://www.rfc-editor.org/rfc/rfc8410#section-5
+        //= type=implementation
+        //# If the keyUsage extension is present in a certificate that indicates
+        //# id-X25519 or id-X448 in SubjectPublicKeyInfo, then the following MUST
+        //# be present:
+        //#
+        //#         keyAgreement;
+        if !kind.signs() {
+            bits |= KeyUsage::KEY_AGREEMENT.bits();
+        }
         if kind.name().starts_with("ecdsa") {
             if bits & KeyUsage::KEY_CERT_SIGN.bits() != 0 {
                 bits &=
@@ -979,14 +994,21 @@ pub fn tbs_parts(
     issuer: (KeyKind, u8),
 ) -> impl Generator<CertParts> + '_ {
     labeled(TBS, move |tc: &mut TestCase| {
-        let (subject_index, subject_key) = pool.draw(tc, subject_kind)?;
+        let (subject_index, subject_key) = if subject_kind.signs() {
+            let (index, key) = pool.draw(tc, subject_kind)?;
+            (index, Some(key))
+        } else {
+            (key_indices().draw(tc)?, None)
+        };
         let issuer_key = pool.signer(issuer.0, issuer.1).map_err(|_| tc.reject())?;
         let serial = rfc5280_serials().draw(tc)?;
         let mut issuer_name = names().draw(tc)?;
         let validity = validities().draw(tc)?;
         let subject = names().draw(tc)?;
         let same_name = booleans().draw(tc)?;
-        let subject_spki = subject_key.subject_public_key_info();
+        let subject_spki = pool
+            .public_key_info(subject_kind, subject_index)
+            .map_err(|_| tc.reject())?;
         let issuer_spki = issuer_key.subject_public_key_info();
         // A key that signs itself usually names itself too, which makes the
         // certificate self-signed (RFC 5280 6.1).
@@ -994,10 +1016,9 @@ pub fn tbs_parts(
         if same_name && own_key {
             issuer_name = subject.clone();
         }
-        let subject_spki = if own_key {
-            subject_spki
-        } else {
-            subject_key_forms(subject_key, issuer_key).draw(tc)?
+        let subject_spki = match subject_key {
+            Some(key) if !own_key => subject_key_forms(key, issuer_key).draw(tc)?,
+            _ => subject_spki,
         };
         let mut tbs = Tbs::new(
             issuer_key.signature_algorithm(),
@@ -1019,6 +1040,10 @@ pub fn tbs_parts(
         let with_aki = booleans().draw(tc)?;
         let opaque = booleans().draw(tc)?;
         let opaque_value = octet_string(&bytes(0..=8).draw(tc)?);
+        // A key that does not sign is not a CA's.
+        if !subject_kind.signs() {
+            basic = basic.map(|_| BasicConstraints::end_entity());
+        }
         // keyCertSign needs cA, and a pathLenConstraint needs keyCertSign
         // when keyUsage is present (RFC 5280 4.2.1.3, 4.2.1.9).
         match usage {
@@ -2106,6 +2131,58 @@ mod tests {
                 subject.subject_public_key_info(),
                 "seed {seed}"
             );
+        }
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn subject_only_keys_are_end_entities_with_key_agreement_signed_by_another_kind() {
+        //= https://www.rfc-editor.org/rfc/rfc8410#section-5
+        //= type=test
+        //# If the keyUsage extension is present in a certificate that indicates
+        //# id-X25519 or id-X448 in SubjectPublicKeyInfo, then the following MUST
+        //# be present:
+        //#
+        //#         keyAgreement;
+        use crate::pki::tbs_view::{Decoded, ca_asserted, key_usage};
+        let pool = KeyPool::new(1);
+        let issuer = KeyKind::Ed25519;
+        for &kind in KeyKind::SUBJECT_ONLY {
+            let (mut usages, mut only) = (0, std::collections::BTreeSet::new());
+            for seed in 0..60 {
+                let draw = || {
+                    let mut tc = case(seed);
+                    let issuer_index = key_indices().draw(&mut tc).expect("draws");
+                    let parts = tbs_parts(&pool, kind, (issuer, issuer_index))
+                        .draw(&mut tc)
+                        .expect("draws");
+                    let signed = sign_parts(&mut tc, &pool, issuer, &parts).expect("signs");
+                    (parts, signed)
+                };
+                let (parts, (der, labels)) = draw();
+                assert!(labels.is_empty(), "{kind:?} seed {seed}: {labels:?}");
+                let parsed = parse(&der, Limits::default()).expect("parses");
+                assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+                assert_eq!(draw().1.0, der, "{kind:?} seed {seed}");
+                let spki = pool
+                    .public_key_info(kind, parts.subject_index)
+                    .expect("a key");
+                assert_eq!(parts.tbs.spki, spki);
+                assert_eq!(ca_asserted(&parts.tbs.extensions), Some(false));
+                if let Decoded::Value(bits) = key_usage(&parts.tbs.extensions) {
+                    usages += 1;
+                    assert_ne!(bits & KeyUsage::KEY_AGREEMENT.bits(), 0, "seed {seed}");
+                    let others = !(KeyUsage::KEY_AGREEMENT
+                        | KeyUsage::ENCIPHER_ONLY
+                        | KeyUsage::DECIPHER_ONLY)
+                        .bits();
+                    assert_eq!(bits & others, 0, "seed {seed}");
+                    only.insert(bits);
+                }
+            }
+            assert!(usages > 0, "{kind:?}");
+            // keyAgreement alone, with encipherOnly, with decipherOnly.
+            assert_eq!(only.len(), 3, "{kind:?}: {only:?}");
         }
     }
 
