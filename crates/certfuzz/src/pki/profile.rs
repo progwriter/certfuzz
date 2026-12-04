@@ -601,6 +601,7 @@ mod tests {
     /// notBefore no later than notAfter, except `utc-after-2049`, whose
     /// UTCTime reads a century early.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_time_violation_does_not_also_reverse_the_validity() {
         use crate::pki::catalog::{Apply, instant, validity_bound};
 

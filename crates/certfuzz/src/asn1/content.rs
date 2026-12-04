@@ -192,10 +192,12 @@ pub(super) fn universal_form(tag_number: u32) -> Option<Form> {
 }
 
 /// `asn1.form.wrong-for-type` if `tag` is universal, its type has a fixed
-/// form ([`universal_form`]) and an identifier whose constructed bit is
-/// `constructed` has the other form. A built node whose emitted bit is
-/// wrong carries it among its content labels, where the reader puts it.
-pub(super) fn form_fact(tag: &Tag, constructed: bool) -> Option<Label> {
+/// form (BOOLEAN, INTEGER, NULL, OBJECT IDENTIFIER and the other
+/// primitive-only types; SEQUENCE and SET) and an identifier whose
+/// constructed bit is `constructed` has the other form. A built node whose
+/// emitted bit is wrong carries it among its content labels, where the
+/// reader puts it.
+pub fn form_fact(tag: &Tag, constructed: bool) -> Option<Label> {
     let wrong = tag.class == Class::Universal
         && universal_form(tag.number)
             .is_some_and(|form| (form == Form::Constructed) != constructed);

@@ -74,9 +74,11 @@
 //! - encoding deviations at chosen nodes ([`deviations`], [`build_encoded`]): the
 //!   framing and content deviations of `asn1` applied to one node of the TBS
 //!   before it is signed, so the signature covers the deviant bytes, or of the
-//!   signed certificate, which leaves the signature stale, and three structural
-//!   ones (`pki.sequence.trailing-element`, `pki.extensions.empty`,
-//!   `pki.certificate.trailing-data`); and the catalog entries that need a kind
+//!   signed certificate, which leaves the signature stale, or to a node of the
+//!   value of an extension, which is encoded into its `extnValue` again, and
+//!   three structural ones (`pki.sequence.trailing-element`,
+//!   `pki.extensions.empty`, `pki.certificate.trailing-data`); and the catalog
+//!   entries that need a kind
 //!   of key (`pki.algorithm.pss-params-mismatch`, `pki.signature.ecdsa-hash-mismatch`,
 //!   `pki.spki.algorithm-key-mismatch`, [`KeyFamily`]);
 //! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,

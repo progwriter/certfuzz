@@ -496,6 +496,26 @@ fn conforming_certificates_verify_against_the_recorded_issuer_key() {
     }
 }
 
+/// Every encoding deviation, each forced: no target crashes or breaks the
+/// contract on any of them (a NULL only comes with RSA).
+#[test]
+fn no_encoding_deviation_crashes_a_target() {
+    for deviation in deviations() {
+        let kind = if deviation.id == "null.non-empty" {
+            KeyKind::Rsa(2048)
+        } else {
+            KeyKind::Ed25519
+        };
+        let report = run(
+            kind,
+            &format!("entry={}", deviation_index(deviation.id)),
+            60,
+        );
+        assert!(report.cases > 0, "{}", deviation.id);
+        assert_no_crash_or_violation(&report, deviation.id);
+    }
+}
+
 /// A larger run for the record in `docs/design/findings.md`:
 /// `cargo test -p certfuzz-rust --test differential -- --ignored --nocapture`.
 #[test]

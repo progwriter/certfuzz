@@ -117,6 +117,7 @@ mod tests {
 
     #[cfg(all(feature = "ed25519", feature = "rsa"))]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_case_records_what_its_issuer_key_signs_with() {
         use crate::engine::{Budget, Tail, TestCase};
         use crate::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};

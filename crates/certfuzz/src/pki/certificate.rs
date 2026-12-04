@@ -169,16 +169,7 @@ impl Extension {
     }
 
     fn build(&self, false_flag: Node, write_false: bool) -> Result<Node, EncodeError> {
-        let mut value = octet_string(&encode(&self.value, &EncodeLimits::default())?);
-        // The reader cannot look into an OCTET STRING, so the labels of the
-        // value tree are Schema labels on the extnValue whatever they are
-        // inside it.
-        value
-            .content_labels
-            .extend(collect_labels(&self.value).into_iter().map(|(_, mut l)| {
-                l.visibility = Visibility::Schema;
-                l
-            }));
+        let value = extn_value(&self.value)?;
         let mut children = vec![oid(&self.oid)];
         if self.critical {
             children.push(boolean(true));
@@ -188,6 +179,25 @@ impl Extension {
         children.push(value);
         Ok(sequence(children))
     }
+}
+
+/// The `extnValue` OCTET STRING whose contents are the encoding of
+/// `value`, carrying the labels of the value tree.
+///
+/// # Errors
+///
+/// [`EncodeError`] if the value cannot be encoded.
+pub(super) fn extn_value(value: &Node) -> Result<Node, EncodeError> {
+    let mut node = octet_string(&encode(value, &EncodeLimits::default())?);
+    // The reader cannot look into an OCTET STRING, so the labels of the
+    // value tree are Schema labels on the extnValue whatever they are
+    // inside it.
+    node.content_labels
+        .extend(collect_labels(value).into_iter().map(|(_, mut l)| {
+            l.visibility = Visibility::Schema;
+            l
+        }));
+    Ok(node)
 }
 
 /// The fields of a TBSCertificate.

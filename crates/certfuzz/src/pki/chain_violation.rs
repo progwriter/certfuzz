@@ -23,11 +23,19 @@
 //! permittedSubtrees, which validators read differently. Nor are the
 //! encoding deviations of strings and an empty Extensions SEQUENCE, whose
 //! decoded value a reader that accepts them takes differently (a character
-//! more in a name, no extensions at all). The other encoding deviations are
+//! more in a name, no extensions at all), a SET OF of a name emitted out of
+//! order (RFC 5280 7.1 and X.501 compare an RDN whatever the order of its
+//! attributes, so a conforming validator may still chain the name while
+//! another does not, and the model cannot tell which kind of target it
+//! faces; drawing it on chains is left for later), and a deviation inside
+//! an extnValue, which can change the subjectAltName or the name
+//! constraints as a lying length does. The
+//! other encoding deviations are
 //! drawn, those that change a decoded value too, because none of them can
-//! change what reachability reads: a time deviation moves the instant by at
-//! most 14 hours (a time without its zone, read as local; seconds dropped,
-//! a fraction added), while the validation time is at least a day inside
+//! change what reachability reads: a time deviation moves the instant by
+//! less than a day (a time without its zone, read as local; seconds
+//! dropped, a fraction added, hour 24, which is midnight at the end of the
+//! day; a month 13 has no value), while the validation time is at least a day inside
 //! every validity the generator did not move and a day outside the ones it
 //! made expired or not yet valid; a BOOLEAN TRUE that is not 0xFF is still
 //! TRUE; a constructed BIT STRING has the same bits, and one with padding
@@ -35,7 +43,14 @@
 //! lacks keyCertSign (bit 5) starts above cRLSign (bit 6); more than seven
 //! unused bits (X.690 8.6.2.2) and an empty INTEGER (8.3.1 asks for a
 //! contents octet) have no value, so a reader refuses the certificate
-//! rather than reads other keyUsage bits or another pathLenConstraint. An encoding deviation that leaves
+//! rather than reads other keyUsage bits or another pathLenConstraint. Nor
+//! do the other content deviations leave a value that a reader could take
+//! for a different valid one: a BOOLEAN of another length than one octet
+//! (outside an extnValue only the `critical` flag, which the model never
+//! reads), an empty or unterminated OBJECT IDENTIFIER, a BIT STRING without
+//! its initial octet or with unused bits in a segment that is not the last
+//! (outside an extnValue the signature and the public key); a non-empty
+//! NULL is only in AlgorithmIdentifier parameters. An encoding deviation that leaves
 //! the signature stale is [`Effect::BadSignature`]; any other, and every
 //! entry of [`Effect::Labelled`], changes no answer of the model: the
 //! certificate is labelled, and a target that enforces the rule is the
@@ -80,9 +95,17 @@ pub(crate) const TBS_ENCODING_DEVIATION: Label = Label {
 /// The encoding deviations a chain does not draw: they change what a reader
 /// decodes, not only how it is encoded (an empty Extensions SEQUENCE drops
 /// every extension, basicConstraints with it; a string outside its alphabet
-/// has a character more, which changes a name), and the model reads the
-/// certificate as it was built.
-const CHANGE_VALUES: &[&str] = &["extensions.empty", "string"];
+/// has a character more, which changes a name; inside an extnValue any
+/// deviation can change a subjectAltName), and the model reads the
+/// certificate as it was built; or whether a validator chains the result
+/// depends on the target (the attributes of an RDN reordered, which RFC
+/// 5280 7.1 compares regardless of order; left for later).
+const CHANGE_VALUES: &[&str] = &[
+    "extensions.empty",
+    "string",
+    "order.set-of-unsorted",
+    "extn-value",
+];
 
 /// What of a certificate a violation (or a defect, or a graph extra)
 /// changes: two changes of one field on a certificate cannot both hold, so

@@ -56,6 +56,7 @@ pub use check::{
     check_default_absent, check_set, check_set_of, check_universal,
 };
 pub use construct::{explicit, implicit, sequence, set, set_of};
+pub use content::form_fact;
 pub use deviation::DeviationError;
 pub use encode::{EncodeError, EncodeLimits, encode, encode_into};
 pub use encoding::{ConstructedBit, Encoding, Order};
