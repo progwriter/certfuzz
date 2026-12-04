@@ -265,11 +265,7 @@ impl RsaSigner {
         // (RFC 8017 section 8.1.1) and must hold hash, salt and 2 more
         // octets (section 9.1.1, step 3); `rsa` reports the shortfall only
         // as an internal error.
-        let needed = 2 * <D as Digest>::output_size() + 2;
-        let modulus = self.public_key().modulus;
-        let leading = modulus.first().map_or(0, |b| b.leading_zeros() as usize);
-        let bits = modulus.len() * 8 - leading;
-        let available = bits.saturating_sub(1).div_ceil(8);
+        let (needed, available) = self.pss_room(<D as Digest>::output_size());
         if available < needed {
             return Err(SignError::KeyTooSmall { needed, available });
         }
@@ -278,6 +274,47 @@ impl RsaSigner {
         self.key
             .sign_with_rng(rng, scheme, &D::digest(message))
             .map_err(failed)
+    }
+
+    /// The octets RSASSA-PSS with a digest of `digest_len` octets and a
+    /// salt as long needs in the encoded message, and the octets the key
+    /// gives it.
+    fn pss_room(&self, digest_len: usize) -> (usize, usize) {
+        let modulus = self.public_key().modulus;
+        let leading = modulus.first().map_or(0, |b| b.leading_zeros() as usize);
+        let bits = modulus.len() * 8 - leading;
+        (2 * digest_len + 2, bits.saturating_sub(1).div_ceil(8))
+    }
+
+    /// Whether the key is large enough to sign with `algorithm`: for
+    /// RSASSA-PSS the hash, the salt and 2 octets must fit in the encoded
+    /// message, for RSASSA-PKCS1-v1_5 the `DigestInfo` and 11 octets of
+    /// padding in `k` octets. `false` for an algorithm that is not RSA.
+    pub fn fits(&self, algorithm: SignatureAlgorithm) -> bool {
+        match algorithm {
+            SignatureAlgorithm::RsaPss(hash) => {
+                let digest_len = usize::try_from(hash.digest_len()).unwrap_or(usize::MAX);
+                let (needed, available) = self.pss_room(digest_len);
+                needed <= available
+            }
+            //= https://www.rfc-editor.org/rfc/rfc8017#section-9.2
+            //= type=implementation
+            //# 3.  If emLen < tLen + 11, output "intended encoded message length
+            //#     too short" and stop.
+            SignatureAlgorithm::RsaPkcs1(hash) => {
+                // The DigestInfo of SHA-1 has a 15-octet prefix, those of
+                // the SHA-2 hashes a 19-octet one (RFC 8017 section 9.2,
+                // note 1).
+                let prefix = match hash {
+                    #[cfg(feature = "weak-crypto")]
+                    Hash::Sha1 => 15,
+                    Hash::Sha256 | Hash::Sha384 | Hash::Sha512 => 19,
+                };
+                let digest_len = usize::try_from(hash.digest_len()).unwrap_or(usize::MAX);
+                prefix + digest_len + 11 <= self.size()
+            }
+            _ => false,
+        }
     }
 
     /// RSASSA-PKCS1-v1_5: deterministic, and without blinding, which would
@@ -741,6 +778,119 @@ mod tests {
             got,
             "a505085b933cf6f09af7b4636da9be62ab80513dd6c32323c92b0c3738986d05"
         );
+    }
+
+    #[test]
+    fn a_key_fits_an_algorithm_when_its_padding_does() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-9.2
+        //= type=test
+        //# 3.  If emLen < tLen + 11, output "intended encoded message length
+        //#     too short" and stop.
+        let key = fixed();
+        for hash in [Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+            assert!(key.fits(SignatureAlgorithm::RsaPkcs1(hash)));
+            assert!(key.fits(SignatureAlgorithm::RsaPss(hash)));
+        }
+        assert!(!key.fits(SignatureAlgorithm::Ed25519));
+        // 1024 bits are 128 octets: PSS with SHA-512 needs 130, PKCS#1
+        // v1.5 with SHA-512 19 + 64 + 11 = 94.
+        let small =
+            RsaSigner::generate(1024, &mut crate::pki::SeedRng::from_seed([4; 32])).expect("a key");
+        assert!(!small.fits(SignatureAlgorithm::RsaPss(Hash::Sha512)));
+        assert!(small.fits(SignatureAlgorithm::RsaPss(Hash::Sha384)));
+        assert!(small.fits(SignatureAlgorithm::RsaPkcs1(Hash::Sha512)));
+        for algorithm in [
+            SignatureAlgorithm::RsaPss(Hash::Sha512),
+            SignatureAlgorithm::RsaPss(Hash::Sha384),
+            SignatureAlgorithm::RsaPkcs1(Hash::Sha512),
+        ] {
+            assert_eq!(
+                small.fits(algorithm),
+                small.sign_as(algorithm, b"x").is_ok(),
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conforming_certificates_of_rsa_issuers_use_every_algorithm_and_verify() {
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::certificate::signature_octets;
+        use crate::pki::{Profile, Rfc5280, Violations};
+        use std::collections::BTreeSet;
+
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(KeyKind::Rsa(2048)).with_violations(Violations::Never);
+        let mut seen = BTreeSet::new();
+        for seed in 0..120 {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let case = profile.generate(&mut tc, &pool).expect("generates");
+            assert!(case.labels.is_empty(), "seed {seed}: {:?}", case.labels);
+            let parsed = parse(&case.der, Limits::default()).expect("parses");
+            assert!(
+                parsed.nodes().iter().all(|n| n.facts.is_empty()),
+                "seed {seed}"
+            );
+            let certificate = parsed.to_node().expect("one root");
+            let crate::asn1::Body::Constructed(children) = &certificate.body else {
+                panic!("a SEQUENCE");
+            };
+            let tbs = der(&children[0]);
+            let signature = signature_octets(&children[2]).expect("a BIT STRING");
+            let issuer = pool
+                .signer(case.issuer.0, case.issuer.1)
+                .expect("a key")
+                .rsa()
+                .expect("an RSA key");
+            let public = issuer.key.to_public_key();
+            let verifies = match case.signed_with.scheme {
+                SigScheme::RsaPkcs1(Hash::Sha256) => public
+                    .verify(
+                        Pkcs1v15Sign::new::<Sha256>(),
+                        &Sha256::digest(&tbs),
+                        &signature,
+                    )
+                    .is_ok(),
+                SigScheme::RsaPkcs1(Hash::Sha384) => public
+                    .verify(
+                        Pkcs1v15Sign::new::<Sha384>(),
+                        &Sha384::digest(&tbs),
+                        &signature,
+                    )
+                    .is_ok(),
+                SigScheme::RsaPkcs1(Hash::Sha512) => public
+                    .verify(
+                        Pkcs1v15Sign::new::<Sha512>(),
+                        &Sha512::digest(&tbs),
+                        &signature,
+                    )
+                    .is_ok(),
+                SigScheme::RsaPss(Hash::Sha256) => pss_verifies::<Sha256>(issuer, &tbs, &signature),
+                SigScheme::RsaPss(Hash::Sha384) => pss_verifies::<Sha384>(issuer, &tbs, &signature),
+                SigScheme::RsaPss(Hash::Sha512) => pss_verifies::<Sha512>(issuer, &tbs, &signature),
+                other => panic!("seed {seed}: {other:?}"),
+            };
+            assert!(verifies, "seed {seed}: {:?}", case.signed_with);
+            // The certificate names the algorithm it was signed with.
+            let scheme = match case.signed_with.scheme {
+                SigScheme::RsaPss(hash) => SignatureAlgorithm::RsaPss(hash),
+                SigScheme::RsaPkcs1(hash) => SignatureAlgorithm::RsaPkcs1(hash),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                der(&children[1]),
+                der(&signature_algorithm(scheme)),
+                "seed {seed}"
+            );
+            seen.insert(format!("{:?}", case.signed_with.scheme));
+        }
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        // The same seed makes the same certificate.
+        let again = |seed| {
+            let mut tc = TestCase::random(seed, Budget::default());
+            profile.generate(&mut tc, &pool).expect("generates").der
+        };
+        assert_eq!(again(7), again(7));
     }
 
     #[test]

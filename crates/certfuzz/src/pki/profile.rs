@@ -465,11 +465,11 @@ impl Profile for Rfc5280 {
             .collect();
         let built = match pick_violation(tc, self.violations, &applicable, entries.len())? {
             Picked::Nothing => {
-                let signer = pool
-                    .signer(self.issuer, parts.issuer_index)
+                let signer = parts
+                    .issuer_signer(pool, self.issuer)
                     .map_err(|_| tc.reject())?;
                 let certificate = sign_parts_node(tc, pool, self.issuer, &parts)?.0;
-                Built::plain(certificate, signer)
+                Built::plain(certificate, &signer)
             }
             Picked::Entry(index) => {
                 let entry = entries.get(index).ok_or_else(|| tc.reject())?;

@@ -4,6 +4,7 @@
 //! afterwards.
 
 use super::aia::{AccessDescription, AuthorityInfoAccess};
+use super::algorithm::{SignatureAlgorithm, signature_algorithm};
 use super::alt_name::{GeneralName, SubjectAltName};
 use super::certificate::{Extension, Tbs, assemble};
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
@@ -11,7 +12,7 @@ use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::key_id::{
     AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier, same_public_key,
 };
-use super::keys::{KeyKind, KeyPool, key_indices};
+use super::keys::{KeyKind, KeyPool, PoolError, key_indices};
 use super::name::{Attribute, Name, Rdn, StringType, preferred_string_type};
 use super::name_constraints::{GeneralSubtree, NameConstraints, ip_range};
 use super::oid::{self, Arcs};
@@ -20,12 +21,13 @@ use super::policies::{
 };
 use super::rules::label_certificate_rules_with_keys;
 use super::serial::Serial;
-use super::signer::Signer;
+use super::signer::{KeySigner, Signer};
 use super::time::{Time, Validity, days_in_month};
 use crate::asn1::{CivilTime, EncodeLimits, Label, Node, collect_labels, encode, octet_string};
 use crate::engine::{
     Generator, SpanLabel, Stop, TestCase, booleans, bytes, integers, labeled, vec,
 };
+use std::borrow::Cow;
 
 const NAME: SpanLabel = SpanLabel::from_name("pki.name");
 const RDN: SpanLabel = SpanLabel::from_name("pki.rdn");
@@ -555,6 +557,49 @@ pub fn key_usages(kind: KeyKind) -> impl Generator<KeyUsage> {
     })
 }
 
+/// The signature algorithms an RSA key of the pool signs with besides its
+/// own sha256WithRSAEncryption, all of them conforming: RFC 8017 A.2.4 and
+/// BR 7.1.3.2.1 list them.
+#[cfg(feature = "rsa")]
+const RSA_ALGORITHMS: [SignatureAlgorithm; 5] = {
+    use super::algorithm::Hash;
+    [
+        SignatureAlgorithm::RsaPkcs1(Hash::Sha384),
+        SignatureAlgorithm::RsaPkcs1(Hash::Sha512),
+        SignatureAlgorithm::RsaPss(Hash::Sha256),
+        SignatureAlgorithm::RsaPss(Hash::Sha384),
+        SignatureAlgorithm::RsaPss(Hash::Sha512),
+    ]
+};
+
+/// The signature algorithm `issuer` signs a certificate with when it is
+/// not its own, shrinking to `None`, the key's own. Only an RSA key draws
+/// (one choice; other keys draw nothing): half of the draws keep the key's
+/// sha256WithRSAEncryption, the other half are one each of
+/// sha384/sha512WithRSAEncryption and RSASSA-PSS with SHA-256, SHA-384 and
+/// SHA-512 (MGF-1 on the same hash, a salt as long as the digest), each 1
+/// in 10. A drawn algorithm the key is too small for is the key's own.
+#[cfg_attr(
+    not(feature = "rsa"),
+    expect(unused_variables, reason = "only RSA keys have another algorithm")
+)]
+pub fn issuer_algorithms(issuer: &KeySigner) -> impl Generator<Option<SignatureAlgorithm>> + '_ {
+    move |tc: &mut TestCase| {
+        #[cfg(feature = "rsa")]
+        if let Some(rsa) = issuer.rsa() {
+            let own = u64::try_from(RSA_ALGORITHMS.len()).map_err(|_| Stop::Invalid)?;
+            let at = integers(0..=2 * own - 1).draw(tc)?;
+            let drawn = at
+                .checked_sub(own)
+                .and_then(|at| usize::try_from(at).ok())
+                .and_then(|at| RSA_ALGORITHMS.get(at))
+                .copied();
+            return Ok(drawn.filter(|algorithm| rsa.fits(*algorithm)));
+        }
+        Ok(None)
+    }
+}
+
 /// extKeyUsage values of one to three distinct purposes, shrinking to
 /// serverAuth.
 pub fn ext_key_usages() -> impl Generator<ExtKeyUsage> {
@@ -802,8 +847,8 @@ fn optional<T>(tc: &mut TestCase, generator: impl Generator<T>) -> Result<Option
 /// the pool it was made for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertParts {
-    /// The TBSCertificate, whose `signature` field is the algorithm of the
-    /// issuer's key.
+    /// The TBSCertificate, whose `signature` field is the algorithm the
+    /// issuer's key signs with.
     pub tbs: Tbs,
     /// The pool index of the subject's key, whose public key is in the TBS.
     pub subject_index: u8,
@@ -813,9 +858,31 @@ pub struct CertParts {
     /// key: the authority key identifier a caller adds when it changes the
     /// names.
     pub issuer_spki: Node,
+    /// The signature algorithm the issuer's key signs with when it is not
+    /// the key's own ([`issuer_algorithms`]); `None` for the key's own. A
+    /// caller that replaces the issuer's key replaces this too.
+    pub issuer_algorithm: Option<SignatureAlgorithm>,
 }
 
 impl CertParts {
+    /// The issuer's key of `issuer_kind` at `issuer_index`, signing with
+    /// [`Self::issuer_algorithm`] if it is set and the key can sign with it.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] if the pool has no such key.
+    pub fn issuer_signer<'p>(
+        &self,
+        pool: &'p KeyPool,
+        issuer_kind: KeyKind,
+    ) -> Result<Cow<'p, KeySigner>, PoolError> {
+        let key = pool.signer(issuer_kind, self.issuer_index)?;
+        Ok(self
+            .issuer_algorithm
+            .and_then(|algorithm| key.signing_as(algorithm))
+            .map_or(Cow::Borrowed(key), Cow::Owned))
+    }
+
     /// The TBSCertificate SEQUENCE, labeled with every certificate-level
     /// rule that is broken in it ([`label_certificate_rules_with_keys`]).
     pub fn tbs_node(&self) -> Node {
@@ -954,11 +1021,16 @@ pub fn tbs_parts(
             tbs.extensions
                 .push(extension.to_node().map_err(|_| tc.reject())?);
         }
+        let issuer_algorithm = issuer_algorithms(issuer_key).draw(tc)?;
+        if let Some(algorithm) = issuer_algorithm {
+            tbs.signature = signature_algorithm(algorithm);
+        }
         Ok(CertParts {
             tbs,
             subject_index,
             issuer_index: issuer.1,
             issuer_spki,
+            issuer_algorithm,
         })
     })
 }
@@ -977,12 +1049,12 @@ pub fn sign_parts_node(
     issuer_kind: KeyKind,
     parts: &CertParts,
 ) -> Result<(Node, usize), Stop> {
-    let issuer_key = pool
-        .signer(issuer_kind, parts.issuer_index)
+    let issuer_key = parts
+        .issuer_signer(pool, issuer_kind)
         .map_err(|_| tc.reject())?;
     let tbs = parts.tbs_node();
     let index = parts.tbs.signature_index();
-    let certificate = assemble(tbs, index, issuer_key).map_err(|_| tc.reject())?;
+    let certificate = assemble(tbs, index, issuer_key.as_ref()).map_err(|_| tc.reject())?;
     Ok((certificate, index))
 }
 
@@ -1897,7 +1969,7 @@ mod tests {
                     .draw(&mut tc)
                     .expect("draws");
                 assert_eq!(parts.issuer_index, issuer_index);
-                let signer = pool.signer(kind, issuer_index).expect("a key");
+                let signer = parts.issuer_signer(&pool, kind).expect("a key");
                 assert_eq!(parts.tbs.signature, signer.signature_algorithm());
                 let subject = pool.signer(kind, parts.subject_index).expect("a key");
                 assert_eq!(parts.tbs.spki, subject.subject_public_key_info());

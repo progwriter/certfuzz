@@ -327,6 +327,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
     TEXT[implementation,test]:       4.   Generate a random octet string salt of length sLen; if sLen =
     TEXT[implementation,test]:            0, then salt is the empty string.
 
+  SECTION: [EMSA-PKCS1-v1_5](#section-9.2)
+    TEXT[implementation,test]:       3.  If emLen < tLen + 11, output "intended encoded message length
+    TEXT[implementation,test]:           too short" and stop.
+
   SECTION: [RSA Public Key Syntax](#appendix-A.1.1)
     TEXT[implementation,test]:          RSAPublicKey ::= SEQUENCE {
     TEXT[implementation,test]:              modulus           INTEGER,  -- n

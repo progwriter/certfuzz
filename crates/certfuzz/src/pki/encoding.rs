@@ -465,9 +465,10 @@ fn build_with(
         ViolationError::Draw(stop) => stop,
         _ => tc.reject(),
     };
-    let signer = pool
-        .signer(issuer_kind, parts.issuer_index)
+    let signer = parts
+        .issuer_signer(pool, issuer_kind)
         .map_err(|_| tc.reject())?;
+    let signer = signer.as_ref();
     let after_signing = booleans().draw(tc)?;
     let mut trailing = Vec::new();
     let certificate = if after_signing {

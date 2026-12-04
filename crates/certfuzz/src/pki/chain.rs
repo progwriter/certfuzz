@@ -13,6 +13,7 @@
 //! (`chain_reach`) or anything that talks to a target.
 
 use super::ViolationError;
+use super::algorithm::signature_algorithm;
 use super::alt_name::GeneralName;
 use super::alt_name::SubjectAltName;
 use super::br::{
@@ -37,7 +38,7 @@ use super::chain_violation::{
     draw_violations, sign_with, tbs_has_deviation, validity_seconds,
 };
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
-use super::generate::{CertParts, sign_parts_node};
+use super::generate::{CertParts, issuer_algorithms, sign_parts_node};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KEY_SLOTS, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
@@ -981,8 +982,9 @@ pub(super) fn sign_graph(
             .ok_or_else(|| tc.reject())?
             .key
             .0;
-        let signer = pool
-            .signer(issuer_kind, edge.parts.issuer_index)
+        let signer = edge
+            .parts
+            .issuer_signer(pool, issuer_kind)
             .map_err(|_| tc.reject())?;
         let after = edge.violations.iter().copied().find(|v| v.after_parts());
         let (certificate, trailing, extra, signed_with) = match after {
@@ -1128,8 +1130,9 @@ fn edge_parts(
     magnitude.extend(link.to_be_bytes());
     let serial = Serial::from_magnitude(&magnitude).map_err(|_| Stop::Invalid)?;
     let empty = Name(Vec::new()).to_node();
+    let issuer_algorithm = issuer_algorithms(issuer_key).draw(tc)?;
     let tbs = Tbs::new(
-        issuer_key.signature_algorithm(),
+        issuer_algorithm.map_or_else(|| issuer_key.signature_algorithm(), signature_algorithm),
         serial.to_node(),
         empty.clone(),
         sequence(Vec::new()),
@@ -1141,6 +1144,7 @@ fn edge_parts(
         subject_index: subject.1,
         issuer_index: issuer.1,
         issuer_spki: issuer_key.subject_public_key_info(),
+        issuer_algorithm,
     })
 }
 
@@ -1468,6 +1472,31 @@ mod tests {
         assert_eq!((case.leaf, case.anchors.clone()), (1, vec![0]));
         assert_eq!(case.expected, Expectation::Reachable(vec![1, 0]));
         assert_eq!(case.requirements.len(), 2);
+    }
+
+    #[cfg(feature = "rsa")]
+    #[test]
+    fn rsa_issuers_sign_chain_certificates_with_every_conforming_rsa_algorithm() {
+        use crate::pki::{Hash, SigScheme};
+        let pool = KeyPool::new(1);
+        let profile = straight(vec![KeyKind::Rsa(2048)])
+            .with_defects_max(0)
+            .with_depth_max(1);
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..60 {
+            let case = random(&profile, &pool, seed);
+            assert!(case.labels.iter().all(Vec::is_empty), "seed {seed}");
+            for with in &case.requirements {
+                seen.insert(format!("{:?}", with.scheme));
+            }
+        }
+        for scheme in [
+            SigScheme::RsaPkcs1(Hash::Sha256),
+            SigScheme::RsaPkcs1(Hash::Sha384),
+            SigScheme::RsaPss(Hash::Sha512),
+        ] {
+            assert!(seen.contains(&format!("{scheme:?}")), "{seen:?}");
+        }
     }
 
     #[test]
@@ -2769,13 +2798,20 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
     const VERIFY_BR: &str = "
 import sys
 from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 ders = [x509.load_der_x509_certificate(bytes.fromhex(l.strip())) for l in sys.stdin]
-for child, parent in zip(ders, ders[1:] + ders[-1:]):
+# Older versions of the library do not read RSASSA-PSS identifiers, so the
+# PSS hash of each certificate is an argument (or '-').
+pss = sys.argv[1:]
+for child, parent, hash in zip(ders, ders[1:] + ders[-1:], pss):
     assert child.issuer == parent.subject, 'issuer name'
     key = parent.public_key()
     if isinstance(key, ec.EllipticCurvePublicKey):
         key.verify(child.signature, child.tbs_certificate_bytes, ec.ECDSA(child.signature_hash_algorithm))
+    elif isinstance(key, rsa.RSAPublicKey) and hash != '-':
+        h = getattr(hashes, hash)()
+        key.verify(child.signature, child.tbs_certificate_bytes, padding.PSS(padding.MGF1(h), h.digest_size), h)
     elif isinstance(key, rsa.RSAPublicKey):
         key.verify(child.signature, child.tbs_certificate_bytes, padding.PKCS1v15(), child.signature_hash_algorithm)
     else:
@@ -2795,19 +2831,32 @@ print('OK', len(ders))
         let profile = br_profile(br_kinds())
             .with_defects_max(0)
             .with_extras_max(0);
+        let mut pss = 0;
         for seed in 0..40 {
             let case = random(&profile, &pool, seed);
-            let ders: Vec<&[u8]> = (0..case.certs.len())
+            let positions: Vec<usize> = (0..case.certs.len())
                 .rev()
-                .map(|edge| {
-                    let at = case.graph.pool.iter().position(|&e| e == edge).unwrap();
-                    case.certs[at].as_slice()
+                .map(|edge| case.graph.pool.iter().position(|&e| e == edge).unwrap())
+                .collect();
+            let ders: Vec<&[u8]> = positions
+                .iter()
+                .map(|&at| case.certs[at].as_slice())
+                .collect();
+            let hashes: Vec<&str> = positions
+                .iter()
+                .map(|&at| match case.requirements[at].scheme {
+                    crate::pki::SigScheme::RsaPss(crate::pki::Hash::Sha256) => "SHA256",
+                    crate::pki::SigScheme::RsaPss(crate::pki::Hash::Sha384) => "SHA384",
+                    crate::pki::SigScheme::RsaPss(crate::pki::Hash::Sha512) => "SHA512",
+                    _ => "-",
                 })
                 .collect();
-            match python_runs(VERIFY_BR, &[], &ders) {
+            pss += hashes.iter().filter(|h| **h != "-").count();
+            match python_runs(VERIFY_BR, &hashes, &ders) {
                 None => return,
                 Some(result) => assert_eq!(result, Ok(ders.len()), "seed {seed}"),
             }
         }
+        assert!(pss > 0, "no RSASSA-PSS certificate to verify");
     }
 }

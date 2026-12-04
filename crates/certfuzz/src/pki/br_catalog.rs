@@ -35,6 +35,7 @@ use super::oid;
 use super::policies::{CertificatePolicies, PolicyInformation, PolicyQualifier, UserNotice};
 use super::profile::KeyPair;
 use super::serial::{Serial, SerialViolation};
+use super::signer::SignedWith;
 #[cfg(any(feature = "ed25519", feature = "rsa"))]
 use super::signer::Signer;
 use super::tbs_view::{Decoded, der, find_extension, key_usage};
@@ -89,14 +90,15 @@ impl BrEntry {
         tc: &mut TestCase,
         pool: &KeyPool,
         mut parts: BrParts,
-    ) -> Result<(Node, Vec<Label>, KeyPair), Stop> {
+    ) -> Result<(Node, Vec<Label>, KeyPair, SignedWith), Stop> {
         (self.apply)(&mut parts, tc, pool).map_err(|e| match e {
             ViolationError::Draw(stop) => stop,
             _ => tc.reject(),
         })?;
         let certificate = parts.sign(tc, pool)?;
+        let signed_with = parts.signed_with(pool).map_err(|_| tc.reject())?;
         let keys = parts.keys();
-        Ok((certificate, parts.claims, keys))
+        Ok((certificate, parts.claims, keys, signed_with))
     }
 }
 
@@ -195,6 +197,7 @@ fn swap_subject_key(
         b.parts.issuer_index = index;
         b.parts.issuer_spki = key.subject_public_key_info();
         b.parts.tbs.signature = key.signature_algorithm();
+        b.parts.issuer_algorithm = None;
         b.issuer_kind = kind;
     }
     refresh_key_ids(b)
@@ -216,6 +219,7 @@ fn swap_issuer_key(
     b.parts.issuer_index = index;
     b.parts.issuer_spki = key.subject_public_key_info();
     b.parts.tbs.signature = key.signature_algorithm();
+    b.parts.issuer_algorithm = None;
     b.issuer_kind = kind;
     refresh_key_ids(b)
 }

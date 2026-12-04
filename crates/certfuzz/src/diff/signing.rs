@@ -118,7 +118,7 @@ mod tests {
     #[cfg(all(feature = "ed25519", feature = "rsa"))]
     #[test]
     fn a_case_records_what_its_issuer_key_signs_with() {
-        use crate::engine::{Budget, TestCase};
+        use crate::engine::{Budget, Tail, TestCase};
         use crate::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};
 
         let pool = KeyPool::new(1);
@@ -127,9 +127,28 @@ mod tests {
             (KeyKind::Rsa(2048), (SigAlg::RsaPkcs1Sha256, 2048)),
         ] {
             let profile = Rfc5280::new(kind).with_violations(Violations::Never);
-            let mut tc = TestCase::random(1, Budget::default());
+            let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
             let case = profile.generate(&mut tc, &pool).expect("generates");
             assert_eq!(signing(&case.signed_with), want, "{kind:?}");
         }
+        // An RSA key that signs with another algorithm is gated by that one.
+        let profile = Rfc5280::new(KeyKind::Rsa(2048)).with_violations(Violations::Never);
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let case = profile.generate(&mut tc, &pool).expect("generates");
+            let (alg, bits) = signing(&case.signed_with);
+            assert_eq!(bits, 2048);
+            seen.insert(alg.as_str());
+        }
+        let want = [
+            "rsa-pkcs1-sha256",
+            "rsa-pkcs1-sha384",
+            "rsa-pkcs1-sha512",
+            "rsa-pss-sha256",
+            "rsa-pss-sha384",
+            "rsa-pss-sha512",
+        ];
+        assert_eq!(seen, want.into_iter().collect());
     }
 }

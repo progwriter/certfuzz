@@ -222,31 +222,34 @@ impl CatalogEntry {
             ViolationError::Draw(stop) => stop,
             _ => tc.reject(),
         };
-        let signer = pool
-            .signer(issuer_kind, parts.issuer_index)
-            .map_err(|_| tc.reject())?;
         match self.apply {
             Apply::Parts(apply) => {
                 apply(&mut parts, tc).map_err(|e| stop(tc, e))?;
+                let signer = parts
+                    .issuer_signer(pool, issuer_kind)
+                    .map_err(|_| tc.reject())?;
                 let (certificate, _) = sign_parts_node(tc, pool, issuer_kind, &parts)?;
                 Ok(Built {
-                    issuer_spki: issuer_spki_override(signer, &parts),
-                    ..Built::plain(certificate, signer)
+                    issuer_spki: issuer_spki_override(&signer, &parts),
+                    ..Built::plain(certificate, &signer)
                 })
             }
             Apply::Signed(apply) => {
+                let signer = parts
+                    .issuer_signer(pool, issuer_kind)
+                    .map_err(|_| tc.reject())?;
                 let (mut certificate, signature_index) =
                     sign_parts_node(tc, pool, issuer_kind, &parts)?;
                 let mut signing = Signing {
                     signature_index,
-                    signer,
+                    signer: &signer,
                     signed_with: signer.signed_with(),
                 };
                 apply(&mut certificate, &mut signing, tc).map_err(|e| stop(tc, e))?;
                 Ok(Built {
                     signed_with: signing.signed_with,
-                    issuer_spki: issuer_spki_override(signer, &parts),
-                    ..Built::plain(certificate, signer)
+                    issuer_spki: issuer_spki_override(&signer, &parts),
+                    ..Built::plain(certificate, &signer)
                 })
             }
         }

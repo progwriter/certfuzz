@@ -34,6 +34,7 @@
 //! ([`check_br`]), the violations or the chain's graph.
 
 use super::aia::{AccessDescription, AuthorityInfoAccess};
+use super::algorithm::signature_algorithm;
 use super::alt_name::{GeneralName, SubjectAltName};
 use super::br_catalog::br_catalog;
 use super::br_rules::{
@@ -45,9 +46,9 @@ use super::certificate::Extension;
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint};
 use super::encoding::build as build_encoded;
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
-use super::generate::{CertParts, http_uri, serials, sign_parts_node, text};
+use super::generate::{CertParts, http_uri, issuer_algorithms, serials, sign_parts_node, text};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
-use super::keys::{KeyKind, KeyPool, key_indices};
+use super::keys::{KeyKind, KeyPool, PoolError, key_indices};
 use super::name::{Attribute, Name, Rdn};
 use super::oid;
 use super::policies::{CertificatePolicies, PolicyInformation};
@@ -56,7 +57,7 @@ use super::profile::{
     signing_times,
 };
 use super::serial::Serial;
-use super::signer::Signer;
+use super::signer::{SignedWith, Signer};
 use super::time::{Time, Validity};
 use super::{Tbs, ViolationError};
 use crate::asn1::{Label, Node};
@@ -223,6 +224,18 @@ impl BrParts {
     /// [`Stop`] if the key is missing or the certificate cannot be built.
     pub fn sign(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Node, Stop> {
         Ok(sign_parts_node(tc, pool, self.issuer_kind, &self.parts)?.0)
+    }
+
+    /// What [`Self::sign`] signs with.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] if the pool has no issuer key of the parts.
+    pub fn signed_with(&self, pool: &KeyPool) -> Result<SignedWith, PoolError> {
+        Ok(self
+            .parts
+            .issuer_signer(pool, self.issuer_kind)?
+            .signed_with())
     }
 
     /// The subject's key and the issuer's key, each as its kind and pool
@@ -725,12 +738,18 @@ pub fn generate_parts(
     for e in extensions {
         tbs.extensions.push(extension(tc, e)?);
     }
+    // BR 7.1.3.2.1 permits every algorithm an RSA key draws.
+    let issuer_algorithm = issuer_algorithms(issuer_key).draw(tc)?;
+    if let Some(algorithm) = issuer_algorithm {
+        tbs.signature = signature_algorithm(algorithm);
+    }
     let mut b = BrParts {
         parts: CertParts {
             tbs,
             subject_index,
             issuer_index,
             issuer_spki,
+            issuer_algorithm,
         },
         role,
         signing,
@@ -831,21 +850,31 @@ impl BrProfile {
             .filter(|(_, e)| e.roles.contains(&self.role))
             .map(|(i, _)| i)
             .collect();
-        let (mut certificate, claims, keys, extras) =
+        let (mut certificate, signed_with, claims, keys, extras) =
             match pick_violation(tc, self.violations, &applicable, entries.len())? {
-                Picked::Nothing => (b.sign(tc, pool)?, Vec::new(), b.keys(), None),
+                Picked::Nothing => {
+                    let signed_with = b.signed_with(pool).map_err(|_| tc.reject())?;
+                    (b.sign(tc, pool)?, signed_with, Vec::new(), b.keys(), None)
+                }
                 Picked::Entry(index) => {
                     let entry = entries.get(index).ok_or_else(|| tc.reject())?;
                     if !entry.roles.contains(&self.role) {
                         return Err(tc.reject());
                     }
-                    let (certificate, claims, keys) = entry.build(tc, pool, b)?;
-                    (certificate, claims, keys, None)
+                    let (certificate, claims, keys, signed_with) = entry.build(tc, pool, b)?;
+                    (certificate, signed_with, claims, keys, None)
                 }
                 Picked::Encoding(only) => {
                     let keys = b.keys();
                     let built = build_encoded(tc, pool, b.issuer_kind, &b.parts, only)?;
-                    (built.certificate.clone(), Vec::new(), keys, Some(built))
+                    let certificate = built.certificate.clone();
+                    (
+                        certificate,
+                        built.signed_with,
+                        Vec::new(),
+                        keys,
+                        Some(built),
+                    )
                 }
             };
         label_br(self.role, &mut certificate, &claims);
@@ -856,7 +885,10 @@ impl BrProfile {
             },
             None => {
                 let signer = pool.signer(keys.1.0, keys.1.1).map_err(|_| tc.reject())?;
-                Built::plain(certificate, signer)
+                Built {
+                    signed_with,
+                    ..Built::plain(certificate, signer)
+                }
             }
         };
         make_case(&self.config(), pool, tc, built, keys)

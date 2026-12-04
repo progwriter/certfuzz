@@ -134,6 +134,20 @@ impl KeySigner {
         }
     }
 
+    /// The same key signing with `algorithm` instead of its own, if it is
+    /// an RSA key large enough for it (`RsaSigner::fits`).
+    #[cfg_attr(
+        not(feature = "rsa"),
+        expect(unused_variables, reason = "only RSA keys sign in another scheme")
+    )]
+    pub fn signing_as(&self, algorithm: super::algorithm::SignatureAlgorithm) -> Option<Self> {
+        #[cfg(feature = "rsa")]
+        if let Some(rsa) = self.rsa().filter(|rsa| rsa.fits(algorithm)) {
+            return Some(Self::Rsa(Box::new(rsa.clone().with_algorithm(algorithm))));
+        }
+        None
+    }
+
     /// The ECDSA key, if this is one.
     #[cfg(feature = "ec")]
     pub fn ecdsa(&self) -> Option<&super::ecdsa::EcdsaSigner> {
