@@ -74,8 +74,10 @@ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust --
 ```
 
 The `certfuzz` binary is a placeholder; the entry points are the library crates, the `certfuzz-rust` runner and
-`cargo xtask`. [DEVELOPMENT.md](DEVELOPMENT.md) covers the tools, the checks and every runner option, and
-[ROADMAP.md](ROADMAP.md) what is done and planned.
+`cargo xtask`. [docs/tutorial.md](docs/tutorial.md) walks through the library API,
+[docs/how-it-works.md](docs/how-it-works.md) explains generation, labels and the Duvet annotations with diagrams,
+[DEVELOPMENT.md](DEVELOPMENT.md) covers the tools, the checks and every runner option, and [ROADMAP.md](ROADMAP.md)
+lists what is done and planned.
 
 ## How certfuzz compares to previous work
 

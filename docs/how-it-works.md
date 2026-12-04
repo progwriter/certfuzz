@@ -1,0 +1,178 @@
+# How certfuzz works
+
+A visual tour of the three ideas the rest of certfuzz rests on: how a case is generated, what its labels say, and what
+the Duvet annotations add. [tutorial.md](tutorial.md) shows the same things in code.
+
+## Generation
+
+Every case is a function of four inputs: the certfuzz version, the profile, a seed and the **choice sequence**.
+Generators do not call a random number generator directly; they draw typed choices (integers, booleans, byte strings)
+from a `TestCase`. A fresh case draws them from a seeded PRNG; a replay draws them from a stored sequence. The
+certificate is built as a tree, deviations are applied to the tree, the TBSCertificate is encoded once, and the
+signature is computed last, over exactly those bytes.
+
+```mermaid
+flowchart LR
+    seed(["seed"]) --> tc["TestCase<br/>records every choice"]
+    stored(["stored choices"]) -. replay .-> tc
+    tc --> gens["generators<br/>names, validity, serial,<br/>extensions, keys from the pool"]
+    gens --> parts["CertParts<br/>(conforming)"]
+    tc --> pick{"one choice picks<br/>a violation"}
+    parts --> pick
+    pick -- "none" --> tbs
+    pick -- "catalog entry<br/>(breaks one profile rule)" --> tbs
+    pick -- "encoding deviation<br/>(at one node)" --> tbs
+    tbs["TBS tree<br/>with labels on its nodes"] --> enc["encode once"]
+    enc --> sign["sign those exact bytes"]
+    sign --> case[["Case<br/>DER + labels + choices + pool seed"]]
+```
+
+Because the TBS is signed after the deviation, a certificate whose TBS contains BER or malformed content still has a
+valid signature: a target that rejects it rejects the encoding, not the signature. A deviation applied after signing
+is labelled `pki.signature.stale`.
+
+The keys come from a `KeyPool` derived from its own seed; a case stores only the index of each key it used, so the
+pool seed and the choices are enough to rebuild the exact certificate.
+
+### Shrinking works on choices, not bytes
+
+```mermaid
+flowchart LR
+    fail["failing case<br/>choices c1 … cN"] --> pass["shrink pass<br/>delete, zero, lower,<br/>reorder choices"]
+    pass --> regen["regenerate from<br/>the smaller sequence"]
+    regen --> same{"fails the<br/>same way?"}
+    same -- yes --> keep["keep it"] --> pass
+    same -- no --> drop["discard"] --> pass
+```
+
+The shrinker never edits a certificate. It edits the choices and runs the generator again, so every smaller case is
+one the generator could have produced: signatures are recomputed and links between certificates stay consistent.
+"The same way" is the `origin` the property returns. The engine's runner shrinks property-test failures; the
+differential runner does not yet shrink its findings.
+
+### Chains
+
+A chain case is a graph of entities whose edges are certificates. The generator starts from a straight chain and then
+applies **edge defects** (each breaks one step of RFC 5280 section 6) and **graph extras** (each adds another candidate
+path). The validation context is drawn from the same choices.
+
+```mermaid
+flowchart BT
+    leaf["leaf"] -->|"issued by"| ca2["CA 2"]
+    ca2 -->|"issued by"| ca1["CA 1"]
+    ca1 -->|"issued by"| root(("root<br/>anchor"))
+    ca1 -.->|"cross-sign (extra)"| root2(("other root<br/>anchor"))
+    leaf -.->|"same name, other key<br/>(decoy extra)"| decoy["decoy CA"]
+    ctx["context: time, purpose,<br/>peer name, max depth, policies"] --- leaf
+```
+
+Each case carries its **expectation**: whether some path from the leaf to an anchor is valid under certfuzz's model of
+the RFC 5280 rules, and if not, the labels of what blocks every path. This is a model, not a reference validator.
+
+## Labels
+
+A label is a small record attached to a node of the tree, or to the whole case:
+
+```rust
+pub struct Label {
+    pub id: &'static str,                // "asn1.length.long-form-short"
+    pub clause: &'static [&'static str], // Duvet targets of the rule it breaks
+    pub kind: LabelKind,                 // what the bytes still are
+    pub visibility: Visibility,          // whether the bytes alone decide it
+}
+```
+
+The **kind** says how bad the result is:
+
+```mermaid
+flowchart LR
+    any["a labelled case"] --> der{"valid DER?"}
+    der -- "yes, a rule above<br/>the encoding is broken" --> validder["ValidDer<br/>pki.*, br.*"]
+    der -- no --> ber{"valid BER?"}
+    ber -- yes --> bernotder["BerNotDer<br/>indefinite length,<br/>BOOLEAN true as 0x01"]
+    ber -- no --> invalid["InvalidBer<br/>INTEGER 00 05,<br/>IA5String with non-ASCII"]
+    any -.-> unrep["Unrepresentable<br/>outside the model; no rule broken"]
+```
+
+Some encoding labels, as bytes (each checked against certfuzz's reader):
+
+| Bytes | Label | Kind |
+|---|---|---|
+| `02 01 05` | none: INTEGER 5 in DER | |
+| `02 81 01 05` | `asn1.length.long-form-short` | BerNotDer |
+| `30 80 02 01 05 00 00` | `asn1.length.indefinite` | BerNotDer |
+| `01 01 01` | `asn1.boolean.non-ff-true` | BerNotDer |
+| `02 02 00 05` | `asn1.integer.redundant-leading-octet` | InvalidBer |
+
+The **visibility** says whether a reader can recover the label from the bytes. `Bytes` labels (most encoding labels)
+are reported by certfuzz's tolerant reader when it reads the certificate back; `Schema` labels (most `pki.*` and
+`br.*` labels, and `pki.signature.stale`) depend on what a field means or on how the case was made.
+
+### The label families
+
+About 210 label ids exist, in three namespaces:
+
+| Namespace | What breaks | Examples |
+|---|---|---|
+| `asn1.*` (about 55) | X.690 / X.680: framing, lengths, tags and the content of universal types | `asn1.length.indefinite`, `asn1.tag.high-form-low-number`, `asn1.time.lowercase-z`, `asn1.string.utf8-overlong`, `asn1.order.set-of-unsorted` |
+| `pki.*` (about 90) | RFC 5280 and related RFCs, on one certificate | `pki.extension.duplicate`, `pki.basic-constraints.ca-false-explicit`, `pki.san.dns-not-ia5`, `pki.signature.stale` |
+| `pki.chain.*` (26 of the above) | RFC 5280 section 6 and the shape of the graph | `pki.chain.expired`, `pki.chain.path-len-exceeded`, `pki.chain.decoy-ca`, `pki.chain.cross-signed` |
+| `br.*` (about 65) | CA/Browser Forum Baseline Requirements 2.3.1 | `br.leaf.*`, `br.ca.key-usage-bits`, `br.key.algorithm-encoding` |
+
+Labels are what the differential groups findings by: the group key is the finding's kind and the case's label set, so a
+split between two parsers on every certificate with `asn1.length.indefinite` lands in one group, whatever targets ran.
+
+To list them: `pki::catalog()` and `pki::br_catalog()` return the violation entries with their labels, and
+`pki::deviations()` the encoding deviations; or, for every id in the source,
+`grep -rhoE 'id: "[a-z0-9.-]+"' crates/certfuzz/src | sort -u`.
+
+## Duvet annotations
+
+[Duvet](https://github.com/awslabs/duvet) links code to the specification text it implements. certfuzz uses it so that
+every label points at a rule, and every rule a label names is quoted, verbatim, next to a test that produces the label.
+
+```mermaid
+flowchart LR
+    spec[("pinned spec texts<br/>RFC 5280, BR 2.3.1,<br/>X.680 / X.690")] --> quote
+    subgraph code["crates/certfuzz/src/pki/alt_name.rs"]
+        label["Label { id: 'pki.san.dns-not-ia5',<br/>clause: [rfc5280#section-4.2.1.6] }"]
+        impl["//= rfc5280#section-4.2.1.6<br/>//= type=implementation<br/>//# ... MUST be stored in the dNSName ...<br/>fn to_node()"]
+        test["//= rfc5280#section-4.2.1.6<br/>//= type=test<br/>//# ... MUST be stored in the dNSName ...<br/>fn a_dns_name_outside_ia5_is_labeled()"]
+    end
+    quote{{"cargo xtask duvet"}}
+    impl --> quote
+    test --> quote
+    label --> quote
+    quote --> snap[".duvet/snapshot.txt<br/>(committed)"]
+```
+
+In the source this looks like:
+
+```rust
+#[test]
+fn a_dns_name_outside_ia5_is_labeled() {
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+    //= type=test
+    //# When the subjectAltName extension contains a domain name system
+    //# label, the domain name MUST be stored in the dNSName (an IA5String).
+    let name = GeneralName::dns("b\u{fc}cher.example");
+    assert_eq!(ids(&name.to_node()), ["pki.san.dns-not-ia5"]);
+}
+```
+
+What `cargo xtask duvet` (part of `cargo xtask ci`) checks, and what that buys:
+
+- **The quote is real.** Every `//#` line must occur in the cited section of the pinned text, so a citation cannot
+  paraphrase or drift. The texts are committed with their sha256 sums (the ITU-T texts are fetched locally, since they
+  cannot be redistributed).
+- **Every label is tested against its rule.** Each clause in a `Label`'s `clause` list must be quoted by a `type=test`
+  annotation somewhere under `crates/`. A label cannot claim to break a rule that no test demonstrates.
+- **Coverage is reviewable.** The committed snapshot lists every cited requirement with whether it is implemented,
+  tested or both (`TEXT[implementation,test]`). Adding, removing or changing a citation changes the snapshot, so it
+  shows up in review. It currently covers 9 specifications and about 80 sections, plus the ITU-T citations listed in
+  `.duvet/itu-citations.txt`.
+- **Reports say which rule was broken.** Because labels carry their clauses, a finding about a target can be traced from
+  the label to the exact sentence of the RFC or X.690.
+
+What it does not buy: Duvet checks that a citation exists and quotes the text. It does not check that the code does
+what the sentence says; the tests and review do that.
