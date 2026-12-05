@@ -66,11 +66,33 @@ pub(super) fn python_runs(
         }
         input.push('\n');
     }
-    child.stdin.take()?.write_all(input.as_bytes()).ok()?;
+    // The script stops reading at its first failure, so the write may fail
+    // with a broken pipe; the verdict is in what it printed.
+    let mut stdin = child.stdin.take()?;
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
     let out = child.wait_with_output().ok()?;
+    drop(writer.join());
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     Some(match text.strip_prefix("OK ").map(|n| n.trim().parse()) {
         Some(Ok(count)) => Ok(count),
         _ => Err(format!("{text}{}", String::from_utf8_lossy(&out.stderr))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_is_reported_when_python_stops_reading_early() {
+        if python_runs("print('OK 0')", &[], &[]).is_none() {
+            eprintln!("python3 cryptography is not available: skipped");
+            return;
+        }
+        // More hex than a pipe buffers, so python exits at the first line
+        // before the input is written.
+        let garbage = [0_u8; 1024];
+        let ders: Vec<&[u8]> = vec![&garbage; 256];
+        assert!(matches!(python_loads(&ders), Some(Err(_))));
+    }
 }
