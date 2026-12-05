@@ -6,13 +6,18 @@
 mod behaviours;
 mod common;
 
-use crate::common::{POOL_SEED, caps, conforming, kinds, parse as run_parse, run, seeds};
+use crate::common::{
+    POOL_SEED, caps, conforming, kinds, parse as run_parse, readable, run, seeds, unreadable,
+};
 use certfuzz::asn1::{
     Body, Class, EncodeLimits, Limits, Node, Parsed, ParsedNode, Path, Tag, encode, node_at_mut,
     parse,
 };
 use certfuzz::engine::Rng;
-use certfuzz::pki::{Curve, KeyKind, KeyPool};
+use certfuzz::pki::{
+    CertificatePolicies, Curve, Extension, InhibitAnyPolicy, KeyKind, KeyPool, PolicyConstraints,
+    PolicyInformation, PolicyMapping, PolicyMappings, oid,
+};
 use certfuzz_adapter::{Adapter, Feature, Field, Op, RejectClass, Request, Response, Verdict};
 use certfuzz_adapter_webpki::WebpkiAdapter;
 
@@ -93,14 +98,22 @@ fn declared_fields_are_exactly_the_reported_ones() {
 }
 
 /// webpki reads no key material at parse time, so every key kind parses,
-/// including the ones it cannot verify (DSA, small RSA).
+/// including the ones it cannot verify (DSA, small RSA). The conforming
+/// forms webpki cannot read ([`unreadable`]) are skipped, and must stay a
+/// small share.
 #[test]
 fn parse_accepts_conforming_certificates_of_every_key_kind() {
     let pool = KeyPool::new(POOL_SEED);
+    let (mut cases, mut skipped) = (0, 0);
     for kind in kinds() {
         for seed in 0..seeds(kind) {
             let (case, _) = conforming(&pool, kind, seed);
             let at = format!("{kind:?} seed {seed}");
+            cases += 1;
+            if !unreadable(&case.der).is_empty() {
+                skipped += 1;
+                continue;
+            }
             let Verdict::Accept(Response::Parsed(view)) = run_parse(&case.der) else {
                 panic!("{at}: not accepted: {:?}", run_parse(&case.der));
             };
@@ -131,12 +144,129 @@ fn parse_accepts_conforming_certificates_of_every_key_kind() {
             );
         }
     }
+    assert!(
+        skipped * 5 <= cases,
+        "{skipped} of {cases} cases unreadable"
+    );
+}
+
+/// The conforming forms [`unreadable`] skips elsewhere: webpki rejects
+/// them, which a differential reports as an unlabeled split.
+#[test]
+fn conforming_forms_webpki_cannot_read_are_rejected() {
+    let pool = KeyPool::new(POOL_SEED);
+    let forms = [
+        (
+            "certificatePolicies",
+            CertificatePolicies {
+                policies: vec![PolicyInformation::new(oid::ANY_POLICY)],
+            }
+            .to_extension(),
+        ),
+        (
+            "policyMappings",
+            PolicyMappings {
+                mappings: vec![PolicyMapping {
+                    issuer_domain_policy: vec![1, 3, 6, 1, 4, 1, 32473, 2, 1],
+                    subject_domain_policy: vec![1, 3, 6, 1, 4, 1, 32473, 2, 2],
+                }],
+            }
+            .to_extension(),
+        ),
+        (
+            "policyConstraints",
+            PolicyConstraints {
+                require_explicit_policy: Some(0),
+                inhibit_policy_mapping: None,
+            }
+            .to_extension(),
+        ),
+        ("inhibitAnyPolicy", InhibitAnyPolicy(0).to_extension()),
+    ];
+    let base = (1..=200)
+        .map(|seed| conforming(&pool, KeyKind::Ed25519, seed).0)
+        .find(|case| unreadable(&case.der).is_empty() && has_extensions(&case.der))
+        .expect("no readable case with extensions in seeds 1 to 200");
+    for (form, extension) in forms {
+        let case = (0..=200)
+            .map(|seed| conforming(&pool, KeyKind::Ed25519, seed).0)
+            .find(|case| unreadable(&case.der).contains(&form))
+            .unwrap_or_else(|| panic!("no conforming case with a critical {form} in 201 seeds"));
+        assert!(case.labels.is_empty(), "{form}");
+        assert!(
+            matches!(run_parse(&case.der), Verdict::Reject(_)),
+            "a critical {form} accepted"
+        );
+        // Alone, the critical form is the reason for the rejection; not
+        // critical, it is read.
+        for critical in [true, false] {
+            let der = with_extension(
+                &base.der,
+                &Extension {
+                    critical,
+                    ..extension.clone()
+                },
+            );
+            if !critical {
+                assert!(unreadable(&der).is_empty(), "{form}");
+                assert!(matches!(run_parse(&der), Verdict::Accept(_)), "{form}");
+                continue;
+            }
+            assert_eq!(unreadable(&der), [form]);
+            let Verdict::Reject(reject) = run_parse(&der) else {
+                panic!("a critical {form} accepted");
+            };
+            assert_eq!(reject.class, RejectClass::Policy, "{form}");
+            assert_eq!(reject.detail, "UnsupportedCriticalExtension", "{form}");
+        }
+    }
+    // The generator draws such a case about one time in thirteen (7.8% of
+    // 2000 Ed25519 seeds); more than one in five means the predicate
+    // matches what webpki can read.
+    let unread = (0..300)
+        .filter(|&seed| !unreadable(&conforming(&pool, KeyKind::Ed25519, seed).0.der).is_empty())
+        .count();
+    assert!(unread * 5 <= 300, "{unread} of 300 cases unreadable");
+    // The non-critical certificatePolicies of a conforming case is read.
+    let case = (0..=200)
+        .map(|seed| conforming(&pool, KeyKind::Ed25519, seed).0)
+        .find(|case| {
+            let policies = [0x06, 0x03, 0x55, 0x1d, 0x20, 0x04];
+            case.der.windows(policies.len()).any(|w| w == policies)
+        })
+        .expect("a non-critical certificatePolicies in 201 seeds");
+    assert!(unreadable(&case.der).is_empty());
+    assert!(matches!(run_parse(&case.der), Verdict::Accept(_)));
+}
+
+/// Whether the certificate `der` has an extensions field.
+fn has_extensions(der: &[u8]) -> bool {
+    let tree = parse(der, Limits::default())
+        .expect("parses")
+        .to_node()
+        .expect("one root");
+    matches!(&tree.body, Body::Constructed(c) if matches!(&c[0].body, Body::Constructed(tbs) if tbs.len() == 8))
+}
+
+/// The certificate `der` with `extension` appended to its extensions; the
+/// signature is not recomputed, which the parse does not check.
+fn with_extension(der: &[u8], extension: &Extension) -> Vec<u8> {
+    let mut tree = parse(der, Limits::default())
+        .expect("parses")
+        .to_node()
+        .expect("one root");
+    let list = node_at_mut(&mut tree, &Path(vec![0, 7, 0])).expect("extensions");
+    let Body::Constructed(extensions) = &mut list.body else {
+        panic!("extensions");
+    };
+    extensions.push(extension.to_node().expect("encodes"));
+    encode(&tree, &EncodeLimits::default()).expect("encodes")
 }
 
 /// An Ed25519 certificate re-encoded after `edit` changed its tree.
 fn edited(edit: impl FnOnce(&mut Node)) -> Vec<u8> {
     let pool = KeyPool::new(POOL_SEED);
-    let (case, _) = conforming(&pool, KeyKind::Ed25519, 1);
+    let (case, _) = readable(&pool, KeyKind::Ed25519, 1);
     let mut tree = parse(&case.der, Limits::default())
         .expect("parses")
         .to_node()
@@ -291,7 +421,7 @@ fn universal(number: u32) -> Tag {
 #[test]
 fn trailing_data_is_rejected_as_encoding() {
     let pool = KeyPool::new(POOL_SEED);
-    let (case, _) = conforming(&pool, KeyKind::Ed25519, 1);
+    let (case, _) = readable(&pool, KeyKind::Ed25519, 1);
     let mut der = case.der.clone();
     assert!(matches!(run_parse(&der), Verdict::Accept(_)));
     der.push(0);
@@ -325,7 +455,7 @@ fn verify_is_unsupported() {
 #[test]
 fn mutated_certificates_never_panic() {
     let pool = KeyPool::new(POOL_SEED);
-    let (case, _) = conforming(&pool, KeyKind::Ecdsa(Curve::P256), 7);
+    let (case, _) = readable(&pool, KeyKind::Ecdsa(Curve::P256), 7);
     let mut rng = Rng::new(0x5eed);
     let mut accepted = 0;
     let mut target = WebpkiAdapter;

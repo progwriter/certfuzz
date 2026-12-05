@@ -11,7 +11,11 @@ use certfuzz::asn1::{
     Body, Class, ConstructedBit, EncodeLimits, LengthForm, Limits, Node, Path, Tag, TagForm,
     encode, node_at_mut, parse,
 };
-use certfuzz::pki::{KeyKind, KeyPool};
+use certfuzz::pki::{
+    AccessDescription, AuthorityInfoAccess, AuthorityKeyIdentifier, BasicConstraints, ExtKeyUsage,
+    Extension, GeneralName, GeneralSubtree, KeyKind, KeyPool, KeyUsage, NameConstraints,
+    SubjectKeyIdentifier, key_identifier, oid,
+};
 use certfuzz_adapter::Verdict;
 
 fn tag(class: Class, constructed: bool, number: u32) -> Tag {
@@ -37,24 +41,63 @@ const BASE_EXTENSIONS: &[&[u8]] = &[
     &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x81, 0xfd, 0x59, 0x01],
 ];
 
+/// The extensions of [`BASE_EXTENSIONS`], built for a certificate of the
+/// key `spki` issued by the key `issuer_spki`.
+fn base_extensions(spki: &Node, issuer_spki: &Node) -> Vec<Node> {
+    let ski = SubjectKeyIdentifier::from_spki(spki).expect("a key identifier");
+    let aki = AuthorityKeyIdentifier::from_key_id(key_identifier(issuer_spki).expect("a key"));
+    let constraints = NameConstraints {
+        permitted: Some(vec![GeneralSubtree::new(GeneralName::dns("example.com"))]),
+        excluded: None,
+    };
+    let access = AuthorityInfoAccess {
+        descriptions: vec![AccessDescription::ocsp("http://o.example/")],
+    };
+    let opaque = Extension::new(
+        &[1, 3, 6, 1, 4, 1, 32473, 1],
+        false,
+        certfuzz::asn1::octet_string(&[1]),
+    );
+    [
+        BasicConstraints::ca(None).to_extension(),
+        (KeyUsage::DIGITAL_SIGNATURE | KeyUsage::KEY_CERT_SIGN).to_extension(),
+        ExtKeyUsage::new(&[oid::KP_SERVER_AUTH]).to_extension(),
+        ski.to_extension(),
+        aki.to_extension(),
+        constraints.to_extension(),
+        access.to_extension(),
+        opaque,
+    ]
+    .iter()
+    .map(|extension| extension.to_node().expect("encodes"))
+    .collect()
+}
+
 /// The tree of the conforming Ed25519 certificate of the first seed from 1
-/// on with [`BASE_EXTENSIONS`], so that the inputs stay the same whatever
-/// else a change to generation does to the seeds.
+/// on with extensions, which are replaced with [`base_extensions`] (a CA's,
+/// so that nameConstraints belongs), so that the inputs stay the same
+/// whatever else a change to generation does to the extensions.
 fn base() -> Node {
     let pool = KeyPool::new(POOL_SEED);
-    (1..10_000)
+    let (mut tree, issuer_spki) = (1..=200)
         .map(|seed| {
-            let (case, _) = conforming(&pool, KeyKind::Ed25519, seed);
-            parse(&case.der, Limits::default())
+            let (case, issuer_spki) = conforming(&pool, KeyKind::Ed25519, seed);
+            let tree = parse(&case.der, Limits::default())
                 .expect("parses")
                 .to_node()
-                .expect("one root")
+                .expect("one root");
+            (tree, issuer_spki)
         })
-        .find(|tree| {
-            let mut tree = tree.clone();
-            extensions_of(&mut tree) == BASE_EXTENSIONS
-        })
-        .expect("no certificate with the base extensions in seeds 1 to 9999")
+        .find(|(tree, _)| !extensions_of(&mut tree.clone()).is_empty())
+        .expect("no certificate with extensions in seeds 1 to 200");
+    let issuer_spki = parse(&issuer_spki, Limits::default())
+        .expect("parses")
+        .to_node()
+        .expect("one root");
+    let spki = at(&mut tree, &[0, 6]).clone();
+    *children(&mut tree, &[0, 7, 0]) = base_extensions(&spki, &issuer_spki);
+    assert_eq!(extensions_of(&mut tree.clone()), BASE_EXTENSIONS);
+    tree
 }
 
 /// A conforming Ed25519 certificate's tree, edited and re-encoded.

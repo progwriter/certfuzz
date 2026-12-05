@@ -374,12 +374,15 @@ fn ensure_extensions(parts: &mut CertParts, tc: &mut TestCase) -> Result<(), Vio
     Ok(())
 }
 
-/// No cA, no name constraints (a CA's) and no keyUsage, which may carry
-/// keyCertSign.
+/// No cA, none of the extensions of a CA (name constraints and the policy
+/// controls) and no keyUsage, which may carry keyCertSign.
 fn end_entity(parts: &mut CertParts) {
     for arcs in [
         oid::BASIC_CONSTRAINTS,
         oid::NAME_CONSTRAINTS,
+        oid::POLICY_MAPPINGS,
+        oid::POLICY_CONSTRAINTS,
+        oid::INHIBIT_ANY_POLICY,
         oid::KEY_USAGE,
     ] {
         remove(parts, arcs);

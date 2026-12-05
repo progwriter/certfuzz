@@ -8,7 +8,7 @@ use certfuzz::diff::{CaseResult, Finding, Kind, Observed, Report};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
 use certfuzz_adapter::{Op, Outcome, Verdict};
-use certfuzz_rust::{differential, x509_cert_reads};
+use certfuzz_rust::{differential, webpki_reads, x509_cert_reads};
 
 const WEBPKI: &str = "rustls-webpki";
 const PARSER: &str = "x509-parser";
@@ -56,8 +56,9 @@ fn run_entry(kind: KeyKind, label: &str, cases: u64) -> Report {
 }
 
 /// What a target said: a verdict, or something else (not asked, a crash),
-/// or, for x509-cert on a case it cannot read ([`x509_cert_reads`]), a
-/// rejection that says nothing about the deviation.
+/// or, for x509-cert or webpki on a case it cannot read
+/// ([`x509_cert_reads`], [`webpki_reads`]), a rejection that says nothing
+/// about the deviation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said {
     Accept,
@@ -73,17 +74,19 @@ fn fits(got: [Said; 3], want: [Said; 3]) -> bool {
     got.iter().zip(want).all(|(&g, w)| g == Gap || g == w)
 }
 
-/// The most of a set of cases x509-cert may be unable to read: one in
-/// five. The generator draws such a case at most one time in twenty (on
-/// 5000 Ed25519 seeds, 2.6% have a UniversalString and 2.7% a time before
-/// 1970, 5.3% either); a predicate that matches too much fails the test
-/// instead of emptying it.
+/// The most of a set of cases x509-cert, or webpki, may be unable to read:
+/// one in five. The generator draws such a case at most one time in
+/// twenty for x509-cert (on 5000 Ed25519 seeds, 2.6% have a
+/// UniversalString and 2.7% a time before 1970, 5.3% either) and about
+/// one time in thirteen for webpki (7.8% of 2000 Ed25519 seeds have a
+/// critical policy extension); a predicate that matches too much fails the
+/// test instead of emptying it.
 const MAX_GAPS: (usize, usize) = (1, 5);
 
 fn assert_few_gaps(gaps: usize, cases: usize, at: &str) {
     assert!(
         gaps * MAX_GAPS.1 <= cases * MAX_GAPS.0,
-        "{at}: x509-cert cannot read {gaps} of {cases} cases"
+        "{at}: a target cannot read {gaps} of {cases} cases"
     );
 }
 
@@ -133,14 +136,15 @@ fn forced(kind: KeyKind, entry: usize, cases: u64) -> Vec<(Case, CaseResult)> {
 
 /// What the three targets said to every case that has `label` at a node whose
 /// path satisfies `at`, as `(parse, verify)`, without repeats. On a case
-/// x509-cert cannot read, it must reject the parse, and it says [`Gap`].
+/// x509-cert or webpki cannot read, it must reject the parse, and it says
+/// [`Gap`].
 fn said_at(
     cases: &[(Case, CaseResult)],
     label: &str,
     at: impl Fn(&[usize]) -> bool,
 ) -> Vec<([Said; 3], [Said; 3])> {
     let mut found = Vec::new();
-    let (mut matched, mut gaps) = (0, 0);
+    let (mut matched, mut gaps, mut webpki_gaps) = (0, 0, 0);
     for (case, result) in cases {
         if case.labels.iter().any(|(p, l)| l.id == label && at(&p.0)) {
             let (mut parse, mut verify) = (parse_of(result), verify_of(result));
@@ -150,12 +154,18 @@ fn said_at(
                 assert_eq!(parse[2], R, "{label}: x509-cert read a case it cannot");
                 (parse[2], verify[2]) = (Gap, Gap);
             }
+            if !webpki_reads(&case.der) {
+                webpki_gaps += 1;
+                assert_eq!(parse[0], R, "{label}: webpki read a case it cannot");
+                parse[0] = Gap;
+            }
             if !found.contains(&(parse, verify)) {
                 found.push((parse, verify));
             }
         }
     }
     assert_few_gaps(gaps, matched, label);
+    assert_few_gaps(webpki_gaps, matched, label);
     found
 }
 
@@ -313,7 +323,7 @@ fn assert_encoding_splits(kind: KeyKind) {
     let said = said_at(&trailing, label, |p| p.len() == 4 && p[..2] == EXTENSIONS);
     assert!(!said.is_empty(), "{at}: no X2 case at an extension");
     assert!(
-        said.iter().all(|(parse, _)| parse[0] == R && parse[1] == A),
+        said.iter().all(|(parse, _)| fits(*parse, [R, A, parse[2]])),
         "{at} X2 ext {said:?}"
     );
 
@@ -329,8 +339,7 @@ fn assert_encoding_splits(kind: KeyKind) {
         "{at} X3 {said:?}"
     );
     assert!(
-        said.iter()
-            .all(|(parse, _)| parse[0] == R && matches!(parse[2], R | Gap)),
+        said.iter().all(|(parse, _)| fits(*parse, [R, parse[1], R])),
         "{at} X3 {said:?}"
     );
 
@@ -467,17 +476,18 @@ fn conforming_certificates_verify_against_the_recorded_issuer_key() {
         let cases = generated(&config, 1..=40);
         assert_eq!(cases.len(), 40, "{at}");
         let mut report = Report::new(&differential().expect("handshakes are valid").names());
-        let mut gaps = 0;
+        let (mut gaps, mut webpki_gaps) = (0, 0);
         for (case, result) in &cases {
             report.add(result);
             let (parse, verify) = (parse_of(result), verify_of(result));
             // webpki has no verify.
-            assert_eq!(
-                (parse[0], parse[1], verify[1]),
-                (A, A, A),
-                "{at}: {:?}",
-                case.choices
-            );
+            assert_eq!((parse[1], verify[1]), (A, A), "{at}: {:?}", case.choices);
+            if webpki_reads(&case.der) {
+                assert_eq!(parse[0], A, "{at}: {:?}", case.choices);
+            } else {
+                webpki_gaps += 1;
+                assert_eq!(parse[0], R, "{at}: {:?}", case.choices);
+            }
             if x509_cert_reads(&case.der) {
                 assert_eq!((parse[2], verify[2]), (A, A), "{at}: {:?}", case.choices);
             } else {
@@ -486,11 +496,17 @@ fn conforming_certificates_verify_against_the_recorded_issuer_key() {
             }
         }
         assert_few_gaps(gaps, cases.len(), &at);
-        // No field mismatch, and no split but x509-cert alone rejecting.
+        assert_few_gaps(webpki_gaps, cases.len(), &at);
+        // No field mismatch, and no split but x509-cert or webpki rejecting
+        // what it cannot read.
         for (key, group) in &report.groups {
             assert!(matches!(key.kind, Kind::Split(_)), "{at}: {key:?}");
             for (_, finding) in group.partitions.values() {
-                assert_eq!(class(finding, 1), [CERT], "{at}: {key:?}");
+                let rejecting = class(finding, 1);
+                assert!(
+                    rejecting.iter().all(|t| [CERT, WEBPKI].contains(t)),
+                    "{at}: {key:?}"
+                );
             }
         }
     }

@@ -157,6 +157,64 @@ pub fn x509_cert_reads(der: &[u8]) -> bool {
     })
 }
 
+/// The extnIDs (OID contents) of the policy extensions, which a CA may or
+/// must mark critical and webpki does not process: certificatePolicies,
+/// policyMappings, policyConstraints and inhibitAnyPolicy.
+const WEBPKI_UNPROCESSED: [&[u8]; 4] = [
+    &[0x55, 0x1d, 0x20],
+    &[0x55, 0x1d, 0x21],
+    &[0x55, 0x1d, 0x24],
+    &[0x55, 0x1d, 0x36],
+];
+
+/// Whether webpki can read the conforming forms of `der`. RFC 5280 4.2 says
+/// applications MUST recognize certificate policies, policy constraints and
+/// inhibit anyPolicy and SHOULD recognize policy mappings, and that a
+/// critical extension an application does not recognize makes it reject
+/// the certificate. webpki, built for the web PKI, processes none of the
+/// policy extensions and so rejects a certificate with one of them critical
+/// (`UnsupportedCriticalExtension`): a known limit of its design, like the
+/// critical SKI, AKI or AIA it also rejects, not a defect. Such a case
+/// splits webpki from the other targets whatever else it holds;
+/// `conforming_forms_webpki_cannot_read_are_rejected` in webpki's tests
+/// pins each form. Tests that expect no split skip such cases for webpki
+/// alone. A tree the reader of `certfuzz::asn1` cannot read counts as
+/// readable.
+#[must_use]
+pub fn webpki_reads(der: &[u8]) -> bool {
+    use certfuzz::asn1::{Body, Class, Limits, Node, parse};
+
+    let Some(tree) = parse(der, Limits::default())
+        .ok()
+        .and_then(|parsed| parsed.to_node())
+    else {
+        return true;
+    };
+    let children = |node: &Node| match &node.body {
+        Body::Constructed(children) => children.clone(),
+        _ => Vec::new(),
+    };
+    let Some(tbs) = children(&tree).first().map(children) else {
+        return true;
+    };
+    let wrapper = tbs
+        .iter()
+        .find(|n| n.tag.class == Class::ContextSpecific && n.tag.number == 3);
+    let extensions = wrapper
+        .and_then(|w| children(w).first().map(children))
+        .unwrap_or_default();
+    !extensions.iter().any(|extension| {
+        let parts = children(extension);
+        let id = parts.first().map(|id| &id.body);
+        let critical = parts.len() == 3
+            && matches!(parts.get(1).map(|p| &p.body), Some(Body::Primitive(flag)) if flag.iter().any(|&b| b != 0));
+        critical
+            && WEBPKI_UNPROCESSED
+                .iter()
+                .any(|unprocessed| matches!(id, Some(Body::Primitive(id)) if id == unprocessed))
+    })
+}
+
 /// The differential over the adapters of [`factories`].
 ///
 /// # Errors
@@ -1456,9 +1514,35 @@ mod tests {
     }
 
     #[test]
+    fn webpki_reads_what_webpki_accepts_among_conforming_cases() {
+        let profile =
+            profile_from_config("rfc5280;subject=ed25519;issuer=ed25519;violations=never")
+                .expect("a profile");
+        let pool = KeyPool::new(1);
+        let (mut read, mut unread) = (0, 0);
+        for seed in 1..=200 {
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            let mut out = Vec::new();
+            WebpkiAdapter.run(&[Request::Parse { der: &case.der }], &mut out);
+            let accepted = matches!(out.as_slice(), [Verdict::Accept(_)]);
+            assert_eq!(webpki_reads(&case.der), accepted, "seed {seed}: {out:?}");
+            if accepted {
+                read += 1;
+            } else {
+                unread += 1;
+            }
+        }
+        assert!(read > 0 && unread > 0, "{read} read, {unread} not");
+        assert!(webpki_reads(b"not a certificate"));
+    }
+
+    #[test]
     fn a_small_run_reports_every_target() {
-        // The first run of four conforming cases that x509-cert can read
-        // ([`x509_cert_reads`]), so that no target may split.
+        // The first run of four conforming cases that x509-cert and webpki
+        // can read ([`x509_cert_reads`], [`webpki_reads`]), so that no
+        // target may split.
         let profile =
             profile_from_config("rfc5280;subject=ed25519;issuer=ed25519;violations=never")
                 .expect("a profile");
@@ -1468,7 +1552,7 @@ mod tests {
                 (seed..seed + 4).all(|case| {
                     profile
                         .generate(&mut TestCase::random(case, Budget::default()), &pool)
-                        .is_ok_and(|c| x509_cert_reads(&c.der))
+                        .is_ok_and(|c| x509_cert_reads(&c.der) && webpki_reads(&c.der))
                 })
             })
             .expect("no run of four readable cases from seeds 1 to 200");

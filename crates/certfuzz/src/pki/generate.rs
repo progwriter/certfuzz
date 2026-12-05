@@ -1123,6 +1123,15 @@ pub fn subject_info_access(ca: bool) -> impl Generator<SubjectInfoAccess> {
     })
 }
 
+/// A value of `generator` one time in `n`, else `None`, which is the
+/// simplest draw; [`Stop::Invalid`] if `n` is 0.
+fn one_in<T>(tc: &mut TestCase, n: u64, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
+    let last = n.checked_sub(1).ok_or(Stop::Invalid)?;
+    let present = integers(0..=last).draw(tc)? == last;
+    let value = generator.draw(tc)?;
+    Ok(present.then_some(value))
+}
+
 fn optional<T>(tc: &mut TestCase, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
     let present = booleans().draw(tc)?;
     let value = generator.draw(tc)?;
@@ -1182,28 +1191,47 @@ impl CertParts {
 }
 
 /// The parts of a conforming v3 certificate: a serial number
-/// ([`rfc5280_serials`]),
-/// issuer, validity and subject, the subject's key of `subject_kind` from
-/// the pool, the signature algorithm of the `issuer` key, whose kind may
-/// differ from the subject's, and a random set of extensions, each at most
-/// once: basicConstraints ([`basic_constraints`]), keyUsage
-/// ([`key_usages`]), extKeyUsage ([`ext_key_usages`]), subjectAltName
-/// ([`subject_alt_names`]), subjectKeyIdentifier and
-/// authorityKeyIdentifier, certificatePolicies ([`certificate_policies`])
-/// nameConstraints ([`name_constraints`], for a CA only),
-/// cRLDistributionPoints ([`crl_distribution_points`]) and
-/// authorityInfoAccess ([`authority_info_access`]), drawn so that they fit
-/// together (keyCertSign comes with cA, a pathLenConstraint with cA and
-/// keyCertSign, so never without a keyUsage extension, a CA has a subject
-/// key identifier, a certificate that is not self-signed has an authority
-/// key identifier of its issuer's key, half the time with the issuer name
-/// and a serial number of the issuer's certificate, which is this one if it
-/// is self-signed; a cRLIssuer is never the issuer name), and a
-/// non-critical extension under
-/// a private OID with an OCTET STRING value. The subject's key is an index
-/// shrinking to key 0. The issuer's key is given, not drawn, and the
-/// issuer name is drawn but may be replaced by the caller, for example with
-/// the subject of a parent.
+/// ([`rfc5280_serials`]), issuer, validity and subject, the subject's key
+/// of `subject_kind` from the pool, the signature algorithm of the `issuer`
+/// key, whose kind may differ from the subject's, and a random set of
+/// extensions, each at most once: basicConstraints ([`basic_constraints`]),
+/// keyUsage ([`key_usages`]), extKeyUsage ([`ext_key_usages`]),
+/// subjectAltName ([`subject_alt_names`]), subjectKeyIdentifier and
+/// authorityKeyIdentifier, certificatePolicies ([`certificate_policies`]),
+/// nameConstraints ([`name_constraints`]), cRLDistributionPoints
+/// ([`crl_distribution_points`]), authorityInfoAccess
+/// ([`authority_info_access`]), issuerAltName ([`issuer_alt_names`]),
+/// policyMappings ([`policy_mappings`]), policyConstraints
+/// ([`policy_constraints`]), inhibitAnyPolicy ([`inhibit_any_policies`]),
+/// subjectDirectoryAttributes ([`subject_directory_attributes`]),
+/// subjectInfoAccess ([`subject_info_access`]) and freshestCRL
+/// ([`crl_distribution_points`]), and a non-critical extension under a
+/// private OID with an OCTET STRING value.
+///
+/// They are drawn so that they fit together: keyCertSign comes with cA, a
+/// pathLenConstraint with cA and keyCertSign, so never without a keyUsage
+/// extension; a CA has a subject key identifier; nameConstraints,
+/// policyMappings, policyConstraints and inhibitAnyPolicy are for a CA
+/// only, and every issuerDomainPolicy of a mapping is among the
+/// certificatePolicies; a certificate that is not self-signed has an
+/// authority key identifier of its issuer's key, half the time with the
+/// issuer name and a serial number of the issuer's certificate, which is
+/// this one if it is self-signed; a cRLIssuer is never the issuer name.
+/// Each extension has the criticality RFC 5280 asks of a conforming CA;
+/// where it leaves the choice to the CA, sometimes the other one:
+/// extKeyUsage without anyExtendedKeyUsage and basicConstraints in an end
+/// entity are critical half the time, certificatePolicies one time in
+/// sixteen.
+///
+/// The extensions that are new to the generator come less often than the
+/// others: issuerAltName, subjectDirectoryAttributes, subjectInfoAccess
+/// and freshestCRL one time in four each, and a CA has the policy controls
+/// (policyMappings, policyConstraints, inhibitAnyPolicy) one time in eight,
+/// then each half the time.
+///
+/// The subject's key is an index shrinking to key 0. The issuer's key is
+/// given, not drawn, and the issuer name is drawn but may be replaced by
+/// the caller, for example with the subject of a parent.
 ///
 /// A certificate is self-signed, and may omit the authority key identifier,
 /// only when its issuer's key and name are its subject's (RFC 5280 6.1: a
@@ -1264,6 +1292,19 @@ pub fn tbs_parts(
         let opaque_value = octet_string(&bytes(0..=8).draw(tc)?);
         let aki_issuer = booleans().draw(tc)?;
         let issuer_serial = rfc5280_serials().draw(tc)?;
+        let issuer_alt = one_in(tc, 4, issuer_alt_names())?;
+        // A CA has the policy controls one time in eight, each of them half
+        // of those times; every stack that does not process them rejects
+        // the certificate, as they are critical.
+        let policy_controls = one_in(tc, 8, booleans())?.is_some();
+        let mappings = optional(tc, policy_mappings())?.filter(|_| policy_controls);
+        let policy_limits = optional(tc, policy_constraints())?.filter(|_| policy_controls);
+        let inhibit_any = optional(tc, inhibit_any_policies())?.filter(|_| policy_controls);
+        let directory = one_in(tc, 4, subject_directory_attributes())?;
+        let freshest = one_in(tc, 4, crl_distribution_points())?;
+        let basic_critical = booleans().draw(tc)?;
+        let purposes_critical = booleans().draw(tc)?;
+        let policies_critical = one_in(tc, 16, booleans())?.is_some();
         // A key that does not sign is not a CA's.
         if !subject_kind.signs() {
             basic = basic.map(|_| BasicConstraints::end_entity());
@@ -1320,24 +1361,95 @@ pub fn tbs_parts(
                 })
             })
             .flatten();
+        let ca = basic.is_some_and(|b| b.ca);
+        let subject_access = one_in(tc, 4, subject_info_access(ca))?;
+        // nameConstraints (4.2.1.10), policyMappings (4.2.1.5),
+        // policyConstraints (4.2.1.11) and inhibitAnyPolicy (4.2.1.14) are
+        // for CA certificates.
+        let (constraints, mappings, policy_limits, inhibit_any) = if ca {
+            (constraints, mappings, policy_limits, inhibit_any)
+        } else {
+            (None, None, None, None)
+        };
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
+        //= type=implementation
+        //# Each issuerDomainPolicy named in the policy mappings extension SHOULD
+        //# also be asserted in a certificate policies extension in the same
+        //# certificate.
+        let mut policies = policies;
+        for mapping in mappings.iter().flat_map(|m| &m.mappings) {
+            let asserted = policies.get_or_insert_with(|| CertificatePolicies {
+                policies: Vec::new(),
+            });
+            if !asserted
+                .policies
+                .iter()
+                .any(|p| p.policy == mapping.issuer_domain_policy)
+            {
+                asserted
+                    .policies
+                    .push(PolicyInformation::new(&mapping.issuer_domain_policy));
+            }
+        }
         let mut extensions = Vec::new();
-        extensions.extend(basic.map(|v| v.to_extension()));
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=implementation
+        //# This extension MAY appear as a critical or
+        //# non-critical extension in end entity certificates.
+        extensions.extend(basic.map(|v| {
+            let mut extension = v.to_extension();
+            extension.critical |= basic_critical;
+            extension
+        }));
         extensions.extend(usage.map(KeyUsage::to_extension));
-        extensions.extend(purposes.map(|v| v.to_extension()));
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+        //= type=implementation
+        //# This extension MAY, at the option of the certificate issuer, be
+        //# either critical or non-critical.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+        //= type=implementation
+        //# Conforming CAs
+        //# SHOULD NOT mark this extension as critical if the anyExtendedKeyUsage
+        //# KeyPurposeId is present.
+        extensions.extend(purposes.map(|v| {
+            let mut extension = v.to_extension();
+            let any = v
+                .purposes
+                .iter()
+                .any(|p| p.as_slice() == oid::ANY_EXTENDED_KEY_USAGE);
+            extension.critical = purposes_critical && !any;
+            extension
+        }));
         extensions.extend(san.map(|v| v.to_extension(subject.0.is_empty())));
         extensions.extend(ski.map(|v| v.to_extension()));
         extensions.extend(aki.map(|v| v.to_extension()));
-        extensions.extend(policies.map(|v| v.to_extension()));
-        // nameConstraints is for CA certificates only (4.2.1.10).
-        extensions.extend(
-            constraints
-                .filter(|_| basic.is_some_and(|b| b.ca))
-                .map(|v| v.to_extension()),
-        );
+        // RFC 5280 4.2.1.4 lets a CA mark certificatePolicies critical; a
+        // reader that does not process it then rejects the certificate.
+        extensions.extend(policies.map(|v| {
+            let mut extension = v.to_extension();
+            extension.critical = policies_critical;
+            extension
+        }));
+        extensions.extend(constraints.map(|v| v.to_extension()));
         extensions.extend(
             crl_points.map(|v| without_issuer_as_crl_issuer(v, &issuer_name).to_extension()),
         );
         extensions.extend(access.map(|v| v.to_extension()));
+        extensions.extend(issuer_alt.map(|v| v.to_extension()));
+        extensions.extend(mappings.map(|v| v.to_extension()));
+        extensions.extend(policy_limits.map(|v| v.to_extension()));
+        extensions.extend(inhibit_any.map(InhibitAnyPolicy::to_extension));
+        extensions.extend(directory.map(|v| v.to_extension()));
+        extensions.extend(subject_access.map(|v| v.to_extension()));
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15
+        //= type=implementation
+        //# The same syntax is used for this extension and the
+        //# cRLDistributionPoints extension, and is described in Section
+        //# 4.2.1.13.  The same conventions apply to both extensions.
+        extensions
+            .extend(freshest.map(|v| {
+                without_issuer_as_crl_issuer(v, &issuer_name).to_freshest_crl_extension()
+            }));
         if opaque {
             extensions.push(Extension::new(OPAQUE_EXTENSION, false, opaque_value));
         }
@@ -2415,8 +2527,8 @@ mod tests {
                 assert_eq!(parsed.bytes(&first.contents), want, "seed {seed}");
             }
         }
-        // The ten typed extensions and the opaque one.
-        assert_eq!(seen.len(), 11, "{seen:x?}");
+        // The seventeen typed extensions and the opaque one.
+        assert_eq!(seen.len(), 18, "{seen:x?}");
         assert!(ca_with_usage, "no CA with a key usage");
         assert!(ca, "no CA");
         assert!(without_aki, "every certificate had an AKI");
@@ -2503,6 +2615,151 @@ mod tests {
             with_self_signed > 0,
             "no self-signed certificate named itself"
         );
+    }
+
+    #[test]
+    fn extensions_have_their_criticality_and_the_ca_ones_are_in_cas() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=test
+        //# This extension MAY appear as a critical or
+        //# non-critical extension in end entity certificates.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+        //= type=test
+        //# This extension MAY, at the option of the certificate issuer, be
+        //# either critical or non-critical.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+        //= type=test
+        //# Conforming CAs
+        //# SHOULD NOT mark this extension as critical if the anyExtendedKeyUsage
+        //# KeyPurposeId is present.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
+        //= type=test
+        //# Each issuerDomainPolicy named in the policy mappings extension SHOULD
+        //# also be asserted in a certificate policies extension in the same
+        //# certificate.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15
+        //= type=test
+        //# The same syntax is used for this extension and the
+        //# cRLDistributionPoints extension, and is described in Section
+        //# 4.2.1.13.  The same conventions apply to both extensions.
+        use crate::pki::tbs_view::{ca_asserted, find_extension, policy_ids, value_root};
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        // The OIDs whose criticality is fixed, and how.
+        let fixed: [(Arcs, bool); 12] = [
+            (oid::KEY_USAGE, true),
+            (oid::SUBJECT_KEY_IDENTIFIER, false),
+            (oid::AUTHORITY_KEY_IDENTIFIER, false),
+            (oid::NAME_CONSTRAINTS, true),
+            (oid::CRL_DISTRIBUTION_POINTS, false),
+            (oid::AUTHORITY_INFO_ACCESS, false),
+            (oid::ISSUER_ALT_NAME, false),
+            (oid::POLICY_MAPPINGS, true),
+            (oid::POLICY_CONSTRAINTS, true),
+            (oid::INHIBIT_ANY_POLICY, true),
+            (oid::SUBJECT_DIRECTORY_ATTRIBUTES, false),
+            (oid::SUBJECT_INFO_ACCESS, false),
+        ];
+        let ca_only = [
+            oid::NAME_CONSTRAINTS,
+            oid::POLICY_MAPPINGS,
+            oid::POLICY_CONSTRAINTS,
+            oid::INHIBIT_ANY_POLICY,
+        ];
+        let mut critical_seen = std::collections::BTreeSet::new();
+        let (mut cases, mut freshest_seen) = (0, 0);
+        let mut ca_only_seen = [0; 4];
+        for seed in 0..SEEDS {
+            let mut tc = case(seed);
+            let issuer_index = key_indices().draw(&mut tc).expect("draws");
+            let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+                .draw(&mut tc)
+                .expect("draws");
+            cases += 1;
+            let extensions = &parts.tbs.extensions;
+            let ca = ca_asserted(extensions).expect("readable");
+            for (arcs, critical) in fixed {
+                if let Some((_, flag)) = find_extension(extensions, arcs) {
+                    assert_eq!(flag, critical, "seed {seed}: {arcs:?}");
+                }
+            }
+            for (count, arcs) in ca_only_seen.iter_mut().zip(ca_only) {
+                if find_extension(extensions, arcs).is_some() {
+                    assert!(ca, "seed {seed}: {arcs:?} in an end entity");
+                    *count += 1;
+                }
+            }
+            if let Some((_, flag)) = find_extension(extensions, oid::BASIC_CONSTRAINTS) {
+                assert!(
+                    !ca || flag,
+                    "seed {seed}: a CA's basicConstraints not critical"
+                );
+                if !ca && flag {
+                    critical_seen.insert("basicConstraints");
+                }
+            }
+            if let Some((extension, flag)) = find_extension(extensions, oid::EXT_KEY_USAGE) {
+                let any = encode(
+                    &crate::asn1::oid(oid::ANY_EXTENDED_KEY_USAGE),
+                    &EncodeLimits::default(),
+                )
+                .expect("encodes");
+                let value = der_of_value(extension);
+                let has_any = value.windows(any.len()).any(|w| w == any);
+                assert!(
+                    !(flag && has_any),
+                    "seed {seed}: critical with anyExtendedKeyUsage"
+                );
+                if flag {
+                    critical_seen.insert("extKeyUsage");
+                }
+            }
+            if let Some((_, true)) = find_extension(extensions, oid::CERTIFICATE_POLICIES) {
+                critical_seen.insert("certificatePolicies");
+            }
+            if let Some((mappings, _)) = find_extension(extensions, oid::POLICY_MAPPINGS) {
+                let asserted = policy_ids(extensions);
+                let Body::Constructed(pairs) = value_root(mappings).expect("reads").body.clone()
+                else {
+                    panic!("a SEQUENCE");
+                };
+                for pair in pairs {
+                    let Body::Constructed(ids) = &pair.body else {
+                        panic!("a SEQUENCE");
+                    };
+                    let Body::Primitive(issuer_policy) = &ids[0].body else {
+                        panic!("an OID");
+                    };
+                    assert!(asserted.contains(issuer_policy), "seed {seed}");
+                }
+            }
+            if let Some((freshest, flag)) = find_extension(extensions, oid::FRESHEST_CRL) {
+                assert!(!flag, "seed {seed}: a critical freshestCRL");
+                freshest_seen += 1;
+                let issuer = encode(&parts.tbs.issuer, &EncodeLimits::default()).expect("encodes");
+                let value = der_of_value(freshest);
+                assert!(
+                    !value.windows(issuer.len()).any(|w| w == issuer),
+                    "seed {seed}: the issuer as the CRL issuer"
+                );
+            }
+        }
+        assert_eq!(
+            critical_seen,
+            ["basicConstraints", "certificatePolicies", "extKeyUsage"].into()
+        );
+        for (count, arcs) in ca_only_seen.into_iter().zip(ca_only) {
+            assert!(count * 50 >= cases, "{arcs:?}: {count} of {cases}");
+        }
+        assert!(freshest_seen * 50 >= cases);
+    }
+
+    /// The contents of the extnValue of `extension`.
+    fn der_of_value(extension: &Node) -> Vec<u8> {
+        let root = crate::pki::tbs_view::value_root(extension).expect("reads");
+        encode(&root, &EncodeLimits::default()).expect("encodes")
     }
 
     fn kinds() -> Vec<KeyKind> {
