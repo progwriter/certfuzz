@@ -1,23 +1,13 @@
 # Tutorial
 
-This walks through using certfuzz as a library: generating certificates and chains, reading their labels, replaying
-and shrinking cases, and running a differential over your own adapters. Then it shows the command-line runner over
-the real targets. [how-it-works.md](how-it-works.md) explains the ideas behind each step with diagrams.
-
-All the library code below is in [crates/certfuzz/examples/tutorial.rs](../crates/certfuzz/examples/tutorial.rs),
-which `cargo test` runs, so it stays in step with the API. Run it yourself with:
-
-```
-cargo run -p certfuzz --example tutorial
-```
-
-The outputs shown come from that run. certfuzz is unreleased and its API changes often; the example file is the
-reference when this text and the code disagree.
+The code below is from [crates/certfuzz/examples/tutorial.rs](../crates/certfuzz/examples/tutorial.rs), which
+`cargo test` runs; when this text and the file disagree, the file is right. Run it with
+`cargo run -p certfuzz --example tutorial`. [how-it-works.md](how-it-works.md) explains the ideas with diagrams.
 
 ## Setup
 
-certfuzz is not on crates.io. Depend on it by path or git; the default features give Ed25519 keys, and `ec`, `rsa`,
-`ml-dsa` and `dsa` add the other families:
+certfuzz is not on crates.io. The default features give Ed25519 keys; `ec`, `rsa`, `ml-dsa` and `dsa` add the other
+families.
 
 ```toml
 [dev-dependencies]
@@ -25,21 +15,18 @@ certfuzz = { git = "https://github.com/progwriter/certfuzz", features = ["ec"] }
 certfuzz-adapter = { git = "https://github.com/progwriter/certfuzz" }
 ```
 
-Two objects appear everywhere: a `KeyPool`, which derives every key from one seed, and a `Profile`, which decides what
-certificates look like and which rules they are judged by.
+A `KeyPool` derives every key from one seed, and a `Profile` decides what the certificates look like:
 
 ```rust
 let pool = KeyPool::new(1);
 let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Random);
 ```
 
-`Violations::Random` makes a third of the cases conforming, a third break one rule of the profile's catalog and a third
-carry one encoding deviation. `Violations::Never` gives only conforming certificates, and `Violations::Entry(n)` forces
-one entry. The Baseline Requirements profiles are `BrLeaf`, `BrIntermediate` and `BrRoot`.
+Under `Violations::Random`, a third of the cases conform, a third break one rule of the profile and a third carry one
+encoding deviation. `Violations::Never` gives only conforming certificates, and `Violations::Entry(n)` forces one
+entry. `BrLeaf`, `BrIntermediate` and `BrRoot` are the Baseline Requirements profiles.
 
-## 1. Generate a certificate and read its labels
-
-A `TestCase` is the source of every choice a generator makes. `TestCase::random` seeds it:
+## 1. Generate a certificate
 
 ```rust
 let mut tc = TestCase::random(seed, Budget::default());
@@ -61,13 +48,12 @@ seed 3: 350 bytes of DER
   pki.san.not-critical-with-empty-subject (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"]
 ```
 
-`case.der` is the certificate. Each label says what was broken on purpose, what the bytes still are (`kind`) and which
-clause the rule comes from. Seed 0 changed a node after signing, so it also carries `pki.signature.stale`. An empty label
-list means the certificate conforms to the profile.
+`case.der` is the certificate. A label names what was broken, what the bytes still are (`kind`) and the clause of the
+rule. Seed 0 changed a node after signing, so it also carries `pki.signature.stale`.
 
-## 2. Replay a case from its choices
+## 2. Replay a case
 
-A `Case` stores the choices it was made from, not a seed. Replaying them gives the same certificate, byte for byte:
+A case stores its choices. Replaying them gives the same bytes:
 
 ```rust
 let mut tc = TestCase::replay(first.choices.clone(), Tail::Simplest, Budget::default());
@@ -75,14 +61,12 @@ let again = profile.generate(&mut tc, pool)?;
 assert_eq!(first.der, again.der);
 ```
 
-This is what makes a finding reproducible: the profile configuration (`case.profile`), the pool seed
-(`case.pool_seed`) and the choices are the whole case. `engine::encode_text` and `engine::encode_binary` write choices
-to disk, and `parse_text` and `decode_binary` read them back.
+The profile configuration (`case.profile`), the pool seed (`case.pool_seed`) and the choices are the whole case.
+`engine::encode_text` and `engine::encode_binary` save the choices, and `parse_text` and `decode_binary` load them.
 
 ## 3. Read the bytes back
 
-`asn1::parse` is a tolerant reader: instead of failing on BER or malformed input, it frames what it can and reports
-each deviation it sees as a fact.
+`asn1::parse` reports each deviation it finds instead of failing:
 
 ```rust
 let parsed = parse(&case.der, Limits::default())?;
@@ -95,15 +79,12 @@ seed 0: generated ["asn1.constructed-bit.mismatch", "pki.signature.stale"],
         reader saw ["asn1.constructed-bit.mismatch", "asn1.form.wrong-for-type"], verdict NotDer
 ```
 
-The reader recovers the encoding label from the bytes alone. It cannot see `pki.signature.stale`, which depends on how
-the case was made; that is the difference between `Bytes` and `Schema` visibility. The reader can also report a
-consequence the generator did not name (here, the wrong form for the type).
+The reader finds the encoding label in the bytes, plus a consequence the generator did not name. It cannot see
+`pki.signature.stale`, which depends on how the case was made.
 
-## 4. Write a property test and shrink a failure
+## 4. Write a property test
 
-`engine::run` runs a property over a generator, replays stored failures first, and shrinks the first failure it finds.
-A generator is anything that draws from a `TestCase`, so a closure over the profile is one. The property below is
-false on purpose, "no generated certificate is invalid BER", to show what a failure looks like:
+`engine::run` runs a property over a generator and shrinks the first failure. This property is false on purpose:
 
 ```rust
 let cfg = RunConfig { seed: 1, max_cases: 500, ..RunConfig::default() };
@@ -124,14 +105,10 @@ let report = run(
 failed after 4 cases; shrunk from 849 to 156 choices: invalid BER: pki.san.dns-not-ia5
 ```
 
-`origin` is what makes two failures the same bug: the shrinker accepts a smaller case only if it fails with the same
-origin. `report.failure` holds the shrunk choices and the original ones. In a real test, the property is something you
-expect to hold of your code, for example "my parser accepts every conforming certificate" (generate with
-`Violations::Never`) or "my parser rejects every certificate labelled `InvalidBer`".
+The shrinker keeps a smaller case only if it fails with the same `origin`. A real property would be something like
+"my parser accepts every conforming certificate" (with `Violations::Never`).
 
 ## 5. Generate a chain
-
-`ChainProfile` generates a certificate graph with a validation context and the result a correct validator should give:
 
 ```rust
 let profile = ChainProfile::new(vec![KeyKind::Ed25519])?;
@@ -142,17 +119,15 @@ let case = profile.generate(&mut TestCase::random(3, Budget::default()), pool)?;
 6 certificates, leaf 0, anchors [4], time 2283091566, expected Reachable([0, 1, 3, 2, 5, 4])
 ```
 
-`case.certs` holds the DER of every certificate in the pool, `case.leaf`, `case.intermediates` and `case.anchors`
-index into it, `case.context` holds the time, purpose, peer name, depth and policy inputs, and `case.expected` is
-either `Reachable(path)` or `Unreachable(labels)` with the labels of what blocks every path. `ChainProfile` has
-builders for the depth, the number of defects and graph extras, and BR certificates (`ChainProfile::br`), and
-`ChainProfile::from_config` reads the same strings the runner takes (`chain;depth-max=8;defects-max=3;...`).
+`case.certs` holds the DER, and `case.leaf`, `case.intermediates` and `case.anchors` index into it. `case.context`
+has the time, purpose, peer name, depth and policy inputs. `case.expected` is `Reachable(path)` or
+`Unreachable(labels)`, where the labels say what blocks every path. `ChainProfile::from_config` takes the runner's
+configuration strings.
 
 ## 6. Run a differential over your own adapters
 
-A target is anything that implements `certfuzz_adapter::Adapter`: a handshake that declares what it supports, and a
-`run` that answers a batch of requests. This toy parser accepts what certfuzz's own reader judges DER; with `lenient`
-it accepts any SEQUENCE:
+A target implements `certfuzz_adapter::Adapter`: a handshake that declares what it supports, and `run`, which answers a
+batch of requests. This toy parser accepts what certfuzz's reader judges DER, or with `lenient` any SEQUENCE:
 
 ```rust
 impl Adapter for ToyParser {
@@ -175,12 +150,8 @@ impl Adapter for ToyParser {
 }
 ```
 
-Declare only what the target really does. An operation, algorithm or feature that is not declared is never asked for,
-and is reported as unsupported rather than as a rejection. A real adapter also fills in a `FieldView` (serial, names,
-validity, extensions) for the fields it declares, which the differential compares between targets.
-
-The differential drives targets through `diff::Driver`. The in-process driver, which contains panics and reports them
-as crashes, becomes one with a small wrapper (see the example file); then:
+The differential never asks for an operation, algorithm or feature a target did not declare. Wrap each adapter in a
+`diff::Driver` (the example file shows how), then:
 
 ```rust
 let mut diff = Differential::new(vec![target("strict", false), target("lenient", true)]);
@@ -197,19 +168,13 @@ for (key, group) in report.divergences() {
   GroupKey { kind: Split(Parse), labels: ["asn1.boolean.non-ff-true"] }: 1 findings
 ```
 
-Findings are grouped by their kind and the case's labels, so the groups name what the two parsers disagree about.
-Each group's `example` finding has a `Replay` record (profile configuration, pool seed, choices) that makes the case
-again. `report.describe()` prints the whole report. For chains, `Differential::run_chain_profile` runs the path
-differential.
-
-A target written in C or for the JVM does not implement the Rust trait; it runs as a worker process that speaks the
-[adapter protocol](../spec/adapter-protocol.md), with a generic worker and a small shim per library. See
-[adapters/c](../adapters/c/README.md) and [adapters/java](../adapters/java/README.md).
+Each group has an example finding with a replay record. `Differential::run_chain_profile` runs the path differential.
+C and JVM targets run as worker processes instead; see [adapters/c](../adapters/c/README.md) and
+[adapters/java](../adapters/java/README.md).
 
 ## 7. The command-line runner
 
-`certfuzz-rust` runs the same differentials over the targets in this repository (x509-parser, x509-cert,
-rustls-webpki, AWS-LC, OpenSSL, BoringSSL and BouncyCastle):
+`certfuzz-rust` runs the same differentials over the targets in this repository:
 
 ```
 R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust --"
@@ -217,9 +182,4 @@ $R --profile rfc5280 --kind ecdsa-p256 --violations random --seed 1 --cases 1000
 $R --replay OUT/003.replay
 ```
 
-`--der-out` writes the DER and a replay file of each group's example, and `--replay` runs one again. The C and JVM
-targets need building first (`cargo xtask fetch-c-libs`, `build-c-adapters`, `fetch-java-libs`,
-`build-java-adapters`), and `--targets all` includes them. [DEVELOPMENT.md](../DEVELOPMENT.md) lists every option.
-
-Before reporting a divergence upstream, reproduce it with the target's own tools outside certfuzz: the labels and
-expectations are certfuzz's annotations, not a ruling on which implementation is right.
+[DEVELOPMENT.md](../DEVELOPMENT.md) covers building the C and JVM targets and the runner's options.
