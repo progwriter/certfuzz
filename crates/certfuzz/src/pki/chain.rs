@@ -38,7 +38,7 @@ use super::chain_violation::{
     draw_violations, sign_with, tbs_has_deviation, validity_seconds,
 };
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
-use super::generate::{CertParts, issuer_algorithms, sign_parts_node};
+use super::generate::{CertParts, draw_order, issuer_algorithms, sign_parts_node};
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KEY_SLOTS, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
@@ -569,6 +569,8 @@ impl ChainProfile {
         if defects.contains(&(topology.leaf, EdgeDefect::LeafPeerNameMismatch)) {
             context.peer_name = Some(mismatching(context.peer_name.as_ref()));
         }
+        // The order of the certificates in the pool a target sees, the link
+        // at each position.
         let order = draw_order(tc, topology.links.len())?;
         // No draw at all without violations, so such cases are unchanged.
         let violations = if self.violations_max == 0 {
@@ -1380,25 +1382,6 @@ impl EdgeBuild {
         }
         Ok(())
     }
-}
-
-/// The order of the `n` certificates in the pool a target sees, the link at
-/// each position: Lehmer digits, the i-th below `n - i`, each picking among
-/// the links not yet placed and shrinking to 0, so the order shrinks to the
-/// order of the links. The last digit has one value and is not drawn.
-fn draw_order(tc: &mut TestCase, n: usize) -> Result<Vec<usize>, Stop> {
-    let mut left: Vec<usize> = (0..n).collect();
-    let mut order = Vec::with_capacity(n);
-    while left.len() > 1 {
-        let max = u64::try_from(left.len() - 1).map_err(|_| Stop::Invalid)?;
-        let digit = usize::try_from(integers(0..=max).draw(tc)?).map_err(|_| Stop::Invalid)?;
-        if digit >= left.len() {
-            return Err(tc.reject());
-        }
-        order.push(left.remove(digit));
-    }
-    order.extend(left);
-    Ok(order)
 }
 
 /// At most `max` defects, each a kind and an index among the links it

@@ -1123,6 +1123,29 @@ pub fn subject_info_access(ca: bool) -> impl Generator<SubjectInfoAccess> {
     })
 }
 
+/// A permutation of `0..n`, the item at each position: Lehmer digits, the
+/// i-th below `n - i`, each picking among the items not yet placed and
+/// shrinking to 0, so the permutation shrinks to the identity. The last
+/// digit has one value and is not drawn.
+///
+/// # Errors
+///
+/// [`Stop`] if the case is rejected or `n` does not fit a choice.
+pub(super) fn draw_order(tc: &mut TestCase, n: usize) -> Result<Vec<usize>, Stop> {
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut order = Vec::with_capacity(n);
+    while left.len() > 1 {
+        let max = u64::try_from(left.len() - 1).map_err(|_| Stop::Invalid)?;
+        let digit = usize::try_from(integers(0..=max).draw(tc)?).map_err(|_| Stop::Invalid)?;
+        if digit >= left.len() {
+            return Err(tc.reject());
+        }
+        order.push(left.remove(digit));
+    }
+    order.extend(left);
+    Ok(order)
+}
+
 /// A value of `generator` one time in `n`, else `None`, which is the
 /// simplest draw; [`Stop::Invalid`] if `n` is 0.
 fn one_in<T>(tc: &mut TestCase, n: u64, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
@@ -1227,7 +1250,11 @@ impl CertParts {
 /// others: issuerAltName, subjectDirectoryAttributes, subjectInfoAccess
 /// and freshestCRL one time in four each, and a CA has the policy controls
 /// (policyMappings, policyConstraints, inhibitAnyPolicy) one time in eight,
-/// then each half the time.
+/// then each half the time. Half the time the extensions are in a
+/// random order instead of this fixed one: basicConstraints, keyUsage,
+/// extKeyUsage, subjectAltName, the key identifiers, certificatePolicies,
+/// nameConstraints, cRLDistributionPoints, authorityInfoAccess, the new
+/// ones in the order above, freshestCRL and the opaque private one.
 ///
 /// The subject's key is an index shrinking to key 0. The issuer's key is
 /// given, not drawn, and the issuer name is drawn but may be replaced by
@@ -1453,7 +1480,15 @@ pub fn tbs_parts(
         if opaque {
             extensions.push(Extension::new(OPAQUE_EXTENSION, false, opaque_value));
         }
-        for extension in extensions {
+        // RFC 5280 fixes no order of the extensions; half the time they
+        // are shuffled, which shrinks to the order above.
+        let order = if booleans().draw(tc)? {
+            draw_order(tc, extensions.len())?
+        } else {
+            (0..extensions.len()).collect()
+        };
+        for at in order {
+            let extension = extensions.get(at).ok_or_else(|| tc.reject())?;
             tbs.extensions
                 .push(extension.to_node().map_err(|_| tc.reject())?);
         }
@@ -2615,6 +2650,82 @@ mod tests {
             with_self_signed > 0,
             "no self-signed certificate named itself"
         );
+    }
+
+    #[test]
+    fn an_order_is_a_permutation_shrinking_to_the_identity() {
+        for n in 0..=5 {
+            let order = draw_order(&mut simplest(), n).expect("draws");
+            assert_eq!(order, (0..n).collect::<Vec<_>>());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..SEEDS {
+            let order = draw_order(&mut case(seed), 3).expect("draws");
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, [0, 1, 2], "seed {seed}");
+            seen.insert(order);
+        }
+        assert_eq!(seen.len(), 6, "{seen:?}");
+    }
+
+    #[test]
+    fn extensions_come_in_the_fixed_order_or_shuffled() {
+        let fixed = [
+            oid::BASIC_CONSTRAINTS,
+            oid::KEY_USAGE,
+            oid::EXT_KEY_USAGE,
+            oid::SUBJECT_ALT_NAME,
+            oid::SUBJECT_KEY_IDENTIFIER,
+            oid::AUTHORITY_KEY_IDENTIFIER,
+            oid::CERTIFICATE_POLICIES,
+            oid::NAME_CONSTRAINTS,
+            oid::CRL_DISTRIBUTION_POINTS,
+            oid::AUTHORITY_INFO_ACCESS,
+            oid::ISSUER_ALT_NAME,
+            oid::POLICY_MAPPINGS,
+            oid::POLICY_CONSTRAINTS,
+            oid::INHIBIT_ANY_POLICY,
+            oid::SUBJECT_DIRECTORY_ATTRIBUTES,
+            oid::SUBJECT_INFO_ACCESS,
+            oid::FRESHEST_CRL,
+            OPAQUE_EXTENSION,
+        ]
+        .map(id_of);
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        let draw = |tc: &mut TestCase| {
+            let issuer_index = key_indices().draw(tc).expect("draws");
+            let parts = tbs_parts(&pool, kind, (kind, issuer_index))
+                .draw(tc)
+                .expect("draws");
+            let (der, labels) = sign_parts(tc, &pool, kind, &parts).expect("signs");
+            assert!(labels.is_empty());
+            let ranks: Vec<usize> = extensions(&der)
+                .iter()
+                .map(|(id, _)| fixed.iter().position(|f| f == id).expect("a known id"))
+                .collect();
+            ranks
+        };
+        let simplest_ranks = draw(&mut simplest());
+        assert!(simplest_ranks.is_sorted(), "{simplest_ranks:?}");
+        let (mut many, mut shuffled, mut opaque_first) = (0, 0, false);
+        for seed in 0..SEEDS {
+            let ranks = draw(&mut case(seed));
+            if ranks.len() < 3 {
+                continue;
+            }
+            many += 1;
+            shuffled += usize::from(!ranks.is_sorted());
+            opaque_first |= ranks.first() == Some(&(fixed.len() - 1));
+        }
+        // Of three or more extensions, a shuffle keeps the fixed order one
+        // time in six at most.
+        assert!(shuffled * 3 >= many, "{shuffled} of {many} shuffled");
+        assert!(shuffled * 3 <= many * 2, "{shuffled} of {many} shuffled");
+        assert!(opaque_first);
     }
 
     #[test]
