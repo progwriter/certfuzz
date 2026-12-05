@@ -5,7 +5,7 @@
 
 use super::aia::{AccessDescription, AuthorityInfoAccess, SubjectInfoAccess};
 use super::algorithm::{SignatureAlgorithm, signature_algorithm};
-use super::alt_name::{GeneralName, IssuerAltName, SubjectAltName};
+use super::alt_name::{EdiPartyName, GeneralName, IssuerAltName, OrAddress, SubjectAltName};
 use super::certificate::{Extension, Tbs, assemble};
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName};
 use super::directory_attributes::{DirectoryAttribute, SubjectDirectoryAttributes};
@@ -478,6 +478,13 @@ pub fn rfc5280_serials() -> impl Generator<Serial> {
 /// The type of an `otherName`, under the documentation arc of RFC 5612.
 const OTHER_NAME_TYPE: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 2];
 
+/// The `registeredID` of a GeneralName, under the documentation arc of
+/// RFC 5612.
+const REGISTERED_ID: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 7];
+
+/// IDNA A-labels (RFC 3490 ToASCII) of `bücher`, `münchen` and `中国`.
+const A_LABELS: &[&str] = &["xn--bcher-kva", "xn--mnchen-3ya", "xn--fiqs8s"];
+
 /// The key purposes extKeyUsage values are drawn from.
 const PURPOSES: &[Arcs] = &[
     oid::KP_SERVER_AUTH,
@@ -705,33 +712,84 @@ fn host_name() -> impl Generator<String> {
     )
 }
 
-/// GeneralNames of the six kinds the profile uses: dNSName, rfc822Name,
-/// uniformResourceIdentifier, iPAddress of four or sixteen octets,
-/// directoryName and an otherName with a UTF8String value; shrinks to the
+/// dNSNames: a host name, the same under a wildcard label, or under an
+/// IDNA A-label; shrinks to the host name.
+fn dns_names() -> impl Generator<String> {
+    |tc: &mut TestCase| {
+        let form = integers(0..=2).draw(tc)?;
+        let host = host_name().draw(tc)?;
+        let last = u64::try_from(A_LABELS.len() - 1).map_err(|_| Stop::Invalid)?;
+        let label = usize::try_from(integers(0..=last).draw(tc)?)
+            .ok()
+            .and_then(|i| A_LABELS.get(i))
+            .ok_or_else(|| tc.reject())?;
+        Ok(match form {
+            0 => host,
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=implementation
+            //# Finally, the semantics of subject alternative names that include
+            //# wildcard characters (e.g., as a placeholder for a set of names) are
+            //# not addressed by this specification.  Applications with specific
+            //# requirements MAY use such names, but they must define the semantics.
+            1 => format!("*.{host}"),
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-7.2
+            //= type=implementation
+            //# To accommodate
+            //# internationalized domain names in the current structure, conforming
+            //# implementations MUST convert internationalized domain names to the
+            //# ASCII Compatible Encoding (ACE) format as specified in Section 4 of
+            //# RFC 3490 before storage in the dNSName field.
+            _ => format!("{label}.{host}"),
+        })
+    }
+}
+
+/// GeneralNames of the nine kinds: dNSName (a host name, under a wildcard
+/// or an A-label two times in three), rfc822Name, uniformResourceIdentifier,
+/// iPAddress of four or sixteen octets, directoryName, an otherName with a
+/// UTF8String value and a registeredID one time in seven each, but one time
+/// in twelve an x400Address of a country, an administration domain and
+/// an organization, an ediPartyName with a nameAssigner or one without, a
+/// third of the time each, as few readers support either; shrinks to the
 /// dNSName `a`.
 pub fn general_names() -> impl Generator<GeneralName> {
     labeled(GENERAL_NAME, |tc: &mut TestCase| {
-        let kind = integers(0..=5).draw(tc)?;
+        let kind = integers(0..=6).draw(tc)?;
+        let rare = one_in(tc, 12, integers(0..=2))?;
+        let dns = dns_names().draw(tc)?;
         let host = host_name().draw(tc)?;
         let local = text(1..=8, ALPHABET).draw(tc)?;
         let octets = bytes(16..=16).draw(tc)?;
         let name = plain_names().draw(tc)?;
         let ipv6 = booleans().draw(tc)?;
-        Ok(match kind {
-            0 => GeneralName::dns(&host),
-            1 => GeneralName::rfc822(&format!("{local}@{host}")),
-            2 => GeneralName::uri(&format!("https://{host}/{local}")),
-            3 => GeneralName::Ip(
+        let country = text(2..=2, b"ABCDEFGHIJKLMNOPQRSTUVWXYZ").draw(tc)?;
+        Ok(match (rare, kind) {
+            // A single space is the administration domain X.400 addresses
+            // use to mean any domain.
+            (Some(0), _) => GeneralName::X400(OrAddress {
+                country,
+                administration_domain: " ".to_string(),
+                organization: local,
+            }),
+            (Some(rare), _) => GeneralName::EdiParty(EdiPartyName {
+                name_assigner: (rare == 1).then(|| host.clone()),
+                party_name: local,
+            }),
+            (None, 0) => GeneralName::dns(&dns),
+            (None, 1) => GeneralName::rfc822(&format!("{local}@{host}")),
+            (None, 2) => GeneralName::uri(&format!("https://{host}/{local}")),
+            (None, 3) => GeneralName::Ip(
                 octets
                     .get(..if ipv6 { 16 } else { 4 })
                     .unwrap_or_default()
                     .to_vec(),
             ),
-            4 => GeneralName::Directory(name),
-            _ => GeneralName::Other {
+            (None, 4) => GeneralName::Directory(name),
+            (None, 5) => GeneralName::Other {
                 type_id: OTHER_NAME_TYPE.to_vec(),
                 value: crate::asn1::utf8(&local),
             },
+            (None, _) => GeneralName::RegisteredId(REGISTERED_ID.to_vec()),
         })
     })
 }
@@ -1149,10 +1207,16 @@ pub(super) fn draw_order(tc: &mut TestCase, n: usize) -> Result<Vec<usize>, Stop
 /// A value of `generator` one time in `n`, else `None`, which is the
 /// simplest draw; [`Stop::Invalid`] if `n` is 0.
 fn one_in<T>(tc: &mut TestCase, n: u64, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
-    let last = n.checked_sub(1).ok_or(Stop::Invalid)?;
-    let present = integers(0..=last).draw(tc)? == last;
+    let present = one_time_in(tc, n)?;
     let value = generator.draw(tc)?;
     Ok(present.then_some(value))
+}
+
+/// True one time in `n`, else false, which is the simplest draw;
+/// [`Stop::Invalid`] if `n` is 0.
+fn one_time_in(tc: &mut TestCase, n: u64) -> Result<bool, Stop> {
+    let last = n.checked_sub(1).ok_or(Stop::Invalid)?;
+    Ok(integers(0..=last).draw(tc)? == last)
 }
 
 fn optional<T>(tc: &mut TestCase, generator: impl Generator<T>) -> Result<Option<T>, Stop> {
@@ -1249,7 +1313,7 @@ impl CertParts {
 /// The extensions that are new to the generator come less often than the
 /// others: issuerAltName, subjectDirectoryAttributes, subjectInfoAccess
 /// and freshestCRL one time in four each, and a CA has the policy controls
-/// (policyMappings, policyConstraints, inhibitAnyPolicy) one time in eight,
+/// (policyMappings, policyConstraints, inhibitAnyPolicy) one time in six,
 /// then each half the time. Half the time the extensions are in a
 /// random order instead of this fixed one: basicConstraints, keyUsage,
 /// extKeyUsage, subjectAltName, the key identifiers, certificatePolicies,
@@ -1320,10 +1384,10 @@ pub fn tbs_parts(
         let aki_issuer = booleans().draw(tc)?;
         let issuer_serial = rfc5280_serials().draw(tc)?;
         let issuer_alt = one_in(tc, 4, issuer_alt_names())?;
-        // A CA has the policy controls one time in eight, each of them half
+        // A CA has the policy controls one time in six, each of them half
         // of those times; every stack that does not process them rejects
         // the certificate, as they are critical.
-        let policy_controls = one_in(tc, 8, booleans())?.is_some();
+        let policy_controls = one_time_in(tc, 6)?;
         let mappings = optional(tc, policy_mappings())?.filter(|_| policy_controls);
         let policy_limits = optional(tc, policy_constraints())?.filter(|_| policy_controls);
         let inhibit_any = optional(tc, inhibit_any_policies())?.filter(|_| policy_controls);
@@ -1331,7 +1395,7 @@ pub fn tbs_parts(
         let freshest = one_in(tc, 4, crl_distribution_points())?;
         let basic_critical = booleans().draw(tc)?;
         let purposes_critical = booleans().draw(tc)?;
-        let policies_critical = one_in(tc, 16, booleans())?.is_some();
+        let policies_critical = one_time_in(tc, 16)?;
         // A key that does not sign is not a CA's.
         if !subject_kind.signs() {
             basic = basic.map(|_| BasicConstraints::end_entity());
@@ -2082,22 +2146,55 @@ mod tests {
 
     #[test]
     fn generated_general_names_cover_every_kind_and_round_trip() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# Finally, the semantics of subject alternative names that include
+        //# wildcard characters (e.g., as a placeholder for a set of names) are
+        //# not addressed by this specification.  Applications with specific
+        //# requirements MAY use such names, but they must define the semantics.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-7.2
+        //= type=test
+        //# To accommodate
+        //# internationalized domain names in the current structure, conforming
+        //# implementations MUST convert internationalized domain names to the
+        //# ASCII Compatible Encoding (ACE) format as specified in Section 4 of
+        //# RFC 3490 before storage in the dNSName field.
         let mut tags = std::collections::BTreeSet::new();
         let mut lengths = std::collections::BTreeSet::new();
-        for seed in 0..SEEDS {
+        // Wildcard and A-label dNSNames, ediPartyNames with and without a
+        // nameAssigner; the rare kinds need more seeds.
+        let mut forms = [0_u64; 4];
+        let mut kinds = std::collections::BTreeMap::new();
+        let names = 10 * SEEDS;
+        for seed in 0..names {
             let name = general_names().draw(&mut case(seed)).expect("draws");
             let node = name.to_node();
             tags.insert(node.tag.number);
-            if let GeneralName::Ip(octets) = &name {
-                lengths.insert(octets.len());
+            *kinds.entry(node.tag.number).or_insert(0_u64) += 1;
+            match &name {
+                GeneralName::Ip(octets) => {
+                    lengths.insert(octets.len());
+                }
+                GeneralName::Dns(host) => {
+                    assert!(host.is_ascii(), "seed {seed}");
+                    forms[0] += u64::from(host.starts_with(b"*."));
+                    forms[1] += u64::from(host.starts_with(b"xn--"));
+                }
+                GeneralName::EdiParty(party) => {
+                    forms[2 + usize::from(party.name_assigner.is_none())] += 1;
+                }
+                _ => {}
             }
             assert_round_trips_as_der(&node);
         }
-        assert_eq!(
-            tags,
-            [0, 1, 2, 4, 6, 7].into(),
-            "a GeneralName kind never came up"
+        assert!(kinds.values().all(|&n| n * 50 >= names), "{kinds:?}");
+        let [wildcard, a_label, assigner, no_assigner] = forms;
+        assert!(wildcard * 50 >= names && a_label * 50 >= names, "{forms:?}");
+        assert!(
+            assigner * 50 >= names && no_assigner * 50 >= names,
+            "{forms:?}"
         );
+        assert_eq!(tags, (0..=8).collect(), "a GeneralName kind never came up");
         assert_eq!(lengths, [4, 16].into());
         assert_eq!(
             general_names().draw(&mut simplest()).expect("draws"),
@@ -2782,7 +2879,8 @@ mod tests {
         let mut critical_seen = std::collections::BTreeSet::new();
         let (mut cases, mut freshest_seen) = (0, 0);
         let mut ca_only_seen = [0; 4];
-        for seed in 0..SEEDS {
+        // The policy controls are rarer than 1 in 50 of 300 seeds can show.
+        for seed in 0..4 * SEEDS {
             let mut tc = case(seed);
             let issuer_index = key_indices().draw(&mut tc).expect("draws");
             let parts = tbs_parts(&pool, kind, (kind, issuer_index))

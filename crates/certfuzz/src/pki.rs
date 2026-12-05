@@ -185,7 +185,8 @@ pub use algorithm::{
     signature_algorithm,
 };
 pub use alt_name::{
-    GeneralName, IssuerAltName, SubjectAltName, label_missing_san, label_noncritical_san,
+    EdiPartyName, GeneralName, IssuerAltName, OrAddress, SubjectAltName, label_missing_san,
+    label_noncritical_san,
 };
 pub use br::{
     BR_INTERMEDIATE, BR_LEAF, BR_ROOT, BrEdge, BrError, BrInput, BrIntermediate, BrLeaf, BrParts,

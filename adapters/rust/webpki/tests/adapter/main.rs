@@ -220,7 +220,7 @@ fn conforming_forms_webpki_cannot_read_are_rejected() {
             assert_eq!(reject.detail, "UnsupportedCriticalExtension", "{form}");
         }
     }
-    // The generator draws such a case about one time in thirteen (7.8% of
+    // The generator draws such a case about one time in twelve (8.7% of
     // 2000 Ed25519 seeds); more than one in five means the predicate
     // matches what webpki can read.
     let unread = (0..300)

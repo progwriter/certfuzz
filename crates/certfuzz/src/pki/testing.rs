@@ -5,7 +5,9 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use crate::asn1::{Limits, parse};
+use super::oid;
+use super::tbs_view::{extension_list, find_extension, value_root};
+use crate::asn1::{Body, Class, Limits, parse};
 
 /// The number of facts the reader reports on `der`.
 pub(super) fn facts(der: &[u8]) -> usize {
@@ -29,6 +31,38 @@ for line in sys.stdin:
     n += 1
 print('OK', n)
 ";
+
+/// Whether python `cryptography` can read the conforming certificate
+/// `der`: it cannot load the extensions of one whose subjectAltName or
+/// issuerAltName has an x400Address or an ediPartyName
+/// (`UnsupportedGeneralNameType`), which RFC 5280 4.2.1.6 allows. Only
+/// those two extensions are looked at because they are the only ones the
+/// generator fills from `general_names`: the other GeneralNames it draws
+/// (the cRLIssuer of a distribution point, the authorityCertIssuer) are
+/// directoryNames, and the rest are URIs. Python's load tests skip the
+/// certificates it cannot read; `python_cannot_read_x400_or_edi_party_names`
+/// pins the exclusion.
+pub(super) fn python_reads(der: &[u8]) -> bool {
+    let Some(tree) = parse(der, Limits::default()).ok().and_then(|p| p.to_node()) else {
+        return true;
+    };
+    let Body::Constructed(certificate) = &tree.body else {
+        return true;
+    };
+    let Some(extensions) = certificate.first().and_then(extension_list) else {
+        return true;
+    };
+    ![oid::SUBJECT_ALT_NAME, oid::ISSUER_ALT_NAME]
+        .iter()
+        .filter_map(|arcs| find_extension(extensions, arcs))
+        .filter_map(|(extension, _)| value_root(extension))
+        .any(|names| match &names.body {
+            Body::Constructed(names) => names
+                .iter()
+                .any(|n| n.tag.class == Class::ContextSpecific && matches!(n.tag.number, 3 | 5)),
+            _ => false,
+        })
+}
 
 /// What python `cryptography` makes of `ders`, one per line of its
 /// input, or `None` if python or the library is not there.
@@ -94,5 +128,87 @@ mod tests {
         let garbage = [0_u8; 1024];
         let ders: Vec<&[u8]> = vec![&garbage; 256];
         assert!(matches!(python_loads(&ders), Some(Err(_))));
+    }
+
+    #[test]
+    fn python_cannot_read_x400_or_edi_party_names() {
+        use crate::asn1::{EncodeLimits, encode};
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::alt_name::{EdiPartyName, GeneralName, OrAddress, SubjectAltName};
+        use crate::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};
+
+        if python_runs("print('OK 0')", &[], &[]).is_none() {
+            eprintln!("python3 cryptography is not available: skipped");
+            return;
+        }
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
+        let base = (0..=200)
+            .map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .expect("generates")
+            })
+            .find(|case| python_reads(&case.der) && has_san(&case.der))
+            .expect("no case python reads with a subjectAltName in seeds 0 to 200");
+        let names = [
+            GeneralName::X400(OrAddress {
+                country: "US".to_string(),
+                administration_domain: " ".to_string(),
+                organization: "org".to_string(),
+            }),
+            GeneralName::EdiParty(EdiPartyName {
+                name_assigner: None,
+                party_name: "p".to_string(),
+            }),
+            GeneralName::RegisteredId(vec![1, 3, 6, 1, 4, 1, 32473, 7]),
+            GeneralName::dns("*.a.example"),
+            GeneralName::dns("xn--bcher-kva.example"),
+        ];
+        for name in names {
+            let mut tree = parse(&base.der, Limits::default())
+                .expect("parses")
+                .to_node()
+                .expect("one root");
+            let san = SubjectAltName {
+                names: vec![name.clone()],
+            };
+            let Body::Constructed(certificate) = &mut tree.body else {
+                panic!("a certificate");
+            };
+            let tbs = certificate.first_mut().expect("a TBSCertificate");
+            let extensions = super::super::tbs_view::extensions_mut(tbs).expect("extensions");
+            let at = extensions
+                .iter()
+                .position(|e| {
+                    find_extension(std::slice::from_ref(e), oid::SUBJECT_ALT_NAME).is_some()
+                })
+                .expect("a subjectAltName");
+            extensions[at] = san.to_extension(false).to_node().expect("encodes");
+            let der = encode(&tree, &EncodeLimits::default()).expect("encodes");
+            let unsupported = matches!(name, GeneralName::X400(_) | GeneralName::EdiParty(_));
+            assert_eq!(python_reads(&der), !unsupported, "{name:?}");
+            let result = python_loads(&[&der]).expect("python runs");
+            if unsupported {
+                let error = result.expect_err("python loads it");
+                assert!(error.contains("UnsupportedGeneralNameType"), "{error}");
+            } else {
+                assert_eq!(result, Ok(1), "{name:?}");
+            }
+        }
+    }
+
+    fn has_san(der: &[u8]) -> bool {
+        let tree = parse(der, Limits::default())
+            .expect("parses")
+            .to_node()
+            .expect("one root");
+        let Body::Constructed(certificate) = &tree.body else {
+            return false;
+        };
+        certificate
+            .first()
+            .and_then(extension_list)
+            .is_some_and(|e| find_extension(e, oid::SUBJECT_ALT_NAME).is_some())
     }
 }

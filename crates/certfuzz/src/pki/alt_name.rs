@@ -16,7 +16,7 @@ use super::tbs_view::{
 use super::{ViolationError, oid};
 use crate::asn1::{
     Class, Label, LabelKind, Node, Tag, Visibility, explicit, ia5, implicit, octet_string,
-    oid as oid_node, sequence,
+    oid as oid_node, printable, sequence, utf8,
 };
 
 pub(super) const EMPTY: Label = Label {
@@ -100,6 +100,84 @@ pub enum GeneralName {
     /// `iPAddress [7]`: four or sixteen octets, else labeled
     /// `pki.san.ip-bad-length`.
     Ip(Vec<u8>),
+    /// `x400Address [3]`.
+    X400(OrAddress),
+    /// `ediPartyName [5]`.
+    EdiParty(EdiPartyName),
+    /// `registeredID [8]`: the arcs.
+    RegisteredId(Vec<u64>),
+}
+
+/// An `ORAddress` of built-in standard attributes only (RFC 5280 A.1),
+/// each a PrintableString: the `country-name` as an ISO 3166 alpha-2
+/// code, the `administration-domain-name` and the `organization-name`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OrAddress {
+    /// The two-letter country code.
+    pub country: String,
+    /// The administration domain name, at most 16 characters.
+    pub administration_domain: String,
+    /// The organization name, 1 to 64 characters.
+    pub organization: String,
+}
+
+impl OrAddress {
+    /// The `ORAddress` SEQUENCE.
+    pub fn to_node(&self) -> Node {
+        let application = |number: u32| Tag {
+            class: Class::Application,
+            constructed: true,
+            number,
+        };
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=implementation
+        //# ORAddress ::= SEQUENCE {
+        //#    built-in-standard-attributes BuiltInStandardAttributes,
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=implementation
+        //# CountryName ::= [APPLICATION 1] CHOICE {
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=implementation
+        //# AdministrationDomainName ::= [APPLICATION 2] CHOICE {
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=implementation
+        //# organization-name         [3] IMPLICIT OrganizationName OPTIONAL,
+        sequence(vec![sequence(vec![
+            explicit(application(1), printable(self.country.as_bytes())),
+            explicit(
+                application(2),
+                printable(self.administration_domain.as_bytes()),
+            ),
+            implicit(context(3, false), printable(self.organization.as_bytes())),
+        ])])
+    }
+}
+
+/// An `EDIPartyName` whose DirectoryStrings are UTF8Strings.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct EdiPartyName {
+    /// The `nameAssigner`, if any.
+    pub name_assigner: Option<String>,
+    /// The `partyName`.
+    pub party_name: String,
+}
+
+impl EdiPartyName {
+    /// The `EDIPartyName` SEQUENCE; its fields are explicitly tagged, as a
+    /// DirectoryString is a CHOICE.
+    pub fn to_node(&self) -> Node {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=implementation
+        //# EDIPartyName ::= SEQUENCE {
+        //#      nameAssigner            [0]     DirectoryString OPTIONAL,
+        //#      partyName               [1]     DirectoryString }
+        let mut fields = Vec::new();
+        if let Some(assigner) = &self.name_assigner {
+            fields.push(explicit(context(0, true), utf8(assigner)));
+        }
+        fields.push(explicit(context(1, true), utf8(&self.party_name)));
+        sequence(fields)
+    }
 }
 
 /// A `[number] IMPLICIT IA5String` of `octets`, with `label` if an octet
@@ -149,6 +227,18 @@ impl GeneralName {
             Self::Directory(name) => explicit(context(4, true), name.to_node()),
             Self::Uri(octets) => ia5_name(6, octets, URI_NOT_IA5),
             Self::Ip(octets) => Self::ip_node(octets, &[4, 16], IP_BAD_LENGTH),
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=implementation
+            //# x400Address                     [3]     ORAddress,
+            Self::X400(address) => implicit(context(3, true), address.to_node()),
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=implementation
+            //# ediPartyName                    [5]     EDIPartyName,
+            Self::EdiParty(party) => implicit(context(5, true), party.to_node()),
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=implementation
+            //# registeredID                    [8]     OBJECT IDENTIFIER }
+            Self::RegisteredId(arcs) => implicit(context(8, false), oid_node(arcs)),
         }
     }
 
@@ -364,6 +454,73 @@ mod tests {
         for (name, want) in cases {
             let node = name.to_node();
             assert_eq!(der(&node), want, "{name:?}");
+            assert_der_round_trip(&node);
+        }
+    }
+
+    #[test]
+    fn x400_edi_party_and_registered_id_golden_encodings() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# x400Address                     [3]     ORAddress,
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# ediPartyName                    [5]     EDIPartyName,
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# registeredID                    [8]     OBJECT IDENTIFIER }
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# EDIPartyName ::= SEQUENCE {
+        //#      nameAssigner            [0]     DirectoryString OPTIONAL,
+        //#      partyName               [1]     DirectoryString }
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=test
+        //# ORAddress ::= SEQUENCE {
+        //#    built-in-standard-attributes BuiltInStandardAttributes,
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=test
+        //# CountryName ::= [APPLICATION 1] CHOICE {
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=test
+        //# AdministrationDomainName ::= [APPLICATION 2] CHOICE {
+        //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+        //= type=test
+        //# organization-name         [3] IMPLICIT OrganizationName OPTIONAL,
+        // The encodings OpenSSL's `asn1parse -genconf` gives for the same
+        // structures.
+        let cases: [(GeneralName, &str); 4] = [
+            (
+                GeneralName::X400(OrAddress {
+                    country: "US".to_string(),
+                    administration_domain: " ".to_string(),
+                    organization: "org".to_string(),
+                }),
+                "a3123010610413025553620313012083036f7267",
+            ),
+            (
+                GeneralName::EdiParty(EdiPartyName {
+                    name_assigner: Some("a".to_string()),
+                    party_name: "p".to_string(),
+                }),
+                "a50aa0030c0161a1030c0170",
+            ),
+            (
+                GeneralName::EdiParty(EdiPartyName {
+                    name_assigner: None,
+                    party_name: "p".to_string(),
+                }),
+                "a505a1030c0170",
+            ),
+            (
+                GeneralName::RegisteredId(vec![1, 3, 6, 1, 4, 1, 32473, 7]),
+                "88092b0601040181fd5907",
+            ),
+        ];
+        for (name, want) in cases {
+            let node = name.to_node();
+            let hex: String = der(&node).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(hex, want, "{name:?}");
             assert_der_round_trip(&node);
         }
     }

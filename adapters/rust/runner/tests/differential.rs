@@ -78,7 +78,7 @@ fn fits(got: [Said; 3], want: [Said; 3]) -> bool {
 /// one in five. The generator draws such a case at most one time in
 /// twenty for x509-cert (on 5000 Ed25519 seeds, 2.6% have a
 /// UniversalString and 2.7% a time before 1970, 5.3% either) and about
-/// one time in thirteen for webpki (7.8% of 2000 Ed25519 seeds have a
+/// one time in twelve for webpki (8.7% of 2000 Ed25519 seeds have a
 /// critical policy extension); a predicate that matches too much fails the
 /// test instead of emptying it.
 const MAX_GAPS: (usize, usize) = (1, 5);

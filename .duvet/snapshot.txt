@@ -187,7 +187,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    stored in the uniformResourceIdentifier (an IA5String).
     TEXT[test]:    If the subjectAltName extension is present, the sequence MUST contain
     TEXT[test]:    at least one entry.
+    TEXT[implementation,test]:    Finally, the semantics of subject alternative names that include
+    TEXT[implementation,test]:    wildcard characters (e.g., as a placeholder for a set of names) are
+    TEXT[implementation,test]:    not addressed by this specification.  Applications with specific
+    TEXT[implementation,test]:    requirements MAY use such names, but they must define the semantics.
     TEXT[implementation,test]:    GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+    TEXT[implementation,test]:         x400Address                     [3]     ORAddress,
+    TEXT[implementation,test]:         ediPartyName                    [5]     EDIPartyName,
+    TEXT[implementation,test]:         registeredID                    [8]     OBJECT IDENTIFIER }
+    TEXT[implementation,test]:    EDIPartyName ::= SEQUENCE {
+    TEXT[implementation,test]:         nameAssigner            [0]     DirectoryString OPTIONAL,
+    TEXT[implementation,test]:         partyName               [1]     DirectoryString }
 
   SECTION: [Issuer Alternative Name](#section-4.2.1.7)
     TEXT[implementation,test]: Issuer alternative
@@ -361,7 +371,19 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    zero or (2) the valid_policy_tree is not NULL, then path processing
     TEXT[test]:    has succeeded.
 
+  SECTION: [Internationalized Domain Names in GeneralName](#section-7.2)
+    TEXT[implementation,test]: To accommodate
+    TEXT[implementation,test]:    internationalized domain names in the current structure, conforming
+    TEXT[implementation,test]:    implementations MUST convert internationalized domain names to the
+    TEXT[implementation,test]:    ASCII Compatible Encoding (ACE) format as specified in Section 4 of
+    TEXT[implementation,test]:    RFC 3490 before storage in the dNSName field.
+
   SECTION: [Explicitly Tagged Module, 1988 Syntax](#appendix-A.1)
+    TEXT[implementation,test]: ORAddress ::= SEQUENCE {
+    TEXT[implementation,test]:    built-in-standard-attributes BuiltInStandardAttributes,
+    TEXT[implementation,test]:    organization-name         [3] IMPLICIT OrganizationName OPTIONAL,
+    TEXT[implementation,test]: CountryName ::= [APPLICATION 1] CHOICE {
+    TEXT[implementation,test]: AdministrationDomainName ::= [APPLICATION 2] CHOICE {
     TEXT[implementation]: ub-common-name INTEGER ::= 64
     TEXT[implementation]: ub-locality-name INTEGER ::= 128
     TEXT[implementation]: ub-state-name INTEGER ::= 128
