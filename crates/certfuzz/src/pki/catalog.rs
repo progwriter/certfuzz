@@ -1499,7 +1499,36 @@ static CATALOG: &[CatalogEntry] = &[
         SubjectKey::MlDsa,
         spki_form::ml_dsa_bad_length,
     ),
+    parts(
+        extensions::PATHLEN_NEGATIVE,
+        Scope::Extension(oid::BASIC_CONSTRAINTS),
+        |p, tc| path_len(p, BasicConstraintsViolation::PathLenNegative, tc),
+    ),
+    parts(name::EMPTY_SUBJECT_CA, TBS, |p, _| {
+        ca(p, None, true)?;
+        p.tbs.subject = Name::default().to_node();
+        restore_aki(p)?;
+        // An empty subject needs a critical subjectAltName, so that the
+        // CA is the only rule the certificate breaks.
+        set(p, &names_of(vec![GeneralName::dns("a")]).to_extension(true))
+    }),
 ];
+
+/// A CA that may carry a path length, which `violation` breaks: critical
+/// basicConstraints, a subjectKeyIdentifier and a keyUsage with keyCertSign,
+/// without which the path length would break another rule.
+fn path_len(
+    parts: &mut CertParts,
+    violation: BasicConstraintsViolation,
+    tc: &mut TestCase,
+) -> Result<(), ViolationError> {
+    ca(parts, None, true)?;
+    let usage = KeyUsage::DIGITAL_SIGNATURE | KeyUsage::KEY_CERT_SIGN;
+    set(parts, &Extension::new(oid::KEY_USAGE, true, usage.value()))?;
+    let value = BasicConstraints::ca(Some(integers(0..=127).draw(tc)?));
+    set_node(parts, oid::BASIC_CONSTRAINTS, violation.apply(&value)?);
+    Ok(())
+}
 
 /// A CA with one permitted subtree of `base`, changed by `change`.
 fn subtree(
@@ -1749,6 +1778,174 @@ mod tests {
                 "{}",
                 entry.label.id
             );
+        }
+    }
+    /// Tests of the violations of single certificates that [`catalog`] gained
+    /// with `Violations::Entry`, each on the simplest key family.
+    #[cfg(feature = "ed25519")]
+    mod single {
+        use super::*;
+        use crate::asn1::{Limits, parse};
+        use crate::engine::{Budget, Tail};
+        use crate::pki::profile::{Case, Profile, Rfc5280, Violations};
+        use crate::pki::rules::check_certificate;
+        use crate::pki::tbs_view::{ca_asserted, find_extension};
+
+        /// How many seeds a test looks through for a base case it needs.
+        const SEARCH: u64 = 200;
+
+        /// How many random cases the test of the profile looks through.
+        const LIMIT: u64 = 20_000;
+
+        /// The labels of the entries of increment 5 of milestone M16.
+        const NEW: &[&str] = &[
+            "pki.basic-constraints.pathlen-negative",
+            "pki.name.empty-subject-ca",
+        ];
+
+        pub(super) fn index_of(id: &str) -> usize {
+            catalog()
+                .iter()
+                .position(|e| e.label.id == id)
+                .unwrap_or_else(|| panic!("{id} is not in the catalog"))
+        }
+
+        /// The case of the entry `id` on `seed`, if it applies.
+        pub(super) fn case_on(id: &str, seed: u64) -> Option<Case> {
+            let profile =
+                Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Entry(index_of(id)));
+            let pool = KeyPool::new(1);
+            profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .ok()
+        }
+
+        /// The case of the entry `id` that every choice shrinks to.
+        pub(super) fn simplest(id: &str) -> Case {
+            let profile =
+                Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Entry(index_of(id)));
+            let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
+            profile
+                .generate(&mut tc, &KeyPool::new(1))
+                .expect("the simplest case generates")
+        }
+
+        /// The first case of the entry `id` from seed `from` on, up to
+        /// [`SEARCH`] seeds, whose certificate tree satisfies `wanted`.
+        pub(super) fn find(id: &str, from: u64, wanted: impl Fn(&Node) -> bool) -> Case {
+            (from..from + SEARCH)
+                .filter_map(|seed| case_on(id, seed))
+                .find(|case| wanted(&tree(case)))
+                .unwrap_or_else(|| panic!("{id}: no case of {SEARCH} seeds from {from} fits"))
+        }
+
+        /// The certificate as a reader sees its bytes.
+        pub(super) fn tree(case: &Case) -> Node {
+            parse(&case.der, Limits::default())
+                .expect("parses")
+                .to_node()
+                .expect("one root")
+        }
+
+        pub(super) fn claimed(case: &Case) -> BTreeSet<&'static str> {
+            case.labels.iter().map(|(_, l)| l.id).collect()
+        }
+
+        /// The extensions of the certificate as read back.
+        pub(super) fn extensions(tree: &Node) -> Vec<Node> {
+            let tbs = match &tree.body {
+                Body::Constructed(children) => children.first().expect("a TBS"),
+                _ => panic!("not a certificate"),
+            };
+            crate::pki::tbs_view::extension_list(tbs)
+                .map(<[Node]>::to_vec)
+                .unwrap_or_default()
+        }
+
+        #[test]
+        #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+        fn every_new_entry_is_reached_under_entry_and_under_random() {
+            for id in NEW {
+                let case = find(id, 0, |_| true);
+                assert!(claimed(&case).contains(id), "{id}");
+            }
+            let profile = Rfc5280::new(KeyKind::Ed25519);
+            let pool = KeyPool::new(1);
+            let mut seen = BTreeSet::new();
+            for seed in 0..LIMIT {
+                if let Ok(case) =
+                    profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                {
+                    seen.extend(claimed(&case));
+                }
+                if NEW.iter().all(|id| seen.contains(id)) {
+                    return;
+                }
+            }
+            let missing: Vec<_> = NEW.iter().filter(|id| !seen.contains(*id)).collect();
+            panic!("{LIMIT} random cases never made {missing:?}");
+        }
+
+        /// The `pathLenConstraint` INTEGER of the basicConstraints of
+        /// `tree` as the reader decodes it, and whether the extension is
+        /// critical.
+        fn path_len_of(tree: &Node) -> (Option<i128>, bool) {
+            let extensions = extensions(tree);
+            let (extension, critical) =
+                find_extension(&extensions, oid::BASIC_CONSTRAINTS).expect("basicConstraints");
+            let root = crate::pki::tbs_view::value_root(extension).expect("a value");
+            let Body::Constructed(children) = &root.body else {
+                panic!("not a SEQUENCE");
+            };
+            let length = children
+                .iter()
+                .find(|c| c.tag.number == 2)
+                .expect("a pathLenConstraint");
+            let Body::Primitive(contents) = &length.body else {
+                panic!("not primitive");
+            };
+            (crate::asn1::decode_integer(contents).value, critical)
+        }
+
+        #[test]
+        fn a_negative_path_length_is_in_a_critical_ca_that_may_have_one() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+            //= type=test
+            //# Where it appears, the pathLenConstraint field
+            //# MUST be greater than or equal to zero.
+            let id = "pki.basic-constraints.pathlen-negative";
+            let mut applied = 0;
+            for seed in 0..40 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                applied += 1;
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "seed {seed}");
+                let (value, critical) = path_len_of(&tree(&case));
+                assert!(value.is_some_and(|v| (-128..0).contains(&v)), "{value:?}");
+                assert!(critical);
+            }
+            assert!(applied >= 30, "{applied} of 40");
+            assert_eq!(path_len_of(&tree(&simplest(id))).0, Some(-1));
+        }
+
+        #[test]
+        fn a_ca_with_an_empty_subject_is_found_from_the_tree_and_has_a_critical_san() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6
+            //= type=test
+            //# TRUE), then the subject field MUST be populated with a non-empty
+            //# distinguished name matching the contents of the issuer field (Section
+            //# 4.1.2.4) in all certificates issued by the subject CA.
+            let id = "pki.name.empty-subject-ca";
+            let case = find(id, 0, |_| true);
+            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            let tree = tree(&case);
+            let found: BTreeSet<&str> = check_certificate(&tree).iter().map(|l| l.id).collect();
+            assert_eq!(found, BTreeSet::from([id]));
+            let extensions = extensions(&tree);
+            let (_, critical) = find_extension(&extensions, oid::SUBJECT_ALT_NAME).expect("a SAN");
+            assert!(critical);
+            assert_eq!(ca_asserted(&extensions), Some(true));
         }
     }
 }

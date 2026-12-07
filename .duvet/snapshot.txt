@@ -107,6 +107,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:    is zero.
     TEXT[implementation,test]: GeneralizedTime values MUST NOT include fractional seconds.
 
+  SECTION: [Subject](#section-4.1.2.6)
+    TEXT[test]:    TRUE), then the subject field MUST be populated with a non-empty
+    TEXT[test]:    distinguished name matching the contents of the issuer field (Section
+    TEXT[test]:    4.1.2.4) in all certificates issued by the subject CA.
+
   SECTION: [Subject Public Key Info](#section-4.1.2.7)
     TEXT[test]:    This field is used to carry the public key and identify the algorithm
     TEXT[test]:    with which the key is used (e.g., RSA, DSA, or Diffie-Hellman).
@@ -219,6 +224,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]: If the cA boolean is not asserted,
     TEXT[test]:    then the keyCertSign bit in the key usage extension MUST NOT be
     TEXT[test]:    asserted.
+    TEXT[test]: Where it appears, the pathLenConstraint field
+    TEXT[test]:    MUST be greater than or equal to zero.
     TEXT[implementation,test]:    Conforming CAs MUST include this extension in all CA certificates
     TEXT[implementation,test]:    that contain public keys used to validate digital signatures on
     TEXT[implementation,test]:    certificates and MUST mark the extension as critical in such

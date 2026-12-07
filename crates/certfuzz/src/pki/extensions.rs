@@ -22,7 +22,8 @@ use super::tbs_view::{
 };
 use super::{ViolationError, oid};
 use crate::asn1::{
-    Label, LabelKind, Node, Visibility, bit_string, boolean, integer_u64, oid as oid_node, sequence,
+    EncodeError, Label, LabelKind, Node, Visibility, bit_string, boolean, integer_bytes,
+    integer_u64, oid as oid_node, sequence,
 };
 
 pub(super) const CA_NOT_CRITICAL: Label = Label {
@@ -33,6 +34,14 @@ pub(super) const CA_NOT_CRITICAL: Label = Label {
 };
 pub(crate) const PATHLEN_WITHOUT_KEY_CERT_SIGN: Label = Label {
     id: "pki.basic-constraints.pathlen-without-key-cert-sign",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// `ValidDer`: a negative INTEGER is valid DER, and the rule it breaks is
+/// the one on the value of the field.
+pub(super) const PATHLEN_NEGATIVE: Label = Label {
+    id: "pki.basic-constraints.pathlen-negative",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
@@ -149,9 +158,23 @@ pub enum BasicConstraintsViolation {
     /// `pki.basic-constraints.ca-false-explicit`; the bytes are BER, not
     /// DER. Needs `ca` unset.
     CaFalseExplicit,
+    /// A `pathLenConstraint` below zero, labeled
+    /// `pki.basic-constraints.pathlen-negative`: -1 minus the path length
+    /// of the value modulo 128, so that the one octet is -1 to -128. Needs
+    /// `ca` set.
+    PathLenNegative,
 }
 
 impl BasicConstraintsViolation {
+    /// The critical extension of a CA whose `pathLenConstraint` has these
+    /// INTEGER contents octets, which carry `label`.
+    fn path_len_extension(contents: &[u8], label: Label) -> Result<Node, EncodeError> {
+        let mut length = integer_bytes(contents);
+        length.content_labels.push(label);
+        let value = sequence(vec![boolean(true), length]);
+        Extension::new(oid::BASIC_CONSTRAINTS, true, value).to_node()
+    }
+
     /// The extension SEQUENCE of `value` with this violation.
     ///
     /// # Errors
@@ -163,7 +186,13 @@ impl BasicConstraintsViolation {
             Self::CaFalseExplicit if !value.ca => {
                 Ok(Extension::new(oid::BASIC_CONSTRAINTS, false, value.node(true)).to_node()?)
             }
-            Self::CaFalseExplicit => Err(ViolationError::NotApplicable),
+            Self::PathLenNegative if value.ca => {
+                let magnitude = value.path_len.unwrap_or(0) % 128;
+                // 0xff is -1, 0x80 is -128.
+                let contents = [0xff - u8::try_from(magnitude).unwrap_or(0)];
+                Ok(Self::path_len_extension(&contents, PATHLEN_NEGATIVE)?)
+            }
+            Self::CaFalseExplicit | Self::PathLenNegative => Err(ViolationError::NotApplicable),
         }
     }
 }

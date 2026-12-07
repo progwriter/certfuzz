@@ -15,7 +15,7 @@ use super::certificate::{
 use super::tbs_view::{der, extension_list, fields};
 use super::{
     ViolationError, label_aki_without_key_id, label_ca_not_critical, label_cert_sign_without_ca,
-    label_missing_aki, label_missing_san, label_missing_ski_in_ca,
+    label_empty_subject_ca, label_missing_aki, label_missing_san, label_missing_ski_in_ca,
     label_name_constraints_in_end_entity, label_noncritical_san,
     label_pathlen_without_key_cert_sign,
 };
@@ -36,6 +36,7 @@ const RULES: &[Rule] = &[
     label_missing_ski_in_ca,
     label_aki_without_key_id,
     label_missing_san,
+    label_empty_subject_ca,
 ];
 
 /// Labels the built TBSCertificate `tbs` with every rule of a whole
@@ -45,7 +46,8 @@ const RULES: &[Rule] = &[
 /// [`label_noncritical_san`], [`label_name_constraints_in_end_entity`],
 /// [`label_ca_not_critical`], [`label_cert_sign_without_ca`],
 /// [`label_pathlen_without_key_cert_sign`], [`label_missing_ski_in_ca`],
-/// [`label_aki_without_key_id`] and [`label_missing_san`]. A rule that does
+/// [`label_aki_without_key_id`], [`label_missing_san`] and
+/// [`label_empty_subject_ca`]. A rule that does
 /// not apply is skipped; a rule that does is labeled once.
 ///
 /// The tree does not say whether the keys of a self-issued certificate
@@ -107,6 +109,7 @@ pub const CHECKED: &[&str] = &[
     "pki.basic-constraints.pathlen-without-key-cert-sign",
     "pki.key-usage.cert-sign-without-ca",
     "pki.ski.missing-in-ca",
+    "pki.name.empty-subject-ca",
 ];
 
 /// Removes the content labels of `node` and every node below it.

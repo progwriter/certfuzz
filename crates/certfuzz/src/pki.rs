@@ -50,7 +50,8 @@
 //!   with the subject, put on a built TBSCertificate by
 //!   [`label_ca_not_critical`], [`label_cert_sign_without_ca`],
 //!   [`label_pathlen_without_key_cert_sign`], [`label_missing_ski_in_ca`],
-//!   [`label_aki_without_key_id`] and [`label_missing_san`];
+//!   [`label_aki_without_key_id`], [`label_missing_san`] and
+//!   [`label_empty_subject_ca`];
 //! - certificatePolicies ([`CertificatePolicies`],
 //!   `pki.certificate-policies.*`) and nameConstraints
 //!   ([`NameConstraints`], `pki.name-constraints.*`, with the
@@ -250,7 +251,10 @@ pub use key_id::{
 pub use keys::{KEY_SLOTS, KEYS_PER_KIND, KeyKind, KeyPool, PoolError, key_indices};
 #[cfg(feature = "ml-dsa")]
 pub use ml_dsa::MlDsaSigner;
-pub use name::{Attribute, EmptyRdn, Name, Rdn, StringType, empty_issuer, preferred_string_type};
+pub use name::{
+    Attribute, EmptyRdn, Name, Rdn, StringType, empty_issuer, label_empty_subject_ca,
+    preferred_string_type,
+};
 pub use name_constraints::{
     GeneralSubtree, NameConstraints, NameConstraintsViolation, ip_range,
     label_name_constraints_in_end_entity,

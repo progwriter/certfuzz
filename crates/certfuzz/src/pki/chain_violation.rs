@@ -764,8 +764,16 @@ mod tests {
         assert_eq!(unique.len(), ids.len());
     }
 
+    /// Entries of increment 5 of milestone M16, which are drawn on single
+    /// certificates only: their use on chain edges (what each does to
+    /// reachability) is increments 7 to 9.
+    const SINGLE_CERTIFICATE_ONLY: [&str; 2] = [
+        "pki.basic-constraints.pathlen-negative",
+        "pki.name.empty-subject-ca",
+    ];
+
     #[test]
-    fn the_entries_left_out_are_those_whose_effect_the_model_cannot_follow() {
+    fn the_entries_left_out_are_those_the_model_cannot_follow_or_not_yet_placed() {
         let left_out: Vec<&str> = catalog()
             .iter()
             .map(|e| e.label.id)
@@ -803,6 +811,9 @@ mod tests {
                 "pki.spki.ed25519-bad-length",
                 "pki.spki.ml-dsa-bad-length",
             ]
+            .into_iter()
+            .chain(SINGLE_CERTIFICATE_ONLY)
+            .collect::<Vec<_>>()
         );
     }
 

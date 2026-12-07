@@ -855,6 +855,7 @@ mod tests {
     /// a CA's, or leave keyAgreement out of its keyUsage (RFC 8410 5).
     const NOT_FOR_SUBJECT_ONLY: &[&str] = &[
         "pki.basic-constraints.ca-not-critical",
+        "pki.basic-constraints.pathlen-negative",
         "pki.basic-constraints.pathlen-without-key-cert-sign",
         "pki.key-usage.cert-sign-without-ca",
         "pki.name-constraints.empty",
@@ -866,6 +867,7 @@ mod tests {
         "pki.name-constraints.minimum-non-zero",
         "pki.name-constraints.minimum-zero-explicit",
         "pki.name-constraints.not-critical",
+        "pki.name.empty-subject-ca",
         "pki.ski.missing-in-ca",
     ];
 

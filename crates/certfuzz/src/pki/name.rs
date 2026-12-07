@@ -4,14 +4,25 @@
 
 use super::ViolationError;
 use super::oid::{self, Arcs};
+use super::tbs_view::{ca_asserted, extension_list, fields, name_is_empty};
 use crate::asn1::{
-    Label, LabelKind, Node, Visibility, bmp, ia5, oid as oid_node, printable, sequence, set_of,
-    teletex, universal, utf8,
+    Body, Label, LabelKind, Node, Visibility, bmp, ia5, oid as oid_node, printable, sequence,
+    set_of, teletex, universal, utf8,
 };
 
 pub(crate) const EMPTY_ISSUER: Label = Label {
     id: "pki.name.empty-issuer",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+/// `ValidDer`: RFC 5280 binds the CA that issues the certificate; the
+/// subject of a CA must be non-empty so that it can match the issuer field
+/// of the certificates it issues.
+pub(super) const EMPTY_SUBJECT_CA: Label = Label {
+    id: "pki.name.empty-subject-ca",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
@@ -187,6 +198,32 @@ pub fn empty_issuer() -> Node {
     let mut node = Name::default().to_node();
     node.content_labels.push(EMPTY_ISSUER);
     node
+}
+
+/// Labels the subject of the built TBSCertificate `tbs`
+/// `pki.name.empty-subject-ca`: it is the empty sequence and the
+/// basicConstraints asserts `cA`.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` is not a TBSCertificate, its
+/// subject is not empty, or it does not assert `cA` (or its
+/// basicConstraints cannot be decoded).
+pub fn label_empty_subject_ca(tbs: &mut Node) -> Result<(), ViolationError> {
+    let subject = fields(tbs).ok_or(ViolationError::NotApplicable)?.subject;
+    let ca = extension_list(tbs).and_then(ca_asserted) == Some(true);
+    if !ca || !name_is_empty(tbs, subject) {
+        return Err(ViolationError::NotApplicable);
+    }
+    let Body::Constructed(children) = &mut tbs.body else {
+        return Err(ViolationError::NotApplicable);
+    };
+    children
+        .get_mut(subject)
+        .ok_or(ViolationError::NotApplicable)?
+        .content_labels
+        .push(EMPTY_SUBJECT_CA);
+    Ok(())
 }
 
 #[cfg(test)]
