@@ -18,11 +18,12 @@ use std::ops::BitOr;
 
 use super::certificate::Extension;
 use super::tbs_view::{
-    Decoded, basic_constraints, ca_asserted, extension_flags, extensions_mut, key_usage,
+    Decoded, basic_constraints, ca_asserted, der, extension_flags, extensions_mut, key_usage,
+    value_root,
 };
 use super::{ViolationError, oid};
 use crate::asn1::{
-    EncodeError, Label, LabelKind, Node, Visibility, bit_string, boolean, integer_bytes,
+    Body, EncodeError, Label, LabelKind, Node, Visibility, bit_string, boolean, integer_bytes,
     integer_u64, oid as oid_node, sequence,
 };
 
@@ -81,6 +82,32 @@ pub(super) const CERT_SIGN_WITHOUT_CA: Label = Label {
 };
 pub(super) const EXT_KEY_USAGE_EMPTY: Label = Label {
     id: "pki.ext-key-usage.empty",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const FRESHEST_CRL_CRITICAL: Label = Label {
+    id: "pki.freshest-crl.critical",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const SUBJECT_DIRECTORY_ATTRIBUTES_CRITICAL: Label = Label {
+    id: "pki.subject-directory-attributes.critical",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.8"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const SUBJECT_INFO_ACCESS_CRITICAL: Label = Label {
+    id: "pki.subject-info-access.critical",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// A SHOULD NOT, not a MUST NOT: a critical extKeyUsage is conforming
+/// without anyExtendedKeyUsage.
+pub(super) const EXT_KEY_USAGE_CRITICAL_WITH_ANY: Label = Label {
+    id: "pki.ext-key-usage.critical-with-any",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
@@ -217,6 +244,55 @@ pub fn label_ca_not_critical(tbs: &mut Node) -> Result<(), ViolationError> {
         .ok_or(ViolationError::NotApplicable)?;
     extension.content_labels.push(CA_NOT_CRITICAL);
     Ok(())
+}
+
+/// Whether the extKeyUsage `extension` lists anyExtendedKeyUsage.
+fn lists_any_purpose(extension: &Node) -> bool {
+    let any = der(&oid_node(oid::ANY_EXTENDED_KEY_USAGE));
+    let Some(root) = value_root(extension) else {
+        return false;
+    };
+    let Body::Constructed(purposes) = &root.body else {
+        return false;
+    };
+    purposes.iter().any(|p| der(p) == any)
+}
+
+/// Labels each extension of the built TBSCertificate `tbs` that is marked
+/// critical against a rule about its criticality: freshestCRL
+/// (`pki.freshest-crl.critical`), subjectDirectoryAttributes
+/// (`pki.subject-directory-attributes.critical`), subjectInfoAccess
+/// (`pki.subject-info-access.critical`) and extKeyUsage that lists
+/// anyExtendedKeyUsage (`pki.ext-key-usage.critical-with-any`).
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` has no such extension.
+pub fn label_critical_extensions(tbs: &mut Node) -> Result<(), ViolationError> {
+    let extensions = extensions_mut(tbs).ok_or(ViolationError::NotApplicable)?;
+    let mut labeled = false;
+    for extension in extensions {
+        let label = if extension_flags(extension, oid::FRESHEST_CRL) == Some(true) {
+            FRESHEST_CRL_CRITICAL
+        } else if extension_flags(extension, oid::SUBJECT_DIRECTORY_ATTRIBUTES) == Some(true) {
+            SUBJECT_DIRECTORY_ATTRIBUTES_CRITICAL
+        } else if extension_flags(extension, oid::SUBJECT_INFO_ACCESS) == Some(true) {
+            SUBJECT_INFO_ACCESS_CRITICAL
+        } else if extension_flags(extension, oid::EXT_KEY_USAGE) == Some(true)
+            && lists_any_purpose(extension)
+        {
+            EXT_KEY_USAGE_CRITICAL_WITH_ANY
+        } else {
+            continue;
+        };
+        extension.content_labels.push(label);
+        labeled = true;
+    }
+    if labeled {
+        Ok(())
+    } else {
+        Err(ViolationError::NotApplicable)
+    }
 }
 
 /// Whether the keyUsage among `extensions` asserts keyCertSign (`false`
@@ -549,6 +625,47 @@ mod tests {
             );
         }
         tbs.to_node()
+    }
+
+    #[test]
+    fn only_a_critical_ext_key_usage_that_lists_any_purpose_is_labeled() {
+        let with_any =
+            ExtKeyUsage::new(&[oid::KP_SERVER_AUTH, oid::ANY_EXTENDED_KEY_USAGE]).value();
+        let without = ExtKeyUsage::new(&[oid::KP_SERVER_AUTH]).value();
+        let mut tbs = tbs_with(&[(oid::EXT_KEY_USAGE, true, with_any.clone())]);
+        label_critical_extensions(&mut tbs).expect("applies");
+        assert_eq!(ids(&tbs), ["pki.ext-key-usage.critical-with-any"]);
+        for (critical, value) in [(true, without), (false, with_any)] {
+            let mut tbs = tbs_with(&[(oid::EXT_KEY_USAGE, critical, value)]);
+            assert_eq!(
+                label_critical_extensions(&mut tbs),
+                Err(ViolationError::NotApplicable)
+            );
+            assert!(ids(&tbs).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_critical_extension_of_each_kind_is_labeled_once() {
+        let mut tbs = tbs_with(&[
+            (oid::FRESHEST_CRL, true, sequence(Vec::new())),
+            (
+                oid::SUBJECT_DIRECTORY_ATTRIBUTES,
+                true,
+                sequence(Vec::new()),
+            ),
+            (oid::SUBJECT_INFO_ACCESS, true, sequence(Vec::new())),
+            (oid::AUTHORITY_INFO_ACCESS, false, sequence(Vec::new())),
+        ]);
+        label_critical_extensions(&mut tbs).expect("applies");
+        assert_eq!(
+            ids(&tbs),
+            [
+                "pki.freshest-crl.critical",
+                "pki.subject-directory-attributes.critical",
+                "pki.subject-info-access.critical"
+            ]
+        );
     }
 
     #[test]

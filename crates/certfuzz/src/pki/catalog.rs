@@ -32,7 +32,8 @@ use super::extensions::{
     BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
 };
 use super::generate::{
-    CertParts, OPAQUE_EXTENSION, authority_info_access, name_constraints, serials, sign_parts_node,
+    CertParts, OPAQUE_EXTENSION, authority_info_access, crl_distribution_points, name_constraints,
+    serials, sign_parts_node, subject_directory_attributes, subject_info_access,
 };
 use super::key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
@@ -50,7 +51,7 @@ use super::serial::SerialViolation;
 use super::signature_form;
 use super::signer::{KeySigner, SignedWith, Signer};
 use super::spki_form;
-use super::tbs_view::{basic_constraints, der, extension_flags};
+use super::tbs_view::{basic_constraints, ca_asserted, der, extension_flags};
 use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
 use super::{name_constraints as nc, policies, serial, time};
@@ -551,6 +552,14 @@ fn ca(parts: &mut CertParts, path_len: Option<u64>, critical: bool) -> Result<()
         set(parts, &ski.to_extension())?;
     }
     Ok(())
+}
+
+/// `extension` marked critical, in the place of one with its OID or last.
+/// Which rule that breaks is decided from the tree, by
+/// [`label_critical_extensions`].
+fn critical(parts: &mut CertParts, mut extension: Extension) -> Result<(), ViolationError> {
+    extension.critical = true;
+    set(parts, &extension)
 }
 
 /// Whether the parts are self-signed: the names of the subject and of the
@@ -1568,7 +1577,7 @@ static CATALOG: &[CatalogEntry] = &[
     parts(name::EMAIL_WITHOUT_RFC822_NAME, TBS, |p, tc| {
         let email = Attribute::new(oid::EMAIL_ADDRESS, "a@example.com");
         remove(p, oid::SUBJECT_ALT_NAME);
-        subject_with(p, tc, email, &[name::EMAIL_WITHOUT_RFC822_NAME])
+        subject_with(p, tc, email, &[])
     }),
     parts(
         alt_name::EMPTY_GENERAL_NAME,
@@ -1696,6 +1705,35 @@ static CATALOG: &[CatalogEntry] = &[
                 let _ = (certificate, signing, tc);
                 Err(ViolationError::NotApplicable)
             }
+        },
+    ),
+    parts(
+        extensions::FRESHEST_CRL_CRITICAL,
+        Scope::Extension(oid::FRESHEST_CRL),
+        |p, tc| {
+            let value = crl_distribution_points().draw(tc)?;
+            critical(p, value.to_freshest_crl_extension())
+        },
+    ),
+    parts(
+        extensions::SUBJECT_DIRECTORY_ATTRIBUTES_CRITICAL,
+        Scope::Extension(oid::SUBJECT_DIRECTORY_ATTRIBUTES),
+        |p, tc| critical(p, subject_directory_attributes().draw(tc)?.to_extension()),
+    ),
+    parts(
+        extensions::SUBJECT_INFO_ACCESS_CRITICAL,
+        Scope::Extension(oid::SUBJECT_INFO_ACCESS),
+        |p, tc| {
+            let ca = ca_asserted(&p.tbs.extensions) == Some(true);
+            critical(p, subject_info_access(ca).draw(tc)?.to_extension())
+        },
+    ),
+    parts(
+        extensions::EXT_KEY_USAGE_CRITICAL_WITH_ANY,
+        Scope::Extension(oid::EXT_KEY_USAGE),
+        |p, _| {
+            let usage = ExtKeyUsage::new(&[oid::KP_SERVER_AUTH, oid::ANY_EXTENDED_KEY_USAGE]);
+            critical(p, usage.to_extension())
         },
     ),
 ];
@@ -2048,6 +2086,10 @@ mod tests {
             "pki.algorithm.eddsa-params-present",
             "pki.algorithm.ml-dsa-params-present",
             "pki.algorithm.pss-default-explicit",
+            "pki.freshest-crl.critical",
+            "pki.subject-directory-attributes.critical",
+            "pki.subject-info-access.critical",
+            "pki.ext-key-usage.critical-with-any",
         ];
 
         pub(super) fn index_of(id: &str) -> usize {
@@ -2094,8 +2136,18 @@ mod tests {
                 .expect("one root")
         }
 
-        pub(super) fn claimed(case: &Case) -> BTreeSet<&'static str> {
+        /// Every label of the case.
+        pub(super) fn claimed_all(case: &Case) -> BTreeSet<&'static str> {
             case.labels.iter().map(|(_, l)| l.id).collect()
+        }
+
+        /// The labels of the case but the one that a base subject with an
+        /// emailAddress and a subjectAltName that the entry replaced by one
+        /// without an rfc822Name may carry on the side.
+        pub(super) fn claimed(case: &Case) -> BTreeSet<&'static str> {
+            let mut labels = claimed_all(case);
+            labels.remove("pki.name.email-without-rfc822-name");
+            labels
         }
 
         /// The extensions of the certificate as read back.
@@ -2116,7 +2168,7 @@ mod tests {
             let new: Vec<&str> = NEW.iter().copied().filter(fits).collect();
             for id in &new {
                 let case = find(id, 0, |_| true);
-                assert!(claimed(&case).contains(id), "{id}");
+                assert!(claimed_all(&case).contains(id), "{id}");
             }
             let profile = Rfc5280::new(KeyKind::Ed25519);
             let pool = KeyPool::new(1);
@@ -2125,7 +2177,7 @@ mod tests {
                 if let Ok(case) =
                     profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
                 {
-                    seen.extend(claimed(&case));
+                    seen.extend(claimed_all(&case));
                 }
                 if new.iter().all(|id| seen.contains(id)) {
                     return;
@@ -2304,8 +2356,10 @@ mod tests {
                 panic!("an OID is primitive");
             };
             let case = find(id, 0, |_| true);
-            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            assert_eq!(claimed_all(&case), BTreeSet::from([id]));
             let tree = tree(&case);
+            let found: Vec<&str> = check_certificate(&tree).iter().map(|l| l.id).collect();
+            assert_eq!(found, [id]);
             let (attribute, tag, value) = first_subject_attribute(&tree);
             assert_eq!((&attribute, tag), (email, 22));
             assert!(value.contains(&b'@'));
@@ -2714,6 +2768,61 @@ mod tests {
                 hashes.insert(crate::pki::tbs_view::der(&params[0]));
             }
             assert_eq!(hashes.len(), 3);
+        }
+
+        /// Reads a case of `id` back and checks that its only extension of
+        /// `arcs` is critical and that the labels are `id` alone, which
+        /// [`check_certificate`] finds from the bytes.
+        fn assert_marked_critical(id: &'static str, arcs: Arcs) {
+            let case = find(id, 0, |_| true);
+            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            let tree = tree(&case);
+            let flags: Vec<bool> = extensions(&tree)
+                .iter()
+                .filter_map(|e| extension_flags(e, arcs))
+                .collect();
+            assert_eq!(flags, [true]);
+            let found: Vec<&str> = check_certificate(&tree).iter().map(|l| l.id).collect();
+            assert_eq!(found, [id]);
+        }
+
+        #[test]
+        fn a_critical_freshest_crl_is_found_from_the_tree() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15
+            //= type=test
+            //# The extension MUST be marked as non-critical by conforming
+            //# CAs.
+            assert_marked_critical("pki.freshest-crl.critical", oid::FRESHEST_CRL);
+        }
+
+        #[test]
+        fn a_critical_subject_directory_attributes_is_found_from_the_tree() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.8
+            //= type=test
+            //# Conforming CAs MUST mark this extension as non-critical.
+            assert_marked_critical(
+                "pki.subject-directory-attributes.critical",
+                oid::SUBJECT_DIRECTORY_ATTRIBUTES,
+            );
+        }
+
+        #[test]
+        fn a_critical_subject_info_access_is_found_from_the_tree() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2
+            //= type=test
+            //# Conforming CAs MUST mark
+            //# this extension as non-critical.
+            assert_marked_critical("pki.subject-info-access.critical", oid::SUBJECT_INFO_ACCESS);
+        }
+
+        #[test]
+        fn a_critical_ext_key_usage_with_any_purpose_is_found_from_the_tree() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12
+            //= type=test
+            //# Conforming CAs
+            //# SHOULD NOT mark this extension as critical if the anyExtendedKeyUsage
+            //# KeyPurposeId is present.
+            assert_marked_critical("pki.ext-key-usage.critical-with-any", oid::EXT_KEY_USAGE);
         }
     }
 }

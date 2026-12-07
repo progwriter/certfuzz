@@ -1277,6 +1277,36 @@ impl CertParts {
     }
 }
 
+/// `san` with an rfc822Name for each emailAddress of `subject`, unless it
+/// has one: the attribute is deprecated but permitted next to an
+/// rfc822Name, and a certificate that describes a mailbox with the
+/// attribute alone is `pki.name.email-without-rfc822-name`.
+fn with_email_names(san: Option<SubjectAltName>, subject: &Name) -> Option<SubjectAltName> {
+    let emails: Vec<&str> = subject
+        .0
+        .iter()
+        .flat_map(|rdn| rdn.attributes())
+        .filter(|a| a.oid == oid::EMAIL_ADDRESS)
+        .map(|a| a.value.as_str())
+        .collect();
+    if emails.is_empty() {
+        return san;
+    }
+    let mut san = san.unwrap_or(SubjectAltName { names: Vec::new() });
+    if !san
+        .names
+        .iter()
+        .any(|n| matches!(n, GeneralName::Rfc822(_)))
+    {
+        san.names.extend(
+            emails
+                .into_iter()
+                .map(|e| GeneralName::Rfc822(e.as_bytes().to_vec())),
+        );
+    }
+    Some(san)
+}
+
 /// The parts of a conforming v3 certificate: a serial number
 /// ([`rfc5280_serials`]), issuer, validity and subject, the subject's key
 /// of `subject_kind` from the pool, the signature algorithm of the `issuer`
@@ -1511,6 +1541,7 @@ pub fn tbs_parts(
             extension.critical = purposes_critical && !any;
             extension
         }));
+        let san = with_email_names(san, &subject);
         extensions.extend(san.map(|v| v.to_extension(subject.0.is_empty())));
         extensions.extend(ski.map(|v| v.to_extension()));
         extensions.extend(aki.map(|v| v.to_extension()));

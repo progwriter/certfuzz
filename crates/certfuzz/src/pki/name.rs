@@ -4,10 +4,12 @@
 
 use super::ViolationError;
 use super::oid::{self, Arcs};
-use super::tbs_view::{ca_asserted, extension_list, fields, name_is_empty};
+use super::tbs_view::{
+    ca_asserted, der, extension_list, fields, find_extension, name_is_empty, value_root,
+};
 use crate::asn1::{
-    Body, Label, LabelKind, Node, Visibility, bmp, ia5, oid as oid_node, printable, sequence,
-    set_of, teletex, universal, utf8,
+    Body, Class, Label, LabelKind, Node, Visibility, bmp, ia5, oid as oid_node, printable,
+    sequence, set_of, teletex, universal, utf8,
 };
 
 pub(crate) const EMPTY_ISSUER: Label = Label {
@@ -51,7 +53,8 @@ pub(super) const PRINTABLE_OUTSIDE_ALPHABET: Label = Label {
 };
 /// `ValidDer`: 4.1.2.6 permits the emailAddress attribute in a subject
 /// ("deprecated but permitted") next to an rfc822Name; what it forbids is
-/// describing an electronic mail address with the attribute alone.
+/// describing an electronic mail address with the attribute alone. Decided
+/// from the tree by [`label_email_without_rfc822_name`].
 pub(super) const EMAIL_WITHOUT_RFC822_NAME: Label = Label {
     id: "pki.name.email-without-rfc822-name",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"],
@@ -286,6 +289,60 @@ pub fn label_empty_subject_ca(tbs: &mut Node) -> Result<(), ViolationError> {
     Ok(())
 }
 
+/// Labels each emailAddress attribute of the subject of the built
+/// TBSCertificate `tbs` `pki.name.email-without-rfc822-name` when its
+/// subjectAltName has no rfc822Name; the label is on the value.
+///
+/// # Errors
+///
+/// [`ViolationError::NotApplicable`] if `tbs` is not a TBSCertificate, its
+/// subject has no emailAddress attribute or its subjectAltName has an
+/// rfc822Name.
+pub fn label_email_without_rfc822_name(tbs: &mut Node) -> Result<(), ViolationError> {
+    let subject = fields(tbs).ok_or(ViolationError::NotApplicable)?.subject;
+    let has_rfc822 = extension_list(tbs)
+        .and_then(|extensions| find_extension(extensions, oid::SUBJECT_ALT_NAME))
+        .and_then(|(extension, _)| value_root(extension))
+        .is_some_and(|root| {
+            matches!(&root.body, Body::Constructed(names) if names.iter().any(|n| {
+                n.tag.class == Class::ContextSpecific && n.tag.number == 1
+            }))
+        });
+    if has_rfc822 {
+        return Err(ViolationError::NotApplicable);
+    }
+    let email = der(&oid_node(oid::EMAIL_ADDRESS));
+    let Body::Constructed(children) = &mut tbs.body else {
+        return Err(ViolationError::NotApplicable);
+    };
+    let Some(Body::Constructed(rdns)) = children.get_mut(subject).map(|n| &mut n.body) else {
+        return Err(ViolationError::NotApplicable);
+    };
+    let mut labeled = false;
+    for rdn in rdns {
+        let Body::Constructed(attributes) = &mut rdn.body else {
+            continue;
+        };
+        for attribute in attributes {
+            let Body::Constructed(parts) = &mut attribute.body else {
+                continue;
+            };
+            if parts.first().map(der) != Some(email.clone()) {
+                continue;
+            }
+            if let Some(value) = parts.get_mut(1) {
+                value.content_labels.push(EMAIL_WITHOUT_RFC822_NAME);
+                labeled = true;
+            }
+        }
+    }
+    if labeled {
+        Ok(())
+    } else {
+        Err(ViolationError::NotApplicable)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +355,49 @@ mod tests {
     fn assert_no_facts(bytes: &[u8]) {
         let parsed = parse(bytes, Limits::default()).expect("parses");
         assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
+    }
+
+    #[test]
+    fn an_email_attribute_needs_an_rfc822_name_beside_it() {
+        use crate::pki::{Extension, GeneralName, SubjectAltName, Tbs};
+        let build = |names: Option<Vec<GeneralName>>| {
+            let subject = Name(vec![Rdn::single(Attribute::new(
+                oid::EMAIL_ADDRESS,
+                "a@example.com",
+            ))]);
+            let mut tbs = Tbs::new(
+                sequence(vec![oid_node(&[1, 3, 101, 112])]),
+                crate::asn1::integer_u64(7),
+                sequence(Vec::new()),
+                sequence(Vec::new()),
+                subject.to_node(),
+                sequence(Vec::new()),
+            );
+            if let Some(names) = names {
+                let san = SubjectAltName { names };
+                tbs.extensions.push(
+                    Extension::new(oid::SUBJECT_ALT_NAME, false, san.value())
+                        .to_node()
+                        .expect("encodes"),
+                );
+            }
+            tbs.to_node()
+        };
+        for names in [None, Some(vec![GeneralName::dns("a")])] {
+            let mut tbs = build(names);
+            label_email_without_rfc822_name(&mut tbs).expect("applies");
+            let ids: Vec<_> = collect_labels(&tbs).iter().map(|(_, l)| l.id).collect();
+            assert_eq!(ids, ["pki.name.email-without-rfc822-name"]);
+        }
+        let mut with = build(Some(vec![
+            GeneralName::dns("a"),
+            GeneralName::Rfc822(b"a@example.com".to_vec()),
+        ]));
+        assert_eq!(
+            label_email_without_rfc822_name(&mut with),
+            Err(ViolationError::NotApplicable)
+        );
+        assert!(collect_labels(&with).is_empty());
     }
 
     #[test]

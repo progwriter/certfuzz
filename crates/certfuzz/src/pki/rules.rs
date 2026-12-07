@@ -16,7 +16,8 @@ use super::certificate::{
 use super::tbs_view::{der, extension_list, fields};
 use super::{
     ViolationError, label_aki_without_key_id, label_ca_not_critical, label_cert_sign_without_ca,
-    label_empty_subject_ca, label_missing_aki, label_missing_san, label_missing_ski_in_ca,
+    label_critical_extensions, label_email_without_rfc822_name, label_empty_subject_ca,
+    label_missing_aki, label_missing_san, label_missing_ski_in_ca,
     label_name_constraints_in_end_entity, label_noncritical_san,
     label_pathlen_without_key_cert_sign,
 };
@@ -38,6 +39,8 @@ const RULES: &[Rule] = &[
     label_aki_without_key_id,
     label_missing_san,
     label_empty_subject_ca,
+    label_critical_extensions,
+    label_email_without_rfc822_name,
 ];
 
 /// Labels the built TBSCertificate `tbs` with every rule of a whole
@@ -47,9 +50,10 @@ const RULES: &[Rule] = &[
 /// [`label_noncritical_san`], [`label_name_constraints_in_end_entity`],
 /// [`label_ca_not_critical`], [`label_cert_sign_without_ca`],
 /// [`label_pathlen_without_key_cert_sign`], [`label_missing_ski_in_ca`],
-/// [`label_aki_without_key_id`], [`label_missing_san`] and
-/// [`label_empty_subject_ca`]. A rule that does
-/// not apply is skipped; a rule that does is labeled once.
+/// [`label_aki_without_key_id`], [`label_missing_san`],
+/// [`label_empty_subject_ca`], [`label_critical_extensions`] and
+/// [`label_email_without_rfc822_name`]. A rule that does not apply is
+/// skipped; a rule that does is labeled once.
 ///
 /// The tree does not say whether the keys of a self-issued certificate
 /// match, so it is taken as self-signed. A caller that knows both keys
@@ -91,8 +95,9 @@ fn apply_rules(tbs: &mut Node, self_signed: bool, rules: &[Rule]) {
 
 /// The ids of the labels [`check_certificate`] can find: the rules it
 /// decides from the tree of a certificate, which needs no decoding of an
-/// extension value beyond cA, the path length, the keyUsage bits and the
-/// first fields of the authorityKeyIdentifier.
+/// extension value beyond cA, the path length, the keyUsage bits, the
+/// purposes of an extKeyUsage and the first fields of the
+/// authorityKeyIdentifier.
 pub const CHECKED: &[&str] = &[
     "pki.version.not-v3-with-extensions",
     "pki.version.v1-explicit",
@@ -112,6 +117,11 @@ pub const CHECKED: &[&str] = &[
     "pki.key-usage.cert-sign-without-ca",
     "pki.ski.missing-in-ca",
     "pki.name.empty-subject-ca",
+    "pki.freshest-crl.critical",
+    "pki.subject-directory-attributes.critical",
+    "pki.subject-info-access.critical",
+    "pki.ext-key-usage.critical-with-any",
+    "pki.name.email-without-rfc822-name",
 ];
 
 /// Removes the content labels of `node` and every node below it.
@@ -211,10 +221,9 @@ fn extension_labels(tbs: &Node, found: &mut Vec<Label>) {
 /// value that cannot be read from the tree never makes a rule hold or
 /// fail.
 ///
-/// Not checked: the labels of one value (a criticality of a single
-/// extension, an empty list, a string type), the serial number and time
-/// labels, the signature labels (`pki.signature.*`), which need the
-/// signer, and anything about the algorithm of the key.
+/// Not checked: the labels of one value (an empty list, a string type), the
+/// serial number and time labels, the signature labels (`pki.signature.*`),
+/// which need the signer, and anything about the algorithm of the key.
 pub fn check_certificate(cert: &Node) -> Vec<Label> {
     let Body::Constructed(parts) = &cert.body else {
         return Vec::new();
