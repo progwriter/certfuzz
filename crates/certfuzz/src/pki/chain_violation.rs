@@ -24,7 +24,9 @@
 //! edit the value of the signature (the forms of an ECDSA-Sig-Value, the
 //! length of an RSA signature), several of which verify under a lenient
 //! decoder, so that whether a validator reaches the certificate depends on
-//! its decoder and not on the model. Nor are the
+//! its decoder and not on the model, and those that change how the subject's
+//! key is written, which the next certificate is verified with and which a
+//! validator may refuse at parse or accept. Nor are the
 //! encoding deviations of strings and an empty Extensions SEQUENCE, whose
 //! decoded value a reader that accepts them takes differently (a character
 //! more in a name, no extensions at all), a SET OF of a name emitted out of
@@ -788,6 +790,12 @@ mod tests {
                 "pki.signature.ecdsa-ber",
                 "pki.signature.ecdsa-trailing",
                 "pki.signature.rsa-length",
+                "pki.spki.ec-hybrid",
+                "pki.spki.ec-off-curve",
+                "pki.spki.ec-infinity",
+                "pki.spki.ec-bad-length",
+                "pki.spki.ec-specified-curve",
+                "pki.spki.ec-implicit-curve",
             ]
         );
     }

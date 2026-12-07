@@ -135,7 +135,7 @@ pub enum Violations {
     Never,
     /// One engine choice picks one of three, equally likely: no violation,
     /// an entry of the profile's own catalog (of the entries that fit the
-    /// issuer's key), or an encoding deviation at a node of the
+    /// issuer's and subject's keys), or an encoding deviation at a node of the
     /// certificate ([`deviations`](super::deviations)); shrinking moves to
     /// none, then to the catalog, then to earlier entries.
     Random,
@@ -473,7 +473,7 @@ impl Profile for Rfc5280 {
         let applicable: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.keys.fits(self.issuer))
+            .filter(|(_, e)| e.fits(self.issuer, self.subject))
             .map(|(i, _)| i)
             .collect();
         let built = match pick_violation(tc, self.violations, &applicable, entries.len())? {
@@ -486,7 +486,7 @@ impl Profile for Rfc5280 {
             }
             Picked::Entry(index) => {
                 let entry = entries.get(index).ok_or_else(|| tc.reject())?;
-                if !entry.keys.fits(self.issuer) {
+                if !entry.fits(self.issuer, self.subject) {
                     return Err(tc.reject());
                 }
                 entry.build_case(tc, pool, self.issuer, parts)?
@@ -912,7 +912,7 @@ mod tests {
         let pool = KeyPool::new(1);
         let mut refused = BTreeSet::new();
         'entries: for (index, entry) in catalog().iter().enumerate() {
-            if !entry.keys.fits(kind) {
+            if !entry.fits(kind, kind) {
                 continue;
             }
             let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
@@ -1059,7 +1059,7 @@ mod tests {
         let seen = seen.into_inner();
         let labels: BTreeSet<&str> = catalog()
             .iter()
-            .filter(|e| e.keys.fits(KeyKind::Ed25519))
+            .filter(|e| e.fits(kinds()[0], kinds()[0]))
             .map(|e| e.label.id)
             .collect();
         let missing: Vec<_> = labels.difference(&seen).collect();
@@ -1120,7 +1120,7 @@ mod tests {
     fn every_entry_on_the_simplest_certificate_carries_only_its_own_labels() {
         let pool = KeyPool::new(1);
         for (index, entry) in catalog().iter().enumerate() {
-            if !entry.keys.fits(KeyKind::Ed25519) {
+            if !entry.fits(KeyKind::Ed25519, KeyKind::Ed25519) {
                 continue;
             }
             let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Entry(index));

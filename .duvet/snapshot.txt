@@ -402,19 +402,37 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5480
   SECTION: [Unrestricted Algorithm Identifier and Parameters](#section-2.1.1)
     TEXT[implementation,test]:    The parameter for id-ecPublicKey is as follows and MUST always be
     TEXT[implementation,test]:    present:
+    TEXT[test]:       o implicitCurve allows the elliptic curve domain parameters to be
+    TEXT[test]:         inherited.  This choice MUST NOT be used.
+    TEXT[test]:       o specifiedCurve, which is of type SpecifiedECDomain type (defined
+    TEXT[test]:         in [X9.62]), allows all of the elliptic curve domain parameters
+    TEXT[test]:         to be explicitly specified.  This choice MUST NOT be used.
 
   SECTION: [Subject Public Key](#section-2.2)
     TEXT[implementation,test]:    Implementations of Elliptic Curve Cryptography according to this
     TEXT[implementation,test]:    document MUST support the uncompressed form and MAY support the
     TEXT[implementation,test]:    compressed form of the ECC public key.
+    TEXT[test]: The hybrid form of the ECC
+    TEXT[test]:    public key from [X9.62] MUST NOT be used.
     TEXT[implementation,test]: The first octet of the OCTET STRING indicates whether the key is
     TEXT[implementation,test]:         compressed or uncompressed.  The uncompressed form is indicated
     TEXT[implementation,test]:         by 0x04 and the compressed form is indicated by either 0x02 or
     TEXT[implementation,test]:         0x03 (see 2.3.3 in [SEC1]).
+    TEXT[test]: The public key MUST be rejected if
+    TEXT[test]:         any other value is included in the first octet.
 
   SECTION: [Security Considerations](#section-4)
     TEXT[test]: It is recommended that the bits of
     TEXT[test]:    security provided by each choice are roughly equivalent.
+    TEXT[test]:    Additionally, either a) all of the arithmetic properties of a
+    TEXT[test]:    candidate ECC public key must be validated to ensure that it has the
+    TEXT[test]:    unique correct representation in the correct (additive) subgroup (and
+    TEXT[test]:    therefore is also in the correct EC group) specified by the
+    TEXT[test]:    associated ECC domain parameters, or b) some of the arithmetic
+    TEXT[test]:    properties of a candidate ECC public key must be validated to ensure
+    TEXT[test]:    that it is in the correct group (but not necessarily the correct
+    TEXT[test]:    subgroup) specified by the associated ECC domain parameters
+    TEXT[test]:    [SP800-56A].
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5758
   SECTION: [DSA Signature Algorithm](#section-3.1)

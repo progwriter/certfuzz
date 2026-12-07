@@ -12,7 +12,9 @@ use super::algorithm::ecdsa_with;
 use super::algorithm::{Curve, Hash, PublicKeyAlgorithm, SignatureAlgorithm};
 use super::signer::{SigScheme, SignError, SignedWith, Signer, unsigned};
 use super::{public_key_algorithm, signature_algorithm};
-use crate::asn1::{EncodeLimits, Node, bit_string, encode, sequence};
+use crate::asn1::{
+    EncodeLimits, Node, bit_string, encode, integer_u64, octet_string, oid, sequence,
+};
 use p256::ecdsa::signature::hazmat::PrehashSigner as _;
 use p256::ecdsa::signature::{RandomizedSigner as _, Signer as _};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -85,7 +87,7 @@ impl EcdsaSignature {
 
 /// The octets of a private scalar (and of `r` and `s`) on `curve`: the width
 /// of the field, 32, 48 or 66.
-fn scalar_width(curve: Curve) -> usize {
+pub(super) fn scalar_width(curve: Curve) -> usize {
     match curve {
         Curve::P256 => 32,
         Curve::P384 => 48,
@@ -102,6 +104,76 @@ pub(super) fn group_order(curve: Curve) -> Vec<u8> {
         Curve::P384 => p384::NistP384::ORDER.to_be_bytes().as_ref().to_vec(),
         Curve::P521 => p521::NistP521::ORDER.to_be_bytes().as_ref().to_vec(),
     };
+    let zeros = octets.iter().take_while(|&&b| b == 0).count();
+    octets.get(zeros..).unwrap_or_default().to_vec()
+}
+
+/// The key of the SEC1 point `point` (any form) on `curve` as the
+/// uncompressed point `04 || X || Y`, or `None` if it is not a point of the
+/// curve.
+pub(super) fn uncompressed_point(curve: Curve, point: &[u8]) -> Option<Vec<u8>> {
+    match curve {
+        Curve::P256 => p256::ecdsa::VerifyingKey::from_sec1_bytes(point)
+            .ok()
+            .map(|key| key.to_sec1_point(false).as_bytes().to_vec()),
+        Curve::P384 => p384::ecdsa::VerifyingKey::from_sec1_bytes(point)
+            .ok()
+            .map(|key| key.to_sec1_point(false).as_bytes().to_vec()),
+        Curve::P521 => p521::ecdsa::VerifyingKey::from_sec1_bytes(point)
+            .ok()
+            .map(|key| key.to_sec1_point(false).as_bytes().to_vec()),
+    }
+}
+
+/// The SpecifiedECDomain of X9.62 for `curve`: version 1, the prime field,
+/// the coefficients a and b (the seed is optional and left out), the base
+/// point as the uncompressed point, the order and the cofactor 1, which is
+/// what the curve crates hold. It is the value `ECParameters` of RFC 5480
+/// 2.1.1 allows as `specifiedCurve` and forbids in PKIX.
+pub(super) fn specified_domain(curve: Curve) -> Node {
+    match curve {
+        Curve::P256 => domain::<p256::NistP256>(group_order(curve)),
+        Curve::P384 => domain::<p384::NistP384>(group_order(curve)),
+        Curve::P521 => domain::<p521::NistP521>(group_order(curve)),
+    }
+}
+
+fn domain<C: primeorder::PrimeCurveParams>(order: Vec<u8>) -> Node {
+    use p256::elliptic_curve::ff::Field as _;
+    const PRIME_FIELD: &[u64] = &[1, 2, 840, 10_045, 1, 1];
+    fn octets<F: primeorder::PrimeFieldExt>(element: &F) -> Vec<u8> {
+        element.to_be_repr().as_ref().to_vec()
+    }
+    fn unsigned_node(magnitude: &[u8]) -> Node {
+        super::signer::unsigned(magnitude)
+    }
+    // p is -1 plus one, so the modulus needs no parsing of a hex string.
+    let mut prime = octets(&-C::FieldElement::ONE);
+    for octet in prime.iter_mut().rev() {
+        let (sum, carry) = octet.overflowing_add(1);
+        *octet = sum;
+        if !carry {
+            break;
+        }
+    }
+    let (x, y) = C::GENERATOR;
+    let mut base = vec![4];
+    base.extend(octets(&x));
+    base.extend(octets(&y));
+    sequence(vec![
+        integer_u64(1),
+        sequence(vec![oid(PRIME_FIELD), unsigned_node(&strip(&prime))]),
+        sequence(vec![
+            octet_string(&octets(&C::EQUATION_A)),
+            octet_string(&octets(&C::EQUATION_B)),
+        ]),
+        octet_string(&base),
+        unsigned_node(&order),
+        integer_u64(1),
+    ])
+}
+
+fn strip(octets: &[u8]) -> Vec<u8> {
     let zeros = octets.iter().take_while(|&&b| b == 0).count();
     octets.get(zeros..).unwrap_or_default().to_vec()
 }

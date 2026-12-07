@@ -407,29 +407,34 @@ pub(super) fn rsa_length(
     tc: &mut TestCase,
 ) -> Result<(), ViolationError> {
     #[cfg(feature = "rsa")]
-    if signing.signer.rsa().is_none() {
-        return Err(ViolationError::NotApplicable);
+    {
+        if signing.signer.rsa().is_none() {
+            return Err(ViolationError::NotApplicable);
+        }
+        let form = integers(0..=3).draw(tc)?;
+        edit_signature(certificate, RSA_LENGTH, |octets| {
+            let mut out = octets.to_vec();
+            match form {
+                0 => out.insert(0, 0),
+                1 => {
+                    if out.is_empty() {
+                        return Err(ViolationError::NotApplicable);
+                    }
+                    out.remove(0);
+                }
+                2 => {
+                    out.pop();
+                }
+                _ => out.push(0),
+            }
+            Ok(out)
+        })
     }
     #[cfg(not(feature = "rsa"))]
-    return Err(ViolationError::NotApplicable);
-    let form = integers(0..=3).draw(tc)?;
-    edit_signature(certificate, RSA_LENGTH, |octets| {
-        let mut out = octets.to_vec();
-        match form {
-            0 => out.insert(0, 0),
-            1 => {
-                if out.is_empty() {
-                    return Err(ViolationError::NotApplicable);
-                }
-                out.remove(0);
-            }
-            2 => {
-                out.pop();
-            }
-            _ => out.push(0),
-        }
-        Ok(out)
-    })
+    {
+        let _ = (certificate, signing, tc);
+        Err(ViolationError::NotApplicable)
+    }
 }
 
 #[cfg(all(test, feature = "ec"))]

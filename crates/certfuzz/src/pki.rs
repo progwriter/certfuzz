@@ -93,6 +93,9 @@
 //!   ECDSA-Sig-Value, `pki.signature.ecdsa-*`, and the length of an RSA
 //!   signature, `pki.signature.rsa-length`), which a lenient verifier may
 //!   still accept, so none of them says the signature does not verify;
+//!   and the encodings of the subject's key (`spki_form`: ECDSA points and
+//!   parameters, `pki.spki.ec-*`), which carry the key family of the subject
+//!   ([`SubjectKey`]) beside that of the issuer;
 //! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,
 //!   DER, labels) and [`Rfc5280`], which generates conforming v3
 //!   certificates with a signing time of the case and at most one violation
@@ -175,6 +178,7 @@ mod rules;
 mod serial;
 mod signature_form;
 mod signer;
+mod spki_form;
 mod tbs_view;
 #[cfg(all(test, feature = "ed25519"))]
 mod testing;
@@ -202,7 +206,8 @@ pub use br_rules::{
     BR_LABELS, BR_NOT_CHECKED, BrLevel, BrRole, br_level, check_br, max_leaf_validity_days,
 };
 pub use catalog::{
-    Apply, Built, CatalogEntry, EXCLUDED, KeyFamily, PartsFn, Scope, SignedFn, Signing, catalog,
+    Apply, Built, CatalogEntry, EXCLUDED, KeyFamily, PartsFn, Scope, SignedFn, Signing, SubjectKey,
+    catalog,
 };
 pub use certificate::{
     Extension, Tbs, Version, assemble, assemble_with, deviate_signed, resign, unique_id,

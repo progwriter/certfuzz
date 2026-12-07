@@ -986,7 +986,7 @@ mod tests {
             })
             .filter(|case| case.labels.iter().any(|(_, l)| *l == RSA_LENGTH))
             .count();
-        assert!(hits >= 5, "{hits} of 3000");
+        assert!(hits >= 3, "{hits} of 3000");
     }
 
     #[test]

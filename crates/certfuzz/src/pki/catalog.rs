@@ -50,6 +50,7 @@ use super::policies::{
 use super::serial::SerialViolation;
 use super::signature_form;
 use super::signer::{KeySigner, SignedWith, Signer};
+use super::spki_form;
 use super::tbs_view::{basic_constraints, der, extension_flags};
 use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
@@ -107,6 +108,74 @@ impl KeyFamily {
                 #[cfg(feature = "ec")]
                 return matches!(kind, KeyKind::Ecdsa(_));
                 #[cfg(not(feature = "ec"))]
+                {
+                    let _ = kind;
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// The subject keys an entry applies to: a violation of how a key is
+/// encoded in the SubjectPublicKeyInfo needs a subject key of that family,
+/// whoever signs the certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubjectKey {
+    /// Any key.
+    Any,
+    /// ECDSA keys.
+    Ecdsa,
+    /// RSA keys.
+    Rsa,
+    /// Ed25519 keys.
+    Ed25519,
+    /// ML-DSA keys.
+    MlDsa,
+}
+
+impl SubjectKey {
+    /// Whether the entry applies to a certificate whose subject key is of
+    /// `kind`.
+    #[must_use]
+    pub fn fits(self, kind: KeyKind) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Ecdsa => {
+                #[cfg(feature = "ec")]
+                return matches!(kind, KeyKind::Ecdsa(_));
+                #[cfg(not(feature = "ec"))]
+                {
+                    let _ = kind;
+                    false
+                }
+            }
+            Self::Rsa => {
+                #[cfg(feature = "weak-crypto")]
+                if matches!(kind, KeyKind::RsaExponent3(_)) {
+                    return true;
+                }
+                #[cfg(feature = "rsa")]
+                return matches!(kind, KeyKind::Rsa(_));
+                #[cfg(not(feature = "rsa"))]
+                {
+                    let _ = kind;
+                    false
+                }
+            }
+            Self::Ed25519 => {
+                #[cfg(feature = "ed25519")]
+                return matches!(kind, KeyKind::Ed25519);
+                #[cfg(not(feature = "ed25519"))]
+                {
+                    let _ = kind;
+                    false
+                }
+            }
+            Self::MlDsa => {
+                #[cfg(feature = "ml-dsa")]
+                return matches!(kind, KeyKind::MlDsa(_));
+                #[cfg(not(feature = "ml-dsa"))]
                 {
                     let _ = kind;
                     false
@@ -184,11 +253,20 @@ pub struct CatalogEntry {
     pub applies_to: Scope,
     /// How to apply it.
     pub apply: Apply,
-    /// The keys it applies to.
+    /// The issuer keys it applies to.
     pub keys: KeyFamily,
+    /// The subject keys it applies to.
+    pub subject: SubjectKey,
 }
 
 impl CatalogEntry {
+    /// Whether the entry applies to a certificate of a subject key of
+    /// `subject`, signed by a key of `issuer`.
+    #[must_use]
+    pub fn fits(&self, issuer: KeyKind, subject: KeyKind) -> bool {
+        self.keys.fits(issuer) && self.subject.fits(subject)
+    }
+
     /// The certificate of `parts`, which should be conforming, with this
     /// violation, signed last by the issuer key of `issuer_kind` at
     /// `parts.issuer_index`.
@@ -319,6 +397,7 @@ const fn parts(label: Label, applies_to: Scope, apply: PartsFn) -> CatalogEntry 
         applies_to,
         apply: Apply::Parts(apply),
         keys: KeyFamily::Any,
+        subject: SubjectKey::Any,
     }
 }
 
@@ -328,6 +407,7 @@ const fn signed(label: Label, applies_to: Scope, apply: SignedFn) -> CatalogEntr
         applies_to,
         apply: Apply::Signed(apply),
         keys: KeyFamily::Any,
+        subject: SubjectKey::Any,
     }
 }
 
@@ -337,6 +417,19 @@ const fn keyed(label: Label, keys: KeyFamily, apply: SignedFn) -> CatalogEntry {
         applies_to: Scope::Certificate,
         apply: Apply::Signed(apply),
         keys,
+        subject: SubjectKey::Any,
+    }
+}
+
+/// An entry that changes the SubjectPublicKeyInfo of a subject key of the
+/// family `subject`, before signing.
+const fn keyed_subject(label: Label, subject: SubjectKey, apply: PartsFn) -> CatalogEntry {
+    CatalogEntry {
+        label,
+        applies_to: Scope::Tbs,
+        apply: Apply::Parts(apply),
+        keys: KeyFamily::Any,
+        subject,
     }
 }
 
@@ -455,7 +548,7 @@ fn not_self_issued(parts: &mut CertParts) {
 
 /// The authorityKeyIdentifier a certificate needs once it is not
 /// self-signed, after the parts changed a name: added if it is missing.
-fn restore_aki(parts: &mut CertParts) -> Result<(), ViolationError> {
+pub(super) fn restore_aki(parts: &mut CertParts) -> Result<(), ViolationError> {
     let self_issued = self_signed(parts);
     let has = parts
         .tbs
@@ -1345,6 +1438,37 @@ static CATALOG: &[CatalogEntry] = &[
         KeyFamily::Rsa,
         signature_form::rsa_length,
     ),
+    // How the subject's key is written in its SubjectPublicKeyInfo.
+    keyed_subject(
+        spki_form::EC_HYBRID,
+        SubjectKey::Ecdsa,
+        spki_form::ec_hybrid,
+    ),
+    keyed_subject(
+        spki_form::EC_OFF_CURVE,
+        SubjectKey::Ecdsa,
+        spki_form::ec_off_curve,
+    ),
+    keyed_subject(
+        spki_form::EC_INFINITY,
+        SubjectKey::Ecdsa,
+        spki_form::ec_infinity,
+    ),
+    keyed_subject(
+        spki_form::EC_BAD_LENGTH,
+        SubjectKey::Ecdsa,
+        spki_form::ec_bad_length,
+    ),
+    keyed_subject(
+        spki_form::EC_SPECIFIED_CURVE,
+        SubjectKey::Ecdsa,
+        spki_form::ec_specified_curve,
+    ),
+    keyed_subject(
+        spki_form::EC_IMPLICIT_CURVE,
+        SubjectKey::Ecdsa,
+        spki_form::ec_implicit_curve,
+    ),
 ];
 
 /// A CA with one permitted subtree of `base`, changed by `change`.
@@ -1479,7 +1603,7 @@ mod tests {
         use crate::pki::keys::key_indices;
 
         let pool = KeyPool::new(1);
-        for entry in catalog().iter().filter(|e| e.keys.fits(kind)) {
+        for entry in catalog().iter().filter(|e| e.fits(kind, kind)) {
             let mut built = 0;
             for seed in 0..40 {
                 let mut tc = TestCase::random(seed, Budget::default());
@@ -1585,7 +1709,7 @@ mod tests {
 
         let pool = KeyPool::new(1);
         let kind = KeyKind::Ed25519;
-        for entry in catalog().iter().filter(|e| !e.keys.fits(kind)) {
+        for entry in catalog().iter().filter(|e| !e.fits(kind, kind)) {
             let mut tc = TestCase::random(1, Budget::default());
             let parts = tbs_parts(&pool, kind, (kind, 0))
                 .draw(&mut tc)
