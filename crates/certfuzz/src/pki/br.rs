@@ -1094,6 +1094,9 @@ mod tests {
             "br.leaf.san-no-dns-or-ip" => &["br.leaf.san-other-name-type"],
             // The subject may be empty.
             "br.leaf.san-criticality" => &["pki.san.not-critical-with-empty-subject"],
+            // The point it builds has reasons, which RFC 5280 recommends
+            // against.
+            "br.crl-dp.reasons-or-issuer" => &["pki.crl-dp.reasons-present"],
             "br.leaf.validity-too-long" => &["br.leaf.validity-not-recommended"],
             "br.leaf.name-constraints-present" => &["pki.name-constraints.in-end-entity"],
             "br.leaf.basic-constraints-invalid" => &[

@@ -303,9 +303,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    the distributionPoint field.
     TEXT[implementation,test]:    When the distributionPoint field is present, it contains either a
     TEXT[implementation,test]:    SEQUENCE of general names or a single value, nameRelativeToCRLIssuer.
+    TEXT[implementation,test]: Conforming CAs SHOULD NOT use
+    TEXT[implementation,test]:    nameRelativeToCRLIssuer to specify distribution point names.
     TEXT[implementation,test]: The
     TEXT[implementation,test]:    DistributionPointName MUST NOT use the nameRelativeToCRLIssuer
     TEXT[implementation,test]:    alternative when cRLIssuer contains more than one distinguished name.
+    TEXT[implementation,test]: This profile
+    TEXT[implementation,test]:    RECOMMENDS against segmenting CRLs by reason code.
     TEXT[implementation,test]: When a conforming
     TEXT[implementation,test]:    CA includes a cRLDistributionPoints extension in a certificate, it
     TEXT[implementation,test]:    MUST include at least one DistributionPoint that points to a CRL that

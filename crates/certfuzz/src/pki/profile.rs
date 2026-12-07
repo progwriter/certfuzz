@@ -1126,6 +1126,7 @@ mod tests {
             "pki.unique-id.v1" => &["pki.unique-id.present"],
             "pki.signature.algorithm-not-signer" => &["pki.algorithm.mismatch"],
             "pki.algorithm.pss-params-mismatch" => &["pki.signature.algorithm-not-signer"],
+            "pki.crl-dp.relative-name-with-multiple-issuers" => &["pki.crl-dp.relative-name"],
             "pki.name.printable-outside-alphabet" => &["asn1.string.outside-alphabet"],
             _ => &[],
         }

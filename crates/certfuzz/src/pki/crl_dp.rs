@@ -35,6 +35,24 @@ pub(super) const EMPTY_POINT: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// A SHOULD NOT: a point with a relative name carries it wherever it is
+/// built, so a violation that uses one has this label as well.
+pub(super) const RELATIVE_NAME: Label = Label {
+    id: "pki.crl-dp.relative-name",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// RFC 5280 only RECOMMENDS against it, and a certificate with another
+/// point that covers all reasons breaks no MUST. A point with `reasons`
+/// carries it wherever it is built; whether another point covers all
+/// reasons is not decided.
+pub(super) const REASONS_PRESENT: Label = Label {
+    id: "pki.crl-dp.reasons-present",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 
 /// The bits of a `ReasonFlags`: `unused` is bit 0, `aACompromise` bit 8.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -100,7 +118,8 @@ pub struct DistributionPoint {
     /// one directoryName in `crl_issuer`
     /// `pki.crl-dp.relative-name-with-multiple-issuers`.
     pub name: Option<DistributionPointName>,
-    /// `reasons [1]`.
+    /// `reasons [1]`; present is labeled `pki.crl-dp.reasons-present`, and a
+    /// relative name `pki.crl-dp.relative-name`.
     pub reasons: Option<ReasonFlags>,
     /// `cRLIssuer [2]`; empty is labeled `pki.crl-dp.empty-general-names`.
     pub crl_issuer: Option<Vec<GeneralName>>,
@@ -147,6 +166,20 @@ impl DistributionPoint {
             children.push(implicit(context(2, true), general_names(issuer)));
         }
         let mut node = sequence(children);
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=implementation
+        //# Conforming CAs SHOULD NOT use
+        //# nameRelativeToCRLIssuer to specify distribution point names.
+        if matches!(self.name, Some(DistributionPointName::RelativeToIssuer(_))) {
+            node.content_labels.push(RELATIVE_NAME);
+        }
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+        //= type=implementation
+        //# This profile
+        //# RECOMMENDS against segmenting CRLs by reason code.
+        if self.reasons.is_some() {
+            node.content_labels.push(REASONS_PRESENT);
+        }
         //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
         //= type=implementation
         //# While each of these fields is optional, a DistributionPoint MUST NOT
@@ -237,8 +270,8 @@ mod tests {
         parsed.nodes().iter().map(|n| n.facts.len()).sum()
     }
 
-    fn assert_der_round_trip(node: &Node) {
-        assert!(collect_labels(node).is_empty());
+    fn assert_der_round_trip(node: &Node, labels: &[&str]) {
+        assert_eq!(ids(node), labels);
         let bytes = der(node);
         let parsed = parse(&bytes, Limits::default()).expect("parses");
         assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
@@ -307,8 +340,12 @@ mod tests {
                 "06035504030c0161"
             ))
         );
+        assert_der_round_trip(&simple.value(), &[]);
+        assert_der_round_trip(
+            &all_fields.value(),
+            &["pki.crl-dp.reasons-present", "pki.crl-dp.relative-name"],
+        );
         for value in [&simple, &all_fields] {
-            assert_der_round_trip(&value.value());
             assert!(!value.to_extension().critical);
         }
     }
@@ -325,7 +362,7 @@ mod tests {
         ];
         for (flags, want) in cases {
             assert_eq!(der(&flags.node()), want, "{flags:?}");
-            assert_der_round_trip(&flags.node());
+            assert_der_round_trip(&flags.node(), &[]);
         }
         assert_eq!(ReasonFlags::from_bits(0xfe00), ReasonFlags::default());
         assert_eq!(
@@ -353,11 +390,15 @@ mod tests {
         };
         for point in [reasons_only, nothing.clone()] {
             let node = CrlDistributionPoints {
-                points: vec![DistributionPoint::full_name(vec![url()]), point],
+                points: vec![DistributionPoint::full_name(vec![url()]), point.clone()],
             }
             .value();
             let labels = collect_labels(&node);
-            assert_eq!(ids(&node), ["pki.crl-dp.empty-point"]);
+            let mut want = vec!["pki.crl-dp.empty-point"];
+            if point.reasons.is_some() {
+                want.insert(0, "pki.crl-dp.reasons-present");
+            }
+            assert_eq!(ids(&node), want);
             assert_eq!(labels[0].0.0, [1]);
             assert_eq!(facts(&node), 0);
         }
@@ -419,14 +460,24 @@ mod tests {
         let node = point(two.clone(), relative.clone()).node();
         assert_eq!(
             ids(&node),
-            ["pki.crl-dp.relative-name-with-multiple-issuers"]
+            [
+                "pki.crl-dp.relative-name",
+                "pki.crl-dp.relative-name-with-multiple-issuers"
+            ]
         );
         assert_eq!(facts(&node), 0);
         // One name, or a full name, or names that are not distinguished
-        // names, are fine.
-        assert!(ids(&point(vec![directory("a")], relative.clone()).node()).is_empty());
+        // names, break only what a relative name does.
+        let only_relative = ["pki.crl-dp.relative-name"];
+        assert_eq!(
+            ids(&point(vec![directory("a")], relative.clone()).node()),
+            only_relative
+        );
         assert!(ids(&point(two, Some(DistributionPointName::Full(vec![url()]))).node()).is_empty());
-        assert!(ids(&point(vec![url(), url()], relative).node()).is_empty());
+        assert_eq!(
+            ids(&point(vec![url(), url()], relative).node()),
+            only_relative
+        );
     }
 
     #[test]
@@ -476,7 +527,7 @@ mod tests {
             unhex("301e301ca01aa0188616687474703a2f2f612e6578616d706c652f642e63726c")
         );
         assert_eq!(der(&extension.value), der(&value.value()));
-        assert_der_round_trip(&extension.to_node().expect("encodes"));
+        assert_der_round_trip(&extension.to_node().expect("encodes"), &[]);
     }
 
     #[test]

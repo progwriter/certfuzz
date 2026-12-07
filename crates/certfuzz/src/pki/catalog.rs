@@ -27,13 +27,14 @@ use super::algorithm::{SignatureAlgorithm, pss_with, pss_with_explicit_trailer};
 use super::alt_name::{GeneralName, SubjectAltName};
 use super::certificate::resign;
 use super::certificate::{Extension, Version, deviate_signed, unique_id};
-use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName};
+use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName, ReasonFlags};
 use super::extensions::{
     BasicConstraints, BasicConstraintsViolation, ExtKeyUsage, KeyUsage, KeyUsageViolation,
 };
 use super::generate::{
-    CertParts, OPAQUE_EXTENSION, authority_info_access, crl_distribution_points, name_constraints,
-    serials, sign_parts_node, subject_directory_attributes, subject_info_access,
+    CertParts, OPAQUE_EXTENSION, authority_info_access, crl_distribution_points, http_uri,
+    name_constraints, plain_names, serials, sign_parts_node, subject_directory_attributes,
+    subject_info_access,
 };
 use super::key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
@@ -1736,6 +1737,43 @@ static CATALOG: &[CatalogEntry] = &[
             critical(p, usage.to_extension())
         },
     ),
+    parts(
+        crl_dp::RELATIVE_NAME,
+        Scope::Extension(oid::CRL_DISTRIBUTION_POINTS),
+        |p, tc| {
+            let rdn = plain_names()
+                .draw(tc)?
+                .0
+                .into_iter()
+                .next()
+                .ok_or(ViolationError::NotApplicable)?;
+            let point = DistributionPoint {
+                name: Some(DistributionPointName::RelativeToIssuer(rdn)),
+                reasons: None,
+                crl_issuer: None,
+            };
+            let value = CrlDistributionPoints {
+                points: vec![point],
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        crl_dp::REASONS_PRESENT,
+        Scope::Extension(oid::CRL_DISTRIBUTION_POINTS),
+        |p, tc| {
+            // The points drawn have no reasons, so one of them covers the
+            // certificate for all reasons and only the segmenting is left.
+            let mut value = crl_distribution_points().draw(tc)?;
+            let bits = u16::try_from(integers(1..=255).draw(tc)?).map_err(|_| Stop::Invalid)?;
+            value.points.push(DistributionPoint {
+                name: Some(DistributionPointName::Full(vec![http_uri().draw(tc)?])),
+                reasons: Some(ReasonFlags::from_bits(bits << 1)),
+                crl_issuer: None,
+            });
+            set(p, &value.to_extension())
+        },
+    ),
 ];
 
 /// The signature algorithm of the signer with a NULL for parameters, in
@@ -2090,6 +2128,8 @@ mod tests {
             "pki.subject-directory-attributes.critical",
             "pki.subject-info-access.critical",
             "pki.ext-key-usage.critical-with-any",
+            "pki.crl-dp.relative-name",
+            "pki.crl-dp.reasons-present",
         ];
 
         pub(super) fn index_of(id: &str) -> usize {
@@ -2823,6 +2863,68 @@ mod tests {
             //# SHOULD NOT mark this extension as critical if the anyExtendedKeyUsage
             //# KeyPurposeId is present.
             assert_marked_critical("pki.ext-key-usage.critical-with-any", oid::EXT_KEY_USAGE);
+        }
+
+        /// The points of the cRLDistributionPoints of `tree`, each as the
+        /// tag numbers of its fields and whether its name is relative.
+        fn crl_points(tree: &Node) -> Vec<(Vec<u32>, bool)> {
+            let extensions = extensions(tree);
+            let (extension, critical) =
+                find_extension(&extensions, oid::CRL_DISTRIBUTION_POINTS).expect("cRLDP");
+            assert!(!critical);
+            let root = crate::pki::tbs_view::value_root(extension).expect("a value");
+            let Body::Constructed(points) = &root.body else {
+                panic!("not a SEQUENCE");
+            };
+            points
+                .iter()
+                .map(|point| {
+                    let Body::Constructed(fields) = &point.body else {
+                        panic!("not a SEQUENCE");
+                    };
+                    let relative = fields.first().is_some_and(|f| {
+                        matches!(&f.body, Body::Constructed(c) if c.first().is_some_and(|n| n.tag.number == 1))
+                    });
+                    (fields.iter().map(|f| f.tag.number).collect(), relative)
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_name_relative_to_the_crl_issuer_is_the_only_rule_it_breaks() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+            //= type=test
+            //# Conforming CAs SHOULD NOT use
+            //# nameRelativeToCRLIssuer to specify distribution point names.
+            let id = "pki.crl-dp.relative-name";
+            let case = find(id, 0, |_| true);
+            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            assert_eq!(crl_points(&tree(&case)), [(vec![0], true)]);
+        }
+
+        #[test]
+        fn a_point_with_reasons_comes_with_one_that_covers_them_all() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13
+            //= type=test
+            //# This profile
+            //# RECOMMENDS against segmenting CRLs by reason code.
+            let id = "pki.crl-dp.reasons-present";
+            let mut applied = 0;
+            for seed in 0..40 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                applied += 1;
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "seed {seed}");
+                let points = crl_points(&tree(&case));
+                let with_reasons = points.iter().filter(|(f, _)| f.contains(&1)).count();
+                assert_eq!(with_reasons, 1, "seed {seed}");
+                assert!(
+                    points.iter().any(|(f, _)| !f.contains(&1) && !f.is_empty()),
+                    "seed {seed}: no point covers all reasons"
+                );
+            }
+            assert!(applied >= 30, "{applied} of 40");
         }
     }
 }
