@@ -15,7 +15,7 @@ use super::tbs_view::{
 };
 use super::{ViolationError, oid};
 use crate::asn1::{
-    Class, Label, LabelKind, Node, Tag, Visibility, explicit, ia5, implicit, octet_string,
+    Body, Class, Label, LabelKind, Node, Tag, Visibility, explicit, ia5, implicit, octet_string,
     oid as oid_node, printable, sequence, utf8,
 };
 
@@ -33,6 +33,25 @@ pub(super) const NOT_CRITICAL_WITH_EMPTY_SUBJECT: Label = Label {
 };
 pub(super) const MISSING_WITH_EMPTY_SUBJECT: Label = Label {
     id: "pki.san.missing-with-empty-subject",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// `ValidDer`: an empty string is a valid IA5String; the rule is 4.2.1.6's.
+pub(super) const EMPTY_GENERAL_NAME: Label = Label {
+    id: "pki.san.empty-general-name",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const DNS_SPACE: Label = Label {
+    id: "pki.san.dns-space",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+pub(super) const URI_RELATIVE: Label = Label {
+    id: "pki.san.uri-relative",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
@@ -289,6 +308,31 @@ impl SubjectAltName {
             node.content_labels.push(EMPTY);
         }
         node
+    }
+
+    /// The extension of a certificate with a subject, not critical, with
+    /// `labels` on the name at index `at`: for a rule that a name breaks
+    /// only in a subjectAltName, which a name constraint may hold in the
+    /// same form, so the name does not label itself.
+    ///
+    /// # Errors
+    ///
+    /// [`ViolationError::NotApplicable`] if there is no name at `at`.
+    pub fn to_extension_with_labels(
+        &self,
+        at: usize,
+        labels: &[Label],
+    ) -> Result<Extension, ViolationError> {
+        let mut value = self.value();
+        let Body::Constructed(names) = &mut value.body else {
+            return Err(ViolationError::NotApplicable);
+        };
+        names
+            .get_mut(at)
+            .ok_or(ViolationError::NotApplicable)?
+            .content_labels
+            .extend_from_slice(labels);
+        Ok(Extension::new(oid::SUBJECT_ALT_NAME, false, value))
     }
 
     /// The extension: critical exactly when the certificate's subject is

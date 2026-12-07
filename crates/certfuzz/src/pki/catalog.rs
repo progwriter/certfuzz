@@ -1548,7 +1548,52 @@ static CATALOG: &[CatalogEntry] = &[
         remove(p, oid::SUBJECT_ALT_NAME);
         subject_with(p, tc, email, &[name::EMAIL_WITHOUT_RFC822_NAME])
     }),
+    parts(
+        alt_name::EMPTY_GENERAL_NAME,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, tc| {
+            let (name, labels) = match integers(0..=3).draw(tc)? {
+                0 => (GeneralName::Dns(Vec::new()), vec![]),
+                1 => (GeneralName::Rfc822(Vec::new()), vec![]),
+                // The empty string is a relative reference too.
+                2 => (GeneralName::Uri(Vec::new()), vec![alt_name::URI_RELATIVE]),
+                _ => (GeneralName::Directory(Name::default()), vec![]),
+            };
+            let labels = [&[alt_name::EMPTY_GENERAL_NAME][..], &labels].concat();
+            alt_name_with(p, name, &labels)
+        },
+    ),
+    parts(
+        alt_name::DNS_SPACE,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, _| alt_name_with(p, GeneralName::Dns(b" ".to_vec()), &[alt_name::DNS_SPACE]),
+    ),
+    parts(
+        alt_name::URI_RELATIVE,
+        Scope::Extension(oid::SUBJECT_ALT_NAME),
+        |p, tc| {
+            let uri = match integers(0..=3).draw(tc)? {
+                0 => "a/b",
+                1 => "../a",
+                2 => "//example.com/a",
+                _ => "example.com/a",
+            };
+            alt_name_with(p, GeneralName::uri(uri), &[alt_name::URI_RELATIVE])
+        },
+    ),
 ];
+
+/// A subjectAltName of `name` alone, which carries `labels`.
+fn alt_name_with(
+    parts: &mut CertParts,
+    name: GeneralName,
+    labels: &[Label],
+) -> Result<(), ViolationError> {
+    set(
+        parts,
+        &names_of(vec![name]).to_extension_with_labels(0, labels)?,
+    )
+}
 
 /// The subject of the parts replaced by a name of the generator with
 /// `attribute` first, whose value carries `labels`.
@@ -1854,6 +1899,9 @@ mod tests {
             "pki.name.country-syntax",
             "pki.name.printable-outside-alphabet",
             "pki.name.email-without-rfc822-name",
+            "pki.san.empty-general-name",
+            "pki.san.dns-space",
+            "pki.san.uri-relative",
         ];
 
         pub(super) fn index_of(id: &str) -> usize {
@@ -2118,6 +2166,105 @@ mod tests {
                     .iter()
                     .all(|e| extension_flags(e, oid::SUBJECT_ALT_NAME).is_none())
             );
+        }
+
+        /// The names of the subjectAltName of `tree` as the reader decodes
+        /// them: the tag number and the contents of each, the contents of a
+        /// constructed one being the encoding of its children.
+        fn alt_names(tree: &Node) -> Vec<(u32, Vec<u8>)> {
+            let extensions = extensions(tree);
+            let (extension, critical) =
+                find_extension(&extensions, oid::SUBJECT_ALT_NAME).expect("a subjectAltName");
+            assert!(!critical);
+            let root = crate::pki::tbs_view::value_root(extension).expect("a value");
+            let Body::Constructed(names) = &root.body else {
+                panic!("not a SEQUENCE");
+            };
+            names
+                .iter()
+                .map(|name| {
+                    let contents = match &name.body {
+                        Body::Primitive(contents) => contents.clone(),
+                        _ => crate::pki::tbs_view::der(name).expect("encodes"),
+                    };
+                    (name.tag.number, contents)
+                })
+                .collect()
+        }
+
+        #[test]
+        fn an_empty_general_name_is_the_only_name_and_has_no_contents() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=test
+            //# Unlike the subject field, conforming CAs MUST
+            //# NOT issue certificates with subjectAltNames containing empty
+            //# GeneralName fields.
+            let id = "pki.san.empty-general-name";
+            let mut tags = BTreeSet::new();
+            for seed in 0..80 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                let [(tag, contents)] = alt_names(&tree(&case)).try_into().expect("one name");
+                // An empty URI is a relative reference as well.
+                let mut want = BTreeSet::from([id]);
+                if tag == 6 {
+                    want.insert("pki.san.uri-relative");
+                }
+                assert_eq!(claimed(&case), want, "seed {seed}");
+                // A directoryName holds its empty Name, `30 00`, in `[4]`.
+                assert!(
+                    contents.is_empty() || (tag == 4 && contents == [0xa4, 0x02, 0x30, 0x00]),
+                    "seed {seed}"
+                );
+                tags.insert(tag);
+            }
+            assert_eq!(tags, BTreeSet::from([1, 2, 4, 6]));
+        }
+
+        #[test]
+        fn a_dns_name_of_one_space_is_the_only_name() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=test
+            //# addition, while the string " " is a legal domain name, subjectAltName
+            //# extensions with a dNSName of " " MUST NOT be used.
+            let id = "pki.san.dns-space";
+            let case = find(id, 0, |_| true);
+            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            assert_eq!(alt_names(&tree(&case)), [(2, b" ".to_vec())]);
+        }
+
+        #[test]
+        fn a_relative_uri_has_no_scheme() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=test
+            //# The name MUST NOT be a relative URI, and it MUST follow the URI syntax and
+            //# encoding rules specified in [RFC3986].
+            let id = "pki.san.uri-relative";
+            // RFC 3986 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+            let has_scheme = |uri: &[u8]| {
+                let end = uri.iter().position(|&b| b == b':');
+                end.is_some_and(|end| {
+                    let scheme = &uri[..end];
+                    scheme.first().is_some_and(u8::is_ascii_alphabetic)
+                        && scheme
+                            .iter()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b))
+                })
+            };
+            let mut forms = BTreeSet::new();
+            for seed in 0..80 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "seed {seed}");
+                let [(tag, uri)] = alt_names(&tree(&case)).try_into().expect("one name");
+                assert_eq!(tag, 6);
+                assert!(!has_scheme(&uri), "seed {seed}");
+                assert!(uri.iter().all(u8::is_ascii), "seed {seed}");
+                forms.insert(uri);
+            }
+            assert_eq!(forms.len(), 4, "{forms:?}");
         }
     }
 }

@@ -201,10 +201,18 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    [RFC2460], the octet string MUST contain exactly sixteen octets.
     TEXT[implementation,test]:    When the subjectAltName extension contains a domain name system
     TEXT[implementation,test]:    label, the domain name MUST be stored in the dNSName (an IA5String).
+    TEXT[test]:    addition, while the string " " is a legal domain name, subjectAltName
+    TEXT[test]:    extensions with a dNSName of " " MUST NOT be used.
     TEXT[test]:    When the subjectAltName extension contains a URI, the name MUST be
     TEXT[test]:    stored in the uniformResourceIdentifier (an IA5String).
+    TEXT[test]: The name
+    TEXT[test]:    MUST NOT be a relative URI, and it MUST follow the URI syntax and
+    TEXT[test]:    encoding rules specified in [RFC3986].
     TEXT[test]:    If the subjectAltName extension is present, the sequence MUST contain
     TEXT[test]:    at least one entry.
+    TEXT[test]: Unlike the subject field, conforming CAs MUST
+    TEXT[test]:    NOT issue certificates with subjectAltNames containing empty
+    TEXT[test]:    GeneralName fields.
     TEXT[implementation,test]:    Finally, the semantics of subject alternative names that include
     TEXT[implementation,test]:    wildcard characters (e.g., as a placeholder for a set of names) are
     TEXT[implementation,test]:    not addressed by this specification.  Applications with specific
