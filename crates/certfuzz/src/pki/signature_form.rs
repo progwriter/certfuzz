@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Violations in the value of a certificate's signature: the encoding of
-//! the `ECDSA-Sig-Value` inside the BIT STRING (RFC 3279 2.2.3).
+//! the `ECDSA-Sig-Value` inside the BIT STRING (RFC 3279 2.2.3) and the
+//! length of an RSA signature (RFC 8017 8.2.2).
 //!
 //! Each is an edit of the signature value after the certificate was signed
 //! over its TBSCertificate, so the TBS and the signature algorithm are
@@ -96,6 +97,20 @@ pub(super) const ECDSA_TRAILING: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// An RSA signature of another length than the modulus' k octets, which RFC
+/// 8017 8.2.2 (and 8.1.2 for PSS) step 1 rejects before anything else. Forms
+/// that keep the integer (a zero octet in front, or a first octet that was
+/// zero dropped) verify where the length is not checked; the others do not.
+pub(super) const RSA_LENGTH: Label = Label {
+    id: "pki.signature.rsa-length",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc8017#section-8.2.2",
+        "https://www.rfc-editor.org/rfc/rfc8017#section-8.1.2",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 /// Whether `signing.signer` is an ECDSA key, whose signature value an
 /// ECDSA form edits: any other signature is not an ECDSA-Sig-Value.
 fn require_ecdsa(signing: &Signing<'_>) -> Result<(), ViolationError> {
@@ -377,6 +392,42 @@ pub(super) fn ecdsa_trailing(
     edit_signature(certificate, ECDSA_TRAILING, |octets| {
         let mut out = octets.to_vec();
         out.extend_from_slice(&extra);
+        Ok(out)
+    })
+}
+
+/// An RSA signature S of another length than the modulus' k octets, which
+/// RFC 8017 8.2.2 step 1 and 8.1.2 step 1 reject before anything else: S
+/// with a zero octet in front (k + 1 octets, the same integer), without its
+/// first octet (k - 1; the same integer only if that octet was zero), without
+/// its last, or with a zero octet after it (neither is the same integer).
+pub(super) fn rsa_length(
+    certificate: &mut Node,
+    signing: &mut Signing<'_>,
+    tc: &mut TestCase,
+) -> Result<(), ViolationError> {
+    #[cfg(feature = "rsa")]
+    if signing.signer.rsa().is_none() {
+        return Err(ViolationError::NotApplicable);
+    }
+    #[cfg(not(feature = "rsa"))]
+    return Err(ViolationError::NotApplicable);
+    let form = integers(0..=3).draw(tc)?;
+    edit_signature(certificate, RSA_LENGTH, |octets| {
+        let mut out = octets.to_vec();
+        match form {
+            0 => out.insert(0, 0),
+            1 => {
+                if out.is_empty() {
+                    return Err(ViolationError::NotApplicable);
+                }
+                out.remove(0);
+            }
+            2 => {
+                out.pop();
+            }
+            _ => out.push(0),
+        }
         Ok(out)
     })
 }

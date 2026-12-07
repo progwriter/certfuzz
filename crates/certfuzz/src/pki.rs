@@ -90,7 +90,8 @@
 //!   of key (`pki.algorithm.pss-params-mismatch`, `pki.signature.ecdsa-hash-mismatch`,
 //!   `pki.spki.algorithm-key-mismatch`, [`KeyFamily`]), among them the edits of
 //!   the signature value after signing (`signature_form`: the forms of an
-//!   ECDSA-Sig-Value, `pki.signature.ecdsa-*`), which a lenient verifier may
+//!   ECDSA-Sig-Value, `pki.signature.ecdsa-*`, and the length of an RSA
+//!   signature, `pki.signature.rsa-length`), which a lenient verifier may
 //!   still accept, so none of them says the signature does not verify;
 //! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,
 //!   DER, labels) and [`Rfc5280`], which generates conforming v3

@@ -434,10 +434,18 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
     TEXT[implementation,test]:               length k octets (see Section 4.1):
     TEXT[implementation,test]:                  S = I2OSP (s, k).
 
+  SECTION: [Signature Verification Operation](#section-8.1.2)
+    TEXT[test]:       1.  Length checking: If the length of the signature S is not k
+    TEXT[test]:           octets, output "invalid signature" and stop.
+
   SECTION: [Signature Generation Operation](#section-8.2.1)
     TEXT[implementation,test]:           c.  Convert the signature representative s to a signature S of
     TEXT[implementation,test]:               length k octets (see Section 4.1):
     TEXT[implementation,test]:                  S = I2OSP (s, k).
+
+  SECTION: [Signature Verification Operation](#section-8.2.2)
+    TEXT[test]:       1.  Length checking: If the length of the signature S is not k
+    TEXT[test]:           octets, output "invalid signature" and stop.
 
   SECTION: [Encoding Operation](#section-9.1.1)
     TEXT[test]:       3.   If emLen < hLen + sLen + 2, output "encoding error" and stop.

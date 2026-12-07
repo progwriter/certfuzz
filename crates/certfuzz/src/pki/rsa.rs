@@ -812,6 +812,39 @@ mod tests {
         }
     }
 
+    /// Whether the RSA key `issuer` verifies `signature` of `tbs` in `scheme`,
+    /// with the rsa crate, which checks the length of the signature.
+    fn verifies_as(issuer: &RsaSigner, scheme: SigScheme, tbs: &[u8], signature: &[u8]) -> bool {
+        let public = issuer.key.to_public_key();
+        match scheme {
+            SigScheme::RsaPkcs1(Hash::Sha256) => public
+                .verify(
+                    Pkcs1v15Sign::new::<Sha256>(),
+                    &Sha256::digest(tbs),
+                    signature,
+                )
+                .is_ok(),
+            SigScheme::RsaPkcs1(Hash::Sha384) => public
+                .verify(
+                    Pkcs1v15Sign::new::<Sha384>(),
+                    &Sha384::digest(tbs),
+                    signature,
+                )
+                .is_ok(),
+            SigScheme::RsaPkcs1(Hash::Sha512) => public
+                .verify(
+                    Pkcs1v15Sign::new::<Sha512>(),
+                    &Sha512::digest(tbs),
+                    signature,
+                )
+                .is_ok(),
+            SigScheme::RsaPss(Hash::Sha256) => pss_verifies::<Sha256>(issuer, tbs, signature),
+            SigScheme::RsaPss(Hash::Sha384) => pss_verifies::<Sha384>(issuer, tbs, signature),
+            SigScheme::RsaPss(Hash::Sha512) => pss_verifies::<Sha512>(issuer, tbs, signature),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn conforming_certificates_of_rsa_issuers_use_every_algorithm_and_verify() {
         use crate::engine::{Budget, TestCase};
@@ -842,34 +875,7 @@ mod tests {
                 .expect("a key")
                 .rsa()
                 .expect("an RSA key");
-            let public = issuer.key.to_public_key();
-            let verifies = match case.signed_with.scheme {
-                SigScheme::RsaPkcs1(Hash::Sha256) => public
-                    .verify(
-                        Pkcs1v15Sign::new::<Sha256>(),
-                        &Sha256::digest(&tbs),
-                        &signature,
-                    )
-                    .is_ok(),
-                SigScheme::RsaPkcs1(Hash::Sha384) => public
-                    .verify(
-                        Pkcs1v15Sign::new::<Sha384>(),
-                        &Sha384::digest(&tbs),
-                        &signature,
-                    )
-                    .is_ok(),
-                SigScheme::RsaPkcs1(Hash::Sha512) => public
-                    .verify(
-                        Pkcs1v15Sign::new::<Sha512>(),
-                        &Sha512::digest(&tbs),
-                        &signature,
-                    )
-                    .is_ok(),
-                SigScheme::RsaPss(Hash::Sha256) => pss_verifies::<Sha256>(issuer, &tbs, &signature),
-                SigScheme::RsaPss(Hash::Sha384) => pss_verifies::<Sha384>(issuer, &tbs, &signature),
-                SigScheme::RsaPss(Hash::Sha512) => pss_verifies::<Sha512>(issuer, &tbs, &signature),
-                other => panic!("seed {seed}: {other:?}"),
-            };
+            let verifies = verifies_as(issuer, case.signed_with.scheme, &tbs, &signature);
             assert!(verifies, "seed {seed}: {:?}", case.signed_with);
             // The certificate names the algorithm it was signed with.
             let scheme = match case.signed_with.scheme {
@@ -891,6 +897,96 @@ mod tests {
             profile.generate(&mut tc, &pool).expect("generates").der
         };
         assert_eq!(again(7), again(7));
+    }
+
+    #[test]
+    fn a_signature_of_another_length_than_the_modulus_fails_the_length_check_and_may_be_the_same_integer()
+     {
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::certificate::signature_octets;
+        use crate::pki::signature_form::RSA_LENGTH;
+        use crate::pki::{Profile, Rfc5280, Violations, catalog};
+        use std::collections::BTreeSet;
+
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-8.2.2
+        //= type=test
+        //# 1.  Length checking: If the length of the signature S is not k
+        //#     octets, output "invalid signature" and stop.
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-8.1.2
+        //= type=test
+        //# 1.  Length checking: If the length of the signature S is not k
+        //#     octets, output "invalid signature" and stop.
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Rsa(2048);
+        let index = catalog()
+            .iter()
+            .position(|e| e.label == RSA_LENGTH)
+            .expect("in the catalog");
+        let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
+        let (mut lengths, mut same, mut different) = (BTreeSet::new(), 0, 0);
+        for seed in 0..80 {
+            let mut tc = TestCase::random(seed, Budget::default());
+            let case = profile.generate(&mut tc, &pool).expect("generates");
+            let labels: Vec<&str> = case.labels.iter().map(|(_, l)| l.id).collect();
+            assert_eq!(labels, [RSA_LENGTH.id], "seed {seed}");
+            let certificate = parse(&case.der, Limits::default())
+                .expect("parses")
+                .to_node()
+                .expect("one root");
+            let crate::asn1::Body::Constructed(children) = &certificate.body else {
+                panic!("a SEQUENCE");
+            };
+            let tbs = der(&children[0]);
+            let signature = signature_octets(&children[2]).expect("a BIT STRING");
+            let issuer = pool
+                .signer(case.issuer.0, case.issuer.1)
+                .expect("a key")
+                .rsa()
+                .expect("an RSA key");
+            let k = issuer.size();
+            assert_ne!(signature.len(), k, "seed {seed}");
+            let scheme = case.signed_with.scheme;
+            assert!(
+                !verifies_as(issuer, scheme, &tbs, &signature),
+                "seed {seed}"
+            );
+            lengths.insert(signature.len().abs_diff(k));
+            // The same octets as an integer of k octets, if there is one.
+            let zeros = signature.iter().take_while(|&&b| b == 0).count();
+            let magnitude = &signature[zeros..];
+            if magnitude.len() > k {
+                different += 1;
+                continue;
+            }
+            let mut fitted = vec![0; k - magnitude.len()];
+            fitted.extend_from_slice(magnitude);
+            if verifies_as(issuer, scheme, &tbs, &fitted) {
+                same += 1;
+            } else {
+                different += 1;
+            }
+        }
+        assert_eq!(lengths, BTreeSet::from([1]));
+        assert!(same > 0 && different > 0, "{same} {different}");
+    }
+
+    #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+    fn random_draws_reach_the_length_violation_of_an_rsa_issuer() {
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::signature_form::RSA_LENGTH;
+        use crate::pki::{Profile, Rfc5280, Violations};
+
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(KeyKind::Rsa(2048)).with_violations(Violations::Random);
+        let hits = (0..3000)
+            .filter_map(|seed| {
+                let mut tc = TestCase::random(seed, Budget::default());
+                profile.generate(&mut tc, &pool).ok()
+            })
+            .filter(|case| case.labels.iter().any(|(_, l)| *l == RSA_LENGTH))
+            .count();
+        assert!(hits >= 5, "{hits} of 3000");
     }
 
     #[test]

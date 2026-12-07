@@ -1340,6 +1340,11 @@ static CATALOG: &[CatalogEntry] = &[
         KeyFamily::Ecdsa,
         signature_form::ecdsa_trailing,
     ),
+    keyed(
+        signature_form::RSA_LENGTH,
+        KeyFamily::Rsa,
+        signature_form::rsa_length,
+    ),
 ];
 
 /// A CA with one permitted subtree of `base`, changed by `change`.
