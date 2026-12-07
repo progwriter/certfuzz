@@ -66,8 +66,8 @@
 //!   ([`SubjectDirectoryAttributes`]), subjectInfoAccess
 //!   ([`SubjectInfoAccess`]) and freshestCRL
 //!   ([`CrlDistributionPoints::to_freshest_crl_extension`]), with the
-//!   criticality a conforming CA uses and no labels yet, and generators for
-//!   them;
+//!   criticality a conforming CA uses, and generators for them; marking
+//!   one critical is labeled by [`label_critical_extensions`];
 //! - the TBSCertificate ([`Tbs`]) as plain `Node` fields that any node can
 //!   replace, and [`Extension`], with the labels that follow from the fields
 //!   (`pki.version.*`, `pki.extension.*`, `pki.unique-id.present`);
@@ -80,7 +80,14 @@
 //!   label (or a reason on [`EXCLUDED`]), which applies it to the
 //!   [`generate::CertParts`] of a conforming certificate or to the signed
 //!   certificate, and [`label_certificate_rules`] and [`check_certificate`],
-//!   which decide the labels about a whole certificate from its tree;
+//!   which decide the labels about a whole certificate from its tree. The
+//!   entries of one certificate include a negative pathLenConstraint, an
+//!   empty CA subject, wrong
+//!   country, PrintableString and email attributes, empty, space-bearing
+//!   and relative subjectAltName names, an unknown version, a serial number
+//!   at its length limit, a reversed validity, wrong AlgorithmIdentifier
+//!   parameter forms and the SHOULD NOT forms of cRLDistributionPoints. They
+//!   are drawn for a single certificate only, not on a chain edge;
 //! - encoding deviations at chosen nodes ([`deviations`], [`build_encoded`]): the
 //!   framing and content deviations of `asn1` applied to one node of the TBS
 //!   before it is signed, so the signature covers the deviant bytes, or of the
