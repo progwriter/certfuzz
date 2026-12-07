@@ -5,7 +5,9 @@
 //! (RFC 9881), and DSA with SHA-256 (RFC 5758).
 
 use super::oid::{self, Arcs};
-use crate::asn1::{Class, Node, Tag, explicit, integer_u64, null, oid as oid_node, sequence};
+use crate::asn1::{
+    Body, Class, Label, Node, Tag, explicit, integer_u64, null, oid as oid_node, sequence,
+};
 
 /// A hash function of the signature algorithms the Baseline Requirements
 /// permit, and SHA-1 with `weak-crypto`.
@@ -268,6 +270,25 @@ pub(super) fn pss_with(hash: Hash, mask_hash: Hash, salt_length: u64) -> Node {
         oid_node(oid::RSASSA_PSS),
         sequence(vec![hash_algorithm, mask_generation, salt_length]),
     ])
+}
+
+#[cfg_attr(
+    not(feature = "rsa"),
+    expect(dead_code, reason = "only the RSA entries of the catalog use it")
+)]
+/// [`pss_with`] with the same hash for the mask, a salt as long as the
+/// digest, and `trailerField [3]` written out as 1, the DEFAULT, which DER
+/// leaves out. `label` goes on the trailer field.
+pub(super) fn pss_with_explicit_trailer(hash: Hash, label: Label) -> Node {
+    let mut algorithm = pss_with(hash, hash, hash.digest_len());
+    let mut trailer = explicit(context(3), integer_u64(1));
+    trailer.content_labels.push(label);
+    if let Body::Constructed(children) = &mut algorithm.body
+        && let Some(Body::Constructed(params)) = children.get_mut(1).map(|c| &mut c.body)
+    {
+        params.push(trailer);
+    }
+    algorithm
 }
 
 //= .duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa

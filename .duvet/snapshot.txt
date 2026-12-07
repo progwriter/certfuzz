@@ -467,6 +467,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5758
     TEXT[implementation,test]:    AlgorithmIdentifier SHALL be a SEQUENCE of one component, the OID id-
     TEXT[implementation,test]:    dsa-with-sha224 or id-dsa-with-sha256.
 
+  SECTION: [ECDSA Signature Algorithm](#section-3.2)
+    TEXT[test]:    as an AlgorithmIdentifier, the encoding MUST omit the parameters
+    TEXT[test]:    field.
+
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc6818
   SECTION: [Update to RFC 5280, Section 4.2.1.4: "Certificate Policies"](#section-3)
     TEXT[implementation,test]: MUST NOT encode explicitText as IA5String.
@@ -514,9 +518,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
     TEXT[implementation,test]:        hashAlgorithm      [0] HashAlgorithm      DEFAULT sha1,
     TEXT[implementation,test]:        maskGenAlgorithm   [1] MaskGenAlgorithm   DEFAULT mgf1SHA1,
     TEXT[implementation,test]:        saltLength         [2] INTEGER            DEFAULT 20,
+    TEXT[test]:        trailerField       [3] TrailerField       DEFAULT trailerFieldBC
     TEXT[test]: saltLength is the octet length of the salt.  It SHALL be an
     TEXT[test]:       integer.  For a given hashAlgorithm, the default value of
     TEXT[test]:       saltLength is the octet length of the hash value.
+
+  SECTION: [RSASSA-PKCS-v1_5](#appendix-A.2.4)
+    TEXT[test]: For each OID, the
+    TEXT[test]:    parameters field associated with this OID in a value of type
+    TEXT[test]:    AlgorithmIdentifier SHALL have a value of type NULL.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8410
   SECTION: [Curve25519 and Curve448 Algorithm Identifiers](#section-3)
@@ -534,11 +544,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8410
     TEXT[implementation,test]:            keyAgreement;
 
   SECTION: [EdDSA Signatures](#section-6)
-    TEXT[implementation]:    The same algorithm identifiers are used for signatures as are used
-    TEXT[implementation]:    for public keys.  When used to identify signature algorithms, the
-    TEXT[implementation]:    parameters MUST be absent.
+    TEXT[implementation,test]:    The same algorithm identifiers are used for signatures as are used
+    TEXT[implementation,test]:    for public keys.  When used to identify signature algorithms, the
+    TEXT[implementation,test]:    parameters MUST be absent.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc9881
+  SECTION: [Identifiers](#section-2)
+    TEXT[test]:    The contents of the parameters component for each algorithm MUST be
+    TEXT[test]:    absent.
+
   SECTION: [ML-DSA Signatures in PKIX](#section-3)
     TEXT[implementation,test]: The parameters of these signature
     TEXT[implementation,test]:    algorithms MUST be absent, as explained in Section 2.  That is, the

@@ -90,6 +90,59 @@ pub(super) const ECDSA_HASH_MISMATCH: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// `ValidDer`: RFC 8017 A.2.4 gives `sha256WithRSAEncryption` and the
+/// other RSASSA-PKCS1-v1_5 identifiers a NULL for parameters. RFC 4055
+/// (not pinned) asks a verifier to accept the parameters absent as well, so
+/// this is the boundary of what a certificate may omit, as a CA's rule.
+pub(super) const RSA_NULL_ABSENT: Label = Label {
+    id: "pki.algorithm.rsa-null-absent",
+    clause: &["https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// `ValidDer`: RFC 5758 3.2, the encoding of an `ecdsa-with-SHA*` identifier
+/// MUST omit the parameters; a NULL is parameters.
+pub(super) const ECDSA_PARAMS_PRESENT: Label = Label {
+    id: "pki.algorithm.ecdsa-params-present",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5758#section-3.2"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// `ValidDer`: RFC 8410 says the parameters of an Ed25519 identifier MUST
+/// be absent, in a key (3) and as a signature algorithm (6).
+pub(super) const EDDSA_PARAMS_PRESENT: Label = Label {
+    id: "pki.algorithm.eddsa-params-present",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc8410#section-3",
+        "https://www.rfc-editor.org/rfc/rfc8410#section-6",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// `ValidDer`: RFC 9881 2, the parameters of an ML-DSA identifier MUST be
+/// absent.
+pub(super) const ML_DSA_PARAMS_PRESENT: Label = Label {
+    id: "pki.algorithm.ml-dsa-params-present",
+    clause: &["https://www.rfc-editor.org/rfc/rfc9881#section-2"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// `BerNotDer`: the trailerField of the RSASSA-PSS parameters written out
+/// although it is the DEFAULT (X.690 11.5). The other defaults of
+/// RSASSA-PSS-params (SHA-1, MGF-1 with SHA-1, a salt of 20) are the
+/// parameters of a SHA-1 signature, which a certificate is not signed with
+/// here, so this is the one that a SHA-2 signature can carry. The label is
+/// on the trailer field, in the `signature` of the TBS and in the
+/// `signatureAlgorithm`.
+pub(super) const PSS_DEFAULT_EXPLICIT: Label = Label {
+    id: "pki.algorithm.pss-default-explicit",
+    clause: &[
+        ".duvet/specifications/itu/x690.md#11-5",
+        "https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3",
+    ],
+    kind: LabelKind::BerNotDer,
+    visibility: Visibility::Schema,
+};
 pub(super) const UNIQUE_ID_PRESENT: Label = Label {
     id: "pki.unique-id.present",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.8"],

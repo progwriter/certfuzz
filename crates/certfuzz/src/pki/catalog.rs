@@ -23,9 +23,8 @@ use super::aia::{AuthorityInfoAccess, AuthorityInfoAccessViolation};
 use super::algorithm::Hash;
 use super::algorithm::{PublicKeyAlgorithm, public_key_algorithm};
 #[cfg(feature = "rsa")]
-use super::algorithm::{SignatureAlgorithm, pss_with};
+use super::algorithm::{SignatureAlgorithm, pss_with, pss_with_explicit_trailer};
 use super::alt_name::{GeneralName, SubjectAltName};
-#[cfg(any(feature = "rsa", feature = "ec"))]
 use super::certificate::resign;
 use super::certificate::{Extension, Version, deviate_signed, unique_id};
 use super::crl_dp::{CrlDistributionPoints, DistributionPoint, DistributionPointName};
@@ -56,7 +55,7 @@ use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
 use super::{name_constraints as nc, policies, serial, time};
 use crate::asn1::{
-    Body, CivilTime, Label, Node, Path, StringDeviation, TimeKind, decode_time, integer_u64,
+    Body, CivilTime, Label, Node, Path, StringDeviation, TimeKind, decode_time, integer_u64, null,
     octet_string, oid as oid_node, sequence,
 };
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers, map, weighted};
@@ -85,6 +84,10 @@ pub enum KeyFamily {
     Rsa,
     /// ECDSA keys, which can sign with the hash of another curve.
     Ecdsa,
+    /// Ed25519 keys.
+    Ed25519,
+    /// ML-DSA keys.
+    MlDsa,
 }
 
 impl KeyFamily {
@@ -108,6 +111,24 @@ impl KeyFamily {
                 #[cfg(feature = "ec")]
                 return matches!(kind, KeyKind::Ecdsa(_));
                 #[cfg(not(feature = "ec"))]
+                {
+                    let _ = kind;
+                    false
+                }
+            }
+            Self::Ed25519 => {
+                #[cfg(feature = "ed25519")]
+                return matches!(kind, KeyKind::Ed25519);
+                #[cfg(not(feature = "ed25519"))]
+                {
+                    let _ = kind;
+                    false
+                }
+            }
+            Self::MlDsa => {
+                #[cfg(feature = "ml-dsa")]
+                return matches!(kind, KeyKind::MlDsa(_));
+                #[cfg(not(feature = "ml-dsa"))]
                 {
                     let _ = kind;
                     false
@@ -301,6 +322,9 @@ impl CatalogEntry {
             ViolationError::Draw(stop) => stop,
             _ => tc.reject(),
         };
+        if !self.keys.fits(issuer_kind) {
+            return Err(tc.reject());
+        }
         match self.apply {
             Apply::Parts(apply) => {
                 apply(&mut parts, tc).map_err(|e| stop(tc, e))?;
@@ -704,7 +728,6 @@ fn other_key_algorithm(spki: &Node) -> Result<Node, ViolationError> {
     Ok(sequence(vec![other, key.clone()]))
 }
 
-#[cfg(any(feature = "rsa", feature = "ec"))]
 /// Makes `algorithm` both the `signature` of the TBS and the
 /// `signatureAlgorithm`, which agree, and signs the TBS again with `signer`,
 /// which signs in a scheme that `algorithm` does not describe.
@@ -733,7 +756,6 @@ fn restate(
     Ok(())
 }
 
-#[cfg(any(feature = "rsa", feature = "ec"))]
 /// The `signatureAlgorithm` of `certificate`, to put a label on.
 fn outer_algorithm(certificate: &mut Node) -> Result<&mut Node, ViolationError> {
     match &mut certificate.body {
@@ -1605,7 +1627,99 @@ static CATALOG: &[CatalogEntry] = &[
         p.tbs.validity.content_labels.push(time::VALIDITY_REVERSED);
         Ok(())
     }),
+    keyed(
+        certificate::RSA_NULL_ABSENT,
+        KeyFamily::Rsa,
+        |certificate, signing, _| {
+            #[cfg(feature = "rsa")]
+            {
+                let rsa = signing.signer.rsa().ok_or(ViolationError::NotApplicable)?;
+                // PKCS #1 v1.5 whatever the key was drawn to sign with, so
+                // that the identifier is the one the NULL belongs to.
+                let signer = rsa
+                    .clone()
+                    .with_algorithm(SignatureAlgorithm::RsaPkcs1(Hash::Sha256));
+                let algorithm = sequence(vec![oid_node(oid::SHA256_WITH_RSA)]);
+                restate(certificate, signing, algorithm, &signer)?;
+                outer_algorithm(certificate)?
+                    .content_labels
+                    .push(certificate::RSA_NULL_ABSENT);
+                Ok(())
+            }
+            #[cfg(not(feature = "rsa"))]
+            {
+                let _ = (certificate, signing);
+                Err(ViolationError::NotApplicable)
+            }
+        },
+    ),
+    keyed(
+        certificate::ECDSA_PARAMS_PRESENT,
+        KeyFamily::Ecdsa,
+        |certificate, signing, _| {
+            params_present(certificate, signing, certificate::ECDSA_PARAMS_PRESENT)
+        },
+    ),
+    keyed(
+        certificate::EDDSA_PARAMS_PRESENT,
+        KeyFamily::Ed25519,
+        |certificate, signing, _| {
+            params_present(certificate, signing, certificate::EDDSA_PARAMS_PRESENT)
+        },
+    ),
+    keyed(
+        certificate::ML_DSA_PARAMS_PRESENT,
+        KeyFamily::MlDsa,
+        |certificate, signing, _| {
+            params_present(certificate, signing, certificate::ML_DSA_PARAMS_PRESENT)
+        },
+    ),
+    // The signer's own identifier omits the trailer, and the two are
+    // compared as bytes, so this entry also carries
+    // `pki.signature.algorithm-not-signer`.
+    keyed(
+        certificate::PSS_DEFAULT_EXPLICIT,
+        KeyFamily::Rsa,
+        |certificate, signing, tc| {
+            #[cfg(feature = "rsa")]
+            {
+                let rsa = signing.signer.rsa().ok_or(ViolationError::NotApplicable)?;
+                let hashes = [Hash::Sha256, Hash::Sha384, Hash::Sha512];
+                let at = usize::try_from(integers(0..=2).draw(tc)?).unwrap_or(0);
+                let hash = *hashes.get(at).ok_or(ViolationError::NotApplicable)?;
+                let signer = rsa.clone().with_algorithm(SignatureAlgorithm::RsaPss(hash));
+                let algorithm = pss_with_explicit_trailer(hash, certificate::PSS_DEFAULT_EXPLICIT);
+                restate(certificate, signing, algorithm, &signer)
+            }
+            #[cfg(not(feature = "rsa"))]
+            {
+                let _ = (certificate, signing, tc);
+                Err(ViolationError::NotApplicable)
+            }
+        },
+    ),
 ];
+
+/// The signature algorithm of the signer with a NULL for parameters, in
+/// the `signature` of the TBS and in `signatureAlgorithm`, the certificate
+/// signed again, which `label` is on. A NULL is read as absent when an
+/// identifier is compared with the signer's, so no other label comes with
+/// it.
+fn params_present(
+    certificate: &mut Node,
+    signing: &mut Signing<'_>,
+    label: Label,
+) -> Result<(), ViolationError> {
+    let signer = signing.signer;
+    let mut algorithm = signer.signature_algorithm();
+    let Body::Constructed(children) = &mut algorithm.body else {
+        return Err(ViolationError::NotApplicable);
+    };
+    children.push(null());
+    restate(certificate, signing, algorithm, signer)?;
+    outer_algorithm(certificate)?.content_labels.push(label);
+    Ok(())
+}
 
 /// A subjectAltName of `name` alone, which carries `labels`.
 fn alt_name_with(
@@ -1929,6 +2043,11 @@ mod tests {
             "pki.version.unknown",
             "pki.serial.sign-octet-at-limit",
             "pki.validity.reversed",
+            "pki.algorithm.rsa-null-absent",
+            "pki.algorithm.ecdsa-params-present",
+            "pki.algorithm.eddsa-params-present",
+            "pki.algorithm.ml-dsa-params-present",
+            "pki.algorithm.pss-default-explicit",
         ];
 
         pub(super) fn index_of(id: &str) -> usize {
@@ -1993,7 +2112,9 @@ mod tests {
         #[test]
         #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
         fn every_new_entry_is_reached_under_entry_and_under_random() {
-            for id in NEW {
+            let fits = |id: &&str| catalog()[index_of(id)].keys.fits(KeyKind::Ed25519);
+            let new: Vec<&str> = NEW.iter().copied().filter(fits).collect();
+            for id in &new {
                 let case = find(id, 0, |_| true);
                 assert!(claimed(&case).contains(id), "{id}");
             }
@@ -2006,11 +2127,11 @@ mod tests {
                 {
                     seen.extend(claimed(&case));
                 }
-                if NEW.iter().all(|id| seen.contains(id)) {
+                if new.iter().all(|id| seen.contains(id)) {
                     return;
                 }
             }
-            let missing: Vec<_> = NEW.iter().filter(|id| !seen.contains(*id)).collect();
+            let missing: Vec<_> = new.iter().filter(|id| !seen.contains(*id)).collect();
             panic!("{LIMIT} random cases never made {missing:?}");
         }
 
@@ -2411,6 +2532,188 @@ mod tests {
                 assert!(read(&times[0]) > read(&times[1]), "seed {seed}");
             }
             assert!(cases >= 36, "{cases} of 40");
+        }
+
+        /// The `signature` of the TBS and the `signatureAlgorithm` of the
+        /// certificate `tree`.
+        fn algorithms(tree: &Node) -> (Node, Node) {
+            let Body::Constructed(parts) = &tree.body else {
+                panic!("not a certificate");
+            };
+            (tbs_children(tree)[2].clone(), parts[1].clone())
+        }
+
+        /// The tag numbers and contents of what follows the OID in an
+        /// AlgorithmIdentifier.
+        fn parameters(algorithm: &Node) -> Vec<(u32, Vec<u8>)> {
+            let Body::Constructed(children) = &algorithm.body else {
+                panic!("not an AlgorithmIdentifier");
+            };
+            children[1..]
+                .iter()
+                .map(|c| (c.tag.number, crate::pki::tbs_view::der(c).expect("encodes")))
+                .collect()
+        }
+
+        /// Whether the signature value of `tree` is what `signer` makes of
+        /// the TBS octets that `case` has.
+        fn signed_over_the_emitted_bytes(tree: &Node, signer: &dyn Signer) -> bool {
+            let Body::Constructed(parts) = &tree.body else {
+                panic!("not a certificate");
+            };
+            let tbs = crate::pki::tbs_view::der(&parts[0]).expect("encodes");
+            let Body::Primitive(value) = &parts[2].body else {
+                panic!("not a BIT STRING");
+            };
+            signer.sign(&tbs).expect("signs") == value[1..]
+        }
+
+        /// The case of `id` for keys of `kind` on seed `seed`.
+        fn case_with(pool: &KeyPool, kind: KeyKind, id: &str, seed: u64) -> Option<Case> {
+            let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index_of(id)));
+            profile
+                .generate(&mut TestCase::random(seed, Budget::default()), pool)
+                .ok()
+        }
+
+        /// Cases of `id` for keys of `kind` whose algorithm identifiers,
+        /// in the TBS and in the certificate, have exactly `NULL` as
+        /// parameters, the certificate signed over the bytes it has by the
+        /// issuer key.
+        fn assert_null_parameters(kind: KeyKind, id: &str) {
+            let pool = KeyPool::new(1);
+            let mut cases = 0;
+            for seed in 0..20 {
+                let Some(case) = case_with(&pool, kind, id, seed) else {
+                    continue;
+                };
+                cases += 1;
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "seed {seed}");
+                let tree = tree(&case);
+                let (field, outer) = algorithms(&tree);
+                assert_eq!(parameters(&outer), [(5, vec![0x05, 0x00])], "seed {seed}");
+                assert_eq!(parameters(&field), parameters(&outer), "seed {seed}");
+                let signer = pool.signer(case.issuer.0, case.issuer.1).expect("a key");
+                assert!(signed_over_the_emitted_bytes(&tree, signer), "seed {seed}");
+            }
+            assert!(cases >= 18, "{cases} of 20");
+        }
+
+        #[test]
+        fn an_ed25519_identifier_with_null_parameters_is_signed_over_its_bytes() {
+            //= https://www.rfc-editor.org/rfc/rfc8410#section-3
+            //= type=test
+            //# all of the OIDs, the parameters MUST be absent.
+            //= https://www.rfc-editor.org/rfc/rfc8410#section-6
+            //= type=test
+            //# The same algorithm identifiers are used for signatures as are used
+            //# for public keys.  When used to identify signature algorithms, the
+            //# parameters MUST be absent.
+            assert_null_parameters(KeyKind::Ed25519, "pki.algorithm.eddsa-params-present");
+        }
+
+        #[cfg(feature = "ec")]
+        #[test]
+        fn an_ecdsa_identifier_with_null_parameters_is_signed_over_its_bytes() {
+            //= https://www.rfc-editor.org/rfc/rfc5758#section-3.2
+            //= type=test
+            //# as an AlgorithmIdentifier, the encoding MUST omit the parameters
+            //# field.
+            assert_null_parameters(
+                KeyKind::Ecdsa(crate::pki::Curve::P256),
+                "pki.algorithm.ecdsa-params-present",
+            );
+        }
+
+        #[cfg(feature = "ml-dsa")]
+        #[test]
+        fn an_ml_dsa_identifier_with_null_parameters_is_signed_over_its_bytes() {
+            //= https://www.rfc-editor.org/rfc/rfc9881#section-2
+            //= type=test
+            //# The contents of the parameters component for each algorithm MUST be
+            //# absent.
+            assert_null_parameters(
+                KeyKind::MlDsa(crate::pki::Level::L44),
+                "pki.algorithm.ml-dsa-params-present",
+            );
+        }
+
+        #[cfg(feature = "rsa")]
+        #[test]
+        fn an_rsa_identifier_without_parameters_is_signed_over_its_bytes() {
+            //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.4
+            //= type=test
+            //# For each OID, the
+            //# parameters field associated with this OID in a value of type
+            //# AlgorithmIdentifier SHALL have a value of type NULL.
+            let id = "pki.algorithm.rsa-null-absent";
+            let kind = KeyKind::Rsa(2048);
+            let pool = KeyPool::new(1);
+            for seed in 0..20 {
+                let case = case_with(&pool, kind, id, seed).expect("applies to every seed");
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "seed {seed}");
+                let tree = tree(&case);
+                let (field, outer) = algorithms(&tree);
+                assert!(parameters(&outer).is_empty(), "seed {seed}");
+                assert!(parameters(&field).is_empty(), "seed {seed}");
+                let rsa = pool
+                    .signer(case.issuer.0, case.issuer.1)
+                    .expect("a key")
+                    .rsa()
+                    .expect("an RSA key")
+                    .clone()
+                    .with_algorithm(crate::pki::SignatureAlgorithm::RsaPkcs1(
+                        crate::pki::Hash::Sha256,
+                    ));
+                assert!(signed_over_the_emitted_bytes(&tree, &rsa), "seed {seed}");
+            }
+        }
+
+        #[cfg(feature = "rsa")]
+        #[test]
+        fn a_pss_identifier_with_its_default_trailer_written_out_is_labeled_in_both_places() {
+            //~ .duvet/specifications/itu/x690.md#11-5
+            //~ type=test
+            //% The encoding of a set value or sequence value shall not include an encoding for any component value which is equal to its
+            //% default value.
+            //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3
+            //= type=test
+            //# trailerField       [3] TrailerField       DEFAULT trailerFieldBC
+            let id = "pki.algorithm.pss-default-explicit";
+            let pool = KeyPool::new(1);
+            let mut hashes = BTreeSet::new();
+            for seed in 0..20 {
+                let case =
+                    case_with(&pool, KeyKind::Rsa(2048), id, seed).expect("applies to every seed");
+                assert_eq!(
+                    claimed(&case),
+                    BTreeSet::from([id, "pki.signature.algorithm-not-signer"]),
+                    "seed {seed}"
+                );
+                assert_eq!(
+                    case.labels.iter().filter(|(_, l)| l.id == id).count(),
+                    2,
+                    "the TBS and the certificate"
+                );
+                let tree = tree(&case);
+                let (field, outer) = algorithms(&tree);
+                assert_eq!(
+                    crate::pki::tbs_view::der(&field),
+                    crate::pki::tbs_view::der(&outer)
+                );
+                let Body::Constructed(children) = &outer.body else {
+                    panic!("not an AlgorithmIdentifier");
+                };
+                let Body::Constructed(params) = &children[1].body else {
+                    panic!("not PSS parameters");
+                };
+                let tags: Vec<u32> = params.iter().map(|p| p.tag.number).collect();
+                assert_eq!(tags, [0, 1, 2, 3]);
+                let trailer = crate::pki::tbs_view::der(&params[3]).expect("encodes");
+                assert_eq!(trailer, [0xa3, 0x03, 0x02, 0x01, 0x01]);
+                hashes.insert(crate::pki::tbs_view::der(&params[0]));
+            }
+            assert_eq!(hashes.len(), 3);
         }
     }
 }
