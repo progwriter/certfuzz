@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "certfuzz"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "certfuzz-adapter",
  "dsa",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "certfuzz-adapter"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror",
 ]

@@ -6,7 +6,7 @@ X.509 implementations and reports where they disagree, with a record that replay
 
 ## Status
 
-Version 0.0.0: unreleased and experimental. The APIs, the formats and the adapter protocol change without notice. Most
+Version 0.1.0: experimental. The APIs, the formats and the adapter protocol change without notice. Most
 of the code and documentation was written by AI agents and reviewed by a human, so expect bugs, including in the
 labels and the expected results. A run that finds nothing proves nothing. Reproduce a finding outside certfuzz before
 reporting it, and follow [SECURITY.md](SECURITY.md) for anything that may be a vulnerability.

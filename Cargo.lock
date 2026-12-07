@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "certfuzz"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "certfuzz-adapter",
  "criterion",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "certfuzz-adapter"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "thiserror",
 ]
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "proc-macro2",
  "regex",
