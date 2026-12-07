@@ -29,7 +29,8 @@ flowchart LR
 
 Because the TBS is signed after the deviation, a certificate whose TBS contains BER or malformed content still has a
 valid signature: a target that rejects it rejects the encoding, not the signature. A deviation applied after signing
-is labelled `pki.signature.stale`.
+is labelled `pki.signature.stale`, except the `pki.signature.ecdsa-*` and `pki.signature.rsa-length` edits: some of
+their forms still verify under a lenient verifier, so each label says which.
 
 The keys come from a `KeyPool` derived from its own seed; a case stores only the index of each key it used, so the
 pool seed and the choices are enough to rebuild the exact certificate.
@@ -110,12 +111,12 @@ are reported by certfuzz's tolerant reader when it reads the certificate back; `
 
 ### The label families
 
-About 210 label ids exist, in three namespaces:
+About 230 label ids exist, in three namespaces:
 
 | Namespace | What breaks | Examples |
 |---|---|---|
 | `asn1.*` (about 55) | X.690 / X.680: framing, lengths, tags and the content of universal types | `asn1.length.indefinite`, `asn1.tag.high-form-low-number`, `asn1.time.lowercase-z`, `asn1.string.utf8-overlong`, `asn1.order.set-of-unsorted` |
-| `pki.*` (about 90) | RFC 5280 and related RFCs, on one certificate | `pki.extension.duplicate`, `pki.basic-constraints.ca-false-explicit`, `pki.san.dns-not-ia5`, `pki.signature.stale` |
+| `pki.*` (about 110) | RFC 5280 and related RFCs, on one certificate | `pki.extension.duplicate`, `pki.basic-constraints.ca-false-explicit`, `pki.san.dns-not-ia5`, `pki.signature.stale` |
 | `pki.chain.*` (26 of the above) | RFC 5280 section 6 and the shape of the graph | `pki.chain.expired`, `pki.chain.path-len-exceeded`, `pki.chain.decoy-ca`, `pki.chain.cross-signed` |
 | `br.*` (about 65) | CA/Browser Forum Baseline Requirements 2.3.1 | `br.leaf.*`, `br.ca.key-usage-bits`, `br.key.algorithm-encoding` |
 

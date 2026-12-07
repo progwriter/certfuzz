@@ -95,7 +95,8 @@
 //!   still accept, so none of them says the signature does not verify;
 //!   and the encodings of the subject's key (`spki_form`: ECDSA points and
 //!   parameters, `pki.spki.ec-*`, and RSA moduli and exponents,
-//!   `pki.spki.rsa-*`), which carry the key family of the subject
+//!   `pki.spki.rsa-*`, and the length of an Ed25519 or ML-DSA key,
+//!   `pki.spki.{ed25519,ml-dsa}-bad-length`), which carry the key family of the subject
 //!   ([`SubjectKey`]) beside that of the issuer;
 //! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,
 //!   DER, labels) and [`Rfc5280`], which generates conforming v3

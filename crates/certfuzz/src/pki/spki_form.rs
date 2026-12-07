@@ -24,9 +24,11 @@
 use super::ViolationError;
 #[cfg(feature = "ec")]
 use super::algorithm::Curve;
+use super::algorithm::{Level, PublicKeyAlgorithm, public_key_algorithm};
 use super::catalog::restore_aki;
 use super::generate::CertParts;
 use super::int_form::{integer_with, negative, padded, positive, two_integers};
+use super::tbs_view::der;
 use crate::asn1::{
     Body, EncodeLimits, Label, LabelKind, Node, Visibility, bit_string, encode, sequence,
 };
@@ -142,6 +144,30 @@ pub(super) const RSA_EXPONENT_ONE: Label = Label {
     visibility: Visibility::Schema,
 };
 
+/// An Ed25519 public key that is not 32 octets: one octet short, one octet
+/// long or empty.
+///
+/// RFC 8410 section 4: "subjectPublicKey contains the byte stream of the
+/// public key". The 32 octets are RFC 8032's, which is not pinned.
+pub(super) const ED25519_BAD_LENGTH: Label = Label {
+    id: "pki.spki.ed25519-bad-length",
+    clause: &["https://www.rfc-editor.org/rfc/rfc8410#section-4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// An ML-DSA public key that is not the size of its parameter set (1312,
+/// 1952 or 2592 octets): one octet short, one octet long or empty.
+///
+/// RFC 9881 section 4: the key is `OCTET STRING (SIZE (1312))` (likewise
+/// 1952 and 2592) and "the subjectPublicKey BIT STRING contains this raw
+/// byte string encoding of the public key".
+pub(super) const ML_DSA_BAD_LENGTH: Label = Label {
+    id: "pki.spki.ml-dsa-bad-length",
+    clause: &["https://www.rfc-editor.org/rfc/rfc9881#section-4"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 /// The algorithm and the subjectPublicKey of `spki`.
 fn key_nodes(spki: &mut Node) -> Result<(&mut Node, &mut Node), ViolationError> {
     let Body::Constructed(children) = &mut spki.body else {
@@ -175,9 +201,6 @@ fn set_key(parts: &mut CertParts, octets: &[u8], label: Label) -> Result<(), Vio
 /// SEC1 octets `04 || X || Y`, whatever form the key has.
 #[cfg(feature = "ec")]
 fn ec_key(parts: &mut CertParts) -> Result<(Curve, Vec<u8>), ViolationError> {
-    use super::algorithm::{PublicKeyAlgorithm, public_key_algorithm};
-    use super::tbs_view::der;
-
     let (algorithm, key) = key_nodes(&mut parts.tbs.spki)?;
     let algorithm = der(algorithm).ok_or(ViolationError::NotApplicable)?;
     let curve = [Curve::P256, Curve::P384, Curve::P521]
@@ -320,11 +343,55 @@ pub(super) fn ec_implicit_curve(
     }
 }
 
+/// The subject's key one octet short, one octet long (a zero) or empty,
+/// if its algorithm is one of `algorithms`.
+fn bad_length(
+    parts: &mut CertParts,
+    tc: &mut TestCase,
+    algorithms: &[PublicKeyAlgorithm],
+    label: Label,
+) -> Result<(), ViolationError> {
+    let form = integers(0..=2).draw(tc)?;
+    let (algorithm, key) = key_nodes(&mut parts.tbs.spki)?;
+    if !algorithms
+        .iter()
+        .any(|a| der(algorithm) == der(&public_key_algorithm(*a)))
+    {
+        return Err(ViolationError::NotApplicable);
+    }
+    let mut octets = key_octets(key)?.to_vec();
+    match form {
+        0 => drop(octets.pop()),
+        1 => octets.push(0),
+        _ => octets.clear(),
+    }
+    set_key(parts, &octets, label)
+}
+
+/// An Ed25519 key of 31, 33 or 0 octets.
+pub(super) fn ed25519_bad_length(
+    parts: &mut CertParts,
+    tc: &mut TestCase,
+) -> Result<(), ViolationError> {
+    bad_length(
+        parts,
+        tc,
+        &[PublicKeyAlgorithm::Ed25519],
+        ED25519_BAD_LENGTH,
+    )
+}
+
+/// An ML-DSA key one octet off the size of its parameter set, or empty.
+pub(super) fn ml_dsa_bad_length(
+    parts: &mut CertParts,
+    tc: &mut TestCase,
+) -> Result<(), ViolationError> {
+    let levels = [Level::L44, Level::L65, Level::L87].map(PublicKeyAlgorithm::MlDsa);
+    bad_length(parts, tc, &levels, ML_DSA_BAD_LENGTH)
+}
+
 /// The modulus and the exponent of the subject's RSA key as magnitudes.
 fn rsa_key(parts: &mut CertParts) -> Result<[Vec<u8>; 2], ViolationError> {
-    use super::algorithm::{PublicKeyAlgorithm, public_key_algorithm};
-    use super::tbs_view::der;
-
     let (algorithm, key) = key_nodes(&mut parts.tbs.spki)?;
     if der(algorithm) != der(&public_key_algorithm(PublicKeyAlgorithm::Rsa)) {
         return Err(ViolationError::NotApplicable);
@@ -1008,5 +1075,126 @@ mod rsa_tests {
         assert_eq!(increment(&[0xff]), [0x01, 0x00]);
         assert_eq!(decrement(&[0x01, 0x00]), [0xff]);
         assert_eq!(decrement(&[0x03]), [0x02]);
+    }
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod length_tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::asn1::{Limits, parse};
+    use crate::engine::Budget;
+    use crate::pki::catalog;
+    use crate::pki::keys::{KeyKind, KeyPool};
+    use crate::pki::profile::{Case, Profile, Rfc5280, Violations};
+    use crate::pki::tbs_view::fields;
+
+    fn index_of(label: Label) -> usize {
+        catalog()
+            .iter()
+            .position(|e| e.label == label)
+            .expect("in the catalog")
+    }
+
+    fn generate(kind: KeyKind, violations: Violations, seed: u64, pool: &KeyPool) -> Case {
+        Rfc5280::new(kind)
+            .with_violations(violations)
+            .generate(&mut TestCase::random(seed, Budget::default()), pool)
+            .expect("generates")
+    }
+
+    /// The count of octets of the subject's key and the labels of `case`.
+    fn key_length(case: &Case) -> (usize, BTreeSet<&'static str>) {
+        let tree = parse(&case.der, Limits::default())
+            .expect("parses")
+            .to_node()
+            .expect("one root");
+        let Body::Constructed(children) = &tree.body else {
+            panic!("a SEQUENCE");
+        };
+        let tbs = &children[0];
+        let Body::Constructed(tbs_fields) = &tbs.body else {
+            panic!("a SEQUENCE");
+        };
+        let Body::Constructed(spki) = &tbs_fields[fields(tbs).expect("fields").subject + 1].body
+        else {
+            panic!("a SEQUENCE");
+        };
+        let octets = key_octets(&spki[1]).expect("a BIT STRING").len();
+        let labels = case.labels.iter().map(|(_, l)| l.id).collect();
+        (octets, labels)
+    }
+
+    fn each_length(kind: KeyKind, label: Label, size: usize) {
+        //= https://www.rfc-editor.org/rfc/rfc8410#section-4
+        //= type=test
+        //# subjectPublicKey contains the byte stream of the public key.  The
+        //# algorithms defined in this document always encode the public key
+        //# as an exact multiple of 8 bits.
+        //= https://www.rfc-editor.org/rfc/rfc9881#section-4
+        //= type=test
+        //# Algorithm 22 in Section 7.2 of [FIPS204] defines the raw byte string
+        //# encoding of an ML-DSA public key.  When used in a
+        //# SubjectPublicKeyInfo type, the subjectPublicKey BIT STRING contains
+        //# this raw byte string encoding of the public key.
+        let pool = KeyPool::new(1);
+        let (conforming, labels) = key_length(&generate(kind, Violations::Never, 3, &pool));
+        assert_eq!((conforming, labels.len()), (size, 0));
+        let mut lengths = BTreeSet::new();
+        for seed in 0..200 {
+            let case = generate(kind, Violations::Entry(index_of(label)), seed, &pool);
+            let (length, labels) = key_length(&case);
+            assert_eq!(labels, BTreeSet::from([label.id]));
+            assert!([size - 1, size + 1, 0].contains(&length), "{length}");
+            lengths.insert(length);
+        }
+        assert_eq!(lengths.len(), 3, "{lengths:?}");
+    }
+
+    #[test]
+    fn an_ed25519_key_is_one_octet_off_or_empty_and_carries_exactly_its_label() {
+        each_length(KeyKind::Ed25519, ED25519_BAD_LENGTH, 32);
+    }
+
+    #[test]
+    #[cfg(feature = "ml-dsa")]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+    fn an_ml_dsa_key_is_one_octet_off_or_empty_and_carries_exactly_its_label() {
+        use crate::pki::algorithm::Level;
+
+        for (level, size) in [(Level::L44, 1312), (Level::L65, 1952), (Level::L87, 2592)] {
+            each_length(KeyKind::MlDsa(level), ML_DSA_BAD_LENGTH, size);
+        }
+    }
+
+    #[test]
+    fn a_length_entry_does_not_apply_to_another_kind_of_subject() {
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ed25519;
+        let entry = catalog()[index_of(ML_DSA_BAD_LENGTH)];
+        assert!(!entry.subject.fits(kind));
+        let mut tc = TestCase::random(1, Budget::default());
+        let parts = crate::pki::generate::tbs_parts(&pool, kind, (kind, 0))
+            .draw(&mut tc)
+            .expect("draws");
+        assert!(entry.build(&mut tc, &pool, kind, parts).is_err());
+    }
+
+    #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+    fn random_draws_reach_the_length_violation_of_an_ed25519_key() {
+        let pool = KeyPool::new(1);
+        let hits = (0..3000)
+            .filter(|seed| {
+                let mut tc = TestCase::random(*seed, Budget::default());
+                Rfc5280::new(KeyKind::Ed25519)
+                    .with_violations(Violations::Random)
+                    .generate(&mut tc, &pool)
+                    .is_ok_and(|case| case.labels.iter().any(|(_, l)| *l == ED25519_BAD_LENGTH))
+            })
+            .count();
+        eprintln!("ed25519-bad-length {hits} of 3000");
+        assert!(hits >= 3, "{hits}");
     }
 }

@@ -1489,6 +1489,16 @@ static CATALOG: &[CatalogEntry] = &[
         SubjectKey::Rsa,
         spki_form::rsa_exponent_one,
     ),
+    keyed_subject(
+        spki_form::ED25519_BAD_LENGTH,
+        SubjectKey::Ed25519,
+        spki_form::ed25519_bad_length,
+    ),
+    keyed_subject(
+        spki_form::ML_DSA_BAD_LENGTH,
+        SubjectKey::MlDsa,
+        spki_form::ml_dsa_bad_length,
+    ),
 ];
 
 /// A CA with one permitted subtree of `base`, changed by `change`.

@@ -800,6 +800,8 @@ mod tests {
                 "pki.spki.rsa-padded-modulus",
                 "pki.spki.rsa-even-exponent",
                 "pki.spki.rsa-exponent-one",
+                "pki.spki.ed25519-bad-length",
+                "pki.spki.ml-dsa-bad-length",
             ]
         );
     }
