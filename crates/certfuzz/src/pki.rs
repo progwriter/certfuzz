@@ -94,7 +94,8 @@
 //!   signature, `pki.signature.rsa-length`), which a lenient verifier may
 //!   still accept, so none of them says the signature does not verify;
 //!   and the encodings of the subject's key (`spki_form`: ECDSA points and
-//!   parameters, `pki.spki.ec-*`), which carry the key family of the subject
+//!   parameters, `pki.spki.ec-*`, and RSA moduli and exponents,
+//!   `pki.spki.rsa-*`), which carry the key family of the subject
 //!   ([`SubjectKey`]) beside that of the issuer;
 //! - the [`Profile`] trait, [`Case`] (version, profile, pool seed, choices,
 //!   DER, labels) and [`Rfc5280`], which generates conforming v3
@@ -160,6 +161,7 @@ mod encoding;
 mod extensions;
 pub mod generate;
 mod inhibit_any_policy;
+mod int_form;
 mod key_id;
 mod keys;
 #[cfg(feature = "ml-dsa")]

@@ -447,6 +447,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc6818
     TEXT[implementation,test]: MUST NOT encode explicitText as IA5String.
 
 SPECIFICATION: https://www.rfc-editor.org/rfc/rfc8017
+  SECTION: [RSA Public Key](#section-3.1)
+    TEXT[test]: the RSA modulus, a positive integer
+    TEXT[test]:    public exponent e is an integer between 3 and n - 1 satisfying
+    TEXT[test]:    GCD(e,\lambda(n)) = 1, where \lambda(n) = LCM(r_1 - 1, ..., r_u - 1).
+
   SECTION: [Signature Generation Operation](#section-8.1.1)
     TEXT[implementation,test]:           c.  Convert the signature representative s to a signature S of
     TEXT[implementation,test]:               length k octets (see Section 4.1):

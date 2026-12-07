@@ -1469,6 +1469,26 @@ static CATALOG: &[CatalogEntry] = &[
         SubjectKey::Ecdsa,
         spki_form::ec_implicit_curve,
     ),
+    keyed_subject(
+        spki_form::RSA_NEGATIVE_MODULUS,
+        SubjectKey::Rsa,
+        spki_form::rsa_negative_modulus,
+    ),
+    keyed_subject(
+        spki_form::RSA_PADDED_MODULUS,
+        SubjectKey::Rsa,
+        spki_form::rsa_padded_modulus,
+    ),
+    keyed_subject(
+        spki_form::RSA_EVEN_EXPONENT,
+        SubjectKey::Rsa,
+        spki_form::rsa_even_exponent,
+    ),
+    keyed_subject(
+        spki_form::RSA_EXPONENT_ONE,
+        SubjectKey::Rsa,
+        spki_form::rsa_exponent_one,
+    ),
 ];
 
 /// A CA with one permitted subtree of `base`, changed by `change`.

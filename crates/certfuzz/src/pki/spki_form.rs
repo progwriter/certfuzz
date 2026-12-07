@@ -24,15 +24,13 @@
 use super::ViolationError;
 #[cfg(feature = "ec")]
 use super::algorithm::Curve;
-#[cfg(feature = "ec")]
 use super::catalog::restore_aki;
 use super::generate::CertParts;
-#[cfg(feature = "ec")]
-use crate::asn1::{Body, Node, bit_string};
-use crate::asn1::{Label, LabelKind, Visibility};
-use crate::engine::TestCase;
-#[cfg(feature = "ec")]
-use crate::engine::{Generator, integers};
+use super::int_form::{integer_with, negative, padded, positive, two_integers};
+use crate::asn1::{
+    Body, EncodeLimits, Label, LabelKind, Node, Visibility, bit_string, encode, sequence,
+};
+use crate::engine::{Generator, TestCase, booleans, integers};
 
 /// The hybrid form of an ECDSA point, whose first octet is 6 or 7.
 ///
@@ -102,8 +100,49 @@ pub(super) const EC_IMPLICIT_CURVE: Label = Label {
     visibility: Visibility::Schema,
 };
 
+/// An RSA modulus that is a negative INTEGER: the zero octet that keeps it
+/// positive is left out, or the value is the modulus negated.
+///
+/// RFC 8017 3.1: "n the RSA modulus, a positive integer". The contents
+/// without the zero octet, read as unsigned, are the modulus, which a parser
+/// that does so accepts.
+pub(super) const RSA_NEGATIVE_MODULUS: Label = Label {
+    id: "pki.spki.rsa-negative-modulus",
+    clause: &["https://www.rfc-editor.org/rfc/rfc8017#section-3.1"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// An RSA modulus with one or two redundant leading zero octets, which is not
+/// valid BER either (X.690 8.3.2) and is no encoding of the RSAPublicKey of
+/// RFC 8017 A.1.1.
+pub(super) const RSA_PADDED_MODULUS: Label = Label {
+    id: "pki.spki.rsa-padded-modulus",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc8017#appendix-A.1.1",
+        ".duvet/specifications/itu/x690.md#8-3-2",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// An RSA public exponent that is even: e + 1, 2 or n - 1.
+///
+/// RFC 8017 3.1: e is "an integer between 3 and n - 1 satisfying GCD(e,
+/// lambda(n)) = 1", and lambda(n) of a product of odd primes is even.
+pub(super) const RSA_EVEN_EXPONENT: Label = Label {
+    id: "pki.spki.rsa-even-exponent",
+    clause: &["https://www.rfc-editor.org/rfc/rfc8017#section-3.1"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// An RSA public exponent of 1, below the 3 of RFC 8017 3.1.
+pub(super) const RSA_EXPONENT_ONE: Label = Label {
+    id: "pki.spki.rsa-exponent-one",
+    clause: &["https://www.rfc-editor.org/rfc/rfc8017#section-3.1"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 /// The algorithm and the subjectPublicKey of `spki`.
-#[cfg(feature = "ec")]
 fn key_nodes(spki: &mut Node) -> Result<(&mut Node, &mut Node), ViolationError> {
     let Body::Constructed(children) = &mut spki.body else {
         return Err(ViolationError::NotApplicable);
@@ -115,7 +154,6 @@ fn key_nodes(spki: &mut Node) -> Result<(&mut Node, &mut Node), ViolationError> 
 }
 
 /// The octets of the BIT STRING `key`, without the count of unused bits.
-#[cfg(feature = "ec")]
 fn key_octets(key: &Node) -> Result<&[u8], ViolationError> {
     match &key.body {
         Body::Primitive(contents) => contents.get(1..).ok_or(ViolationError::NotApplicable),
@@ -125,7 +163,6 @@ fn key_octets(key: &Node) -> Result<&[u8], ViolationError> {
 
 /// Replaces the subjectPublicKey of the subject with a BIT STRING of
 /// `octets` that carries `label`.
-#[cfg(feature = "ec")]
 fn set_key(parts: &mut CertParts, octets: &[u8], label: Label) -> Result<(), ViolationError> {
     let (_, key) = key_nodes(&mut parts.tbs.spki)?;
     let mut edited = bit_string(octets, 0);
@@ -281,6 +318,108 @@ pub(super) fn ec_implicit_curve(
         let _ = parts;
         Err(ViolationError::NotApplicable)
     }
+}
+
+/// The modulus and the exponent of the subject's RSA key as magnitudes.
+fn rsa_key(parts: &mut CertParts) -> Result<[Vec<u8>; 2], ViolationError> {
+    use super::algorithm::{PublicKeyAlgorithm, public_key_algorithm};
+    use super::tbs_view::der;
+
+    let (algorithm, key) = key_nodes(&mut parts.tbs.spki)?;
+    if der(algorithm) != der(&public_key_algorithm(PublicKeyAlgorithm::Rsa)) {
+        return Err(ViolationError::NotApplicable);
+    }
+    two_integers(key_octets(key)?)
+}
+
+/// Replaces the RSAPublicKey of the subject with the SEQUENCE of two
+/// INTEGERs that `change` makes of the modulus and the exponent.
+fn edit_rsa(
+    parts: &mut CertParts,
+    label: Label,
+    change: impl FnOnce(&[u8], &[u8]) -> Result<[Node; 2], ViolationError>,
+) -> Result<(), ViolationError> {
+    let [modulus, exponent] = rsa_key(parts)?;
+    let key = sequence(change(&modulus, &exponent)?.into());
+    let octets = encode(&key, &EncodeLimits::default())?;
+    set_key(parts, &octets, label)
+}
+
+/// The modulus without the zero octet that makes it positive, or negated.
+pub(super) fn rsa_negative_modulus(
+    parts: &mut CertParts,
+    tc: &mut TestCase,
+) -> Result<(), ViolationError> {
+    let without_pad = booleans().draw(tc)?;
+    edit_rsa(parts, RSA_NEGATIVE_MODULUS, |n, e| {
+        Ok([negative(n, without_pad), positive(e)])
+    })
+}
+
+/// The modulus with one or two redundant zero octets in front.
+pub(super) fn rsa_padded_modulus(
+    parts: &mut CertParts,
+    tc: &mut TestCase,
+) -> Result<(), ViolationError> {
+    let extra =
+        usize::try_from(integers(1..=2).draw(tc)?).map_err(|_| ViolationError::NotApplicable)?;
+    edit_rsa(parts, RSA_PADDED_MODULUS, |n, e| {
+        Ok([padded(n, extra), positive(e)])
+    })
+}
+
+/// The exponent as e + 1, 2 or n - 1, whichever the case draws.
+pub(super) fn rsa_even_exponent(
+    parts: &mut CertParts,
+    tc: &mut TestCase,
+) -> Result<(), ViolationError> {
+    let form = integers(0..=2).draw(tc)?;
+    edit_rsa(parts, RSA_EVEN_EXPONENT, |n, e| {
+        let even = match form {
+            0 => increment(e),
+            1 => vec![2],
+            _ => decrement(n),
+        };
+        Ok([positive(n), positive(&even)])
+    })
+}
+
+/// The exponent 1.
+pub(super) fn rsa_exponent_one(
+    parts: &mut CertParts,
+    _: &mut TestCase,
+) -> Result<(), ViolationError> {
+    edit_rsa(parts, RSA_EXPONENT_ONE, |n, _| {
+        Ok([positive(n), integer_with(vec![1])])
+    })
+}
+
+/// `magnitude + 1`.
+fn increment(magnitude: &[u8]) -> Vec<u8> {
+    let mut out = magnitude.to_vec();
+    for octet in out.iter_mut().rev() {
+        let (sum, carry) = octet.overflowing_add(1);
+        *octet = sum;
+        if !carry {
+            return out;
+        }
+    }
+    out.insert(0, 1);
+    out
+}
+
+/// `magnitude - 1`, for a magnitude of at least 1, without leading zeros.
+fn decrement(magnitude: &[u8]) -> Vec<u8> {
+    let mut out = magnitude.to_vec();
+    for octet in out.iter_mut().rev() {
+        let (diff, borrow) = octet.overflowing_sub(1);
+        *octet = diff;
+        if !borrow {
+            break;
+        }
+    }
+    let zeros = out.iter().take_while(|&&b| b == 0).count();
+    out.split_off(zeros)
 }
 
 #[cfg(all(test, feature = "ec"))]
@@ -649,5 +788,225 @@ mod tests {
                 .expect("draws");
             assert!(entry.build(&mut tc, &pool, kind, parts).is_err());
         }
+    }
+}
+
+#[cfg(all(test, feature = "rsa"))]
+mod rsa_tests {
+    use std::collections::BTreeSet;
+
+    use ::rsa::BoxedUint;
+
+    use super::*;
+    use crate::asn1::{DerVerdict, Limits, parse};
+    use crate::engine::Budget;
+    use crate::pki::catalog;
+    use crate::pki::keys::{KeyKind, KeyPool};
+    use crate::pki::profile::{Case, Profile, Rfc5280, Violations};
+    use crate::pki::tbs_view::fields;
+
+    const KIND: KeyKind = KeyKind::Rsa(2048);
+
+    fn index_of(label: Label) -> usize {
+        catalog()
+            .iter()
+            .position(|e| e.label == label)
+            .expect("in the catalog")
+    }
+
+    fn forced(pool: &KeyPool, label: Label, seed: u64) -> Case {
+        Rfc5280::new(KIND)
+            .with_violations(Violations::Entry(index_of(label)))
+            .generate(&mut TestCase::random(seed, Budget::default()), pool)
+            .expect("generates")
+    }
+
+    /// The octets of the subjectPublicKey of the subject of `case`.
+    fn key_bits(case: &Case) -> Vec<u8> {
+        let tree = parse(&case.der, Limits::default())
+            .expect("parses")
+            .to_node()
+            .expect("one root");
+        let Body::Constructed(children) = &tree.body else {
+            panic!("a SEQUENCE");
+        };
+        let tbs = &children[0];
+        let Body::Constructed(tbs_fields) = &tbs.body else {
+            panic!("a SEQUENCE");
+        };
+        let Body::Constructed(spki) = &tbs_fields[fields(tbs).expect("fields").subject + 1].body
+        else {
+            panic!("a SEQUENCE");
+        };
+        key_octets(&spki[1]).expect("a BIT STRING").to_vec()
+    }
+
+    /// The contents of the two INTEGERs of the RSAPublicKey `bits`, and what
+    /// the reader says of the encoding.
+    fn contents(bits: &[u8]) -> ([Vec<u8>; 2], DerVerdict, BTreeSet<&'static str>) {
+        let parsed = parse(bits, Limits::default()).expect("parses");
+        let root = parsed.node(parsed.roots()[0]).expect("a root");
+        let ints: Vec<Vec<u8>> = parsed
+            .children(root)
+            .iter()
+            .map(|&i| {
+                parsed
+                    .bytes(&parsed.node(i).expect("a node").contents)
+                    .to_vec()
+            })
+            .collect();
+        let facts = parsed
+            .nodes()
+            .iter()
+            .flat_map(|n| n.facts.iter().map(|l| l.id))
+            .collect();
+        (
+            [ints[0].clone(), ints[1].clone()],
+            parsed.framing_and_universal_der_verdict(),
+            facts,
+        )
+    }
+
+    fn unsigned(octets: &[u8]) -> Vec<u8> {
+        let zeros = octets.iter().take_while(|&&b| b == 0).count();
+        octets[zeros..].to_vec()
+    }
+
+    /// Whether the rsa crate accepts the key of these magnitudes.
+    fn crate_accepts(n: &[u8], e: &[u8]) -> bool {
+        let integer = |octets: &[u8]| {
+            let bits = u32::try_from(octets.len().div_ceil(8) * 64).expect("small");
+            BoxedUint::from_be_slice(octets, bits).expect("fits")
+        };
+        ::rsa::PublicKey::new(integer(n), integer(e)).is_ok()
+    }
+
+    fn own_key(pool: &KeyPool, case: &Case) -> [Vec<u8>; 2] {
+        let key = pool
+            .signer(KIND, case.subject.1)
+            .expect("a key")
+            .rsa()
+            .expect("rsa")
+            .public_key();
+        [key.modulus, key.exponent]
+    }
+
+    #[test]
+    fn each_rsa_form_carries_exactly_its_label_and_the_key_reads_as_claimed() {
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-3.1
+        //= type=test
+        //# the RSA modulus, a positive integer
+        //= https://www.rfc-editor.org/rfc/rfc8017#section-3.1
+        //= type=test
+        //# public exponent e is an integer between 3 and n - 1 satisfying
+        //# GCD(e,\lambda(n)) = 1, where \lambda(n) = LCM(r_1 - 1, ..., r_u - 1).
+        //= https://www.rfc-editor.org/rfc/rfc8017#appendix-A.1.1
+        //= type=test
+        //# RSAPublicKey ::= SEQUENCE {
+        //#     modulus           INTEGER,  -- n
+        //#     publicExponent    INTEGER   -- e
+        //# }
+        let pool = KeyPool::new(1);
+        let (mut dropped, mut negated, mut exponents) = (0, 0, BTreeSet::new());
+        for seed in 0..16 {
+            for label in [
+                RSA_NEGATIVE_MODULUS,
+                RSA_PADDED_MODULUS,
+                RSA_EVEN_EXPONENT,
+                RSA_EXPONENT_ONE,
+            ] {
+                let case = forced(&pool, label, seed);
+                let at = format!("{} seed {seed}", label.id);
+                let ids: BTreeSet<&str> = case.labels.iter().map(|(_, l)| l.id).collect();
+                assert_eq!(ids, BTreeSet::from([label.id]), "{at}");
+                let [n, e] = own_key(&pool, &case);
+                assert!(crate_accepts(&n, &e), "the unedited key is accepted");
+                let ([n_octets, e_octets], verdict, facts) = contents(&key_bits(&case));
+                match label.id {
+                    "pki.spki.rsa-negative-modulus" => {
+                        assert_eq!(verdict, DerVerdict::Der, "{at}");
+                        assert!(n_octets[0] & 0x80 != 0, "{at}");
+                        assert_eq!(unsigned(&e_octets), e);
+                        if unsigned(&n_octets) == n {
+                            dropped += 1;
+                        } else {
+                            negated += 1;
+                        }
+                    }
+                    "pki.spki.rsa-padded-modulus" => {
+                        assert_eq!(verdict, DerVerdict::NotDer, "{at}");
+                        assert!(facts.contains("asn1.integer.redundant-leading-octet"));
+                        assert_eq!(unsigned(&n_octets), n, "{at}");
+                    }
+                    "pki.spki.rsa-even-exponent" => {
+                        assert_eq!(verdict, DerVerdict::Der, "{at}");
+                        let even = unsigned(&e_octets);
+                        assert_eq!(even.last().expect("an octet") & 1, 0, "{at}");
+                        assert!(!crate_accepts(&n, &even), "{at}");
+                        exponents.insert(even.len().min(4));
+                    }
+                    _ => {
+                        assert_eq!(e_octets, [1], "{at}");
+                        assert!(!crate_accepts(&n, &e_octets), "{at}");
+                        assert_eq!(unsigned(&n_octets), n);
+                    }
+                }
+            }
+        }
+        assert!(dropped > 0 && negated > 0, "{dropped} {negated}");
+        assert_eq!(exponents.len(), 3, "{exponents:?}");
+    }
+
+    #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+    fn random_draws_reach_every_rsa_form() {
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(KIND).with_violations(Violations::Random);
+        let mut counts = std::collections::BTreeMap::new();
+        for seed in 0..3000 {
+            let Ok(case) = profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+            else {
+                continue;
+            };
+            for (_, label) in &case.labels {
+                *counts.entry(label.id).or_insert(0usize) += 1;
+            }
+        }
+        for label in [
+            RSA_NEGATIVE_MODULUS,
+            RSA_PADDED_MODULUS,
+            RSA_EVEN_EXPONENT,
+            RSA_EXPONENT_ONE,
+        ] {
+            assert!(
+                counts.get(label.id).is_some_and(|n| *n >= 3),
+                "{}",
+                label.id
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ed25519")]
+    fn an_rsa_entry_does_not_apply_to_another_kind_of_subject() {
+        let pool = KeyPool::new(1);
+        let kind = KeyKind::Ed25519;
+        for label in [RSA_NEGATIVE_MODULUS, RSA_EXPONENT_ONE] {
+            let entry = catalog()[index_of(label)];
+            assert!(!entry.subject.fits(kind));
+            let mut tc = TestCase::random(1, Budget::default());
+            let parts = crate::pki::generate::tbs_parts(&pool, kind, (kind, 0))
+                .draw(&mut tc)
+                .expect("draws");
+            assert!(entry.build(&mut tc, &pool, kind, parts).is_err());
+        }
+    }
+
+    #[test]
+    fn the_helpers_do_arithmetic_on_octets() {
+        assert_eq!(increment(&[0x01, 0x00, 0x01]), [0x01, 0x00, 0x02]);
+        assert_eq!(increment(&[0xff]), [0x01, 0x00]);
+        assert_eq!(decrement(&[0x01, 0x00]), [0xff]);
+        assert_eq!(decrement(&[0x03]), [0x02]);
     }
 }

@@ -796,6 +796,10 @@ mod tests {
                 "pki.spki.ec-bad-length",
                 "pki.spki.ec-specified-curve",
                 "pki.spki.ec-implicit-curve",
+                "pki.spki.rsa-negative-modulus",
+                "pki.spki.rsa-padded-modulus",
+                "pki.spki.rsa-even-exponent",
+                "pki.spki.rsa-exponent-one",
             ]
         );
     }
