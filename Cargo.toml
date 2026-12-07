@@ -11,6 +11,9 @@ edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.98"
 authors = ["Victor Heorhiadi"]
+repository = "https://github.com/progwriter/certfuzz"
+keywords = ["x509", "asn1", "fuzzing", "differential-testing", "pki"]
+categories = ["development-tools::testing", "cryptography", "encoding"]
 
 [workspace.lints.rust]
 unsafe_code = "deny"

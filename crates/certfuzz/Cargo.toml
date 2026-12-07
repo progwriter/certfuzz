@@ -9,6 +9,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+# docs.rs documents every key family and the subprocess driver.
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["cli", "ed25519"]
