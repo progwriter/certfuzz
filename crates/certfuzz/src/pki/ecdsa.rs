@@ -93,6 +93,19 @@ fn scalar_width(curve: Curve) -> usize {
     }
 }
 
+/// The order `n` of the group of `curve`, as big-endian octets without
+/// leading zeros: a signature integer below it is in range.
+pub(super) fn group_order(curve: Curve) -> Vec<u8> {
+    use p256::elliptic_curve::Curve as _;
+    let octets = match curve {
+        Curve::P256 => p256::NistP256::ORDER.to_be_bytes().as_ref().to_vec(),
+        Curve::P384 => p384::NistP384::ORDER.to_be_bytes().as_ref().to_vec(),
+        Curve::P521 => p521::NistP521::ORDER.to_be_bytes().as_ref().to_vec(),
+    };
+    let zeros = octets.iter().take_while(|&&b| b == 0).count();
+    octets.get(zeros..).unwrap_or_default().to_vec()
+}
+
 /// The hash that goes with `curve` (BR 7.1.3.2.2): SHA-256 for P-256,
 /// SHA-384 for P-384, SHA-512 for P-521.
 pub(super) fn curve_hash(curve: Curve) -> Hash {

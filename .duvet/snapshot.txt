@@ -4,6 +4,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc3279
     TEXT[implementation,test]:               r       INTEGER,
     TEXT[implementation,test]:               s       INTEGER  }
 
+  SECTION: [ECDSA Signature Algorithm](#section-2.2.3)
+    TEXT[test]:    When signing, the ECDSA algorithm generates two values.  These values
+    TEXT[test]:    are commonly referred to as r and s.  To easily transfer these two
+    TEXT[test]:    values as one signature, they MUST be ASN.1 encoded using the
+    TEXT[test]:    following ASN.1 structure:
+
   SECTION: [DSA Signature Keys](#section-2.3.2)
     TEXT[implementation,test]: When
     TEXT[implementation,test]:    omitted, the parameters component MUST be omitted entirely.  That is,

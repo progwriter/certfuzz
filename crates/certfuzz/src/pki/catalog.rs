@@ -48,6 +48,7 @@ use super::policies::{
     UserNotice,
 };
 use super::serial::SerialViolation;
+use super::signature_form;
 use super::signer::{KeySigner, SignedWith, Signer};
 use super::tbs_view::{basic_constraints, der, extension_flags};
 use super::time::{Time, TimeViolation};
@@ -1307,6 +1308,37 @@ static CATALOG: &[CatalogEntry] = &[
                 Err(ViolationError::NotApplicable)
             }
         },
+    ),
+    // The value of the signature, edited after signing.
+    keyed(
+        signature_form::ECDSA_NON_MINIMAL,
+        KeyFamily::Ecdsa,
+        signature_form::ecdsa_non_minimal,
+    ),
+    keyed(
+        signature_form::ECDSA_NEGATIVE,
+        KeyFamily::Ecdsa,
+        signature_form::ecdsa_negative,
+    ),
+    keyed(
+        signature_form::ECDSA_ZERO,
+        KeyFamily::Ecdsa,
+        signature_form::ecdsa_zero,
+    ),
+    keyed(
+        signature_form::ECDSA_OUT_OF_RANGE,
+        KeyFamily::Ecdsa,
+        signature_form::ecdsa_out_of_range,
+    ),
+    keyed(
+        signature_form::ECDSA_BER,
+        KeyFamily::Ecdsa,
+        signature_form::ecdsa_ber,
+    ),
+    keyed(
+        signature_form::ECDSA_TRAILING,
+        KeyFamily::Ecdsa,
+        signature_form::ecdsa_trailing,
     ),
 ];
 

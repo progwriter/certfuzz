@@ -19,8 +19,12 @@
 //! model cannot follow are not drawn: those that change the leaf's
 //! subjectAltName (the peer name and the name constraints are checked
 //! against it), that write an authorityKeyIdentifier the issuer does not
-//! have, that add name constraints the leaf's names may break, and an empty
-//! permittedSubtrees, which validators read differently. Nor are the
+//! have, that add name constraints the leaf's names may break, an empty
+//! permittedSubtrees, which validators read differently, and those that
+//! edit the value of the signature (the forms of an ECDSA-Sig-Value),
+//! several of which verify under a lenient decoder, so that whether a
+//! validator reaches the certificate depends on its decoder and not on the
+//! model. Nor are the
 //! encoding deviations of strings and an empty Extensions SEQUENCE, whose
 //! decoded value a reader that accepts them takes differently (a character
 //! more in a name, no extensions at all), a SET OF of a name emitted out of
@@ -777,6 +781,12 @@ mod tests {
                 "pki.name-constraints.minimum-zero-explicit",
                 "pki.name-constraints.minimum-non-zero",
                 "pki.name-constraints.maximum-present",
+                "pki.signature.ecdsa-non-minimal",
+                "pki.signature.ecdsa-negative",
+                "pki.signature.ecdsa-zero",
+                "pki.signature.ecdsa-out-of-range",
+                "pki.signature.ecdsa-ber",
+                "pki.signature.ecdsa-trailing",
             ]
         );
     }
