@@ -27,6 +27,38 @@ pub(super) const EMPTY_SUBJECT_CA: Label = Label {
     visibility: Visibility::Schema,
 };
 
+/// `ValidDer`: the string is valid whatever it holds; the rule broken is
+/// the syntax of `X520countryName`, `PrintableString (SIZE (2))`.
+pub(super) const COUNTRY_SYNTAX: Label = Label {
+    id: "pki.name.country-syntax",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// `InvalidBer`, as `asn1.string.outside-alphabet`, which the same node
+/// carries and the reader reports: a PrintableString holds the characters
+/// of X.680 Table 10 only. The `pki` label says where a CA gets it wrong,
+/// in the value of an attribute of a name, which RFC 5280 4.1.2.6 asks to
+/// be a PrintableString or a UTF8String.
+pub(super) const PRINTABLE_OUTSIDE_ALPHABET: Label = Label {
+    id: "pki.name.printable-outside-alphabet",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6",
+        ".duvet/specifications/itu/x680.md#41-4",
+    ],
+    kind: LabelKind::InvalidBer,
+    visibility: Visibility::Schema,
+};
+/// `ValidDer`: 4.1.2.6 permits the emailAddress attribute in a subject
+/// ("deprecated but permitted") next to an rfc822Name; what it forbids is
+/// describing an electronic mail address with the attribute alone.
+pub(super) const EMAIL_WITHOUT_RFC822_NAME: Label = Label {
+    id: "pki.name.email-without-rfc822-name",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 pub(crate) const EMPTY_RDN: Label = Label {
     id: "pki.name.empty-rdn",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"],
@@ -185,6 +217,34 @@ impl Name {
         let mut children: Vec<Node> = self.0.iter().map(Rdn::to_node).collect();
         children.insert(at, empty);
         Ok(sequence(children))
+    }
+}
+
+impl Name {
+    /// The RDNSequence, with `labels` on the value of the first attribute
+    /// of the RDN at index `at`.
+    ///
+    /// # Errors
+    ///
+    /// [`ViolationError::NotApplicable`] if there is no such RDN.
+    pub fn to_node_with_labels(&self, at: usize, labels: &[Label]) -> Result<Node, ViolationError> {
+        let mut node = self.to_node();
+        let Body::Constructed(rdns) = &mut node.body else {
+            return Err(ViolationError::NotApplicable);
+        };
+        let value = rdns
+            .get_mut(at)
+            .and_then(|rdn| match &mut rdn.body {
+                Body::Constructed(attributes) => attributes.first_mut(),
+                _ => None,
+            })
+            .and_then(|attribute| match &mut attribute.body {
+                Body::Constructed(parts) => parts.get_mut(1),
+                _ => None,
+            })
+            .ok_or(ViolationError::NotApplicable)?;
+        value.content_labels.extend_from_slice(labels);
+        Ok(node)
     }
 }
 

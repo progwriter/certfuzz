@@ -40,7 +40,7 @@ use super::key_id::{
     SubjectKeyIdentifierViolation, key_identifier, same_public_key,
 };
 use super::keys::{KeyKind, KeyPool};
-use super::name::{Attribute, Name, Rdn, empty_issuer};
+use super::name::{Attribute, Name, Rdn, StringType, empty_issuer};
 use super::name_constraints::{GeneralSubtree, NameConstraints, NameConstraintsViolation};
 use super::oid::{self, Arcs};
 use super::policies::{
@@ -56,8 +56,8 @@ use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
 use super::{name_constraints as nc, policies, serial, time};
 use crate::asn1::{
-    Body, CivilTime, Label, Node, Path, TimeKind, decode_time, octet_string, oid as oid_node,
-    sequence,
+    Body, CivilTime, Label, Node, Path, StringDeviation, TimeKind, decode_time, octet_string,
+    oid as oid_node, sequence,
 };
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers, map, weighted};
 
@@ -1512,7 +1512,57 @@ static CATALOG: &[CatalogEntry] = &[
         // CA is the only rule the certificate breaks.
         set(p, &names_of(vec![GeneralName::dns("a")]).to_extension(true))
     }),
+    parts(name::COUNTRY_SYNTAX, TBS, |p, tc| {
+        // One or three letters, a UTF8String, nothing. Two characters that
+        // are not both letters, such as "U1", are a PrintableString of the
+        // right size and break no rule of 4.1.2.6 or A.1.
+        let (string_type, value) = match integers(0..=3).draw(tc)? {
+            0 => (StringType::Printable, "U"),
+            1 => (StringType::Printable, "USA"),
+            2 => (StringType::Utf8, "US"),
+            _ => (StringType::Printable, ""),
+        };
+        let country = Attribute::with_type(oid::COUNTRY_NAME, string_type, value);
+        subject_with(p, tc, country, &[name::COUNTRY_SYNTAX])
+    }),
+    parts(name::PRINTABLE_OUTSIDE_ALPHABET, TBS, |p, tc| {
+        // The characters a CA lets through most often: the at sign (an
+        // email address), the underscore, the asterisk (a wildcard) and the
+        // ampersand, and the two octets of a non-ASCII character.
+        let outside = ["@", "_", "*", "&", "\u{e9}"];
+        let at = usize::try_from(integers(0..=4).draw(tc)?)
+            .map_err(|_| ViolationError::NotApplicable)?;
+        let value = format!(
+            "a{}b",
+            outside.get(at).ok_or(ViolationError::NotApplicable)?
+        );
+        let name = Attribute::with_type(oid::COMMON_NAME, StringType::Printable, &value);
+        let labels = [
+            name::PRINTABLE_OUTSIDE_ALPHABET,
+            StringDeviation::OutsideAlphabet.label(),
+        ];
+        subject_with(p, tc, name, &labels)
+    }),
+    parts(name::EMAIL_WITHOUT_RFC822_NAME, TBS, |p, tc| {
+        let email = Attribute::new(oid::EMAIL_ADDRESS, "a@example.com");
+        remove(p, oid::SUBJECT_ALT_NAME);
+        subject_with(p, tc, email, &[name::EMAIL_WITHOUT_RFC822_NAME])
+    }),
 ];
+
+/// The subject of the parts replaced by a name of the generator with
+/// `attribute` first, whose value carries `labels`.
+fn subject_with(
+    parts: &mut CertParts,
+    tc: &mut TestCase,
+    attribute: Attribute,
+    labels: &[Label],
+) -> Result<(), ViolationError> {
+    let mut name = super::generate::plain_names().draw(tc)?;
+    name.0.insert(0, Rdn::single(attribute));
+    parts.tbs.subject = name.to_node_with_labels(0, labels)?;
+    restore_aki(parts)
+}
 
 /// A CA that may carry a path length, which `violation` breaks: critical
 /// basicConstraints, a subjectKeyIdentifier and a keyUsage with keyCertSign,
@@ -1801,6 +1851,9 @@ mod tests {
         const NEW: &[&str] = &[
             "pki.basic-constraints.pathlen-negative",
             "pki.name.empty-subject-ca",
+            "pki.name.country-syntax",
+            "pki.name.printable-outside-alphabet",
+            "pki.name.email-without-rfc822-name",
         ];
 
         pub(super) fn index_of(id: &str) -> usize {
@@ -1946,6 +1999,125 @@ mod tests {
             let (_, critical) = find_extension(&extensions, oid::SUBJECT_ALT_NAME).expect("a SAN");
             assert!(critical);
             assert_eq!(ca_asserted(&extensions), Some(true));
+        }
+
+        /// The type tag, contents and attribute type of the first attribute
+        /// of the subject of `tree`.
+        fn first_subject_attribute(tree: &Node) -> (Vec<u8>, u32, Vec<u8>) {
+            let Body::Constructed(parts) = &tree.body else {
+                panic!("not a certificate");
+            };
+            let tbs = parts.first().expect("a TBS");
+            let subject = crate::pki::tbs_view::fields(tbs).expect("fields").subject;
+            let Body::Constructed(children) = &tbs.body else {
+                panic!("not a TBS");
+            };
+            let Body::Constructed(rdns) = &children.get(subject).expect("subject").body else {
+                panic!("not a name");
+            };
+            let Body::Constructed(attributes) = &rdns.first().expect("an RDN").body else {
+                panic!("not an RDN");
+            };
+            let Body::Constructed(pair) = &attributes.first().expect("an attribute").body else {
+                panic!("not an attribute");
+            };
+            let (Body::Primitive(oid), Body::Primitive(value)) = (&pair[0].body, &pair[1].body)
+            else {
+                panic!("not primitive");
+            };
+            (oid.clone(), pair[1].tag.number, value.clone())
+        }
+
+        #[test]
+        fn a_country_that_is_not_two_printable_letters_comes_first_in_the_subject() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
+            //= type=test
+            //# X520countryName ::=     PrintableString (SIZE (2))
+            let id = "pki.name.country-syntax";
+            let country = crate::asn1::oid(oid::COUNTRY_NAME);
+            let Body::Primitive(country) = &country.body else {
+                panic!("an OID is primitive");
+            };
+            let mut shapes = BTreeSet::new();
+            for seed in 0..80 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "seed {seed}");
+                let (attribute, tag, value) = first_subject_attribute(&tree(&case));
+                assert_eq!(&attribute, country);
+                let letters = value.iter().all(u8::is_ascii_alphabetic);
+                assert!(!(tag == 19 && value.len() == 2 && letters), "seed {seed}");
+                shapes.insert((tag, value.len(), letters));
+            }
+            assert_eq!(shapes.len(), 4, "{shapes:?}");
+        }
+
+        #[test]
+        fn a_printable_string_outside_its_alphabet_is_read_as_a_fact_too() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6
+            //= type=test
+            //# When encoding attribute values of type DirectoryString, conforming
+            //# CAs MUST use PrintableString or UTF8String encoding, with the
+            //# following exceptions:
+            //~ .duvet/specifications/itu/x680.md#41-4
+            //~ type=test
+            //% Table 10 lists the characters which can appear in the PrintableString type and PrintableString character abstract syntax.
+            let id = "pki.name.printable-outside-alphabet";
+            let printable = |b: &u8| b.is_ascii_alphanumeric() || b" '()+,-./:=?".contains(b);
+            let mut outside = BTreeSet::new();
+            for seed in 0..80 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                assert_eq!(
+                    claimed(&case),
+                    BTreeSet::from([id, "asn1.string.outside-alphabet"]),
+                    "seed {seed}"
+                );
+                let (_, tag, value) = first_subject_attribute(&tree(&case));
+                assert_eq!(tag, 19);
+                let bad: Vec<u8> = value.iter().copied().filter(|b| !printable(b)).collect();
+                assert!(!bad.is_empty(), "seed {seed}");
+                outside.insert(bad);
+                let parsed = parse(&case.der, Limits::default()).expect("parses");
+                let facts: BTreeSet<&str> = parsed
+                    .nodes()
+                    .iter()
+                    .flat_map(|n| n.facts.iter().map(|l| l.id))
+                    .collect();
+                assert!(
+                    facts.contains("asn1.string.outside-alphabet"),
+                    "seed {seed}"
+                );
+            }
+            assert_eq!(outside.len(), 5, "{outside:?}");
+        }
+
+        #[test]
+        fn an_email_address_attribute_comes_without_an_rfc822_name() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6
+            //= type=test
+            //# Conforming implementations generating new certificates with
+            //# electronic mail addresses MUST use the rfc822Name in the subject
+            //# alternative name extension (Section 4.2.1.6) to describe such
+            //# identities.
+            let id = "pki.name.email-without-rfc822-name";
+            let email = crate::asn1::oid(oid::EMAIL_ADDRESS);
+            let Body::Primitive(email) = &email.body else {
+                panic!("an OID is primitive");
+            };
+            let case = find(id, 0, |_| true);
+            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            let tree = tree(&case);
+            let (attribute, tag, value) = first_subject_attribute(&tree);
+            assert_eq!((&attribute, tag), (email, 22));
+            assert!(value.contains(&b'@'));
+            assert!(
+                extensions(&tree)
+                    .iter()
+                    .all(|e| extension_flags(e, oid::SUBJECT_ALT_NAME).is_none())
+            );
         }
     }
 }

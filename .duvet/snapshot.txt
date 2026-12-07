@@ -111,6 +111,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    TRUE), then the subject field MUST be populated with a non-empty
     TEXT[test]:    distinguished name matching the contents of the issuer field (Section
     TEXT[test]:    4.1.2.4) in all certificates issued by the subject CA.
+    TEXT[test]:    When encoding attribute values of type DirectoryString, conforming
+    TEXT[test]:    CAs MUST use PrintableString or UTF8String encoding, with the
+    TEXT[test]:    following exceptions:
+    TEXT[test]:    Conforming implementations generating new certificates with
+    TEXT[test]:    electronic mail addresses MUST use the rfc822Name in the subject
+    TEXT[test]:    alternative name extension (Section 4.2.1.6) to describe such
+    TEXT[test]:    identities.
 
   SECTION: [Subject Public Key Info](#section-4.1.2.7)
     TEXT[test]:    This field is used to carry the public key and identify the algorithm
@@ -392,6 +399,7 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    RFC 3490 before storage in the dNSName field.
 
   SECTION: [Explicitly Tagged Module, 1988 Syntax](#appendix-A.1)
+    TEXT[test]: X520countryName ::=     PrintableString (SIZE (2))
     TEXT[implementation,test]: ORAddress ::= SEQUENCE {
     TEXT[implementation,test]:    built-in-standard-attributes BuiltInStandardAttributes,
     TEXT[implementation,test]:    organization-name         [3] IMPLICIT OrganizationName OPTIONAL,
