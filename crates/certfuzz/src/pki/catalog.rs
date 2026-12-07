@@ -56,8 +56,8 @@ use super::time::{Time, TimeViolation};
 use super::{ViolationError, aia, alt_name, certificate, crl_dp, extensions, key_id, name};
 use super::{name_constraints as nc, policies, serial, time};
 use crate::asn1::{
-    Body, CivilTime, Label, Node, Path, StringDeviation, TimeKind, decode_time, octet_string,
-    oid as oid_node, sequence,
+    Body, CivilTime, Label, Node, Path, StringDeviation, TimeKind, decode_time, integer_u64,
+    octet_string, oid as oid_node, sequence,
 };
 use crate::engine::{Generator, Stop, TestCase, booleans, bytes, integers, map, weighted};
 
@@ -1581,6 +1581,30 @@ static CATALOG: &[CatalogEntry] = &[
             alt_name_with(p, GeneralName::uri(uri), &[alt_name::URI_RELATIVE])
         },
     ),
+    parts(certificate::UNKNOWN_VERSION, TBS, |p, tc| {
+        p.tbs.version = Version::Other(integer_u64(integers(3..=300).draw(tc)?));
+        Ok(())
+    }),
+    parts(serial::SIGN_OCTET_AT_LIMIT, TBS, |p, tc| {
+        p.tbs.serial = SerialViolation::SignOctetAtLimit.apply(&serials().draw(tc)?);
+        Ok(())
+    }),
+    parts(time::VALIDITY_REVERSED, TBS, |p, _| {
+        let (before, after) = (validity_bound(p, 0), validity_bound(p, 1));
+        let reversed = before
+            .zip(after)
+            .is_some_and(|(b, a)| instant(&b) < instant(&a));
+        let Body::Constructed(children) = &mut p.tbs.validity.body else {
+            return Err(ViolationError::NotApplicable);
+        };
+        // Swapping the two times of an ordered validity reverses it as read.
+        if !reversed || children.len() != 2 {
+            return Err(ViolationError::NotApplicable);
+        }
+        children.swap(0, 1);
+        p.tbs.validity.content_labels.push(time::VALIDITY_REVERSED);
+        Ok(())
+    }),
 ];
 
 /// A subjectAltName of `name` alone, which carries `labels`.
@@ -1902,6 +1926,9 @@ mod tests {
             "pki.san.empty-general-name",
             "pki.san.dns-space",
             "pki.san.uri-relative",
+            "pki.version.unknown",
+            "pki.serial.sign-octet-at-limit",
+            "pki.validity.reversed",
         ];
 
         pub(super) fn index_of(id: &str) -> usize {
@@ -2265,6 +2292,125 @@ mod tests {
                 forms.insert(uri);
             }
             assert_eq!(forms.len(), 4, "{forms:?}");
+        }
+
+        /// The TBSCertificate of `tree` and its children.
+        fn tbs_children(tree: &Node) -> Vec<Node> {
+            let Body::Constructed(parts) = &tree.body else {
+                panic!("not a certificate");
+            };
+            let Body::Constructed(children) = &parts.first().expect("a TBS").body else {
+                panic!("not a TBS");
+            };
+            children.clone()
+        }
+
+        #[test]
+        fn an_unknown_version_is_an_integer_above_two_and_the_check_finds_it() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1
+            //= type=test
+            //# When
+            //# extensions are used, as expected in this profile, version MUST be 3
+            //# (value is 2).
+            let id = "pki.version.unknown";
+            let mut versions = BTreeSet::new();
+            for seed in 0..40 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                let tree = tree(&case);
+                // With extensions, a version that is not 3 is a second fault.
+                let mut want = BTreeSet::from([id]);
+                if !extensions(&tree).is_empty() {
+                    want.insert("pki.version.not-v3-with-extensions");
+                }
+                assert_eq!(claimed(&case), want, "seed {seed}");
+                let found: BTreeSet<&str> = check_certificate(&tree).iter().map(|l| l.id).collect();
+                assert_eq!(found, want, "seed {seed}");
+                let Body::Constructed(wrapper) = &tbs_children(&tree)[0].body else {
+                    panic!("no version");
+                };
+                let Body::Primitive(version) = &wrapper[0].body else {
+                    panic!("not an INTEGER");
+                };
+                let value = crate::asn1::decode_integer(version).value.expect("decodes");
+                assert!(value >= 3, "seed {seed}");
+                versions.insert(value);
+            }
+            assert!(versions.len() > 10);
+            let simplest = tree(&simplest(id));
+            let Body::Constructed(wrapper) = &tbs_children(&simplest)[0].body else {
+                panic!("no version");
+            };
+            assert!(matches!(&wrapper[0].body, Body::Primitive(v) if v == &[0x03]));
+        }
+
+        #[test]
+        fn a_serial_with_a_sign_octet_at_the_limit_has_21_octets_and_is_too_long_too() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
+            //= type=test
+            //# Conforming CAs MUST NOT
+            //# use serialNumber values longer than 20 octets.
+            let id = "pki.serial.sign-octet-at-limit";
+            let mut applied = 0;
+            for seed in 0..40 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                applied += 1;
+                assert_eq!(
+                    claimed(&case),
+                    BTreeSet::from([id, "pki.serial.too-long"]),
+                    "seed {seed}"
+                );
+                let children = tbs_children(&tree(&case));
+                // The version, then the serial number.
+                let Body::Primitive(serial) = &children[1].body else {
+                    panic!("not an INTEGER");
+                };
+                assert_eq!(serial.len(), 21, "seed {seed}");
+                assert_eq!((serial[0], serial[1] & 0x80), (0, 0x80), "seed {seed}");
+            }
+            assert!(applied >= 30, "{applied} of 40");
+        }
+
+        #[test]
+        fn a_reversed_validity_has_the_not_before_after_the_not_after() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5
+            //= type=test
+            //# The validity period for a certificate is the period of time from
+            //# notBefore through notAfter, inclusive.
+            let id = "pki.validity.reversed";
+            let read = |node: &Node| {
+                let Body::Primitive(contents) = &node.body else {
+                    panic!("not a time");
+                };
+                let kind = if node.tag.number == 23 {
+                    TimeKind::Utc
+                } else {
+                    TimeKind::Generalized
+                };
+                let mut civil = decode_time(contents, kind).fields.expect("a time").time;
+                if kind == TimeKind::Utc {
+                    civil.year += if civil.year >= 50 { 1900 } else { 2000 };
+                }
+                instant(&civil)
+            };
+            let mut cases = 0;
+            for seed in 0..40 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                cases += 1;
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "seed {seed}");
+                let children = tbs_children(&tree(&case));
+                // The version, serial, algorithm and issuer, then the validity.
+                let Body::Constructed(times) = &children[4].body else {
+                    panic!("not a validity");
+                };
+                assert!(read(&times[0]) > read(&times[1]), "seed {seed}");
+            }
+            assert!(cases >= 36, "{cases} of 40");
         }
     }
 }

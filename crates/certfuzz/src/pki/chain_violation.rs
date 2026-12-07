@@ -767,7 +767,7 @@ mod tests {
     /// Entries of increment 5 of milestone M16, which are drawn on single
     /// certificates only: their use on chain edges (what each does to
     /// reachability) is increments 7 to 9.
-    const SINGLE_CERTIFICATE_ONLY: [&str; 8] = [
+    const SINGLE_CERTIFICATE_ONLY: [&str; 11] = [
         "pki.basic-constraints.pathlen-negative",
         "pki.name.empty-subject-ca",
         "pki.name.country-syntax",
@@ -776,6 +776,9 @@ mod tests {
         "pki.san.empty-general-name",
         "pki.san.dns-space",
         "pki.san.uri-relative",
+        "pki.version.unknown",
+        "pki.serial.sign-octet-at-limit",
+        "pki.validity.reversed",
     ];
 
     #[test]

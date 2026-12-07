@@ -25,6 +25,15 @@ pub(super) const GENERALIZED_BEFORE_2050: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// `ValidDer`: 4.1.2.5 defines the validity period as the time "from
+/// notBefore through notAfter, inclusive" and has no keyword for an order
+/// of the two; a notBefore after the notAfter is an empty period.
+pub(super) const VALIDITY_REVERSED: Label = Label {
+    id: "pki.validity.reversed",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 pub(super) const FRACTIONAL_SECONDS: Label = Label {
     id: "pki.time.fractional-seconds",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.2"],

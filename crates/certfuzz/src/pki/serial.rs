@@ -12,6 +12,18 @@ pub(super) const TOO_LONG: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// `ValidDer`: a 160-bit serial number whose top bit is set needs a leading
+/// zero octet to stay positive, which makes 21 octets of contents. 4.1.2.2
+/// says "longer than 20 octets" and does not say whether the sign octet
+/// counts; certfuzz counts the contents (as `SERIAL_MAX_OCTETS` does), so
+/// the label comes with `pki.serial.too-long`, and marks the boundary
+/// that a decoder that counts the octets of the value reads the other way.
+pub(super) const SIGN_OCTET_AT_LIMIT: Label = Label {
+    id: "pki.serial.sign-octet-at-limit",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 pub(super) const NON_POSITIVE: Label = Label {
     id: "pki.serial.non-positive",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
@@ -88,6 +100,10 @@ pub enum SerialViolation {
     /// The INTEGER has 21 octets: the serial number with zero octets
     /// appended to its contents.
     TooLong,
+    /// A zero octet and 20 octets of value whose top bit is set: 21 octets
+    /// of contents, the 20 of the limit and the sign octet. Labeled
+    /// `pki.serial.sign-octet-at-limit` and `pki.serial.too-long`.
+    SignOctetAtLimit,
     /// The negated value, labeled `pki.serial.non-positive`.
     Negative,
     /// The value zero, labeled `pki.serial.non-positive` and
@@ -106,6 +122,11 @@ impl SerialViolation {
             SerialViolation::TooLong => vec![TOO_LONG],
             //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
             //= type=test
+            //# Conforming CAs MUST NOT
+            //# use serialNumber values longer than 20 octets.
+            SerialViolation::SignOctetAtLimit => vec![TOO_LONG, SIGN_OCTET_AT_LIMIT],
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
+            //= type=test
             //# The serial number MUST be a positive integer assigned by the CA to
             //# each certificate.
             SerialViolation::Negative => vec![NON_POSITIVE],
@@ -118,13 +139,29 @@ impl SerialViolation {
     }
 
     /// The INTEGER of `serial` with this violation applied. Only
-    /// [`SerialViolation::TooLong`] and [`SerialViolation::Negative`] depend
-    /// on `serial`; zero replaces its value.
+    /// [`SerialViolation::TooLong`], [`SerialViolation::SignOctetAtLimit`]
+    /// and [`SerialViolation::Negative`] depend on `serial`; zero replaces
+    /// its value.
     pub fn apply(self, serial: &Serial) -> Node {
         let mut node = match self {
             SerialViolation::TooLong => {
                 let mut contents = serial.contents.clone();
                 contents.resize(SERIAL_MAX_OCTETS + 1, 0);
+                integer_bytes(&contents)
+            }
+            SerialViolation::SignOctetAtLimit => {
+                // The magnitude without the sign octet it may have, padded
+                // to 20 octets with its top bit set, and a sign octet.
+                let magnitude = serial
+                    .contents
+                    .strip_prefix(&[0])
+                    .unwrap_or(&serial.contents);
+                let mut contents = magnitude.to_vec();
+                contents.resize(SERIAL_MAX_OCTETS, 0);
+                if let Some(first) = contents.first_mut() {
+                    *first |= 0x80;
+                }
+                contents.insert(0, 0);
                 integer_bytes(&contents)
             }
             SerialViolation::Negative => integer_bytes(&negate(&serial.contents)),
@@ -213,6 +250,23 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_octet_at_the_limit_is_zero_then_20_octets_with_the_top_bit_set() {
+        for magnitude in [&[0x12, 0x34][..], &[0x80; 19], &[0x7f; 20]] {
+            let node = SerialViolation::SignOctetAtLimit.apply(&serial(magnitude));
+            let bytes = contents(&node);
+            assert_eq!(bytes.len(), SERIAL_MAX_OCTETS + 1, "{magnitude:x?}");
+            assert_eq!(bytes[0], 0);
+            assert!(bytes[1] & 0x80 != 0, "{magnitude:x?}");
+            assert!(decode_integer(&bytes).valid, "{magnitude:x?}");
+            assert_eq!(
+                ids(&node),
+                ["pki.serial.too-long", "pki.serial.sign-octet-at-limit"]
+            );
+            assert_eq!(parsed_facts(&node), 0);
+        }
+    }
+
+    #[test]
     fn negative_negates_the_value() {
         for magnitude in [&[0x01][..], &[0x80], &[0x12, 0x34], &[0xff, 0xff]] {
             let node = SerialViolation::Negative.apply(&serial(magnitude));
@@ -239,6 +293,7 @@ mod tests {
     fn labels_are_schema_der_with_rfc_5280_targets() {
         for violation in [
             SerialViolation::TooLong,
+            SerialViolation::SignOctetAtLimit,
             SerialViolation::Negative,
             SerialViolation::Zero,
         ] {

@@ -10,7 +10,8 @@
 use super::alt_name::context;
 use super::certificate::{
     ALGORITHM_MISMATCH, CRITICAL_FALSE_EXPLICIT, EXTENSION_DUPLICATE, NOT_V3_WITH_EXTENSIONS,
-    UNIQUE_ID_PRESENT, UNIQUE_ID_V1, V1_EXPLICIT, same_algorithm,
+    UNIQUE_ID_PRESENT, UNIQUE_ID_V1, UNKNOWN_VERSION, V1_EXPLICIT, is_unknown_version_value,
+    same_algorithm,
 };
 use super::tbs_view::{der, extension_list, fields};
 use super::{
@@ -95,6 +96,7 @@ fn apply_rules(tbs: &mut Node, self_signed: bool, rules: &[Rule]) {
 pub const CHECKED: &[&str] = &[
     "pki.version.not-v3-with-extensions",
     "pki.version.v1-explicit",
+    "pki.version.unknown",
     "pki.unique-id.present",
     "pki.unique-id.v1",
     "pki.extension.duplicate",
@@ -150,6 +152,11 @@ fn field_labels(tbs: &Node, found: &mut Vec<Label>) {
     };
     if version.is_some() && is_v1 {
         found.push(V1_EXPLICIT);
+    }
+    if let Some(Some(contents)) = version
+        && is_unknown_version_value(contents)
+    {
+        found.push(UNKNOWN_VERSION);
     }
     for child in children {
         let unique = child.tag.class == Class::ContextSpecific

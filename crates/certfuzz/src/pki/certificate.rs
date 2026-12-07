@@ -22,6 +22,17 @@ pub(super) const NOT_V3_WITH_EXTENSIONS: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// `ValidDer`: the `Version` of Appendix A names v1 to v3 (0 to 2). 4.1.2.1
+/// says a certificate with extensions MUST be v3 and that implementations
+/// SHOULD be prepared to accept any version; a certificate of an unknown
+/// version that has extensions breaks the first (and carries
+/// `pki.version.not-v3-with-extensions` too).
+pub(super) const UNKNOWN_VERSION: Label = Label {
+    id: "pki.version.unknown",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 pub(super) const V1_EXPLICIT: Label = Label {
     id: "pki.version.v1-explicit",
     clause: &[".duvet/specifications/itu/x690.md#11-5"],
@@ -112,7 +123,8 @@ pub enum Version {
     V2,
     /// v3.
     V3,
-    /// Any INTEGER, inside `[0] EXPLICIT`, without a label.
+    /// Any INTEGER, inside `[0] EXPLICIT`; the INTEGER 0 is labeled
+    /// `pki.version.v1-explicit` and a value above 2 `pki.version.unknown`.
     Other(Node),
 }
 
@@ -284,6 +296,7 @@ impl Tbs {
     /// (also for a [`Version::Other`] that is not the INTEGER 2);
     /// `pki.version.v1-explicit` on the version when it is written as the
     /// INTEGER 0, whether by [`Version::V1Explicit`] or [`Version::Other`];
+    /// `pki.version.unknown` on a [`Version::Other`] above 2;
     /// `pki.extension.duplicate` on every extension whose OID an earlier
     /// one has; `pki.unique-id.present` on each unique identifier, and
     /// `pki.unique-id.v1` on it too when the version is 1.
@@ -302,6 +315,9 @@ impl Tbs {
                 let mut node = node.clone();
                 if is_integer_zero(&node) && !node.content_labels.contains(&V1_EXPLICIT) {
                     node.content_labels.push(V1_EXPLICIT);
+                }
+                if is_unknown_version(&node) && !node.content_labels.contains(&UNKNOWN_VERSION) {
+                    node.content_labels.push(UNKNOWN_VERSION);
                 }
                 Some(node)
             }
@@ -358,6 +374,20 @@ impl Tbs {
         }
         sequence(children)
     }
+}
+
+/// Whether the INTEGER contents octets `contents` are a version that
+/// RFC 5280 does not define: not negative and above 2.
+pub(super) fn is_unknown_version_value(contents: &[u8]) -> bool {
+    contents.first().is_some_and(|first| first & 0x80 == 0) && !matches!(contents, [0..=2])
+}
+
+/// Whether `node` is an INTEGER that is a version above v3.
+fn is_unknown_version(node: &Node) -> bool {
+    node.tag.class == Class::Universal
+        && !node.tag.constructed
+        && node.tag.number == 2
+        && matches!(&node.body, Body::Primitive(contents) if is_unknown_version_value(contents))
 }
 
 /// Whether `node` is the INTEGER 0, the DEFAULT version.
@@ -734,9 +764,13 @@ mod tests {
         let mut t = tbs();
         t.version = Version::Other(integer_u64(0));
         assert_eq!(ids(&t.to_node()), ["pki.version.v1-explicit"]);
-        for other in [integer_u64(1), integer_u64(2), integer_u64(3), null()] {
+        for other in [integer_u64(1), integer_u64(2), null()] {
             t.version = Version::Other(other);
             assert!(ids(&t.to_node()).is_empty());
+        }
+        for unknown in [3, 255, 256] {
+            t.version = Version::Other(integer_u64(unknown));
+            assert_eq!(ids(&t.to_node()), ["pki.version.unknown"], "{unknown}");
         }
         let mut already = integer_u64(0);
         already.content_labels.push(V1_EXPLICIT);

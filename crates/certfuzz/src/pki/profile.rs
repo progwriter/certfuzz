@@ -1089,7 +1089,9 @@ mod tests {
             |case: &Case| {
                 // Another route to the label, an encoding deviation that
                 // leaves nothing to read, is a different case.
-                if claimed(case).contains(label) && !has_encoding_deviation(&case.labels) {
+                let claims = claimed(case);
+                let refined = refinements(label).iter().any(|r| claims.contains(r));
+                if claims.contains(label) && !refined && !has_encoding_deviation(&case.labels) {
                     Err(Failure {
                         message: format!("has {label}"),
                         origin: label.to_owned(),
@@ -1106,11 +1108,21 @@ mod tests {
         claimed(&profile.generate(&mut tc, pool).expect("replays"))
     }
 
+    /// The labels of other entries that carry `label` and say more: a case
+    /// with one of them is a different violation.
+    fn refinements(label: &str) -> &'static [&'static str] {
+        match label {
+            "pki.serial.too-long" => &["pki.serial.sign-octet-at-limit"],
+            _ => &[],
+        }
+    }
+
     /// The labels besides its own that an entry's simplest certificate
     /// carries, because the rule it breaks implies them.
     fn implied(label: &str) -> &'static [&'static str] {
         match label {
             "pki.serial.zero" => &["pki.serial.non-positive"],
+            "pki.serial.sign-octet-at-limit" => &["pki.serial.too-long"],
             "pki.unique-id.v1" => &["pki.unique-id.present"],
             "pki.signature.algorithm-not-signer" => &["pki.algorithm.mismatch"],
             "pki.algorithm.pss-params-mismatch" => &["pki.signature.algorithm-not-signer"],

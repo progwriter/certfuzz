@@ -89,6 +89,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    validity dates through the year 2049 as UTCTime;
     TEXT[implementation,test]: certificate validity
     TEXT[implementation,test]:    dates in 2050 or later MUST be encoded as GeneralizedTime.
+    TEXT[test]:    The validity period for a certificate is the period of time from
+    TEXT[test]:    notBefore through notAfter, inclusive.
     TEXT[implementation]:    To indicate that a certificate has no well-defined expiration date,
     TEXT[implementation]:    the notAfter SHOULD be assigned the GeneralizedTime value of
     TEXT[implementation]:    99991231235959Z.
