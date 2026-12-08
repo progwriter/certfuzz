@@ -67,9 +67,12 @@ A target that declares the signatures and the context items a case needs gets it
 accepted chain that is not a valid path of the case's graph, every one classified by a model of the target's path
 builder (`diff::path_model`: greedy issuer choice, an AKI that names a decoy, keyUsage ignored, webpki's depth cap and
 budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's and BC's policy constraints, webpki's refusal of a critical
-policy extension, OpenSSL's reading of policyMappings only with certificatePolicies, a leaf that is an anchor, BC's
-signatures over the DER re-encoding of each TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key
-factory).
+policy extension, each library's name constraints (BoringSSL's refusal of an iPAddress subtree and of a CN-only leaf,
+webpki's refusal of directoryName, URI and email subtrees and of a self-issued certificate's names, the anchor's
+constraints, which every library but BC applies; the classes for these and for a self-issued certificate are reached
+only by synthetic tests until a chain generator makes a self-issued CA or anchor with constraints), OpenSSL's reading of
+policyMappings only with certificatePolicies, a leaf that is an anchor, BC's signatures over the DER re-encoding of each
+TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory).
 The unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake
 name, whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell
 says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint comparisons,

@@ -56,8 +56,11 @@ differential runner does not yet shrink its findings.
 A chain case is a graph of entities whose edges are certificates. The generator starts from a straight chain and then
 applies **edge defects** (each breaks one step of RFC 5280 section 6) and **graph extras** (each adds another candidate
 path). Some defects only put a policy extension (certificatePolicies, policyMappings, policyConstraints,
-inhibitAnyPolicy) on a certificate; they stop a path only when the context asks for policy processing, where the
-RFC 5280 6.1 valid policy tree decides. The validation context is drawn from the same choices.
+inhibitAnyPolicy) on a certificate; they stop a path only when the context asks for policy processing, where the RFC
+5280 6.1 valid policy tree decides. Other defects put nameConstraints on a CA (permitted and excluded subtrees of DNS,
+IP, email, URI and directoryName, and the catalog's malformed encodings of them) and give the leaf IPv6, email, URI and
+CN-only names (the peer name asked for is a DNS, IP or email one); whether a name is stopped is read back from the
+certificates' bytes (RFC 5280 4.2.1.10 and 6.1.3). The validation context is drawn from the same choices.
 
 ```mermaid
 flowchart BT
@@ -119,7 +122,7 @@ About 250 label ids exist, in three namespaces:
 |---|---|---|
 | `asn1.*` (about 55) | X.690 / X.680: framing, lengths, tags and the content of universal types | `asn1.length.indefinite`, `asn1.tag.high-form-low-number`, `asn1.time.lowercase-z`, `asn1.string.utf8-overlong`, `asn1.order.set-of-unsorted` |
 | `pki.*` (about 130) | RFC 5280 and related RFCs, on one certificate | `pki.extension.duplicate`, `pki.basic-constraints.ca-false-explicit`, `pki.san.dns-not-ia5`, `pki.signature.stale` |
-| `pki.chain.*` (26 of the above) | RFC 5280 section 6 and the shape of the graph | `pki.chain.expired`, `pki.chain.path-len-exceeded`, `pki.chain.decoy-ca`, `pki.chain.cross-signed` |
+| `pki.chain.*` (some of the above) | RFC 5280 section 6 and the shape of the graph | `pki.chain.expired`, `pki.chain.path-len-exceeded`, `pki.chain.decoy-ca`, `pki.chain.cross-signed` |
 | `br.*` (about 65) | CA/Browser Forum Baseline Requirements 2.3.1 | `br.leaf.*`, `br.ca.key-usage-bits`, `br.key.algorithm-encoding` |
 
 Labels are what the differential groups findings by: the group key is the finding's kind and the case's label set, so a
