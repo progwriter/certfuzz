@@ -1353,7 +1353,7 @@ fn violation_on(case: &PathCase, used: &BTreeSet<usize>, reject: Option<&Reject>
         let Some(certificate) = case.graph.edges.get(edge) else {
             return false;
         };
-        let labels: Vec<&str> = case
+        let mut labels: Vec<&str> = case
             .graph
             .pool
             .iter()
@@ -1361,6 +1361,16 @@ fn violation_on(case: &PathCase, used: &BTreeSet<usize>, reject: Option<&Reject>
             .and_then(|at| case.labels.get(at))
             .map(|labels| labels.iter().map(|l| l.id).collect())
             .unwrap_or_default();
+        if case
+            .graph
+            .pool
+            .iter()
+            .position(|&e| e == edge)
+            .and_then(|at| case.certs.get(at))
+            .is_some_and(|der| algorithm_identifiers_differ(der))
+        {
+            labels.push(ALGORITHMS_DIFFER);
+        }
         certificate.violations.iter().any(|&violation| {
             reject.is_none_or(|r| {
                 violation_reasons(violation, &labels)
@@ -1387,6 +1397,43 @@ const REFUSAL_TEXTS: &[&str] = &[
     "Unable to find certificate chain",
     "unsupported critical extension",
 ];
+
+/// Stands among the label ids of a certificate for a fact of its bytes:
+/// the signature algorithm in its TBSCertificate is not the one outside it,
+/// which webpki and OpenSSL refuse (SignatureAlgorithmMismatch) whatever
+/// deviation, an OID's or a trailing element's, made them differ.
+const ALGORITHMS_DIFFER: &str = "<algorithm-identifiers-differ>";
+
+/// Whether the AlgorithmIdentifier in the TBSCertificate of `der` and the
+/// signatureAlgorithm of the certificate are not the same bytes; `false`
+/// for what cannot be read.
+fn algorithm_identifiers_differ(der: &[u8]) -> bool {
+    use crate::asn1::{Body, EncodeLimits, Limits, encode, parse};
+    let node = |n: &crate::asn1::Node| encode(n, &EncodeLimits::default()).ok();
+    let Some(root) = parse(der, Limits::default())
+        .ok()
+        .and_then(|parsed| parsed.to_node())
+    else {
+        return false;
+    };
+    let Body::Constructed(parts) = &root.body else {
+        return false;
+    };
+    let (Some(tbs), Some(outer)) = (parts.first(), parts.get(1)) else {
+        return false;
+    };
+    let Body::Constructed(fields) = &tbs.body else {
+        return false;
+    };
+    // After the optional [0] version and the serial number.
+    let inner = fields
+        .iter()
+        .find(|field| field.tag.class == crate::asn1::Class::Universal && field.tag.number == 16);
+    match (inner.and_then(node), node(outer)) {
+        (Some(inner), Some(outer)) => inner != outer,
+        _ => false,
+    }
+}
 
 /// The reasons a library may give for rejecting because of `violation` on
 /// a certificate with the label ids `labels`: each class of
@@ -1453,7 +1500,8 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
 /// (webpki's UnsupportedCriticalExtension, OpenSSL's X509_STRICT), and
 /// the rest (crlDistributionPoints, certificatePolicies) none but Path; an
 /// encoding deviation Encoding, Structure, Policy, Other or Signature,
-/// with Time for one in a time and Algorithm for one in an OID.
+/// with Time for one in a time and Algorithm for one in an OID or one that
+/// makes the two algorithm identifiers of the certificate differ.
 fn violation_classes(violation: CertViolation, labels: &[&str]) -> Vec<RejectClass> {
     use RejectClass::{
         Algorithm, Encoding, Other, Path, Policy, Signature, Structure, Time, Usage,
@@ -1465,7 +1513,9 @@ fn violation_classes(violation: CertViolation, labels: &[&str]) -> Vec<RejectCla
             if labels.iter().any(|l| l.starts_with("asn1.time.")) {
                 classes.push(Time);
             }
-            if labels.iter().any(|l| l.starts_with("asn1.oid.")) {
+            if labels.iter().any(|l| l.starts_with("asn1.oid."))
+                || labels.contains(&ALGORITHMS_DIFFER)
+            {
                 classes.push(Algorithm);
             }
             return classes;
@@ -2348,6 +2398,85 @@ mod tests {
             model.explain_verdict(&case, Some(&signature)),
             Explanation::Unexplained
         );
+    }
+
+    /// A trailing element in the AlgorithmIdentifier of the TBSCertificate
+    /// makes it differ from the one outside it, and webpki refuses the
+    /// certificate for that (SignatureAlgorithmMismatch): an Algorithm
+    /// reject that the encoding violation explains, as it does one for an
+    /// OID's deviation.
+    #[test]
+    fn an_encoding_deviation_that_makes_the_algorithm_identifiers_differ_explains_an_algorithm_reject()
+     {
+        use crate::engine::{Choice, Tail};
+        let choices = vec![
+            Choice::Integer(0),
+            Choice::Boolean(false),
+            Choice::Integer(0),
+            Choice::Boolean(true),
+            Choice::Integer(4),
+            Choice::Integer(55),
+            Choice::Integer(38),
+            Choice::Boolean(false),
+            Choice::Integer(2027),
+            Choice::Integer(5),
+            Choice::Integer(6),
+            Choice::Integer(12),
+            Choice::Integer(39),
+            Choice::Integer(26),
+            Choice::Boolean(false),
+            Choice::Integer(3),
+            Choice::Integer(3),
+            Choice::Integer(3),
+            Choice::Integer(3),
+            Choice::Boolean(true),
+            Choice::Integer(30),
+            Choice::Integer(0),
+            Choice::Boolean(false),
+            Choice::Integer(172),
+            Choice::Integer(6),
+            Choice::Integer(2),
+            Choice::Integer(5),
+            Choice::Integer(1),
+            Choice::Integer(0),
+            Choice::Integer(2),
+            Choice::Integer(1),
+            Choice::Boolean(true),
+            Choice::Integer(62),
+            Choice::Integer(2),
+            Choice::Boolean(true),
+            Choice::Integer(55),
+            Choice::Integer(33),
+            Choice::Boolean(false),
+            Choice::Integer(6),
+            Choice::Boolean(false),
+            Choice::Integer(1),
+            Choice::Boolean(true),
+        ];
+        let profile = ChainProfile::from_config(
+            "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519,ecdsa-p256;violations-max=2",
+        )
+        .expect("a profile");
+        let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+        let case = profile
+            .generate(&mut tc, &KeyPool::new(41))
+            .expect("replays");
+        let differing: Vec<usize> = (0..case.graph.pool.len())
+            .filter(|&at| algorithm_identifiers_differ(&case.certs[at]))
+            .map(|at| case.graph.pool[at])
+            .collect();
+        assert!(
+            !differing.is_empty(),
+            "a certificate with differing identifiers"
+        );
+        let used: BTreeSet<usize> = differing.iter().copied().collect();
+        let mismatch = rejected(RejectClass::Algorithm, "SignatureAlgorithmMismatch");
+        assert!(violation_on(&case, &used, Some(&mismatch)));
+        let mut plain = case.clone();
+        for edge in &mut plain.graph.edges {
+            edge.violations.clear();
+        }
+        assert!(!violation_on(&plain, &used, Some(&mismatch)));
     }
 
     /// A violation explains a Path reject only with the text of a refusal
