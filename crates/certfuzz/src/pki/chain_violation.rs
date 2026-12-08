@@ -19,9 +19,7 @@
 //! model cannot follow are not drawn: those that change the leaf's
 //! subjectAltName (the peer name and the name constraints are checked
 //! against it), that write an authorityKeyIdentifier the issuer does not
-//! have, that add name constraints the leaf's names may break, an empty
-//! permittedSubtrees, which validators read differently, and those that
-//! edit the value of the signature (the forms of an ECDSA-Sig-Value, the
+//! have, and those that edit the value of the signature (the forms of an ECDSA-Sig-Value, the
 //! length of an RSA signature), several of which verify under a lenient
 //! decoder, so that whether a validator reaches the certificate depends on
 //! its decoder and not on the model, and those that change how the subject's
@@ -430,6 +428,38 @@ static USES: &[ChainUse] = &[
     ),
     on(
         "pki.name-constraints.empty",
+        L,
+        None,
+        &[F::BasicConstraints, F::NameConstraints, F::SubjectKeyId],
+    ),
+    // Read from the certificate's bytes, as the path check reads any
+    // nameConstraints, so that the names they stop follow what they hold.
+    on(
+        "pki.name-constraints.not-critical",
+        L,
+        None,
+        &[F::BasicConstraints, F::NameConstraints, F::SubjectKeyId],
+    ),
+    on(
+        "pki.name-constraints.empty-subtrees",
+        L,
+        None,
+        &[F::BasicConstraints, F::NameConstraints, F::SubjectKeyId],
+    ),
+    on(
+        "pki.name-constraints.minimum-zero-explicit",
+        L,
+        None,
+        &[F::BasicConstraints, F::NameConstraints, F::SubjectKeyId],
+    ),
+    on(
+        "pki.name-constraints.minimum-non-zero",
+        L,
+        None,
+        &[F::BasicConstraints, F::NameConstraints, F::SubjectKeyId],
+    ),
+    on(
+        "pki.name-constraints.maximum-present",
         L,
         None,
         &[F::BasicConstraints, F::NameConstraints, F::SubjectKeyId],
@@ -854,11 +884,6 @@ mod tests {
                 "pki.san.missing-with-empty-subject",
                 "pki.aki.critical",
                 "pki.aki.no-key-identifier",
-                "pki.name-constraints.not-critical",
-                "pki.name-constraints.empty-subtrees",
-                "pki.name-constraints.minimum-zero-explicit",
-                "pki.name-constraints.minimum-non-zero",
-                "pki.name-constraints.maximum-present",
                 "pki.signature.ecdsa-non-minimal",
                 "pki.signature.ecdsa-negative",
                 "pki.signature.ecdsa-zero",
@@ -1376,6 +1401,16 @@ mod chain_tests {
                             is || !was || id != "pki.time.generalized-before-2050",
                             "{at}"
                         );
+                    } else if id.starts_with("pki.name-constraints.") {
+                        // The constraints the entry leaves are read back, so
+                        // they may stop the leaf's name, and only that.
+                        assert!(
+                            is == was
+                                || matches!(&case.expected, Expectation::Unreachable(l)
+                                    if l.iter().all(|l| l.id.starts_with("pki.chain.name-constraints-"))),
+                            "{at}"
+                        );
+                        labelled += usize::from(was);
                     } else {
                         assert_eq!(is, was, "{at}");
                         labelled += usize::from(was);
@@ -1428,5 +1463,50 @@ mod chain_tests {
             }
         }
         assert!(found > 3, "{found}");
+    }
+
+    #[test]
+    fn the_name_constraint_entries_are_placed_on_cas_and_labelled() {
+        let ids = [
+            "pki.name-constraints.not-critical",
+            "pki.name-constraints.empty-subtrees",
+            "pki.name-constraints.minimum-zero-explicit",
+            "pki.name-constraints.minimum-non-zero",
+            "pki.name-constraints.maximum-present",
+        ];
+        let entries: Vec<CertViolation> = ids
+            .iter()
+            .map(|id| {
+                catalog()
+                    .iter()
+                    .position(|e| e.label.id == *id)
+                    .map(CertViolation::Entry)
+                    .expect("an entry")
+            })
+            .collect();
+        let pool = KeyPool::new(9);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_depth_max(3)
+            .with_extras_max(0)
+            .with_violations_max(4);
+        let mut found = [0usize; 5];
+        for seed in 0..600 {
+            let Some(case) = random(&profile, &pool, seed) else {
+                continue;
+            };
+            for (edge, violation) in applied(&case) {
+                let Some(which) = entries.iter().position(|&e| e == violation) else {
+                    continue;
+                };
+                assert!(
+                    labels_of(&case, edge).contains(ids[which]),
+                    "seed {seed}: {}",
+                    ids[which]
+                );
+                found[which] += 1;
+            }
+        }
+        assert!(found.iter().all(|&n| n > 0), "{found:?}");
     }
 }
