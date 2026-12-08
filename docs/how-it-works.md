@@ -132,6 +132,30 @@ To list them: `pki::catalog()` and `pki::br_catalog()` return the violation entr
 `pki::deviations()` the encoding deviations; or, for every id in the source,
 `grep -rhoE 'id: "[a-z0-9.-]+"' crates/certfuzz/src | sort -u`.
 
+## Targets that do not process policies
+
+RFC 5280 4.2 has a validator refuse a certificate with a critical extension it does not recognise. A target that
+processes none of certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy (webpki, for one) refuses
+every certificate that marks one of them critical, and conforming draws do: policyConstraints and inhibitAnyPolicy must
+be critical, policyMappings should be, certificatePolicies may be. Two things deal with it:
+
+- **The `PolicyExtensions` feature** is declared by a target that never refuses a certificate for marking
+  certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy critical (a target that processes them, or
+  at least recognises them). It is descriptive and gates nothing, so no case is withheld. In the parse and verify
+  differential, a target that does not declare it has its reject of a case with one of the four critical left out of the
+  split: the case is judged among the other targets. A crash, a timeout or a violation of that target still counts, and
+  so does the same reject from a target that declares the feature.
+- **`--profile rfc5280;policy-critical=off`** is how to judge every violation on such a target. It draws no critical
+  policy extension in a conforming certificate, and a CA has no policy controls then (one of them non-critical would
+  break a rule, and conforming draws break none). A seed that has no critical policy extension without the option gives
+  the same certificate with it; one that has has later draws shifted, so it gives a different certificate, not the same
+  one minus those extensions. The labelled violations that are about a policy extension keep it. Run the violations with
+  it off to see what the target says about the names, fields and signatures that the critical extension would otherwise
+  hide behind its reject.
+
+The option is part of the profile's configuration (`rfc5280;subject=…;issuer=…;violations=…;policy-critical=off`), so a
+case replays with it, which is what keeps a replay safe; without it the configuration is as it was.
+
 ## Duvet annotations
 
 [Duvet](https://github.com/awslabs/duvet) links code to the specification text it implements. certfuzz uses it so that
