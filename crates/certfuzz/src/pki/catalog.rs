@@ -33,9 +33,10 @@ use super::extensions::{
 };
 use super::generate::{
     CertParts, OPAQUE_EXTENSION, authority_info_access, crl_distribution_points, http_uri,
-    name_constraints, plain_names, serials, sign_parts_node, subject_directory_attributes,
-    subject_info_access,
+    inhibit_any_policies, name_constraints, plain_names, policy_constraints, serials,
+    sign_parts_node, subject_directory_attributes, subject_info_access,
 };
+use super::inhibit_any_policy::{self, InhibitAnyPolicyViolation};
 use super::key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
     SubjectKeyIdentifierViolation, key_identifier, same_public_key,
@@ -48,6 +49,8 @@ use super::policies::{
     CertificatePolicies, DisplayText, NoticeReference, PolicyInformation, PolicyQualifier,
     UserNotice,
 };
+use super::policy_constraints::{self, PolicyConstraints, PolicyConstraintsViolation};
+use super::policy_mappings::{self, PolicyMapping, PolicyMappings};
 use super::serial::SerialViolation;
 use super::signature_form;
 use super::signer::{KeySigner, SignedWith, Signer};
@@ -774,6 +777,9 @@ fn outer_algorithm(certificate: &mut Node) -> Result<&mut Node, ViolationError> 
     }
 }
 
+/// A policy that [`policy_mappings::ANY_POLICY`] maps to or from anyPolicy.
+const MAPPED_POLICY: Arcs = &[1, 3, 6, 1, 4, 1, 32473, 3];
+
 fn policy_with(notice: UserNotice) -> CertificatePolicies {
     CertificatePolicies {
         policies: vec![PolicyInformation {
@@ -1198,6 +1204,59 @@ static CATALOG: &[CatalogEntry] = &[
                 explicit_text: None,
             };
             set(p, &policy_with(notice).to_extension())
+        },
+    ),
+    // policyMappings, policyConstraints and inhibitAnyPolicy, which are
+    // read by the path validation of RFC 5280 section 6.
+    parts(
+        policy_mappings::ANY_POLICY,
+        Scope::Extension(oid::POLICY_MAPPINGS),
+        |p, tc| {
+            let private = MAPPED_POLICY.to_vec();
+            let any = oid::ANY_POLICY.to_vec();
+            let (issuer_domain_policy, subject_domain_policy) = if booleans().draw(tc)? {
+                (any, private)
+            } else {
+                (private, any)
+            };
+            let value = PolicyMappings {
+                mappings: vec![PolicyMapping {
+                    issuer_domain_policy,
+                    subject_domain_policy,
+                }],
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        policy_constraints::EMPTY,
+        Scope::Extension(oid::POLICY_CONSTRAINTS),
+        |p, _| {
+            let value = PolicyConstraints {
+                require_explicit_policy: None,
+                inhibit_policy_mapping: None,
+            };
+            set(p, &value.to_extension())
+        },
+    ),
+    parts(
+        policy_constraints::NOT_CRITICAL,
+        Scope::Extension(oid::POLICY_CONSTRAINTS),
+        |p, tc| {
+            let value = policy_constraints().draw(tc)?;
+            let node = PolicyConstraintsViolation::NotCritical.apply(&value)?;
+            set_node(p, oid::POLICY_CONSTRAINTS, node);
+            Ok(())
+        },
+    ),
+    parts(
+        inhibit_any_policy::NOT_CRITICAL,
+        Scope::Extension(oid::INHIBIT_ANY_POLICY),
+        |p, tc| {
+            let value = inhibit_any_policies().draw(tc)?;
+            let node = InhibitAnyPolicyViolation::NotCritical.apply(value)?;
+            set_node(p, oid::INHIBIT_ANY_POLICY, node);
+            Ok(())
         },
     ),
     // nameConstraints, which belong to a CA.
@@ -2225,6 +2284,123 @@ mod tests {
             }
             let missing: Vec<_> = new.iter().filter(|id| !seen.contains(*id)).collect();
             panic!("{LIMIT} random cases never made {missing:?}");
+        }
+
+        /// The labels of the entries of increment 7 of milestone M16.
+        const POLICY_ENTRIES: &[&str] = &[
+            "pki.policy-mappings.any-policy",
+            "pki.policy-constraints.empty",
+            "pki.policy-constraints.not-critical",
+            "pki.inhibit-any-policy.not-critical",
+        ];
+
+        #[test]
+        #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+        fn the_policy_entries_are_reached_under_entry_and_under_random() {
+            for id in POLICY_ENTRIES {
+                let case = find(id, 0, |_| true);
+                assert_eq!(claimed_all(&case), BTreeSet::from([*id]), "{id}");
+            }
+            let profile = Rfc5280::new(KeyKind::Ed25519);
+            let pool = KeyPool::new(1);
+            let mut seen = BTreeSet::new();
+            for seed in 0..LIMIT {
+                if let Ok(case) =
+                    profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                {
+                    seen.extend(claimed_all(&case));
+                }
+                if POLICY_ENTRIES.iter().all(|id| seen.contains(id)) {
+                    return;
+                }
+            }
+            let missing: Vec<_> = POLICY_ENTRIES
+                .iter()
+                .filter(|id| !seen.contains(*id))
+                .collect();
+            panic!("{LIMIT} random cases never made {missing:?}");
+        }
+
+        /// The extension of `arcs` in the certificate of `case`, and
+        /// whether it is critical.
+        fn extension_of(case: &Case, arcs: &[u64]) -> (Node, bool) {
+            let extensions = extensions(&tree(case));
+            let (node, critical) = find_extension(&extensions, arcs).expect("the extension");
+            (node.clone(), critical)
+        }
+
+        #[test]
+        fn a_mapping_to_or_from_any_policy_is_in_a_critical_policy_mappings() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
+            //= type=test
+            //# Policies MUST NOT be mapped either to or from the
+            //# special value anyPolicy (Section 4.2.1.4).
+            let id = "pki.policy-mappings.any-policy";
+            let case = find(id, 0, |_| true);
+            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            let (_, critical) = extension_of(&case, oid::POLICY_MAPPINGS);
+            assert!(critical);
+            // The two directions are both drawn.
+            let (mut from, mut to) = (false, false);
+            for seed in 0..40 {
+                let Some(case) = case_on(id, seed) else {
+                    continue;
+                };
+                let (extension, _) = extension_of(&case, oid::POLICY_MAPPINGS);
+                let value = crate::pki::tbs_view::value_root(&extension).expect("a value");
+                let Body::Constructed(mappings) = &value.body else {
+                    panic!("not a SEQUENCE");
+                };
+                let Body::Constructed(pair) = &mappings[0].body else {
+                    panic!("not a mapping");
+                };
+                let any = |at: usize| matches!(&pair[at].body, Body::Primitive(o) if o == &[0x55, 0x1d, 0x20, 0x00]);
+                from |= any(0);
+                to |= any(1);
+            }
+            assert!(from && to);
+        }
+
+        #[test]
+        fn a_policy_constraints_without_a_field_is_empty_and_critical() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11
+            //= type=test
+            //# Conforming CAs MUST NOT issue certificates where policy constraints
+            //# is an empty sequence.
+            let id = "pki.policy-constraints.empty";
+            let case = find(id, 0, |_| true);
+            assert_eq!(claimed(&case), BTreeSet::from([id]));
+            let (extension, critical) = extension_of(&case, oid::POLICY_CONSTRAINTS);
+            assert!(critical);
+            let value = crate::pki::tbs_view::value_root(&extension).expect("a value");
+            assert!(matches!(&value.body, Body::Constructed(fields) if fields.is_empty()));
+        }
+
+        #[test]
+        fn the_policy_extensions_the_entries_make_non_critical_are_non_critical() {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11
+            //= type=test
+            //# Conforming CAs MUST mark this extension as critical.
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.14
+            //= type=test
+            //# Conforming CAs MUST mark this extension as critical.
+            for (id, arcs) in [
+                (
+                    "pki.policy-constraints.not-critical",
+                    oid::POLICY_CONSTRAINTS,
+                ),
+                (
+                    "pki.inhibit-any-policy.not-critical",
+                    oid::INHIBIT_ANY_POLICY,
+                ),
+            ] {
+                let case = find(id, 0, |_| true);
+                assert_eq!(claimed(&case), BTreeSet::from([id]), "{id}");
+                assert!(!extension_of(&case, arcs).1, "{id}");
+            }
+            // A policyConstraints with a field is not the empty one.
+            let case = find("pki.policy-constraints.not-critical", 0, |_| true);
+            assert!(!claimed_all(&case).contains("pki.policy-constraints.empty"));
         }
 
         /// The `pathLenConstraint` INTEGER of the basicConstraints of

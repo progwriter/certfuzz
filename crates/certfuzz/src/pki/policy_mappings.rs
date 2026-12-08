@@ -2,12 +2,22 @@
 //! The policyMappings extension (RFC 5280 4.2.1.5).
 //!
 //! Owns the value and its extension with the criticality a conforming CA
-//! uses. Must not contain labels: a value that breaks a rule (an empty
-//! list, a mapping to or from anyPolicy) is built as given, unlabeled.
+//! uses, and the label of the rule that a mapping to or from anyPolicy
+//! breaks. Must not contain labels of other rules: an empty list is built as
+//! given, unlabeled.
 
 use super::certificate::Extension;
 use super::oid;
-use crate::asn1::{Node, oid as oid_node, sequence};
+use crate::asn1::{Label, LabelKind, Node, Visibility, oid as oid_node, sequence};
+
+/// A mapping whose issuerDomainPolicy or subjectDomainPolicy is anyPolicy
+/// (RFC 5280 4.2.1.5).
+pub(super) const ANY_POLICY: Label = Label {
+    id: "pki.policy-mappings.any-policy",
+    clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5"],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 
 /// One mapping: the issuing CA takes its `issuer_domain_policy` as
 /// equivalent to the subject CA's `subject_domain_policy`.
@@ -27,14 +37,15 @@ pub struct PolicyMappings {
 }
 
 impl PolicyMappings {
-    /// The `PolicyMappings` SEQUENCE.
+    /// The `PolicyMappings` SEQUENCE, labeled `pki.policy-mappings.any-policy`
+    /// if a mapping is to or from anyPolicy.
     pub fn value(&self) -> Node {
         //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
         //= type=implementation
         //# PolicyMappings ::= SEQUENCE SIZE (1..MAX) OF SEQUENCE {
         //#      issuerDomainPolicy      CertPolicyId,
         //#      subjectDomainPolicy     CertPolicyId }
-        sequence(
+        let mut node = sequence(
             self.mappings
                 .iter()
                 .map(|m| {
@@ -44,7 +55,17 @@ impl PolicyMappings {
                     ])
                 })
                 .collect(),
-        )
+        );
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
+        //= type=implementation
+        //# Policies MUST NOT be mapped either to or from the
+        //# special value anyPolicy (Section 4.2.1.4).
+        if self.mappings.iter().any(|m| {
+            m.issuer_domain_policy == oid::ANY_POLICY || m.subject_domain_policy == oid::ANY_POLICY
+        }) {
+            node.content_labels.push(ANY_POLICY);
+        }
+        node
     }
 
     /// The extension, critical.
@@ -100,5 +121,43 @@ mod tests {
         let parsed = parse(&bytes, Limits::default()).expect("parses");
         assert!(parsed.nodes().iter().all(|n| n.facts.is_empty()));
         assert_eq!(der(&parsed.to_node().expect("one root")), bytes);
+    }
+
+    fn labels(value: &PolicyMappings) -> Vec<&'static str> {
+        collect_labels(&value.to_extension().to_node().expect("encodes"))
+            .iter()
+            .map(|(_, label)| label.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_mapping_to_or_from_any_policy_is_labeled() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5
+        //= type=test
+        //# Policies MUST NOT be mapped either to or from the
+        //# special value anyPolicy (Section 4.2.1.4).
+        let private = vec![1, 3, 6, 1, 4, 1, 32473, 3];
+        let mapping = |from: &[u64], to: &[u64]| PolicyMappings {
+            mappings: vec![
+                PolicyMapping {
+                    issuer_domain_policy: private.clone(),
+                    subject_domain_policy: private.clone(),
+                },
+                PolicyMapping {
+                    issuer_domain_policy: from.to_vec(),
+                    subject_domain_policy: to.to_vec(),
+                },
+            ],
+        };
+        assert!(labels(&mapping(&private, &private)).is_empty());
+        for value in [
+            mapping(oid::ANY_POLICY, &private),
+            mapping(&private, oid::ANY_POLICY),
+            mapping(oid::ANY_POLICY, oid::ANY_POLICY),
+        ] {
+            assert_eq!(labels(&value), ["pki.policy-mappings.any-policy"]);
+        }
+        assert_eq!(ANY_POLICY.kind, LabelKind::ValidDer);
+        assert_eq!(ANY_POLICY.visibility, Visibility::Schema);
     }
 }

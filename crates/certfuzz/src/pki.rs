@@ -251,7 +251,7 @@ pub use extensions::{
     label_ca_not_critical, label_cert_sign_without_ca, label_critical_extensions,
     label_pathlen_without_key_cert_sign,
 };
-pub use inhibit_any_policy::InhibitAnyPolicy;
+pub use inhibit_any_policy::{InhibitAnyPolicy, InhibitAnyPolicyViolation};
 pub use key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
     SubjectKeyIdentifierViolation, key_identifier, label_aki_without_key_id, label_missing_aki,
@@ -272,7 +272,7 @@ pub use policies::{
     CertificatePolicies, DisplayText, NoticeReference, PolicyInformation, PolicyQualifier,
     UserNotice,
 };
-pub use policy_constraints::PolicyConstraints;
+pub use policy_constraints::{PolicyConstraints, PolicyConstraintsViolation};
 pub use policy_mappings::{PolicyMapping, PolicyMappings};
 pub use profile::{
     Case, ConfigError, KeyPair, Profile, RFC5280, Rfc5280, Violations, profile_from_config,

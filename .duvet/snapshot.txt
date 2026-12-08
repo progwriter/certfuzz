@@ -275,6 +275,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:       GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
 
   SECTION: [Policy Constraints](#section-4.2.1.11)
+    TEXT[implementation,test]:    Conforming CAs MUST NOT issue certificates where policy constraints
+    TEXT[implementation,test]:    is an empty sequence.
     TEXT[implementation,test]: That is, either the inhibitPolicyMapping field
     TEXT[implementation,test]:    or the requireExplicitPolicy field MUST be present.
     TEXT[implementation,test]:    Conforming CAs MUST mark this extension as critical.
