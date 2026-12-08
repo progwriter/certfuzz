@@ -115,13 +115,26 @@ pub(crate) const MAX_DEPTH_EXCEEDED: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-/// The context asks for an explicit policy and no policy of the
-/// user-initial-policy-set is valid for the path (6.1.3 (f), 6.1.5 (g)).
+/// The context asks for policy processing and explicit_policy reaches 0,
+/// from the context's initial-explicit-policy or a requireExplicitPolicy
+/// in the path, while the valid_policy_tree is NULL (6.1.3 (f), 6.1.5).
 pub(crate) const EXPLICIT_POLICY_UNMET: Label = Label {
     id: "pki.chain.explicit-policy-unmet",
     clause: &[
         "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
         "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
+/// The context asks for policy processing and a certificate of the path
+/// maps a policy to or from anyPolicy (6.1.4 (a)).
+pub(crate) const POLICY_MAPPING_ANY_POLICY: Label = Label {
+    id: "pki.chain.policy-mapping-any-policy",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5",
     ],
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,

@@ -177,9 +177,9 @@ pub(super) enum Effect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Needs {
     Nothing,
-    /// The context asks for no policy: the entry rewrites
-    /// certificatePolicies (anyPolicy, which reachability does not model,
-    /// or none).
+    /// The context asks for no policy: the entry rewrites the bytes of
+    /// certificatePolicies, but the policy tree takes a certificate's
+    /// policies from the graph, not from them.
     NoPolicyInput,
     /// The leaf has no iPAddress: the entry permits iPAddress subtrees that
     /// the leaf's address is outside of.

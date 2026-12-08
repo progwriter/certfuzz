@@ -62,7 +62,7 @@
 
 use super::{
     BAD_SIGNATURE, EKU_MISSING_SERVER_AUTH, EXPIRED, NO_KEY_CERT_SIGN, NOT_YET_VALID, PathClass,
-    Prediction, Reason, TargetModel, Undetermined, explicit_policy_unmet,
+    Prediction, Reason, TargetModel, Undetermined,
 };
 use crate::asn1::{DerVerdict, LabelKind, Limits, parse};
 use crate::pki::{
@@ -701,7 +701,7 @@ impl Walk<'_> {
         {
             reasons.push(Reason::class(RejectClass::Signature));
         }
-        if self.rules.policy_always && explicit_policy_unmet(self.graph, chain, &self.initial) {
+        if self.rules.policy_always && self.graph.policy_fails_unasked(chain, &self.initial) {
             // "No valid policy tree found when one expected." or "Path
             // processing failed on policy."
             reasons.push(Reason::texts(RejectClass::Path, &["policy"]));

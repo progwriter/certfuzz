@@ -1686,6 +1686,7 @@ mod tests {
     /// user-initial-policy-set `initial`: it is any-policy (empty or with
     /// anyPolicy), or it holds the domain-validated policy every
     /// certificate asserts.
+    #[cfg(all(feature = "ec", feature = "rsa"))]
     fn br_policy_met(initial: &[Vec<u8>]) -> bool {
         let (any, dv) = (POLICY_OIDS[0], POLICY_OIDS[2]);
         initial.is_empty() || initial.iter().any(|p| p == any || p == dv)

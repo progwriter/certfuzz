@@ -41,7 +41,6 @@ use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
 use crate::pki::{
     self, AkiMode, CertViolation, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase, catalog,
-    oid,
 };
 use certfuzz_adapter::{Feature, Handshake, Reject, RejectClass};
 use std::collections::BTreeSet;
@@ -1117,7 +1116,7 @@ impl TargetModel {
         let policy_bad = trusted
             && self.policy_always
             && case.context.policy.is_none()
-            && explicit_policy_unmet(&case.graph, chain, &[]);
+            && case.graph.policy_fails_unasked(chain, &[]);
         if policy_bad {
             causes.push(PathClass::PolicyConstraintsAlways);
             reasons.push(Reason::texts(RejectClass::Path, &["explicit policy"]));
@@ -1616,52 +1615,6 @@ impl Walk<'_> {
     }
 }
 
-/// Whether a requireExplicitPolicy of a certificate of `chain` (edges,
-/// anchor last) takes effect within it while no policy is asserted by
-/// every certificate below the anchor, so that the path fails with
-/// explicit_policy 0 and an empty valid_policy_tree (RFC 5280 6.1.5 (g)).
-/// A requireExplicitPolicy of SkipCerts n on a CA sets explicit_policy to
-/// n if it is lower (6.1.4 (i)(1)), and each certificate that follows it
-/// decrements it, the intermediates in 6.1.4 (h) and the leaf in the
-/// wrap-up (6.1.5 (a)), so it takes effect when at least n certificates
-/// follow it towards the leaf; on the leaf, 0 takes effect in the wrap-up
-/// (6.1.5 (b)). Self-issued certificates, which do not decrement it
-/// (6.1.4 (h)), are not modelled. anyPolicy matches every policy, as it
-/// does while inhibit_anyPolicy is above 0 (6.1.3 (d)(2)): no certificate
-/// carries inhibitAnyPolicy, and none maps policies. A policy that remains
-/// must be in `initial`, the user-initial-policy-set, unless it is empty
-/// or holds anyPolicy (any-policy, 6.1.5 (g)).
-fn explicit_policy_unmet(graph: &ChainGraph, chain: &[usize], initial: &[Vec<u8>]) -> bool {
-    let below_anchor = &chain[..chain.len().saturating_sub(1)];
-    let required = below_anchor.iter().enumerate().any(|(below, &edge)| {
-        graph
-            .edges
-            .get(edge)
-            .and_then(crate::pki::Edge::require_explicit_policy)
-            .is_some_and(|skip| u64::try_from(below).is_ok_and(|below| skip <= below))
-    });
-    if !required {
-        return false;
-    }
-    let any_policy = crate::asn1::oid(oid::ANY_POLICY);
-    let is_any = |policy: &Vec<u8>| matches!(&any_policy.body, crate::asn1::Body::Primitive(any) if any == policy);
-    let mut valid: Option<Vec<&Vec<u8>>> = None;
-    for edge in below_anchor.iter().filter_map(|&e| graph.edges.get(e)) {
-        if edge.policies.iter().any(is_any) {
-            continue;
-        }
-        valid = Some(match valid {
-            None => edge.policies.iter().collect(),
-            Some(valid) => valid
-                .into_iter()
-                .filter(|p| edge.policies.contains(p))
-                .collect(),
-        });
-    }
-    let any_initial = initial.is_empty() || initial.iter().any(is_any);
-    valid.is_some_and(|v| !v.iter().any(|p| any_initial || initial.contains(p)))
-}
-
 /// The texts OpenSSL's `X509_STRICT` checks can refuse a certificate of
 /// `chain` (edges, anchor last) with, each a one-text slice of
 /// [`STRICT_TEXTS`]. A CA with a pathLenConstraint and no keyCertSign
@@ -1758,7 +1711,7 @@ fn key_type(kind: KeyKind) -> KeyKind {
 mod tests {
     use super::*;
     use crate::engine::{Budget, TestCase};
-    use crate::pki::{Anchor, ChainProfile, Expectation, KeyPool, SEARCH_LIMIT};
+    use crate::pki::{Anchor, ChainProfile, Expectation, KeyPool, SEARCH_LIMIT, oid};
     use certfuzz_adapter::{CONTRACT_VERSION, Capabilities, Op};
 
     fn handshake(name: &str, build: &str, features: &[Feature]) -> Handshake {
@@ -3936,7 +3889,9 @@ mod tests {
                 ..crate::pki::PolicyInput::default()
             });
             let input = reexpected(input);
-            assert!(reachable(&input));
+            // The chain's own requireExplicitPolicy binds once a policy
+            // item asks for processing, so the expectation agrees.
+            assert_eq!(reachable(&input), accept);
             assert_eq!(bcprov().predicts_accept(&input), Some(accept));
         }
     }

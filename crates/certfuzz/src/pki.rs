@@ -157,6 +157,7 @@ mod chain_context;
 mod chain_defect;
 mod chain_extra;
 mod chain_fixture;
+mod chain_policy;
 mod chain_reach;
 mod chain_violation;
 mod crl_dp;

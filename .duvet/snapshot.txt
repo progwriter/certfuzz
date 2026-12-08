@@ -380,10 +380,15 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:            verify that each of the alternative names in the
     TEXT[test]:            subjectAltName extension (critical or non-critical) is not
     TEXT[test]:            within any of the excluded_subtrees for that name type.
-    TEXT[test]: Verify that either explicit_policy is greater than 0 or the
-    TEXT[test]:            valid_policy_tree is not equal to NULL;
+    TEXT[implementation,test]: If the certificate policies extension is not present, set the
+    TEXT[implementation,test]:            valid_policy_tree to NULL.
+    TEXT[implementation,test]: Verify that either explicit_policy is greater than 0 or the
+    TEXT[implementation,test]:            valid_policy_tree is not equal to NULL;
 
   SECTION: [Preparation for Certificate i+1](#section-6.1.4)
+    TEXT[implementation,test]: If a policy mappings extension is present, verify that the
+    TEXT[implementation,test]:            special value anyPolicy does not appear as an
+    TEXT[implementation,test]:            issuerDomainPolicy or a subjectDomainPolicy.
     TEXT[test]: If a name constraints extension is included in the
     TEXT[test]:            certificate, modify the permitted_subtrees and
     TEXT[test]:            excluded_subtrees state variables as follows:

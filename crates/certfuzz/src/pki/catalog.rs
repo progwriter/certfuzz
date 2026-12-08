@@ -388,6 +388,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("pki.chain.leaf-peer-name-mismatch", CHAIN_LABEL),
     ("pki.chain.max-depth-exceeded", CHAIN_LABEL),
     ("pki.chain.explicit-policy-unmet", CHAIN_LABEL),
+    ("pki.chain.policy-mapping-any-policy", CHAIN_LABEL),
     ("pki.chain.ca-no-key-usage", CHAIN_LABEL),
     ("pki.chain.cross-signed", CHAIN_GRAPH_LABEL),
     ("pki.chain.decoy-ca", CHAIN_GRAPH_LABEL),
