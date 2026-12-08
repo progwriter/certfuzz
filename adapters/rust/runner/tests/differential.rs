@@ -6,9 +6,11 @@
 
 use certfuzz::diff::{CaseResult, Finding, Kind, Observed, Report};
 use certfuzz::engine::{Budget, TestCase};
-use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
+use certfuzz::pki::{
+    Case, KeyKind, KeyPool, catalog, deviations, has_critical_policy_extension, profile_from_config,
+};
 use certfuzz_adapter::{Op, Outcome, Verdict};
-use certfuzz_rust::{differential, webpki_reads, x509_cert_reads};
+use certfuzz_rust::{differential, x509_cert_reads};
 
 const WEBPKI: &str = "rustls-webpki";
 const PARSER: &str = "x509-parser";
@@ -56,9 +58,9 @@ fn run_entry(kind: KeyKind, label: &str, cases: u64) -> Report {
 }
 
 /// What a target said: a verdict, or something else (not asked, a crash),
-/// or, for x509-cert or webpki on a case it cannot read
-/// ([`x509_cert_reads`], [`webpki_reads`]), a rejection that says nothing
-/// about the deviation.
+/// or, for x509-cert on a case it cannot read ([`x509_cert_reads`]) and
+/// webpki on one with a critical policy extension, a rejection that says
+/// nothing about the deviation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said {
     Accept,
@@ -136,8 +138,8 @@ fn forced(kind: KeyKind, entry: usize, cases: u64) -> Vec<(Case, CaseResult)> {
 
 /// What the three targets said to every case that has `label` at a node whose
 /// path satisfies `at`, as `(parse, verify)`, without repeats. On a case
-/// x509-cert or webpki cannot read, it must reject the parse, and it says
-/// [`Gap`].
+/// x509-cert cannot read, or webpki given a critical policy extension, the
+/// target must reject the parse, and it says [`Gap`].
 fn said_at(
     cases: &[(Case, CaseResult)],
     label: &str,
@@ -154,7 +156,7 @@ fn said_at(
                 assert_eq!(parse[2], R, "{label}: x509-cert read a case it cannot");
                 (parse[2], verify[2]) = (Gap, Gap);
             }
-            if !webpki_reads(&case.der) {
+            if has_critical_policy_extension(&case.der) {
                 webpki_gaps += 1;
                 assert_eq!(parse[0], R, "{label}: webpki read a case it cannot");
                 parse[0] = Gap;
@@ -482,11 +484,11 @@ fn conforming_certificates_verify_against_the_recorded_issuer_key() {
             let (parse, verify) = (parse_of(result), verify_of(result));
             // webpki has no verify.
             assert_eq!((parse[1], verify[1]), (A, A), "{at}: {:?}", case.choices);
-            if webpki_reads(&case.der) {
-                assert_eq!(parse[0], A, "{at}: {:?}", case.choices);
-            } else {
+            if has_critical_policy_extension(&case.der) {
                 webpki_gaps += 1;
                 assert_eq!(parse[0], R, "{at}: {:?}", case.choices);
+            } else {
+                assert_eq!(parse[0], A, "{at}: {:?}", case.choices);
             }
             if x509_cert_reads(&case.der) {
                 assert_eq!((parse[2], verify[2]), (A, A), "{at}: {:?}", case.choices);
@@ -497,16 +499,14 @@ fn conforming_certificates_verify_against_the_recorded_issuer_key() {
         }
         assert_few_gaps(gaps, cases.len(), &at);
         assert_few_gaps(webpki_gaps, cases.len(), &at);
-        // No field mismatch, and no split but x509-cert or webpki rejecting
-        // what it cannot read.
+        // No field mismatch, and no split but x509-cert rejecting what it
+        // cannot read: webpki's reject of a critical policy extension is
+        // expected, not a split.
         for (key, group) in &report.groups {
             assert!(matches!(key.kind, Kind::Split(_)), "{at}: {key:?}");
             for (_, finding) in group.partitions.values() {
                 let rejecting = class(finding, 1);
-                assert!(
-                    rejecting.iter().all(|t| [CERT, WEBPKI].contains(t)),
-                    "{at}: {key:?}"
-                );
+                assert!(rejecting == [CERT], "{at}: {key:?}");
             }
         }
     }

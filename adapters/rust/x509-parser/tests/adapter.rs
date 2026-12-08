@@ -228,6 +228,7 @@ fn declared_fields_are_exactly_the_reported_ones() {
     }
     assert_eq!(c.fields.len(), declared.len());
     assert!(c.has(Feature::RejectsTrailingData));
+    assert!(c.has(Feature::PolicyExtensions));
 }
 
 /// A certificate of `kind`'s keys signed with `algorithm` instead of the

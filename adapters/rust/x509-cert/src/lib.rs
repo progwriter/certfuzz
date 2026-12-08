@@ -51,6 +51,12 @@ pub struct X509CertAdapter;
 /// octets, and decoding them can fail on a certificate it accepted, so
 /// there is nothing exact to report for it. The diff layer derives the typed
 /// forms from the `extensions` view.
+///
+/// `PolicyExtensions` is declared: x509-cert has a type for each of
+/// certificatePolicies, policyMappings, policyConstraints and
+/// inhibitAnyPolicy, and `Certificate::from_der` never looks at the
+/// `critical` flag of an extension, so it does not refuse a certificate
+/// that marks one critical.
 fn capabilities() -> Capabilities {
     let mut caps = Capabilities::default();
     caps.ops.extend([Op::Parse, Op::Verify]);
@@ -65,7 +71,8 @@ fn capabilities() -> Capabilities {
         Field::Spki,
         Field::Extensions,
     ]);
-    caps.features.insert(Feature::RejectsTrailingData);
+    caps.features
+        .extend([Feature::RejectsTrailingData, Feature::PolicyExtensions]);
     caps
 }
 

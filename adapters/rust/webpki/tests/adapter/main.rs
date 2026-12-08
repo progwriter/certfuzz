@@ -6,9 +6,7 @@
 mod behaviours;
 mod common;
 
-use crate::common::{
-    POOL_SEED, caps, conforming, kinds, parse as run_parse, readable, run, seeds, unreadable,
-};
+use crate::common::{POOL_SEED, caps, conforming, kinds, parse as run_parse, readable, run, seeds};
 use certfuzz::asn1::{
     Body, Class, EncodeLimits, Limits, Node, Parsed, ParsedNode, Path, Tag, encode, node_at_mut,
     parse,
@@ -16,7 +14,7 @@ use certfuzz::asn1::{
 use certfuzz::engine::Rng;
 use certfuzz::pki::{
     CertificatePolicies, Curve, Extension, InhibitAnyPolicy, KeyKind, KeyPool, PolicyConstraints,
-    PolicyInformation, PolicyMapping, PolicyMappings, oid,
+    PolicyInformation, PolicyMapping, PolicyMappings, has_critical_policy_extension, oid,
 };
 use certfuzz_adapter::{Adapter, Feature, Field, Op, RejectClass, Request, Response, Verdict};
 use certfuzz_adapter_webpki::WebpkiAdapter;
@@ -99,8 +97,8 @@ fn declared_fields_are_exactly_the_reported_ones() {
 
 /// webpki reads no key material at parse time, so every key kind parses,
 /// including the ones it cannot verify (DSA, small RSA). The conforming
-/// forms webpki cannot read ([`unreadable`]) are skipped, and must stay a
-/// small share.
+/// forms with a critical policy extension, which webpki refuses, are skipped,
+/// and must stay a small share.
 #[test]
 fn parse_accepts_conforming_certificates_of_every_key_kind() {
     let pool = KeyPool::new(POOL_SEED);
@@ -110,7 +108,7 @@ fn parse_accepts_conforming_certificates_of_every_key_kind() {
             let (case, _) = conforming(&pool, kind, seed);
             let at = format!("{kind:?} seed {seed}");
             cases += 1;
-            if !unreadable(&case.der).is_empty() {
+            if has_critical_policy_extension(&case.der) {
                 skipped += 1;
                 continue;
             }
@@ -150,10 +148,12 @@ fn parse_accepts_conforming_certificates_of_every_key_kind() {
     );
 }
 
-/// The conforming forms [`unreadable`] skips elsewhere: webpki rejects
-/// them, which a differential reports as an unlabeled split.
+/// The conforming forms with a critical policy extension, which webpki
+/// does not declare `PolicyExtensions` for: it rejects them, and the
+/// parse and verify differential expects that reject instead of reporting
+/// a split.
 #[test]
-fn conforming_forms_webpki_cannot_read_are_rejected() {
+fn conforming_forms_with_a_critical_policy_extension_are_rejected() {
     let pool = KeyPool::new(POOL_SEED);
     let forms = [
         (
@@ -185,18 +185,9 @@ fn conforming_forms_webpki_cannot_read_are_rejected() {
     ];
     let base = (1..=200)
         .map(|seed| conforming(&pool, KeyKind::Ed25519, seed).0)
-        .find(|case| unreadable(&case.der).is_empty() && has_extensions(&case.der))
-        .expect("no readable case with extensions in seeds 1 to 200");
+        .find(|case| !has_critical_policy_extension(&case.der) && has_extensions(&case.der))
+        .expect("no case with extensions and no critical policy extension in seeds 1 to 200");
     for (form, extension) in forms {
-        let case = (0..=200)
-            .map(|seed| conforming(&pool, KeyKind::Ed25519, seed).0)
-            .find(|case| unreadable(&case.der).contains(&form))
-            .unwrap_or_else(|| panic!("no conforming case with a critical {form} in 201 seeds"));
-        assert!(case.labels.is_empty(), "{form}");
-        assert!(
-            matches!(run_parse(&case.der), Verdict::Reject(_)),
-            "a critical {form} accepted"
-        );
         // Alone, the critical form is the reason for the rejection; not
         // critical, it is read.
         for critical in [true, false] {
@@ -208,11 +199,11 @@ fn conforming_forms_webpki_cannot_read_are_rejected() {
                 },
             );
             if !critical {
-                assert!(unreadable(&der).is_empty(), "{form}");
+                assert!(!has_critical_policy_extension(&der), "{form}");
                 assert!(matches!(run_parse(&der), Verdict::Accept(_)), "{form}");
                 continue;
             }
-            assert_eq!(unreadable(&der), [form]);
+            assert!(has_critical_policy_extension(&der), "{form}");
             let Verdict::Reject(reject) = run_parse(&der) else {
                 panic!("a critical {form} accepted");
             };
@@ -222,11 +213,16 @@ fn conforming_forms_webpki_cannot_read_are_rejected() {
     }
     // The generator draws such a case about one time in twelve (8.7% of
     // 2000 Ed25519 seeds); more than one in five means the predicate
-    // matches what webpki can read.
-    let unread = (0..300)
-        .filter(|&seed| !unreadable(&conforming(&pool, KeyKind::Ed25519, seed).0.der).is_empty())
+    // flags certificates that carry no critical policy extension.
+    let critical = (0..300)
+        .filter(|&seed| {
+            has_critical_policy_extension(&conforming(&pool, KeyKind::Ed25519, seed).0.der)
+        })
         .count();
-    assert!(unread * 5 <= 300, "{unread} of 300 cases unreadable");
+    assert!(
+        critical * 5 <= 300,
+        "{critical} of 300 cases have a critical policy extension"
+    );
     // The non-critical certificatePolicies of a conforming case is read.
     let case = (0..=200)
         .map(|seed| conforming(&pool, KeyKind::Ed25519, seed).0)
@@ -235,7 +231,7 @@ fn conforming_forms_webpki_cannot_read_are_rejected() {
             case.der.windows(policies.len()).any(|w| w == policies)
         })
         .expect("a non-critical certificatePolicies in 201 seeds");
-    assert!(unreadable(&case.der).is_empty());
+    assert!(!has_critical_policy_extension(&case.der));
     assert!(matches!(run_parse(&case.der), Verdict::Accept(_)));
 }
 

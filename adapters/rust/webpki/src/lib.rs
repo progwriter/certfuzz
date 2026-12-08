@@ -56,9 +56,14 @@ pub struct WebpkiAdapter;
 /// others) and is webpki's behaviour, not a missing backtracking. Not
 /// declared: email peer names and purposes as OIDs (no API for a run-time
 /// OID), a depth limit (webpki's own is six intermediates), policies,
-/// keyUsage (webpki ignores it), the anchor checks (an anchor is not a
-/// certificate to webpki), and name constraints on email, directory and URI
-/// names, which webpki fails closed on or does not read.
+/// `PolicyExtensions` (webpki's `remember_cert_extension` ignores the
+/// certificate policies and refuses any critical extension it does not read,
+/// and it reads only the SCT list, keyUsage, subjectAltName,
+/// basicConstraints, nameConstraints, cRLDistributionPoints and
+/// extKeyUsage, so a critical policy extension is refused), keyUsage
+/// (webpki ignores it), the anchor checks (an anchor is not a certificate
+/// to webpki), and name constraints on email, directory and URI names,
+/// which webpki fails closed on or does not read.
 fn capabilities() -> Capabilities {
     let mut caps = Capabilities::default();
     caps.ops.extend([Op::Parse, Op::Path]);

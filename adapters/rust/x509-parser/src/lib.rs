@@ -65,6 +65,12 @@ fn verify_algorithms() -> [(SigAlg, Option<KeySizes>); 10] {
 /// fails to decode (`ParsedExtension::ParseError`), and there is nothing
 /// exact to report for it. The diff layer derives the typed forms from the
 /// `extensions` view.
+///
+/// `PolicyExtensions` is declared: x509-parser decodes certificatePolicies,
+/// policyMappings, policyConstraints and inhibitAnyPolicy into typed
+/// `ParsedExtension`s, and `X509Certificate::from_der` never refuses an
+/// extension for being critical, so a certificate that marks one critical
+/// is not refused.
 fn capabilities() -> Capabilities {
     let mut caps = Capabilities::default();
     caps.ops.extend([Op::Parse, Op::Verify]);
@@ -79,7 +85,8 @@ fn capabilities() -> Capabilities {
         Field::Spki,
         Field::Extensions,
     ]);
-    caps.features.insert(Feature::RejectsTrailingData);
+    caps.features
+        .extend([Feature::RejectsTrailingData, Feature::PolicyExtensions]);
     caps
 }
 
