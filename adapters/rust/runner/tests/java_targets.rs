@@ -23,7 +23,8 @@ use certfuzz::engine::{Budget, Choice, Generator, Rng, TestCase};
 use certfuzz::pki::generate::tbs_parts;
 use certfuzz::pki::{
     Case, Curve, Hash, KeyKind, KeyPool, KeySigner, Level, Profile, Rfc5280, RsaSigner, SeedRng,
-    SignatureAlgorithm, Signer as _, Violations, assemble, key_indices,
+    SignatureAlgorithm, Signer as _, Violations, assemble, has_critical_policy_extension,
+    key_indices,
 };
 use certfuzz_adapter::{
     Capabilities, Feature, Field, Op, Outcome, Provenance, RejectClass, Request, Response, SigAlg,
@@ -560,6 +561,28 @@ fn only_a_security_file_switches_bc_fips_to_approved_only_mode() {
 }
 
 // ---- Parse ----
+
+/// Neither flavour's parse or verify looks at the critical flag, so a
+/// conforming certificate with a policy extension critical is accepted; the
+/// path validator takes the four off the critical extensions it refuses,
+/// which is what `PolicyExtensions` says.
+#[test]
+fn a_critical_policy_extension_is_accepted_by_parse_and_verify() {
+    let pool = KeyPool::new(POOL_SEED);
+    let (case, spki) = (0..=200)
+        .map(|seed| conforming(&pool, KeyKind::Ed25519, seed))
+        .find(|(case, _)| has_critical_policy_extension(&case.der))
+        .expect("a conforming case with a critical policy extension in 201 seeds");
+    each_pair(|lib, plain, received| {
+        for driver in [&mut *plain, &mut *received] {
+            assert!(caps(driver).has(Feature::PolicyExtensions), "{lib}");
+        }
+        let parsed = parse_of(plain, &case.der);
+        assert!(accepted(&parsed), "{lib}: {parsed:?}");
+        let verified = verify_of(plain, &case.der, &spki);
+        assert!(accepted(&verified), "{lib}: {verified:?}");
+    });
+}
 
 #[test]
 fn parse_reports_the_view_of_every_key_kind_with_reencoded_names() {
