@@ -15,8 +15,8 @@ use super::br_catalog::br_catalog;
 use super::catalog::{Built, catalog};
 use super::encoding::{build as build_encoded, deviations};
 use super::generate::{
-    first_generalized_time, last_utc_time, leap_days, no_expiration, sign_parts_node, tbs_parts,
-    times_of_years, validities,
+    PolicyCriticality, first_generalized_time, last_utc_time, leap_days, no_expiration,
+    sign_parts_node, tbs_parts_with, times_of_years, validities,
 };
 use super::keys::{KeyKind, KeyPool, key_indices};
 use super::rules::check_certificate;
@@ -225,8 +225,9 @@ pub(super) fn config_string(
 /// Why a profile configuration could not be read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
-    /// The configuration is not `id;subject=…;issuer=…;violations=…`, or
-    /// names no profile of this crate.
+    /// The configuration is not `id;subject=…;issuer=…;violations=…`
+    /// (with `;policy-critical=off` after it for `rfc5280`), or names no
+    /// profile of this crate.
     #[error("{0:?} is not a profile configuration")]
     Malformed(String),
     /// A key kind that this build does not have.
@@ -291,7 +292,11 @@ pub enum ConfigError {
         feature = "ml-dsa",
         feature = "dsa"
     )),
-    expect(unreachable_code, reason = "without a family there is no key kind")
+    expect(
+        unreachable_code,
+        unused_variables,
+        reason = "without a family there is no key kind"
+    )
 )]
 pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError> {
     let malformed = || ConfigError::Malformed(config.to_owned());
@@ -305,7 +310,9 @@ pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError
             .ok_or_else(malformed)
     };
     let (subject, issuer, violations) = (value("subject")?, value("issuer")?, value("violations")?);
-    if fields.next().is_some() {
+    // The option of `rfc5280` only, written when it is not the default.
+    let option = fields.next();
+    if fields.next().is_some() || (option.is_some() && id != RFC5280) {
         return Err(malformed());
     }
     let kind = |name: &str| {
@@ -328,11 +335,19 @@ pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError
         }
     }
     Ok(match id {
-        RFC5280 => Box::new(
-            Rfc5280::new(subject)
-                .with_issuer(issuer)
-                .with_violations(violations),
-        ),
+        RFC5280 => {
+            let policies = match option {
+                None => PolicyCriticality::Drawn,
+                Some("policy-critical=off") => PolicyCriticality::Never,
+                Some(_) => return Err(malformed()),
+            };
+            Box::new(
+                Rfc5280::new(subject)
+                    .with_issuer(issuer)
+                    .with_violations(violations)
+                    .with_policy_criticality(policies),
+            )
+        }
         BR_ROOT if subject != issuer => return Err(ConfigError::RootIssuer),
         BR_ROOT => Box::new(BrRoot::new(subject)?.with_violations(violations)),
         BR_INTERMEDIATE => Box::new(
@@ -371,6 +386,7 @@ pub struct Rfc5280 {
     subject: KeyKind,
     issuer: KeyKind,
     violations: Violations,
+    policies: PolicyCriticality,
 }
 
 impl Rfc5280 {
@@ -386,6 +402,7 @@ impl Rfc5280 {
             subject: kind,
             issuer,
             violations: Violations::Random,
+            policies: PolicyCriticality::Drawn,
         }
     }
 
@@ -400,6 +417,16 @@ impl Rfc5280 {
     #[must_use]
     pub fn with_violations(self, violations: Violations) -> Self {
         Self { violations, ..self }
+    }
+
+    /// The same profile with another rule for the criticality of the
+    /// policy extensions of its conforming draws. [`PolicyCriticality::Never`]
+    /// lets a target that processes none of them (webpki) judge every
+    /// other rule a certificate breaks; the configuration says
+    /// `;policy-critical=off` then, and says nothing for the default.
+    #[must_use]
+    pub fn with_policy_criticality(self, policies: PolicyCriticality) -> Self {
+        Self { policies, ..self }
     }
 }
 
@@ -455,12 +482,22 @@ impl Profile for Rfc5280 {
     }
 
     fn config(&self) -> String {
-        config_string(RFC5280, self.subject, self.issuer, self.violations)
+        let mut config = config_string(RFC5280, self.subject, self.issuer, self.violations);
+        if self.policies == PolicyCriticality::Never {
+            config.push_str(";policy-critical=off");
+        }
+        config
     }
 
     fn generate(&self, tc: &mut TestCase, pool: &KeyPool) -> Result<Case, Stop> {
         let issuer_index = key_indices().draw(tc)?;
-        let mut parts = tbs_parts(pool, self.subject, (self.issuer, issuer_index)).draw(tc)?;
+        let mut parts = tbs_parts_with(
+            pool,
+            self.subject,
+            (self.issuer, issuer_index),
+            self.policies,
+        )
+        .draw(tc)?;
         // The validity is mostly relative to a signing time of the case,
         // not the one tbs_parts drew, whose two times are unrelated.
         parts.tbs.validity = rfc5280_validity(tc)?.to_node();
@@ -509,6 +546,7 @@ mod tests {
     use crate::asn1::{Limits, parse};
     use crate::engine::{Budget, Failure, RunConfig, StopReason, Tail, run};
     use crate::pki::encoding::has_encoding_deviation;
+    use crate::pki::generate::tbs_parts;
     use crate::pki::testing::{facts, python_loads, python_reads};
     use crate::pki::{CHECKED, Signer};
     use std::collections::BTreeSet;
@@ -733,8 +771,64 @@ mod tests {
     }
 
     #[test]
+    fn the_default_policy_criticality_is_not_in_the_configuration() {
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
+        let config = "rfc5280;subject=ed25519;issuer=ed25519;violations=never";
+        assert_eq!(profile.config(), config);
+        assert_eq!(
+            profile
+                .with_policy_criticality(PolicyCriticality::Never)
+                .config(),
+            format!("{config};policy-critical=off")
+        );
+        for text in [config, &format!("{config};policy-critical=off")] {
+            let profile = profile_from_config(text).expect("valid");
+            assert_eq!(profile.config(), text);
+        }
+    }
+
+    /// Without the option a conforming certificate has a critical policy
+    /// extension now and then; with `policy-critical=off` never, and it
+    /// replays from its configuration.
+    #[test]
+    fn policy_critical_off_leaves_no_critical_policy_extension() {
+        use crate::pki::has_critical_policy_extension;
+
+        let pool = KeyPool::new(2);
+        let kind = KeyKind::Ed25519;
+        let drawn = Rfc5280::new(kind).with_violations(Violations::Never);
+        let never = drawn.with_policy_criticality(PolicyCriticality::Never);
+        let (mut critical_drawn, mut cases) = (0, 0);
+        for seed in 0..SEEDS {
+            let Ok(case) = case_of(&drawn, &pool, seed) else {
+                continue;
+            };
+            cases += 1;
+            critical_drawn += usize::from(has_critical_policy_extension(&case.der));
+            let case = case_of(&never, &pool, seed).expect("generates");
+            assert!(case.labels.is_empty(), "seed {seed}");
+            assert!(!has_critical_policy_extension(&case.der), "seed {seed}");
+            assert!(case.profile.ends_with(";policy-critical=off"));
+            if seed % 20 == 0 {
+                assert_eq!(replayed(&case), case, "seed {seed}");
+            }
+        }
+        // That the default has something for the option to remove, not how
+        // much.
+        assert!(
+            critical_drawn * 50 >= cases,
+            "{critical_drawn} of {cases} cases"
+        );
+    }
+
+    #[test]
     fn a_configuration_that_is_not_one_is_refused() {
         for config in [
+            "rfc5280;subject=ed25519;issuer=ed25519;violations=never;policy-critical=on",
+            "rfc5280;subject=ed25519;issuer=ed25519;violations=never;policy-critical=",
+            "rfc5280;subject=ed25519;issuer=ed25519;violations=never;policy-critical=off;x=1",
+            "rfc5280;subject=ed25519;policy-critical=off;issuer=ed25519;violations=never",
+            "br-leaf;subject=ecdsa-p256;issuer=ecdsa-p256;violations=never;policy-critical=off",
             "",
             "rfc5280",
             "rfc5280;subject=ed25519;issuer=ed25519",

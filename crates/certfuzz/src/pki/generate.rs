@@ -1307,6 +1307,26 @@ fn with_email_names(san: Option<SubjectAltName>, subject: &Name) -> Option<Subje
     Some(san)
 }
 
+/// Whether the conforming draws of [`tbs_parts_with`] mark one of
+/// certificatePolicies, policyMappings, policyConstraints and
+/// inhibitAnyPolicy critical, which a target that processes none of them
+/// refuses (RFC 5280 4.2; webpki, for one), and so
+/// hides every other rule the certificate breaks from that target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolicyCriticality {
+    /// As [`tbs_parts`] draws them: certificatePolicies critical one time
+    /// in sixteen, and the policy controls of a CA, which a conforming CA
+    /// marks critical (policyConstraints and inhibitAnyPolicy MUST be,
+    /// policyMappings SHOULD be), one time in six.
+    #[default]
+    Drawn,
+    /// No critical policy extension: certificatePolicies is never critical,
+    /// and a CA has no policyMappings, policyConstraints or inhibitAnyPolicy
+    /// (one of them not critical would break a rule, and a conforming draw
+    /// breaks none).
+    Never,
+}
+
 /// The parts of a conforming v3 certificate: a serial number
 /// ([`rfc5280_serials`]), issuer, validity and subject, the subject's key
 /// of `subject_kind` from the pool, the signature algorithm of the `issuer`
@@ -1364,6 +1384,21 @@ pub fn tbs_parts(
     subject_kind: KeyKind,
     issuer: (KeyKind, u8),
 ) -> impl Generator<CertParts> + '_ {
+    tbs_parts_with(pool, subject_kind, issuer, PolicyCriticality::Drawn)
+}
+
+/// [`tbs_parts`] with `criticality` deciding whether a policy extension may be
+/// critical. Draws are made per extension, so dropping one that `Drawn` would
+/// have made shifts every later draw of that seed: the two differ in more
+/// than the removed extensions. A seed with no critical policy extension under
+/// `Drawn` makes the same certificate either way. A record replays under the
+/// criticality it was drawn with, which the profile's configuration carries.
+pub fn tbs_parts_with(
+    pool: &KeyPool,
+    subject_kind: KeyKind,
+    issuer: (KeyKind, u8),
+    criticality: PolicyCriticality,
+) -> impl Generator<CertParts> + '_ {
     labeled(TBS, move |tc: &mut TestCase| {
         let (subject_index, subject_key) = if subject_kind.signs() {
             let (index, key) = pool.draw(tc, subject_kind)?;
@@ -1417,7 +1452,7 @@ pub fn tbs_parts(
         // A CA has the policy controls one time in six, each of them half
         // of those times; every stack that does not process them rejects
         // the certificate, as they are critical.
-        let policy_controls = one_time_in(tc, 6)?;
+        let policy_controls = one_time_in(tc, 6)? && criticality == PolicyCriticality::Drawn;
         let mappings = optional(tc, policy_mappings())?.filter(|_| policy_controls);
         let policy_limits = optional(tc, policy_constraints())?.filter(|_| policy_controls);
         let inhibit_any = optional(tc, inhibit_any_policies())?.filter(|_| policy_controls);
@@ -1425,7 +1460,7 @@ pub fn tbs_parts(
         let freshest = one_in(tc, 4, crl_distribution_points())?;
         let basic_critical = booleans().draw(tc)?;
         let purposes_critical = booleans().draw(tc)?;
-        let policies_critical = one_time_in(tc, 16)?;
+        let policies_critical = one_time_in(tc, 16)? && criticality == PolicyCriticality::Drawn;
         // A key that does not sign is not a CA's.
         if !subject_kind.signs() {
             basic = basic.map(|_| BasicConstraints::end_entity());
@@ -2854,6 +2889,49 @@ mod tests {
         assert!(shuffled * 3 >= many, "{shuffled} of {many} shuffled");
         assert!(shuffled * 3 <= many * 2, "{shuffled} of {many} shuffled");
         assert!(opaque_first);
+    }
+
+    /// `PolicyCriticality::Never` takes the critical policy extensions out of
+    /// the draw and changes nothing else: a draw with none is the same
+    /// either way, and the other has none left.
+    #[test]
+    fn policy_criticality_never_removes_the_critical_policy_extensions_only() {
+        use crate::pki::tbs_view::find_extension;
+        let pool = KeyPool::new(1);
+        let Some(&kind) = kinds().first() else {
+            return;
+        };
+        let policy_oids = [
+            oid::CERTIFICATE_POLICIES,
+            oid::POLICY_MAPPINGS,
+            oid::POLICY_CONSTRAINTS,
+            oid::INHIBIT_ANY_POLICY,
+        ];
+        let critical = |parts: &CertParts, arcs: Arcs| {
+            find_extension(&parts.tbs.extensions, arcs).is_some_and(|(_, critical)| critical)
+        };
+        let (mut seen, mut unchanged) = ([0; 4], 0);
+        for seed in 0..4 * SEEDS {
+            let parts_of = |criticality| {
+                let mut tc = case(seed);
+                let issuer_index = key_indices().draw(&mut tc).expect("draws");
+                tbs_parts_with(&pool, kind, (kind, issuer_index), criticality)
+                    .draw(&mut tc)
+                    .expect("draws")
+            };
+            let drawn = parts_of(PolicyCriticality::Drawn);
+            let never = parts_of(PolicyCriticality::Never);
+            for (at, arcs) in policy_oids.into_iter().enumerate() {
+                assert!(!critical(&never, arcs), "seed {seed}: {arcs:?}");
+                seen[at] += usize::from(critical(&drawn, arcs));
+            }
+            if !policy_oids.into_iter().any(|arcs| critical(&drawn, arcs)) {
+                assert_eq!(drawn, never, "seed {seed}");
+                unchanged += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+        assert!(unchanged > 0);
     }
 
     #[test]

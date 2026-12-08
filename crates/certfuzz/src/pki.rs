@@ -255,6 +255,7 @@ pub use extensions::{
     label_ca_not_critical, label_cert_sign_without_ca, label_critical_extensions,
     label_pathlen_without_key_cert_sign,
 };
+pub use generate::PolicyCriticality;
 pub use inhibit_any_policy::{InhibitAnyPolicy, InhibitAnyPolicyViolation};
 pub use key_id::{
     AuthorityKeyIdentifier, AuthorityKeyIdentifierViolation, SubjectKeyIdentifier,
