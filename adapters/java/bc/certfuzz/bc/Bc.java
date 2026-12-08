@@ -216,6 +216,8 @@ public final class Bc implements Adapter {
 
     @Override
     public Handshake handshake() {
+        // POLICY_EXTENSIONS: PKIXCertPathValidatorSpi takes certificatePolicies, policyMappings, policyConstraints and
+        // inhibitAnyPolicy off the critical extensions it refuses, and Parse and Verify never read the flag.
         if (receivedTbs) {
             return new Handshake(
                     Ids.CONTRACT_VERSION,
@@ -225,14 +227,14 @@ public final class Bc implements Adapter {
                     EnumSet.of(Op.VERIFY),
                     flavour.sigAlgs(),
                     EnumSet.noneOf(Field.class),
-                    EnumSet.of(Feature.REJECTS_TRAILING_DATA));
+                    EnumSet.of(Feature.REJECTS_TRAILING_DATA, Feature.POLICY_EXTENSIONS));
         }
         // BC's path validator checks each signature with X509Certificate.verify, as Verify does.
         List<SigAlgEntry> sigAlgs = new ArrayList<>(flavour.sigAlgs());
         for (SigAlgEntry e : flavour.sigAlgs()) {
             sigAlgs.add(new SigAlgEntry(Op.PATH, e.sigAlg(), e.minBits(), e.maxBits()));
         }
-        EnumSet<Feature> features = EnumSet.of(Feature.REJECTS_TRAILING_DATA);
+        EnumSet<Feature> features = EnumSet.of(Feature.REJECTS_TRAILING_DATA, Feature.POLICY_EXTENSIONS);
         features.addAll(flavour.pathFeatures());
         return new Handshake(
                 Ids.CONTRACT_VERSION,

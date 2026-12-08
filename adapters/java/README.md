@@ -61,7 +61,9 @@ variables, and the start check refuses the mode). Each start parses and verifies
 class loading and the module's self-tests are paid before the handshake.
 
 Both declare Parse, Verify and Path, the fields Serial, Issuer, Subject, Validity and Extensions, and
-`RejectsTrailingData`.
+`RejectsTrailingData` and `PolicyExtensions` (the verify-only sibling too): `PKIXCertPathValidatorSpi` of bcprov 1.87
+and of bc-fips 2.0.0 (`javap` on the pinned jars) removes certificatePolicies, policyMappings, policyConstraints and
+inhibitAnyPolicy from the critical extensions it refuses, and Parse and Verify never look at the flag.
 Parse is `CertificateFactory.generateCertificate`, then the accessors (bc-fips decodes lazily, so an accessor can
 throw); the adapter refuses an input that does not start with 0x30 (`generateCertificate` would read it as PEM), a
 SEQUENCE whose first element is a SignedData content type (it would return the first certificate inside) and octets

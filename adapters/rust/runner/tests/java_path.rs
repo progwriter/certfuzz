@@ -255,6 +255,7 @@ fn path_features(lib: &str) -> BTreeSet<Feature> {
         Feature::CaCertAsAnchor,
         Feature::BacktrackingPathBuilder,
         Feature::ReportsChain,
+        Feature::PolicyExtensions,
     ]);
     features.insert(Feature::MaxDepth);
     if lib == "bc-fips" {

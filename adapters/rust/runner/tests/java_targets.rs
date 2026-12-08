@@ -433,6 +433,7 @@ fn the_declarations_are_valid_and_name_the_flavour() {
             "{lib}"
         );
         assert!(c.has(Feature::RejectsTrailingData), "{lib}");
+        assert!(c.has(Feature::PolicyExtensions), "{lib}");
         for alg in SigAlg::ALL {
             let want = !undeclared(lib).contains(&alg);
             assert_eq!(
@@ -1308,7 +1309,7 @@ fn the_siblings_declare_verify_only_with_the_flavours_algorithms() {
         assert!(c.fields.is_empty(), "{lib}");
         assert_eq!(
             c.features.iter().copied().collect::<Vec<_>>(),
-            [Feature::RejectsTrailingData]
+            [Feature::RejectsTrailingData, Feature::PolicyExtensions]
         );
         let verify: Vec<_> = caps(plain)
             .sig_algs
