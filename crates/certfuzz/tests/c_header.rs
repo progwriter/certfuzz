@@ -257,8 +257,8 @@ fn a_header_that_drifts_from_a_table_is_caught() {
     for (from, to) in [
         // A renumbered member, a renamed one, a dropped one, an extra one.
         (
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,",
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 22,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 22,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 23,",
         ),
         (
             "CF_FEATURE_PEER_NAME_DNS = 2,",
@@ -266,14 +266,14 @@ fn a_header_that_drifts_from_a_table_is_caught() {
         ),
         ("\tCF_FEATURE_PURPOSE_OID = 6,\n", ""),
         (
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,",
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,\n\tCF_FEATURE_EXTRA = 22,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 22,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 22,\n\tCF_FEATURE_EXTRA = 23,",
         ),
         // A member without an explicit value, one hidden in #if 0 or in a
         // comment block, an alias, a define, a hex value.
         (
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,",
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,\n\tCF_FEATURE_EXTRA,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 22,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 22,\n\tCF_FEATURE_EXTRA,",
         ),
         (
             "\tCF_FEATURE_PURPOSE_OID = 6,\n",
@@ -284,8 +284,8 @@ fn a_header_that_drifts_from_a_table_is_caught() {
             "/*\n\tCF_FEATURE_PURPOSE_OID = 6,\n*/\n",
         ),
         (
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,",
-            "CF_FEATURE_AKID_ISSUER_MATCHING = 21,\n\tCF_FEATURE_EXTRA = CF_FEATURE_PURPOSE_OID,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 22,",
+            "CF_FEATURE_POLICY_EXTENSIONS = 22,\n\tCF_FEATURE_EXTRA = CF_FEATURE_PURPOSE_OID,",
         ),
         (
             "\tCF_FEATURE_PURPOSE_OID = 6,\n",
@@ -293,7 +293,7 @@ fn a_header_that_drifts_from_a_table_is_caught() {
         ),
         (
             "} cf_feature;",
-            "} cf_feature;\n#define CF_FEATURE_EXTRA 22",
+            "} cf_feature;\n#define CF_FEATURE_EXTRA 23",
         ),
     ] {
         assert!(header.contains(from), "{from:?}");

@@ -52,6 +52,7 @@ struct Args {
     contract_version: u32,
     preamble_version: u16,
     path: bool,
+    policy: bool,
     no_core_dumps: bool,
     start_delay: Duration,
 }
@@ -65,6 +66,7 @@ fn parse_args() -> Args {
         contract_version: CONTRACT_VERSION,
         preamble_version: codec::PROTOCOL_VERSION,
         path: false,
+        policy: false,
         no_core_dumps: false,
         start_delay: Duration::ZERO,
     };
@@ -75,6 +77,7 @@ fn parse_args() -> Args {
             "--vary" => args.vary = true,
             "--ignore-bye" => args.ignore_bye = true,
             "--path" => args.path = true,
+            "--policy" => args.policy = true,
             "--no-core-dumps" => args.no_core_dumps = true,
             "--no-stderr-markers" => MARKERS.store(false, Ordering::SeqCst),
             "--fail-from-launch" => {
@@ -204,6 +207,9 @@ fn main() {
         caps.ops.insert(Op::Path);
         caps.sig_algs.insert((Op::Path, SigAlg::Ed25519), None);
         caps.features.insert(Feature::ReportsChain);
+    }
+    if args.policy {
+        caps.features.insert(Feature::PolicyExtensions);
     }
     let handshake = Handshake {
         contract_version: args.contract_version,

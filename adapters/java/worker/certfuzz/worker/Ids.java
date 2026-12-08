@@ -9,7 +9,7 @@ public final class Ids {
     private Ids() {}
 
     /** The protocol version this worker implements (it implements no other). */
-    public static final int PROTOCOL_VERSION = 2;
+    public static final int PROTOCOL_VERSION = 3;
     /** The version of the adapter contract that a handshake declares. */
     public static final int CONTRACT_VERSION = 1;
 
@@ -172,7 +172,12 @@ public final class Ids {
         /** Reports the chain it built. */
         REPORTS_CHAIN(20),
         /** Takes as intermediates only certificates whose subject key identifier is the authorityKeyIdentifier. */
-        AKID_ISSUER_MATCHING(21);
+        AKID_ISSUER_MATCHING(21),
+        /**
+         * Never refuses a certificate for marking certificatePolicies, policyMappings, policyConstraints or
+         * inhibitAnyPolicy critical (protocol version 3 and later).
+         */
+        POLICY_EXTENSIONS(22);
 
         /** The wire id. */
         public final int id;

@@ -282,6 +282,14 @@ pub enum Feature {
     /// key of the issuer's name, where a target that matches by name alone
     /// may find the real issuer.
     AkidIssuerMatching,
+    /// The target never refuses a certificate for marking
+    /// certificatePolicies, policyMappings, policyConstraints or
+    /// inhibitAnyPolicy critical, as RFC 5280 4.2 has a validator refuse an
+    /// extension it does not recognise. Descriptive: the parse and verify
+    /// differential reads it to tell that refusal from a split, and it
+    /// gates nothing, so no case is withheld from a target without it.
+    /// Protocol version 3 and later.
+    PolicyExtensions,
 }
 
 /// What a [`Request::Path`](crate::Request::Path) needs from a target: the

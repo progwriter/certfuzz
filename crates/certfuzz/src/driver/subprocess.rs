@@ -41,6 +41,11 @@
 //! the reject class Path, or an Unsupported that names the path operation or
 //! a feature of version 2.
 //!
+//! Version 2 lacks the feature [`Feature::PolicyExtensions`], which version
+//! 3 added and nothing else: a handshake of a version 2 worker that declares
+//! it is a [`Violation::Protocol`] at spawn, and a version 2 worker that does
+//! not declare it is served as before.
+//!
 //! # Deadlines
 //!
 //! [`SubprocessLimits::start_timeout`] bounds the wait for the worker's
@@ -930,6 +935,18 @@ fn start(cmd: &mut Command, limits: &SubprocessLimits) -> Result<(Session, Hands
         ))
         .into());
     }
+    if session.version < POLICY_VERSION
+        && handshake
+            .capabilities
+            .features
+            .contains(&Feature::PolicyExtensions)
+    {
+        return Err(Violation::Protocol(format!(
+            "a worker of protocol version {} declares the feature PolicyExtensions, which version {POLICY_VERSION} added",
+            session.version
+        ))
+        .into());
+    }
     Ok((session, handshake))
 }
 
@@ -946,6 +963,10 @@ fn lost_at_start(lost: Lost, what: &str, timeout: Duration, session: &mut Sessio
 /// The first protocol version with the path operation and what goes with it
 /// (spec section 7).
 const PATH_VERSION: u16 = 2;
+
+/// The first protocol version with [`Feature::PolicyExtensions`], which is
+/// all it added (spec section 7).
+const POLICY_VERSION: u16 = 3;
 
 /// The one feature that protocol version 1 has.
 const V1_FEATURE: Feature = Feature::RejectsTrailingData;

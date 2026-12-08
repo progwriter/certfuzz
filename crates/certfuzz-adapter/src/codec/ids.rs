@@ -196,6 +196,7 @@ wire_ids!(Feature, "feature", {
     Feature::BacktrackingPathBuilder => 19,
     Feature::ReportsChain => 20,
     Feature::AkidIssuerMatching => 21,
+    Feature::PolicyExtensions => 22,
 });
 
 wire_ids!(RejectClass, "reject class", {
@@ -369,6 +370,7 @@ mod tests {
                 (Feature::BacktrackingPathBuilder, 19),
                 (Feature::ReportsChain, 20),
                 (Feature::AkidIssuerMatching, 21),
+                (Feature::PolicyExtensions, 22),
             ]
         );
         assert_eq!(

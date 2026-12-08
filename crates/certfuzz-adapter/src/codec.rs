@@ -39,14 +39,18 @@ pub const MAGIC: [u8; 4] = *b"CFZ1";
 /// The newest protocol version this codec implements, and the one the driver
 /// announces in its preamble. Any change to the format increases it. Version
 /// 2 adds the path operation: [`Op::Path`](crate::Op::Path), its request, the
-/// verdict kind of its answer, and the ids that go with them.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// verdict kind of its answer, and the ids that go with them. Version 3 adds
+/// the feature [`PolicyExtensions`](crate::Feature::PolicyExtensions) (id 22)
+/// and nothing else.
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// The oldest protocol version the driver still speaks. A driver speaks the
 /// version in the preamble of the worker if it is from here to
 /// [`PROTOCOL_VERSION`]. The codec does not know which version a session
 /// speaks: a driver that speaks version 1 must not send a path request or
-/// accept a handshake that declares what version 2 added (spec section 7).
+/// accept a handshake that declares what version 2 added, and one that speaks
+/// version 2 must not accept a handshake that declares what version 3 added
+/// (spec section 7).
 pub const MIN_PROTOCOL_VERSION: u16 = 1;
 
 /// Whether a driver implements the protocol version `version`.
@@ -561,7 +565,7 @@ mod tests {
         ]
     }
 
-    const HELLO: &str = "0a0000000102000000010040000000";
+    const HELLO: &str = "0a0000000103000000010040000000";
     const HANDSHAKE: &str = "3300000002010000000400000064656d6f03000000312e3001000000780200010202000202010008000000100000020c000200010a010001";
     const HANDSHAKE_PATH: &str =
         "20000000020100000001000000700100000032000000000100030100030c00000002000214";
@@ -869,6 +873,9 @@ mod tests {
         const _: () =
             assert!(MIN_PROTOCOL_VERSION >= 1 && MIN_PROTOCOL_VERSION <= PROTOCOL_VERSION);
         assert!(is_supported_version(MIN_PROTOCOL_VERSION));
+        // Version 2 is still spoken: the driver serves a worker that has not
+        // moved to version 3, and refuses what only version 3 has.
+        assert!(is_supported_version(2));
         assert!(is_supported_version(PROTOCOL_VERSION));
         assert!(!is_supported_version(0));
         assert!(!is_supported_version(PROTOCOL_VERSION + 1));
@@ -876,7 +883,7 @@ mod tests {
 
     #[test]
     fn preamble_is_pinned() {
-        assert_eq!(encode_preamble(), *b"CFZ1\x02\x00");
+        assert_eq!(encode_preamble(), *b"CFZ1\x03\x00");
         assert_eq!(decode_preamble(*b"CFZ1\x07\x00"), Ok(7));
         assert_eq!(
             decode_preamble(*b"CFZ2\x01\x00"),
@@ -973,8 +980,8 @@ mod tests {
             unknown("signature algorithm", 17)
         );
         assert_eq!(
-            decode_err(4, &[0, 0, 0, 0, 4, 1, 0x04, 22]),
-            unknown("feature", 22)
+            decode_err(4, &[0, 0, 0, 0, 4, 1, 0x04, 23]),
+            unknown("feature", 23)
         );
         assert_eq!(
             decode_err(4, &[0, 0, 0, 0, 1, 2, 1, 0, 0, 0, 3]),

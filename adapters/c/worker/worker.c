@@ -29,7 +29,7 @@
 #include "wire.h"
 
 enum {
-	PROTOCOL_VERSION = 2,
+	PROTOCOL_VERSION = 3,
 	PREAMBLE_LEN = 6,
 	HEADER_LEN = 5,
 	HELLO_LEN = 10,
@@ -242,7 +242,7 @@ static void read_preamble(void)
 	if (memcmp(pre, MAGIC, sizeof(MAGIC)) != 0)
 		fatal("bad magic in the preamble");
 	version = (unsigned)pre[4] | (unsigned)pre[5] << 8;
-	/* The worker implements version 2 only: it answers with it, and stops
+	/* The worker implements version 3 only: it answers with it, and stops
 	 * if the driver's newest is older. */
 	if (version < PROTOCOL_VERSION)
 		fatal("the driver speaks no protocol version this worker implements");
@@ -334,7 +334,7 @@ static void send_handshake(void)
 	put_id_list(h->ops, CF_OP_PATH);
 	put_sig_algs(h);
 	put_id_list(h->fields, CF_FIELD_SUBJECT_ALT_NAME);
-	put_id_list(h->features, CF_FEATURE_AKID_ISSUER_MATCHING);
+	put_id_list(h->features, CF_FEATURE_POLICY_EXTENSIONS);
 	send_out_frame(CF_MSG_HANDSHAKE);
 }
 

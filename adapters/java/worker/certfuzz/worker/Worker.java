@@ -249,7 +249,7 @@ public final class Worker {
             fatal("bad magic in the preamble");
         }
         int version = (p[4] & 0xff) | (p[5] & 0xff) << 8;
-        // The worker implements version 2 only: it answers with it, and stops if the driver's newest is older.
+        // The worker implements version 3 only: it answers with it, and stops if the driver's newest is older.
         if (version < Ids.PROTOCOL_VERSION) {
             fatal("the driver speaks no protocol version this worker implements");
         }

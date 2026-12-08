@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use certfuzz::driver::{MemoryLimit, STDERR_TAIL, SpawnError, Subprocess, SubprocessLimits};
 use certfuzz_adapter::{
-    Outcome, PathContext, Reject, RejectClass, Request, Response, Verdict, Violation,
+    Feature, Outcome, PathContext, Reject, RejectClass, Request, Response, Verdict, Violation,
 };
 
 /// The deadline of the tests that wait for a hang to time out.
@@ -149,12 +149,12 @@ fn spawn_refuses_what_it_cannot_use() {
 
 #[test]
 fn a_worker_of_a_version_the_driver_does_not_implement_is_refused() {
-    for version in ["0", "3"] {
+    for version in ["0", "4"] {
         let refused = Subprocess::spawn(worker(&["--preamble-version", version]), limits());
         assert!(
             matches!(
                 &refused,
-                Err(SpawnError::Violation(Violation::Protocol(m))) if m.contains("supported 1 to 2")
+                Err(SpawnError::Violation(Violation::Protocol(m))) if m.contains("supported 1 to 3")
             ),
             "{version}: {:?}",
             refused.map(|_| ())
@@ -582,6 +582,44 @@ fn a_worker_of_version_1_that_declares_path_is_refused() {
     );
     // The same declaration is fine in version 2.
     assert!(Subprocess::spawn(worker(&["--path"]), limits()).is_ok());
+}
+
+#[test]
+fn a_worker_of_version_2_that_declares_what_version_3_added_is_refused() {
+    let refused = Subprocess::spawn(worker(&["--preamble-version", "2", "--policy"]), limits());
+    assert!(
+        matches!(
+            &refused,
+            Err(SpawnError::Violation(Violation::Protocol(m)))
+                if m.contains("version 2 declares the feature PolicyExtensions")
+        ),
+        "{:?}",
+        refused.map(|_| ())
+    );
+    // A worker of version 2 that declares neither it nor anything newer is
+    // served, with the path operation, as before.
+    let mut driver = driver(&["--preamble-version", "2", "--path"]);
+    assert_eq!(driver.handshake().capabilities.features.len(), 1);
+    assert!(returned(&driver.run(&[parse(b"accept")])[0]));
+    // The same declaration is fine in version 3, and the session speaks 3.
+    let driver = Subprocess::spawn(worker(&["--policy"]), limits()).expect("spawns");
+    assert!(
+        driver
+            .handshake()
+            .capabilities
+            .features
+            .contains(&Feature::PolicyExtensions)
+    );
+    // Version 1 had no feature but one, so the rule of version 1 comes first.
+    let refused = Subprocess::spawn(worker(&["--preamble-version", "1", "--policy"]), limits());
+    assert!(
+        matches!(
+            &refused,
+            Err(SpawnError::Violation(Violation::Protocol(m))) if m.contains("version 1 declares")
+        ),
+        "{:?}",
+        refused.map(|_| ())
+    );
 }
 
 #[test]

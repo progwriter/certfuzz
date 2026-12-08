@@ -1,12 +1,12 @@
 # certfuzz adapter protocol
 
-Status: version 2. This document is normative. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
+Status: version 3. This document is normative. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 The protocol connects the certfuzz driver to a worker: a separate process that wraps one X.509 stack (a C library behind
 a shim, a Go or Java program, a Rust adapter) and answers requests to parse a certificate, to verify its signature or
-(version 2) to build and validate a chain. The driver and the worker exchange binary frames over two byte streams: the
-worker's standard input (driver to worker) and standard output (worker to driver). The worker MUST NOT write anything
-but frames to standard output; standard error is free text for humans.
+(version 2 and later) to build and validate a chain. The driver and the worker exchange binary frames over two byte
+streams: the worker's standard input (driver to worker) and standard output (worker to driver). The worker MUST NOT
+write anything but frames to standard output; standard error is free text for humans.
 
 The Rust implementation is `certfuzz_adapter::codec`. Where this text and the code disagree, this text is right and the
 code is wrong.
@@ -47,7 +47,7 @@ Each side begins its output stream with the 6-octet preamble
 ```
 offset  size  field
 0       4     magic: the ASCII octets "CFZ1" (43 46 5a 31)
-4       2     protocol version, u16 (this document: 2)
+4       2     protocol version, u16 (this document: 3)
 ```
 
 The driver writes its preamble at once; its version is the newest it implements. The worker answers with the version it
@@ -432,9 +432,11 @@ A signature algorithm names the algorithm and the key the signer used, with its 
 | 19 | BacktrackingPathBuilder      | the target tries other issuers when the first leads nowhere, so the order of the pool does not decide the verdict |
 | 20 | ReportsChain                 | an accepted path request reports the chain the target built                                                       |
 | 21 | AkidIssuerMatching           | the target takes as intermediates only certificates whose subject key identifier is the authorityKeyIdentifier    |
+| 22 | PolicyExtensions             | the target never refuses a certificate for marking one of the four policy extensions critical (version 3)         |
 
-Features 2 to 21 are in version 2 and later. Features 2 to 6, 8 and 9 gate the items of a path request (5.7); the
-others describe how the target builds and checks a path, and the driver never withholds a request because of them.
+Features 2 to 21 are in version 2 and later, and feature 22 in version 3 and later. Features 2 to 6, 8 and 9 gate the
+items of a path request (5.7); the others describe how the target builds and checks a path, and the driver never
+withholds a request because of them.
 
 The name-constraint features (10 to 14) are per kind of name. A target that does not declare the feature of a kind MAY
 reject a path whose nameConstraints have a subtree of that kind (fail closed) or MAY ignore those subtrees; certfuzz
@@ -445,9 +447,13 @@ a certificate whose index is in both lists of a request; `CaCertAsAnchor` (18) a
 self-signed. `AkidIssuerMatching` (21) is about a certificate whose authorityKeyIdentifier names another key of its
 issuer's name: a target that declares it does not take an intermediate that signed it, and one that matches by name
 alone may. The feature says nothing of anchors: a target that declares it may match an anchor by the
-authorityKeyIdentifier too, or by name and signature alone. `KeyUsageCheck` (7) is about the CAs of a path only:
-whether a target checks the leaf's keyUsage against the purpose (digitalSignature for server authentication, say) is not
-declared, and both answers are expected.
+authorityKeyIdentifier too, or by name and signature alone. `KeyUsageCheck` (7) is about the CAs of a path only: whether
+a target checks the leaf's keyUsage against the purpose (digitalSignature for server authentication, say) is not
+declared, and both answers are expected. `PolicyExtensions` (22) is about a certificate that marks one of the four
+policy extensions critical: RFC 5280 4.2 has a validator reject a critical extension it does not recognise, so a target
+that does not declare the feature MAY reject such a certificate, and certfuzz treats that reject as expected from it in
+the parse and verify differential (a target that declares it never refuses for that and has no such excuse). It gates
+nothing.
 
 ### 6.6 Reject classes
 
@@ -509,8 +515,8 @@ declared, and both answers are expected.
 
 ## 7. Versioning
 
-The protocol has one version number, the `u16` in the preamble and the HELLO (2 here), and no minor version. A driver
-implements a range of versions from MIN_SUPPORTED to CURRENT; they are 1 and 2 in this document, and CURRENT is the
+The protocol has one version number, the `u16` in the preamble and the HELLO (3 here), and no minor version. A driver
+implements a range of versions from MIN_SUPPORTED to CURRENT; they are 1 to 3 in this document, and CURRENT is the
 version the driver announces. A worker implements one or more versions and answers with one, the newest not above the
 driver's (section 2); the driver speaks the worker's version if it is in its range and otherwise reports the worker and
 does not use it. Any change to this document that an implementation of the previous version could not handle raises
@@ -528,6 +534,11 @@ for both versions, so the refusal is a check of the driver and not of the codec;
 against a driver of version 2 sees no new id or message. A worker that implements version 2 only stops at a driver whose
 preamble says 1.
 
+Version 3 added the feature PolicyExtensions (22) and nothing else. A driver that speaks version 2 with a worker MUST
+refuse a HANDSHAKE that declares it, since a worker of version 2 cannot know what it means; a worker of version 2 that
+does not declare it is served as before, and so is one of version 1 (which can declare no feature but
+RejectsTrailingData).
+
 The serve mode planned for a later milestone (certfuzz serving cases to other tools) is not this protocol: it has its
 own magic and its own version line, and the versions of the two are unrelated.
 
@@ -538,12 +549,12 @@ changes, without a change of the byte layout.
 
 All frames below use `max_frame` 65536 and `max_batch` 64. Octets are in hexadecimal; spaces only separate fields.
 
-Preamble: `43465a31 0200`.
+Preamble: `43465a31 0300`.
 
-HELLO (version 2, limits 65536 and 64):
+HELLO (version 3, limits 65536 and 64):
 
 ```
-0a000000 01  0200 00000100 40000000
+0a000000 01  0300 00000100 40000000
 ```
 
 HANDSHAKE (contract 1; name "demo", version "1.0", build "x"; ops Parse and Verify; Verify with Ed25519 of any key
@@ -671,8 +682,8 @@ there is, for the driver, octets that are not a frame: a protocol violation of t
 crash.
 
 A worker is a loop: write the preamble (the newest version you implement that is not above the driver's, which you know
-only after reading its preamble; with one version, write yours at once; a worker that implements 2 only stops at a
-driver of 1); read and check the driver's preamble; read the
+only after reading its preamble; with one version, write yours at once; a worker that implements 3 only stops at a
+driver of 2 or less); read and check the driver's preamble; read the
 HELLO; write the HANDSHAKE; then read a frame and answer it until BYE or end of input. Keep one buffer of `max_frame`
 octets at most and read frames into it. Read the 5-octet header first and compare the length with `max_frame` before
 touching the payload. Use the bytes of a request in place; they stay valid until the next read. Build each VERDICT in a
