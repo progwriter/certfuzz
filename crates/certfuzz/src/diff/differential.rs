@@ -12,7 +12,8 @@ use crate::asn1::{EncodeLimits, encode};
 use crate::engine::{Budget, TestCase};
 use crate::pki::{Case, KeyKind, KeyPool, Profile, Signer};
 use certfuzz_adapter::{
-    Capability, FieldView, Handshake, Op, Outcome, Request, Response, SigAlg, Verdict, Violation,
+    Capability, Feature, FieldView, Handshake, Op, Outcome, Request, Response, SigAlg, Verdict,
+    Violation,
 };
 use std::collections::BTreeMap;
 
@@ -207,6 +208,14 @@ impl<D: Driver> Differential<D> {
             per_target.push(run_driver(driver, cases, &verifications));
         }
         let names = self.names();
+        let processes_policy: Vec<bool> = self
+            .drivers
+            .iter()
+            .map(|d| {
+                let features = &d.handshake().capabilities.features;
+                features.contains(&Feature::PolicyExtensions)
+            })
+            .collect();
         let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
         cases
             .iter()
@@ -216,7 +225,7 @@ impl<D: Driver> Differential<D> {
                     .iter_mut()
                     .map(|results| results.next().expect("one result per case and target"))
                     .collect();
-                let mut findings = analyze(case, &names, &targets);
+                let mut findings = analyze(case, &names, &processes_policy, &targets);
                 for finding in &mut findings {
                     if matches!(
                         finding.kind,
@@ -378,7 +387,20 @@ fn parsed(observed: &Observed) -> Option<&FieldView> {
 /// Every finding of one case: for each operation the crashes, the
 /// violations and the split of accept against reject, then the field
 /// mismatches.
-fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Finding> {
+///
+/// `processes_policy` says per target whether it declared
+/// [`Feature::PolicyExtensions`]. One that did not may refuse a certificate
+/// that marks a policy extension critical, as RFC 5280 4.2 has a validator
+/// refuse an extension it does not recognise: its reject of such a case is
+/// expected, so it takes no part in the split. Whatever else the case holds
+/// is judged among the other targets.
+fn analyze(
+    case: &Case,
+    names: &[String],
+    processes_policy: &[bool],
+    targets: &[TargetResult],
+) -> Vec<Finding> {
+    let critical_policy = case.has_critical_policy_extension();
     let mut findings = Vec::new();
     for op in [Op::Parse, Op::Verify] {
         let observed: Vec<(usize, &Observed)> = targets
@@ -415,7 +437,10 @@ fn analyze(case: &Case, names: &[String], targets: &[TargetResult]) -> Vec<Findi
                     continue;
                 }
                 Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => {
-                    rejecting.push((i, o));
+                    let expected = critical_policy && !processes_policy[i];
+                    if !expected {
+                        rejecting.push((i, o));
+                    }
                     continue;
                 }
                 // Not findings: a skipped or unsupported request, and one that
@@ -731,6 +756,123 @@ mod tests {
         assert_eq!(finding.replay.pool_seed, 9);
         assert_eq!(finding.replay.choices, case.choices);
         assert_eq!(finding.targets[2].observed.describe(), "reject Policy: no");
+    }
+
+    /// The first conforming case, of the seeds from 0, that does or does not
+    /// mark a policy extension critical.
+    fn conforming(critical_policy: bool) -> (KeyPool, Case) {
+        let pool = KeyPool::new(9);
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
+        let case = (0..500)
+            .filter_map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .ok()
+            })
+            .find(|case| case.has_critical_policy_extension() == critical_policy)
+            .expect("a case within 500 seeds");
+        (pool, case)
+    }
+
+    fn policy_caps(verify: Option<SigAlg>, declares: bool) -> Capabilities {
+        let mut c = caps(verify);
+        if declares {
+            c.features.insert(Feature::PolicyExtensions);
+        }
+        c
+    }
+
+    fn rejects_everything(r: &Request<'_>) -> Outcome {
+        match r {
+            Request::Parse { .. } | Request::Verify { .. } => reject(),
+            Request::Path { .. } => unreachable!("no case has a path"),
+        }
+    }
+
+    #[test]
+    fn a_critical_policy_reject_of_a_target_without_the_feature_is_expected() {
+        let (pool, case) = conforming(true);
+        let drivers = vec![
+            mock("a", policy_caps(Some(SigAlg::Ed25519), true), accept_all),
+            mock(
+                "b",
+                policy_caps(Some(SigAlg::Ed25519), false),
+                rejects_everything,
+            ),
+        ];
+        let result = Differential::new(drivers).run_case(&pool, &case);
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
+        let [_, b] = result.targets.as_slice() else {
+            panic!("{:?}", result.targets);
+        };
+        assert!(matches!(
+            b.parse,
+            Observed::Ran(Outcome::Returned(Verdict::Reject(_)))
+        ));
+        assert!(matches!(
+            b.verify,
+            Some(Observed::Ran(Outcome::Returned(Verdict::Reject(_))))
+        ));
+    }
+
+    #[test]
+    fn the_same_reject_of_a_target_with_the_feature_is_a_split() {
+        let (pool, case) = conforming(true);
+        let drivers = vec![
+            mock("a", policy_caps(Some(SigAlg::Ed25519), true), accept_all),
+            mock(
+                "b",
+                policy_caps(Some(SigAlg::Ed25519), true),
+                rejects_everything,
+            ),
+        ];
+        let result = Differential::new(drivers).run_case(&pool, &case);
+        let kinds: Vec<&Kind> = result.findings.iter().map(|f| &f.kind).collect();
+        assert_eq!(kinds, [&Kind::Split(Op::Parse), &Kind::Split(Op::Verify)]);
+    }
+
+    #[test]
+    fn a_reject_of_a_case_without_a_critical_policy_extension_is_a_split_either_way() {
+        let (pool, case) = conforming(false);
+        for declares in [false, true] {
+            let drivers = vec![
+                mock("a", policy_caps(None, true), accept_all),
+                mock("b", policy_caps(None, declares), rejects_everything),
+            ];
+            let result = Differential::new(drivers).run_case(&pool, &case);
+            let kinds: Vec<&Kind> = result.findings.iter().map(|f| &f.kind).collect();
+            assert_eq!(kinds, [&Kind::Split(Op::Parse)], "declares {declares}");
+        }
+    }
+
+    #[test]
+    fn a_target_without_the_feature_is_left_out_of_a_split_the_others_make() {
+        let (pool, case) = conforming(true);
+        let drivers = vec![
+            mock("a", policy_caps(None, true), accept_all),
+            mock("b", policy_caps(None, false), rejects_everything),
+            mock("c", policy_caps(None, true), rejects_everything),
+        ];
+        let result = Differential::new(drivers).run_case(&pool, &case);
+        let [finding] = result.findings.as_slice() else {
+            panic!("{:?}", result.findings);
+        };
+        assert_eq!(finding.kind, Kind::Split(Op::Parse));
+        assert_eq!(finding.partition(), [("a".into(), 0), ("c".into(), 1)]);
+    }
+
+    #[test]
+    fn only_a_reject_is_excused_by_a_missing_policy_feature() {
+        let (pool, case) = conforming(true);
+        let drivers = vec![
+            mock("a", policy_caps(None, true), accept_all),
+            mock("b", policy_caps(None, false), |_| Outcome::Crash {
+                detail: "boom".into(),
+            }),
+        ];
+        let result = Differential::new(drivers).run_case(&pool, &case);
+        let kinds: Vec<&Kind> = result.findings.iter().map(|f| &f.kind).collect();
+        assert_eq!(kinds, [&Kind::Crash(Op::Parse)]);
     }
 
     #[test]

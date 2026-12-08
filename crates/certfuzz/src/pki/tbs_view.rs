@@ -118,6 +118,39 @@ pub(super) fn find_extension<'a>(extensions: &'a [Node], arcs: &[u64]) -> Option
         .find_map(|e| extension_flags(e, arcs).map(|critical| (e, critical)))
 }
 
+/// The extnIDs of the four policy extensions, which a validator that does
+/// not process them refuses when one is critical (RFC 5280 4.2).
+const POLICY_EXTENSIONS: [super::oid::Arcs; 4] = [
+    oid::CERTIFICATE_POLICIES,
+    oid::POLICY_MAPPINGS,
+    oid::POLICY_CONSTRAINTS,
+    oid::INHIBIT_ANY_POLICY,
+];
+
+/// Whether the certificate `der` marks certificatePolicies, policyMappings,
+/// policyConstraints or inhibitAnyPolicy critical. A certificate the reader
+/// of [`crate::asn1`] cannot read, or whose extensions it cannot find,
+/// has none: the bytes decide for the targets, not this reader.
+pub(super) fn has_critical_policy_extension(der: &[u8]) -> bool {
+    let Some(tree) = parse(der, Limits::default())
+        .ok()
+        .and_then(|parsed| parsed.to_node())
+    else {
+        return false;
+    };
+    let Body::Constructed(parts) = &tree.body else {
+        return false;
+    };
+    let Some(extensions) = parts.first().and_then(extension_list) else {
+        return false;
+    };
+    POLICY_EXTENSIONS.into_iter().any(|arcs| {
+        extensions
+            .iter()
+            .any(|e| extension_flags(e, arcs) == Some(true))
+    })
+}
+
 /// What a reader makes of a value that may be absent or not decodable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Decoded<T> {
@@ -532,5 +565,90 @@ mod tests {
             ]
         );
         assert!(policy_ids(&[]).is_empty());
+    }
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        assert!(content.len() < 0x80);
+        let mut out = vec![tag, u8::try_from(content.len()).expect("short")];
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// A certificate shell with the extensions `(extnID content, critical
+    /// flag octet)`; the flag is left out when it is `None`.
+    fn certificate(extensions: &[(&[u8], Option<u8>)]) -> Vec<u8> {
+        let list: Vec<u8> = extensions
+            .iter()
+            .flat_map(|(id, critical)| {
+                let mut parts = tlv(0x06, id);
+                if let Some(flag) = critical {
+                    parts.extend(tlv(0x01, &[*flag]));
+                }
+                parts.extend(tlv(0x04, &tlv(0x30, &[])));
+                tlv(0x30, &parts)
+            })
+            .collect();
+        let mut tbs = tlv(0xa0, &tlv(0x02, &[2]));
+        tbs.extend(tlv(0x02, &[1]));
+        for _ in 0..5 {
+            tbs.extend(tlv(0x30, &[]));
+        }
+        tbs.extend(tlv(0xa3, &tlv(0x30, &list)));
+        let mut cert = tlv(0x30, &tbs);
+        cert.extend(tlv(0x30, &[]));
+        cert.extend(tlv(0x03, &[0]));
+        tlv(0x30, &cert)
+    }
+
+    const POLICY_IDS: [&[u8]; 4] = [
+        &[0x55, 0x1d, 0x20],
+        &[0x55, 0x1d, 0x21],
+        &[0x55, 0x1d, 0x24],
+        &[0x55, 0x1d, 0x36],
+    ];
+    const SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x0e];
+
+    #[test]
+    fn each_of_the_four_policy_extensions_is_found_when_critical() {
+        for id in POLICY_IDS {
+            let der = certificate(&[(SUBJECT_KEY_IDENTIFIER, Some(0)), (id, Some(0xff))]);
+            assert!(has_critical_policy_extension(&der), "{id:02x?}");
+            // BER reads any non-zero octet as TRUE.
+            let der = certificate(&[(id, Some(0x01))]);
+            assert!(has_critical_policy_extension(&der), "{id:02x?}");
+        }
+    }
+
+    #[test]
+    fn a_policy_extension_that_is_not_critical_is_not_found() {
+        for id in POLICY_IDS {
+            for critical in [None, Some(0x00)] {
+                let der = certificate(&[(id, critical)]);
+                assert!(!has_critical_policy_extension(&der), "{id:02x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_critical_extension_is_not_found() {
+        let der = certificate(&[
+            (SUBJECT_KEY_IDENTIFIER, Some(0xff)),
+            // basicConstraints, keyUsage, an unassigned id next to the
+            // policy ones (2.5.29.35 is the AKI).
+            (&[0x55, 0x1d, 0x13], Some(0xff)),
+            (&[0x55, 0x1d, 0x0f], Some(0xff)),
+            (&[0x55, 0x1d, 0x23], Some(0xff)),
+        ]);
+        assert!(!has_critical_policy_extension(&der));
+        assert!(!has_critical_policy_extension(&certificate(&[])));
+    }
+
+    #[test]
+    fn a_certificate_the_reader_cannot_read_has_no_critical_policy_extension() {
+        let der = certificate(&[(POLICY_IDS[0], Some(0xff))]);
+        assert!(has_critical_policy_extension(&der));
+        assert!(!has_critical_policy_extension(&der[..der.len() - 1]));
+        assert!(!has_critical_policy_extension(b"not a certificate"));
+        assert!(!has_critical_policy_extension(&[]));
     }
 }

@@ -16,6 +16,12 @@
 //!   both report the field, compared after normalisation, and
 //! - every crash and contract violation, which are findings of their own.
 //!
+//! A target that did not declare `Feature::PolicyExtensions` may refuse a
+//! certificate that marks certificatePolicies, policyMappings,
+//! policyConstraints or inhibitAnyPolicy critical (RFC 5280 4.2), so its
+//! reject of such a case takes no part in the split: the case is judged
+//! among the other targets.
+//!
 //! Each [`Finding`] carries the labels of the case and what every target
 //! said, and a [`Replay`] record (profile configuration, pool seed, choices)
 //! that makes the case again. [`Report`] counts findings per [`GroupKey`].
