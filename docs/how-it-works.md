@@ -144,7 +144,8 @@ be critical, policyMappings should be, certificatePolicies may be. Two things de
   at least recognises them). It is descriptive and gates nothing, so no case is withheld. In the parse and verify
   differential, a target that does not declare it has its reject of a case with one of the four critical left out of the
   split: the case is judged among the other targets. A crash, a timeout or a violation of that target still counts, and
-  so does the same reject from a target that declares the feature.
+  so does the same reject from a target that declares the feature. The run's target lines show how many rejects were set
+  aside this way as `excused` (also counted in `reject`).
 - **`--profile rfc5280;policy-critical=off`** is how to judge every violation on such a target. It draws no critical
   policy extension in a conforming certificate, and a CA has no policy controls then (one of them non-critical would
   break a rule, and conforming draws break none). A seed that has no critical policy extension without the option gives

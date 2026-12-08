@@ -189,6 +189,11 @@ pub struct OpStats {
     pub resource: u64,
     /// Broke the contract.
     pub violation: u64,
+    /// Rejects (counted in `reject` too) that were set aside from the
+    /// comparison: the target does not declare
+    /// [`Feature::PolicyExtensions`](certfuzz_adapter::Feature::PolicyExtensions)
+    /// and the case has a critical policy extension.
+    pub excused: u64,
     /// Not run because the driver could not (a problem of the driver, not a
     /// finding about the target).
     pub not_run: u64,
@@ -270,8 +275,10 @@ impl Report {
         self.cases += 1;
         for (stats, target) in self.targets.iter_mut().zip(&result.targets) {
             stats.parse.count(&target.parse);
+            stats.parse.excused += u64::from(target.parse_excused);
             if let Some(verify) = &target.verify {
                 stats.verify.count(verify);
+                stats.verify.excused += u64::from(target.verify_excused);
             }
         }
         for finding in &result.findings {

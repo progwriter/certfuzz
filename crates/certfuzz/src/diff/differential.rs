@@ -71,6 +71,12 @@ pub struct TargetResult {
     pub parse: Observed,
     /// The verification, `None` when the issuer's key is not known.
     pub verify: Option<Observed>,
+    /// The parse reject was set aside as expected: the target does not
+    /// declare [`Feature::PolicyExtensions`] and the case has a critical
+    /// policy extension.
+    pub parse_excused: bool,
+    /// The same for the verification.
+    pub verify_excused: bool,
 }
 
 /// What a case produced.
@@ -225,6 +231,15 @@ impl<D: Driver> Differential<D> {
                     .iter_mut()
                     .map(|results| results.next().expect("one result per case and target"))
                     .collect();
+                let mut targets = targets;
+                let critical_policy = has_critical_policy_extension(&case.der);
+                for (target, &processes) in targets.iter_mut().zip(&processes_policy) {
+                    target.parse_excused = excused(critical_policy, processes, &target.parse);
+                    target.verify_excused = target
+                        .verify
+                        .as_ref()
+                        .is_some_and(|v| excused(critical_policy, processes, v));
+                }
                 let mut findings = analyze(case, &names, &processes_policy, &targets);
                 for finding in &mut findings {
                     if matches!(
@@ -292,6 +307,8 @@ fn run_driver<D: Driver>(
                 feature: None,
             }),
             verify: None,
+            parse_excused: false,
+            verify_excused: false,
         })
         .collect();
     let mut batch = Vec::new();
@@ -384,6 +401,18 @@ fn parsed(observed: &Observed) -> Option<&FieldView> {
     }
 }
 
+/// Whether `observed` is a reject that a case with a critical policy
+/// extension (`critical_policy`) explains in a target that does not
+/// (`processes` is false) declare [`Feature::PolicyExtensions`].
+fn excused(critical_policy: bool, processes: bool, observed: &Observed) -> bool {
+    critical_policy
+        && !processes
+        && matches!(
+            observed,
+            Observed::Ran(Outcome::Returned(Verdict::Reject(_)))
+        )
+}
+
 /// Every finding of one case: for each operation the crashes, the
 /// violations and the split of accept against reject, then the field
 /// mismatches.
@@ -437,8 +466,7 @@ fn analyze(
                     continue;
                 }
                 Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => {
-                    let expected = critical_policy && !processes_policy[i];
-                    if !expected {
+                    if !excused(critical_policy, processes_policy[i], o) {
                         rejecting.push((i, o));
                     }
                     continue;
@@ -813,6 +841,44 @@ mod tests {
             b.verify,
             Some(Observed::Ran(Outcome::Returned(Verdict::Reject(_))))
         ));
+    }
+
+    #[test]
+    fn the_report_counts_per_target_the_rejects_it_set_aside() {
+        let (pool, critical) = conforming(true);
+        let (_, plain) = conforming(false);
+        let run = |declares: bool, case: &Case| {
+            let drivers = vec![
+                mock("a", policy_caps(Some(SigAlg::Ed25519), true), accept_all),
+                mock(
+                    "b",
+                    policy_caps(Some(SigAlg::Ed25519), declares),
+                    rejects_everything,
+                ),
+            ];
+            Differential::new(drivers).run_case(&pool, case)
+        };
+        let names = ["a".to_owned(), "b".to_owned()];
+        let excused = |results: &[CaseResult]| {
+            let mut report = Report::new(&names);
+            results.iter().for_each(|r| report.add(r));
+            report
+                .targets
+                .iter()
+                .map(|t| (t.parse.excused, t.verify.excused, t.parse.reject))
+                .collect::<Vec<_>>()
+        };
+        // Set aside in parse and verify, and still counted as a reject.
+        assert_eq!(
+            excused(&[run(false, &critical), run(false, &critical)]),
+            [(0, 0, 0), (2, 2, 2)]
+        );
+        // Not set aside: the target declares the feature, or the case has no
+        // critical policy extension.
+        assert_eq!(
+            excused(&[run(true, &critical), run(false, &plain)]),
+            [(0, 0, 0), (0, 0, 2)]
+        );
     }
 
     #[test]
