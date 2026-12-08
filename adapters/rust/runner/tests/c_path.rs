@@ -240,6 +240,7 @@ fn path_features(lib: &str) -> BTreeSet<Feature> {
         Feature::CaCertAsAnchor,
         Feature::ReportsChain,
         Feature::AkidIssuerMatching,
+        Feature::PolicyExtensions,
     ]);
     // BoringSSL and the AWS-LC FIPS 3.6 branch know no iPAddress subtree;
     // that branch checks the extensions of the untrusted certificates only.

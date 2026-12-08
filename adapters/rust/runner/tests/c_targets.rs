@@ -24,8 +24,8 @@ use certfuzz::pki::{
     AccessDescription, AuthorityInfoAccess, AuthorityKeyIdentifier, BasicConstraints, Case, Curve,
     ExtKeyUsage, Extension, GeneralName, GeneralSubtree, Hash, KeyKind, KeyPool, KeySigner,
     KeyUsage, Level, NameConstraints, Profile, Rfc5280, RsaSigner, SeedRng, SignatureAlgorithm,
-    Signer as _, SubjectKeyIdentifier, Violations, assemble, catalog, deviations, key_identifier,
-    key_indices, oid, profile_from_config,
+    Signer as _, SubjectKeyIdentifier, Violations, assemble, catalog, deviations,
+    has_critical_policy_extension, key_identifier, key_indices, oid, profile_from_config,
 };
 use certfuzz_adapter::{
     Capabilities, Feature, Field, Op, Outcome, Provenance, RejectClass, Request, Response, SigAlg,
@@ -641,6 +641,7 @@ fn the_declarations_are_valid_and_name_the_library() {
             "{lib}"
         );
         assert!(c.has(Feature::RejectsTrailingData));
+        assert!(c.has(Feature::PolicyExtensions), "{lib}");
         for alg in SigAlg::ALL {
             let want = !undeclared(lib).contains(&alg);
             assert_eq!(
@@ -653,6 +654,26 @@ fn the_declarations_are_valid_and_name_the_library() {
 }
 
 // ---- Parse ----
+
+/// Each library recognises the four policy extensions (its
+/// `X509_supported_extension`), and parse and verify never look at the
+/// critical flag, so a conforming certificate with one of them critical is
+/// accepted: the library declares `PolicyExtensions`.
+#[test]
+fn a_critical_policy_extension_is_accepted_by_parse_and_verify() {
+    let pool = KeyPool::new(POOL_SEED);
+    let (case, spki) = (0..=200)
+        .map(|seed| conforming(&pool, KeyKind::Ed25519, seed))
+        .find(|(case, _)| has_critical_policy_extension(&case.der))
+        .expect("a conforming case with a critical policy extension in 201 seeds");
+    each_lib(|lib, driver| {
+        assert!(caps(driver).has(Feature::PolicyExtensions), "{lib}");
+        let parsed = parse_of(driver, &case.der);
+        assert!(accepted(&parsed), "{lib}: {parsed:?}");
+        let verified = verify_of(driver, &case.der, &spki);
+        assert!(accepted(&verified), "{lib}: {verified:?}");
+    });
+}
 
 #[test]
 fn parse_reports_the_readers_view_of_every_key_kind() {

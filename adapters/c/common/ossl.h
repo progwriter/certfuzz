@@ -47,8 +47,14 @@ typedef struct cf_ossl_lib {
 	"set1_policies) only when asked"
 
 /*
- * The path features the three libraries share; see the shims for the
- * sources. AkidIssuerMatching: every issuer candidate goes through
+ * The features the three libraries share; see the shims for the sources.
+ * PolicyExtensions: X509_supported_extension() names certificatePolicies,
+ * policyConstraints, policyMappings and inhibitAnyPolicy (aws-lc 5.15.0
+ * crypto/x509/v3_purp.c:146-152, openssl 3.5.9 v3_purp.c:323-335, boringssl
+ * 0.20261105.0 v3_purp.cc:246-251), so the verifier does not refuse a
+ * certificate that marks one critical as an unhandled critical extension
+ * (X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION), and parse and verify do not look
+ * at the flag. AkidIssuerMatching: every issuer candidate goes through
  * X509_check_akid() (aws-lc 5.15.0 crypto/x509/v3_purp.c:540 in
  * X509_check_issued(), called by x509_check_issued_with_callback() at
  * x509_vfy.c:518; openssl 3.5.9 crypto/x509/v3_purp.c:997 in
@@ -72,7 +78,8 @@ typedef struct cf_ossl_lib {
 	 CF_BIT(CF_FEATURE_NAME_CONSTRAINTS_URI) | CF_BIT(CF_FEATURE_CHECKS_ANCHOR_VALIDITY) |     \
 	 CF_BIT(CF_FEATURE_CHECKS_ANCHOR_BASIC_CONSTRAINTS) |                                      \
 	 CF_BIT(CF_FEATURE_ANCHOR_OFFERED_AS_INTERMEDIATE) | CF_BIT(CF_FEATURE_CA_CERT_AS_ANCHOR) | \
-	 CF_BIT(CF_FEATURE_REPORTS_CHAIN) | CF_BIT(CF_FEATURE_AKID_ISSUER_MATCHING))
+	 CF_BIT(CF_FEATURE_REPORTS_CHAIN) | CF_BIT(CF_FEATURE_AKID_ISSUER_MATCHING) |             \
+	 CF_BIT(CF_FEATURE_POLICY_EXTENSIONS))
 
 /* Defined by the shim. */
 extern const cf_ossl_lib CF_OSSL_LIB;
