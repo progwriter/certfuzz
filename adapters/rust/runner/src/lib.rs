@@ -21,7 +21,7 @@ use certfuzz::diff::{Differential, Driver, Group, GroupKey, Kind, Report, Requir
 use certfuzz::driver::InProcess;
 use certfuzz::driver::{MemoryLimit, Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
-use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config};
+use certfuzz::pki::{ConfigError, KeyKind, KeyPool, Profile, profile_from_config};
 use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, RejectClass, Request, Verdict};
 use certfuzz_adapter_webpki::WebpkiAdapter;
 use certfuzz_adapter_x509_cert::X509CertAdapter;
@@ -532,7 +532,8 @@ pub fn describe(handshakes: &[Handshake]) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// The profile id: `rfc5280`, `br-leaf`, `br-intermediate` or `br-root`
-    /// for the parse and verify differential; `chain`, `br-chain`,
+    /// for the parse and verify differential, which `rfc5280` takes with
+    /// `;policy-critical=off` after it; `chain`, `br-chain`,
     /// `bettertls` or a chain configuration (`chain;…`) for the path
     /// differential ([`is_path_profile`]).
     pub profile: String,
@@ -582,7 +583,7 @@ pub struct Options {
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
+pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
 [--request-timeout SECS] [--memory-mib MIB] [--stats]
@@ -592,6 +593,10 @@ defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 
 flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
 limit of a C worker and the -Xmx of a JVM worker, 0 for none.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
+rfc5280;policy-critical=off draws no critical certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy
+in conforming certificates (a CA then has no policy controls), so that a target without policy processing (webpki) still
+judges every other violation; without it about one conforming certificate in ten has one, and that target's reject of
+it is expected, not a split (PolicyExtensions).
 chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
 is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits, and
 a trailing ;violations-max=V puts up to V single-certificate violations on the chain's certificates.";
@@ -715,11 +720,27 @@ impl Options {
         } else {
             KeyKind::Ed25519.config_name()
         };
-        let config = format!(
-            "{};subject={kind};issuer={issuer};violations={}",
-            self.profile, self.violations
-        );
-        profile_from_config(&config).map_err(|e| e.to_string())
+        // The options after the id go after the fixed fields, where the
+        // configuration of the profile has them. An empty one (`rfc5280;`)
+        // is kept so that it is refused.
+        let (id, options) = match self.profile.split_once(';') {
+            Some((id, options)) => (id, format!(";{options}")),
+            None => (self.profile.as_str(), String::new()),
+        };
+        let config = |violations: &str, options: &str| {
+            format!("{id};subject={kind};issuer={issuer};violations={violations}{options}")
+        };
+        profile_from_config(&config(&self.violations, &options)).map_err(|e| match e {
+            // The configuration is built here, so a message that quotes it
+            // would show text the user did not type. When the profile
+            // alone is refused (not the --violations flag), quote it.
+            ConfigError::Malformed(_)
+                if profile_from_config(&config("never", &options)).is_err() =>
+            {
+                format!("{:?} is not a profile", self.profile)
+            }
+            e => e.to_string(),
+        })
     }
 }
 
@@ -1405,6 +1426,29 @@ mod tests {
         let o = Options::parse(args(&["--profile", "nope"])).expect("flags");
         assert!(o.profile().is_err());
         assert!(Options::default().profile().is_ok());
+    }
+
+    #[test]
+    fn the_policy_critical_option_follows_the_profile_id() {
+        let off = |profile: &str| {
+            Options::parse(args(&["--profile", profile]))
+                .expect("flags")
+                .profile()
+        };
+        let profile = off("rfc5280;policy-critical=off").expect("a profile");
+        assert!(profile.config().ends_with(";policy-critical=off"));
+        assert!(off("rfc5280").is_ok());
+        for bad in [
+            "rfc5280;policy-critical=on",
+            "rfc5280;policy-critical",
+            "rfc5280;violations=never",
+            "rfc5280;",
+            "rfc5280;policy-critical=off;",
+            "br-leaf;policy-critical=off",
+        ] {
+            let message = off(bad).err().expect(bad);
+            assert!(message.contains(&format!("{bad:?}")), "{message}");
+        }
     }
 
     #[test]

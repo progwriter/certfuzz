@@ -78,6 +78,9 @@ $R --replay OUT/007.replay                                                     #
 - `--profile`: `rfc5280`, `br-leaf`, `br-intermediate`, `br-root` (parse and verify); `chain`, `br-chain`,
   `bettertls`, or a chain configuration such as `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256`
   (path).
+- `rfc5280;policy-critical=off` as the profile: no critical certificatePolicies, policyMappings, policyConstraints or
+  inhibitAnyPolicy in conforming certificates, so a target without policy processing (webpki) judges every other
+  violation; see [how it works](docs/how-it-works.md#targets-that-do-not-process-policies).
 - `--violations never|random|entry=N`: only conforming cases, a mix, or one forced catalog entry.
 - `--targets`: `rust` (default), `c`, `java`, `all`, or target names.
 - `--seed N --cases N`: case `i` uses seed `N + i`, so keep the seeds of separate runs at least `--cases` apart.

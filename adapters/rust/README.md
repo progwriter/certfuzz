@@ -21,6 +21,12 @@ Options:
   share (only the keys differ): give separate runs seed bases at least `--cases` apart. The path profiles below seed
   the same way. A kind whose keys do not sign (`x25519`, `x448`) is the subject's key only, and Ed25519 signs; only
   `rfc5280` takes them.
+- `--profile rfc5280;policy-critical=off` draws no critical certificatePolicies, policyMappings, policyConstraints or
+  inhibitAnyPolicy in conforming certificates (a CA then has no policy controls: policyConstraints and inhibitAnyPolicy
+  must be critical, so a non-critical one would be a violation). A target that does not declare `PolicyExtensions`
+  (webpki here) refuses a certificate with one of them critical, which is expected and not a split; the option lets it
+  judge every other rule the certificate breaks. Violations of the catalog that are about a policy extension still
+  carry it, critical as the violation says.
 - `--violations never|random|entry=N`. With `random`, a third of the cases are conforming, a third carry one violation
   of the profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS
   before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
