@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use certfuzz::asn1::{Body, EncodeLimits, Limits, Node, encode, parse};
-use certfuzz::diff::{path_context, path_requirements};
+use certfuzz::diff::{TargetModel, path_context, path_requirements};
 use certfuzz::driver::InProcess;
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::Signer as _;
@@ -147,6 +147,9 @@ struct Tally {
     critical_policy: usize,
     /// The reachability search gave up; not compared.
     search_limit: usize,
+    /// With a constraint kind webpki does not follow RFC 5280 for, where
+    /// the model gave a verdict, and webpki's was it.
+    names_modelled: usize,
     unexplained: Vec<String>,
 }
 
@@ -186,7 +189,10 @@ fn generated_chains_agree_with_the_reachability_label() {
         let mut case = original;
         case.context.max_depth = None;
         drop_email_peer(&mut case);
-        // webpki matches names its own way (the path model's business).
+        case.context.policy = None;
+        // webpki's rules for names are its own (the path model's
+        // `NameRules`): where a case has a kind of constraint it does not
+        // follow RFC 5280 for, its verdict is the model's.
         if case.graph.edges.iter().flat_map(|e| &e.defects).any(|d| {
             matches!(
                 d,
@@ -203,9 +209,14 @@ fn generated_chains_agree_with_the_reachability_label() {
                     | EdgeDefect::NameConstraintsPermitsLeaf
             )
         }) {
+            let got = answer(ask(&mut driver, &case), &at);
+            let predicted = TargetModel::of(driver.handshake()).predicts_accept(&case);
+            if let Some(predicted) = predicted {
+                assert_eq!(got.is_ok(), predicted, "{at}: {got:?}");
+                tally.names_modelled += 1;
+            }
             continue;
         }
-        case.context.policy = None;
         let expected = case.graph.reachable(&case.context);
         // What webpki should answer: it ignores keyUsage, so it may take a
         // path that only a missing keyCertSign blocks, and it stops at six
@@ -291,6 +302,7 @@ fn generated_chains_agree_with_the_reachability_label() {
     assert!(tally.agreed_unreachable > 100, "{tally:?}");
     assert!(tally.gated > 0, "{tally:?}");
     assert!(tally.critical_policy > 0, "{tally:?}");
+    assert!(tally.names_modelled > 100, "{tally:?}");
     assert!(ambiguous_reachable.0 > 100, "{ambiguous_reachable:?}");
     assert_eq!(ambiguous_reachable.0, ambiguous_reachable.1);
 

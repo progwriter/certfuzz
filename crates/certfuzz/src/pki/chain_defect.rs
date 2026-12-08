@@ -428,6 +428,11 @@ impl EdgeDefect {
         }
     }
 
+    /// Whether the defect writes a nameConstraints extension.
+    pub fn is_name_constraint(self) -> bool {
+        self.family() == Family::NameConstraints
+    }
+
     /// Whether the defect is a stimulus, not a defect: it breaks no rule
     /// of section 6 by itself and so stops nothing alone. The policy
     /// stimuli can stop a path with others and a context that asks for

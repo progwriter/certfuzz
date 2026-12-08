@@ -33,7 +33,7 @@ use super::chain_defect::{
     LEAF_PEER_NAME_MISMATCH, MAX_DEPTH_EXCEEDED, NO_BASIC_CONSTRAINTS, NO_KEY_CERT_SIGN, NOT_CA,
     NOT_YET_VALID, PATH_LEN_EXCEEDED, POLICY_MAPPING_ANY_POLICY, WRONG_ISSUER_NAME,
 };
-use super::chain_names as names;
+use super::chain_names::{self as names, NameScan};
 use super::chain_policy::{self as policy, PolicyCert, PolicyFailure};
 use crate::asn1::{Label, LabelKind, Visibility};
 
@@ -94,6 +94,20 @@ impl ChainGraph {
             Ok(())
         } else {
             Err(blocked)
+        }
+    }
+
+    /// The name constraints of `path` (edges, leaf first, anchor last), pair
+    /// by pair, the anchor's among them: RFC 5280 takes the subtrees of the
+    /// anchor from the input (6.1.1), so [`check_path`](Self::check_path)
+    /// does not apply them, and a library may.
+    #[must_use]
+    pub fn name_scan(&self, path: &[usize]) -> NameScan {
+        let edges: Vec<&Edge> = path.iter().filter_map(|&e| self.edges.get(e)).collect();
+        if edges.len() == path.len() {
+            names::scan(&edges)
+        } else {
+            NameScan::default()
         }
     }
 

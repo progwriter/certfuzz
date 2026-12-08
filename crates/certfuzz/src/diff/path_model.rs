@@ -36,9 +36,12 @@
 //! a class.
 
 mod bc;
+mod names;
 
+use self::names::NameRules;
 use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
+use crate::asn1::Label;
 use crate::pki::{
     self, AkiMode, CertViolation, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase, catalog,
 };
@@ -116,6 +119,26 @@ pub enum PathClass {
     /// UnsupportedCriticalExtension, an intermediate or anchor by leaving
     /// it out of the path search.
     UnsupportedCritical,
+    /// A subtree of a kind of name the target does not enforce (the
+    /// `NameConstraints*` feature undeclared) that a name of the kind
+    /// meets is refused, whatever it says: BoringSSL for an iPAddress
+    /// subtree, webpki for rfc822Name and URI subtrees and, since it
+    /// presents a directoryName for every certificate, for any
+    /// directoryName subtree (RFC 5280 4.2.1.10 would let the names pass).
+    NameConstraintsFailClosed,
+    /// The target applies the constraints of a self-issued certificate to
+    /// the certificates below it that are self-issued (webpki), where RFC
+    /// 5280 6.1.3 (b) and (c) leave their names out unless the certificate
+    /// is the last.
+    NameConstraintsSelfIssued,
+    /// The target applies the nameConstraints of the trust anchor's
+    /// certificate, which RFC 5280 6.1.1 takes from its input.
+    NameConstraintsAnchor,
+    /// BoringSSL refuses a leaf without a subjectAltName whose commonName
+    /// looks like a host name when any constraints were met, since a
+    /// constraint cannot be applied to the identity a verifier would take
+    /// from it.
+    NameConstraintsWithoutSan,
     /// The reachability search gave up, so the expectation is not known.
     SearchLimit,
 }
@@ -329,6 +352,8 @@ pub struct TargetModel {
     key_cert_sign_in_match: bool,
     key_type_in_match: bool,
     trusts_leaf_anchor: bool,
+    /// See [`NameRules`].
+    names: NameRules,
     modelled: bool,
 }
 
@@ -457,10 +482,13 @@ fn rule_texts(rule: &str, family: Family) -> &'static [&'static str] {
         (PATH_LEN_EXCEEDED, Webpki) => &["PathLenConstraintViolated"],
         (PATH_LEN_EXCEEDED, Bc) => &["Max path length not greater than zero"],
         (NAME_CONSTRAINTS_EXCLUDE, Ossl) => &["excluded subtree violation"],
+        (NAME_CONSTRAINTS_PERMITTED, Ossl) => &["permitted subtree violation"],
         (NAME_CONSTRAINTS_EXCLUDE | NAME_CONSTRAINTS_PERMITTED, Webpki) => {
             &["NameConstraintViolation"]
         }
-        (NAME_CONSTRAINTS_EXCLUDE, Bc) => &["Subtree check for certificate"],
+        (NAME_CONSTRAINTS_EXCLUDE | NAME_CONSTRAINTS_PERMITTED, Bc) => {
+            &["Subtree check for certificate"]
+        }
         (EXPLICIT_POLICY_UNMET, Ossl) => &["no explicit policy"],
         (EXPLICIT_POLICY_UNMET, Bc) => &[
             "No valid policy tree found when one expected",
@@ -494,6 +522,13 @@ impl TargetModel {
         let caps = &handshake.capabilities;
         let name = model_name(handshake.name.as_str());
         let bc = bc::Bc::of(name);
+        let family = if name == WEBPKI {
+            Family::Webpki
+        } else if bc.is_some() {
+            Family::Bc
+        } else {
+            Family::Ossl
+        };
         let selection = match name {
             "boringssl" => Some(Selection::First),
             "aws-lc" => Some(Selection::TimeValidElseLast),
@@ -521,6 +556,7 @@ impl TargetModel {
             key_cert_sign_in_match: matches!(name, "aws-lc" | "boringssl"),
             key_type_in_match: name == "openssl",
             trusts_leaf_anchor: name == "boringssl",
+            names: NameRules::of(name, family, caps),
             modelled: name == WEBPKI || selection.is_some() || bc.is_some(),
         }
     }
@@ -870,6 +906,9 @@ impl TargetModel {
             {
                 causes.push(PathClass::UnsupportedCritical);
             }
+            if let Some(search) = &search {
+                causes.extend(search.name_causes.iter().copied());
+            }
             if causes.is_empty() {
                 // Only both together change the answer.
                 causes.extend(blind.as_ref().map(|_| PathClass::KeyUsageIgnored));
@@ -1138,9 +1177,10 @@ impl TargetModel {
         let mut causes = Vec::new();
         let mut reasons = Vec::new();
         // No anchor reached: the library finds no issuer.
+        let mut names = names::NameVerdict::default();
         let breaks = if trusted {
             let rfc = case.graph.check_path(chain, &case.context).err();
-            match self.policy_view(case, chain) {
+            let seen = match self.policy_view(case, chain) {
                 Some(graph) => {
                     let seen = graph.check_path(chain, &case.context).err();
                     if seen.is_none() != rfc.is_none() {
@@ -1149,16 +1189,33 @@ impl TargetModel {
                     seen
                 }
                 None => rfc,
-            }
+            };
+            names = self
+                .names
+                .judge(&case.graph.name_scan(chain), chain.len().saturating_sub(1));
+            seen
         } else {
             reasons.push(Reason::class(RejectClass::Path));
             Some(Vec::new())
         };
-        let valid = breaks.is_none();
+        let not_names =
+            |l: &&Label| l.id != NAME_CONSTRAINTS_EXCLUDE && l.id != NAME_CONSTRAINTS_PERMITTED;
+        let valid = trusted
+            && breaks
+                .as_ref()
+                .is_none_or(|labels| labels.iter().all(|l| !not_names(&l)))
+            && !names.refused;
         if let Some(breaks) = breaks {
             causes.push(self.wrong_issuer(case, chain));
-            reasons.extend(breaks.iter().flat_map(|l| label_reasons(l.id)));
+            reasons.extend(
+                breaks
+                    .iter()
+                    .filter(not_names)
+                    .flat_map(|l| label_reasons(l.id)),
+            );
         }
+        causes.extend(names.causes.iter().copied());
+        reasons.extend(names.reasons());
         let anchor_bad = trusted
             && chain
                 .last()
@@ -1480,6 +1537,8 @@ struct WebpkiSearch {
     /// The ids of the rules the branches it tried broke: the errors it may
     /// report, since it reports the most specific error of all of them.
     rules: BTreeSet<&'static str>,
+    /// Why a path that RFC 5280 lets through was refused for its names.
+    name_causes: BTreeSet<PathClass>,
     /// Whether a branch reached the cap of six intermediates.
     capped: bool,
     /// The certificates (edges) the search entered, the leaf first.
@@ -1521,6 +1580,7 @@ fn webpki_search(case: &PathCase) -> WebpkiSearch {
         calls: 0,
         comparisons: 0,
         rules: BTreeSet::new(),
+        name_causes: BTreeSet::new(),
         capped: false,
         entered: BTreeSet::from([graph.leaf]),
     };
@@ -1660,17 +1720,13 @@ impl Walk<'_> {
         }
         let mut chain = path.to_vec();
         chain.push(anchor);
-        let names = self
-            .graph
-            .check_path(&chain, self.context)
-            .err()
-            .and_then(|labels| {
-                [NAME_CONSTRAINTS_EXCLUDE, NAME_CONSTRAINTS_PERMITTED]
-                    .into_iter()
-                    .find(|id| labels.iter().any(|l| l.id == *id))
-            });
-        if let Some(rule) = names {
-            search.rules.insert(rule);
+        let verdict =
+            NameRules::webpki().judge(&self.graph.name_scan(&chain), chain.len().saturating_sub(1));
+        if verdict.refused {
+            // Every refusal is NameConstraintViolation, which either rule
+            // gives.
+            search.rules.insert(NAME_CONSTRAINTS_EXCLUDE);
+            search.name_causes.extend(verdict.causes);
             return SearchEnd::Exhausted;
         }
         SearchEnd::Found
@@ -1827,7 +1883,21 @@ mod tests {
         Feature::CaCertAsAnchor,
         Feature::ReportsChain,
         Feature::AkidIssuerMatching,
+        Feature::NameConstraintsDns,
+        Feature::NameConstraintsEmail,
+        Feature::NameConstraintsDn,
+        Feature::NameConstraintsUri,
     ];
+
+    /// What the OpenSSL-family shims that enforce iPAddress constraints
+    /// declare more (BoringSSL does not).
+    fn with_ip(features: &[Feature]) -> Vec<Feature> {
+        features
+            .iter()
+            .copied()
+            .chain([Feature::NameConstraintsIp])
+            .collect()
+    }
 
     fn webpki() -> TargetModel {
         TargetModel::of(&handshake(
@@ -1838,16 +1908,22 @@ mod tests {
                 Feature::CaCertAsAnchor,
                 Feature::BacktrackingPathBuilder,
                 Feature::ReportsChain,
+                Feature::NameConstraintsDns,
+                Feature::NameConstraintsIp,
             ],
         ))
     }
 
     fn aws_lc() -> TargetModel {
-        TargetModel::of(&handshake("aws-lc", "PARTIAL_CHAIN", OSSL))
+        TargetModel::of(&handshake("aws-lc", "PARTIAL_CHAIN", &with_ip(OSSL)))
     }
 
     fn openssl() -> TargetModel {
-        TargetModel::of(&handshake("openssl", "PARTIAL_CHAIN X509_STRICT", OSSL))
+        TargetModel::of(&handshake(
+            "openssl",
+            "PARTIAL_CHAIN X509_STRICT",
+            &with_ip(OSSL),
+        ))
     }
 
     fn boringssl() -> TargetModel {
@@ -1939,6 +2015,109 @@ mod tests {
             other.explain_verdict(&case, None),
             Explanation::FeatureOnly(vec![PathClass::KeyUsageIgnored])
         );
+    }
+
+    fn has_defect(case: &PathCase, defect: EdgeDefect) -> bool {
+        case.graph.edges.iter().any(|e| e.defects.contains(&defect))
+    }
+
+    /// A reachable case with a stimulus that permits the leaf, whose leaf
+    /// has a name that `names` picks, and nothing else to explain.
+    fn permitted_leaf(names: impl Fn(&[crate::pki::PeerName]) -> bool) -> PathCase {
+        find(4, 2, 0, |c| {
+            reachable(c)
+                && has_defect(c, EdgeDefect::NameConstraintsPermitsLeaf)
+                && names(&c.graph.leaf_names)
+                && c.graph.leaf_uri.is_none()
+                && c.context.peer_name.is_none()
+                && c.context.max_depth.is_none()
+                && c.context.policy.is_none()
+                && c.context.purpose.is_none()
+                && c.graph.edges.iter().all(|e| {
+                    e.defects.iter().all(|d| {
+                        matches!(
+                            d,
+                            EdgeDefect::NameConstraintsPermitsLeaf | EdgeDefect::CaNoKeyUsage
+                        )
+                    })
+                })
+        })
+    }
+
+    #[test]
+    fn webpki_refuses_an_email_name_that_a_permitting_subtree_would_let_through() {
+        use crate::pki::PeerName;
+        let case = permitted_leaf(|n| {
+            n.iter().any(|n| matches!(n, PeerName::Email(_)))
+                && !n.iter().any(|n| matches!(n, PeerName::Ip(_)))
+        });
+        assert_eq!(webpki().predicts_accept(&case), Some(false));
+        let reject = rejected(RejectClass::Path, "NameConstraintViolation");
+        assert_eq!(
+            webpki().explain_verdict(&case, Some(&reject)),
+            expected(&[PathClass::NameConstraintsFailClosed])
+        );
+        // The libraries that match rfc822Name constraints take it.
+        for model in [aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&case), Some(true));
+        }
+    }
+
+    #[test]
+    fn boringssl_refuses_an_address_that_a_permitting_subtree_would_let_through() {
+        use crate::pki::PeerName;
+        let case = permitted_leaf(|n| {
+            n.iter().any(|n| matches!(n, PeerName::Ip(_)))
+                && !n.iter().any(|n| matches!(n, PeerName::Email(_)))
+        });
+        assert_eq!(boringssl().predicts_accept(&case), Some(false));
+        let reject = rejected(RejectClass::Path, "unsupported name constraint type");
+        assert_eq!(
+            boringssl().explain_verdict(&case, Some(&reject)),
+            expected(&[PathClass::NameConstraintsFailClosed])
+        );
+        // The text is BoringSSL's own: another is no explanation.
+        let other = rejected(RejectClass::Path, "permitted subtree violation");
+        assert_eq!(
+            boringssl().explain_verdict(&case, Some(&other)),
+            Explanation::Unexplained
+        );
+        for model in [webpki(), aws_lc(), openssl()] {
+            assert_eq!(model.predicts_accept(&case), Some(true));
+        }
+    }
+
+    #[test]
+    fn boringssl_refuses_a_leaf_without_a_san_under_name_constraints() {
+        // The leaf names itself by its commonName alone.
+        let case = find(4, 1, 0, |c| {
+            reachable(c)
+                && has_defect(c, EdgeDefect::NameConstraintsCommonName)
+                && c.graph.leaf_names.is_empty()
+                && c.graph.leaf_uri.is_none()
+                && c.context.peer_name.is_none()
+                && c.context.max_depth.is_none()
+                && c.context.policy.is_none()
+                && c.context.purpose.is_none()
+                && c.graph.edges.iter().all(|e| {
+                    e.defects
+                        .iter()
+                        .all(|d| matches!(d, EdgeDefect::NameConstraintsCommonName))
+                })
+        });
+        assert_eq!(boringssl().predicts_accept(&case), Some(false));
+        let reject = rejected(
+            RejectClass::Path,
+            "Issuer has name constraints but leaf has no SANs",
+        );
+        assert_eq!(
+            boringssl().explain_verdict(&case, Some(&reject)),
+            expected(&[PathClass::NameConstraintsWithoutSan])
+        );
+        // Neither RFC 5280 nor the others match the commonName.
+        for model in [webpki(), aws_lc(), openssl()] {
+            assert_eq!(model.predicts_accept(&case), Some(true));
+        }
     }
 
     /// A case of a straight chain with one violation, the entry of `id`,
@@ -2349,7 +2528,7 @@ mod tests {
         // begins like it does not.
         for name in ["aws-lc-5.12", "aws-lc-fips-3.6"] {
             assert_eq!(
-                TargetModel::of(&handshake(name, "PARTIAL_CHAIN", OSSL)),
+                TargetModel::of(&handshake(name, "PARTIAL_CHAIN", &with_ip(OSSL))),
                 aws_lc()
             );
         }
@@ -3031,6 +3210,7 @@ mod tests {
     fn the_search_agrees_with_reachability_within_the_budgets() {
         let pool = KeyPool::new(41);
         let mut budgets = 0;
+        let (mut with_constraints, mut explained_by_names) = (0, 0);
         let (mut critical_leaf, mut critical_other) = (0, 0);
         for (depth, defects, extras) in [(4, 2, 2), (8, 3, 4), (8, 0, 8)] {
             let profile = ChainProfile::new(vec![KeyKind::Ed25519])
@@ -3090,14 +3270,30 @@ mod tests {
                     .peer_name
                     .as_ref()
                     .is_none_or(|n| case.graph.leaf_names.contains(n));
-                assert_eq!(
-                    search.end == SearchEnd::Found && peer,
-                    graph.reachable(&context).is_ok(),
-                    "{depth}/{defects}/{extras} seed {seed}"
+                let found = search.end == SearchEnd::Found && peer;
+                let reach = graph.reachable(&context).is_ok();
+                // webpki's name constraints are stricter than RFC 5280's
+                // (it applies them to the anchor and to self-issued
+                // certificates, and refuses kinds it does not match);
+                // `NameRules` names the cause of each such refusal.
+                if found != reach {
+                    assert!(
+                        !found && !search.name_causes.is_empty(),
+                        "{depth}/{defects}/{extras} seed {seed}"
+                    );
+                    explained_by_names += 1;
+                }
+                with_constraints += usize::from(
+                    case.graph
+                        .edges
+                        .iter()
+                        .flat_map(|e| &e.defects)
+                        .any(|d| d.is_name_constraint()),
                 );
             }
         }
         assert_eq!(budgets, 0);
+        assert!(with_constraints > 0 && explained_by_names > 0);
         assert!(
             critical_leaf > 0 && critical_other > 0,
             "{critical_leaf} {critical_other}"

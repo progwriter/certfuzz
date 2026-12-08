@@ -8,7 +8,9 @@
 //! bytes as a validator reads them, so that a violation that changed the
 //! names or the constraints is followed, and the rules. It must not contain
 //! which certificates make a path (`chain_reach` decides), how a defect
-//! writes a constraint (`chain` does) or a library's deviations.
+//! writes a constraint (`chain` does) or a library's deviations: it gives the
+//! facts of each pair of a CA and a certificate below it, and the models of
+//! `diff` apply the library's rules to them.
 //!
 //! The `minimum` and `maximum` of a subtree are not read: RFC 5280 4.2.1.10
 //! says the minimum is zero and the maximum absent in this profile, and
@@ -275,18 +277,133 @@ fn same_type(a: &NameValue, b: &NameValue) -> bool {
     std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
-/// What stops a path whose certificates are `path`, the leaf first and the
-/// trust anchor left out: for each CA with nameConstraints, the names of
-/// every certificate below it, except a self-issued one that is not the
-/// leaf (6.1.3 (b), (c)). A name of a type with permitted subtrees must be
-/// within one of them; a name must be within none of the excluded ones.
-pub(super) fn path_blocks(path: &[&Edge]) -> Vec<Label> {
-    let mut blocks = Vec::new();
+/// The kinds of name a set of subtrees or names has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NameKinds {
+    /// dNSName.
+    pub dns: bool,
+    /// rfc822Name.
+    pub email: bool,
+    /// uniformResourceIdentifier.
+    pub uri: bool,
+    /// iPAddress.
+    pub ip: bool,
+    /// directoryName.
+    pub dn: bool,
+}
+
+impl NameKinds {
+    fn of<'a>(names: impl IntoIterator<Item = &'a NameValue>) -> Self {
+        let mut kinds = Self::default();
+        for name in names {
+            match name {
+                NameValue::Dns(_) => kinds.dns = true,
+                NameValue::Email(_) => kinds.email = true,
+                NameValue::Uri(_) => kinds.uri = true,
+                NameValue::Ip(_) => kinds.ip = true,
+                NameValue::Dn(_) => kinds.dn = true,
+            }
+        }
+        kinds
+    }
+}
+
+/// The names of one certificate of a path against the constraints of one CA
+/// above it: what RFC 5280 says of the pair, and the facts that a library's
+/// own rules turn on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamePair {
+    /// The position in the path of the CA whose constraints these are.
+    pub holder: usize,
+    /// The position of the certificate whose names are checked.
+    pub below: usize,
+    /// The certificate is self-issued and not the leaf, so that 6.1.3 (b)
+    /// and (c) leave its names out.
+    pub exempt: bool,
+    /// The kinds of name the holder's subtrees (permitted or excluded) have.
+    pub holder_kinds: NameKinds,
+    /// The kinds of name the certificate has: its subject when that is not
+    /// empty, and the names of its subjectAltName.
+    pub below_kinds: NameKinds,
+    /// The rules of 4.2.1.10 the names break, whether or not `exempt`.
+    pub blocks: Vec<Label>,
+}
+
+/// The name constraints of a path, pair by pair.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameScan {
+    /// Every CA with a nameConstraints extension that can be read, with each
+    /// certificate below it.
+    pub pairs: Vec<NamePair>,
+    /// The leaf has no subjectAltName and a commonName that looks like a
+    /// host name (the identity a library may fall back to).
+    pub leaf_cn_without_san: bool,
+}
+
+/// Whether `text` could be a host name as BoringSSL's heuristic reads a
+/// commonName: dot-separated labels of letters, digits, `-` (not first), `_`
+/// and `:`, with a leading `*.` and a trailing dot allowed.
+fn looks_like_dns(text: &[u8]) -> bool {
+    let text = text.strip_suffix(b".").unwrap_or(text);
+    let text = text.strip_prefix(b"*.").unwrap_or(text);
+    !text.is_empty()
+        && text.split(|&b| b == b'.').all(|label| {
+            !label.is_empty()
+                && label.iter().enumerate().all(|(at, &b)| {
+                    b.is_ascii_alphanumeric() || b == b'_' || b == b':' || (b == b'-' && at > 0)
+                })
+        })
+}
+
+/// Whether the leaf has a commonName that looks like a host name and no
+/// subjectAltName.
+fn cn_without_san(leaf: &Edge) -> bool {
+    let tbs = &leaf.parts.tbs;
+    if find_extension(&tbs.extensions, oid::SUBJECT_ALT_NAME).is_some() {
+        return false;
+    }
+    let Some(subject) = reparsed(&tbs.subject) else {
+        return false;
+    };
+    let Body::Constructed(rdns) = &subject.body else {
+        return false;
+    };
+    rdns.iter().any(|rdn| {
+        let Body::Constructed(attributes) = &rdn.body else {
+            return false;
+        };
+        attributes.iter().any(|attribute| {
+            let Body::Constructed(parts) = &attribute.body else {
+                return false;
+            };
+            matches!(
+                (parts.first().map(|p| &p.body), parts.get(1).map(|p| &p.body)),
+                (Some(Body::Primitive(kind)), Some(Body::Primitive(value)))
+                    if kind.as_slice() == [0x55, 0x04, 0x03] && looks_like_dns(value)
+            )
+        })
+    })
+}
+
+/// The constraints of every CA of `path` (the leaf first, the trust anchor
+/// last) against the names of each certificate below it.
+pub(super) fn scan(path: &[&Edge]) -> NameScan {
+    let mut scan = NameScan {
+        leaf_cn_without_san: path.first().is_some_and(|leaf| cn_without_san(leaf)),
+        ..NameScan::default()
+    };
     let mut names: Vec<Option<NameCert>> = vec![None; path.len()];
     for (holder, edge) in path.iter().enumerate().skip(1) {
         let Some(constraints) = NameCert::constraints(edge) else {
             continue;
         };
+        let holder_kinds = NameKinds::of(
+            constraints
+                .permitted
+                .iter()
+                .chain(&constraints.excluded)
+                .flatten(),
+        );
         for below in 0..holder {
             let Some(cert) = path.get(below) else {
                 continue;
@@ -295,9 +412,7 @@ pub(super) fn path_blocks(path: &[&Edge]) -> Vec<Label> {
                 continue;
             };
             let cert = slot.get_or_insert_with(|| NameCert::names_of(cert));
-            if cert.self_issued && below != 0 {
-                continue;
-            }
+            let mut blocks = Vec::new();
             for name in &cert.names {
                 let against = |list: &Option<Vec<NameValue>>| {
                     list.iter()
@@ -314,9 +429,31 @@ pub(super) fn path_blocks(path: &[&Edge]) -> Vec<Label> {
                     blocks.push(NAME_CONSTRAINTS_PERMITTED);
                 }
             }
+            scan.pairs.push(NamePair {
+                holder,
+                below,
+                exempt: cert.self_issued && below != 0,
+                holder_kinds,
+                below_kinds: NameKinds::of(&cert.names),
+                blocks,
+            });
         }
     }
-    blocks
+    scan
+}
+
+/// What stops a path whose certificates are `path`, the leaf first and the
+/// trust anchor left out: for each CA with nameConstraints, the names of
+/// every certificate below it, except a self-issued one that is not the
+/// leaf (6.1.3 (b), (c)). A name of a type with permitted subtrees must be
+/// within one of them; a name must be within none of the excluded ones.
+pub(super) fn path_blocks(path: &[&Edge]) -> Vec<Label> {
+    scan(path)
+        .pairs
+        .into_iter()
+        .filter(|pair| !pair.exempt)
+        .flat_map(|pair| pair.blocks)
+        .collect()
 }
 
 #[cfg(all(test, feature = "ed25519"))]

@@ -363,11 +363,6 @@ fn generated_chains_agree_with_the_expectation_but_for_greedy_choices() {
                 !kind.contains("accepted"),
                 "{lib} accepts an unreachable chain: {kind}"
             );
-            // The model of the names, which gives BoringSSL's verdicts on
-            // them, is not there yet.
-            if lib == "boringssl" && kind.contains("pki.chain.name-constraints-") {
-                continue;
-            }
             assert!(
                 kind.starts_with("ambiguous")
                     || (lib == "openssl"
@@ -375,7 +370,16 @@ fn generated_chains_agree_with_the_expectation_but_for_greedy_choices() {
                         && kind.contains("pki.chain.ca-no-key-usage"))
                     || (lib == "boringssl"
                         && kind.contains("no explicit policy")
-                        && kind.contains("pki.chain.policy-requires-explicit")),
+                        && kind.contains("pki.chain.policy-requires-explicit"))
+                    // BoringSSL has no iPAddress matching, and refuses a
+                    // leaf with only a commonName under any constraints.
+                    || (lib == "boringssl"
+                        && kind.contains("unsupported name constraint type")
+                        && kind.contains("pki.chain.name-constraints-permits-leaf"))
+                    || (lib == "boringssl"
+                        && kind.contains("leaf has no SANs")
+                        && (kind.contains("pki.chain.name-constraints-common-name")
+                            || kind.contains("pki.chain.name-constraints-permits-leaf"))),
                 "{lib}: {kind}"
             );
         }
@@ -465,14 +469,6 @@ fn each_enforced_defect_is_rejected_with_its_class() {
                 .unwrap_or_else(|| panic!("no case of {defect:?}"));
             let answer = ask(driver, case);
             eprintln!("{lib} {id}: {answer:?}");
-            if lib == "boringssl"
-                && matches!(
-                    defect,
-                    EdgeDefect::NameConstraintsPermitsLeaf | EdgeDefect::NameConstraintsCommonName
-                )
-            {
-                continue;
-            }
             if defect == EdgeDefect::CaNoKeyUsage {
                 assert!(reachable(case).is_some(), "{id}");
                 match lib {
@@ -483,6 +479,19 @@ fn each_enforced_defect_is_rejected_with_its_class() {
             }
             if defect.is_stimulus() {
                 assert!(reachable(case).is_some(), "{id}");
+                // The model gives each library's verdict on the names.
+                if matches!(
+                    defect,
+                    EdgeDefect::NameConstraintsPermitsLeaf | EdgeDefect::NameConstraintsCommonName
+                ) {
+                    let model = TargetModel::of(driver.handshake());
+                    assert_eq!(
+                        Some(answer.accepted()),
+                        model.predicts_accept(case),
+                        "{lib} {id}: {answer:?}"
+                    );
+                    continue;
+                }
                 // BoringSSL checks policy constraints whatever it is asked.
                 if lib == "boringssl" && defect == EdgeDefect::RequiresExplicitPolicy {
                     assert_eq!(answer.class(), Some(RejectClass::Path), "{lib} {id}");

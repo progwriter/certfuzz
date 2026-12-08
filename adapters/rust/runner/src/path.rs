@@ -174,6 +174,10 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::MissingKeyFactory => "missing-key-factory",
         PathClass::UnsupportedCritical => "unsupported-critical",
         PathClass::PoliciesGateMappings => "policies-gate-mappings",
+        PathClass::NameConstraintsFailClosed => "name-constraints-fail-closed",
+        PathClass::NameConstraintsSelfIssued => "name-constraints-self-issued",
+        PathClass::NameConstraintsAnchor => "name-constraints-anchor",
+        PathClass::NameConstraintsWithoutSan => "name-constraints-without-san",
         PathClass::SearchLimit => "search-limit",
         PathClass::ModelUndetermined(Undetermined::SeveralAnchors) => {
             "model-undetermined (several matching anchors)"

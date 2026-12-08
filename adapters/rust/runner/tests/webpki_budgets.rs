@@ -10,7 +10,7 @@ use certfuzz::diff::{
     TargetModel,
 };
 use certfuzz::engine::{Budget, TestCase};
-use certfuzz::pki::{Anchor, ChainProfile, Expectation, Extra, KeyPool, PathCase};
+use certfuzz::pki::{Anchor, ChainProfile, Expectation, Extra, KeyPool, PathCase, PeerName};
 use certfuzz_adapter::{Handshake, Op, Outcome, Reject, RejectClass, Request, Verdict};
 use certfuzz_adapter_webpki::{
     BUILD_BUDGET_DETAIL, NAME_CONSTRAINT_BUDGET_DETAIL, SIGNATURE_BUDGET_DETAIL,
@@ -59,7 +59,7 @@ fn faked(handshake: &Handshake, case: &PathCase, reject: Reject) -> Vec<PathKind
 }
 
 /// The first case of `config` that `keep` keeps, among those webpki is
-/// sent (no policy, no depth limit).
+/// sent (no policy, no depth limit, no email peer name).
 fn find(config: &str, keep: impl Fn(&PathCase) -> bool) -> PathCase {
     let profile = ChainProfile::from_config(config).expect("a profile");
     let pool = KeyPool::new(41);
@@ -69,7 +69,13 @@ fn find(config: &str, keep: impl Fn(&PathCase) -> bool) -> PathCase {
                 .generate(&mut TestCase::random(seed, Budget::default()), &pool)
                 .expect("generates")
         })
-        .find(|c| c.context.policy.is_none() && c.context.max_depth.is_none() && keep(c))
+        .find(|c| {
+            c.context.policy.is_none()
+                && c.context.max_depth.is_none()
+                // webpki checks no email address.
+                && !matches!(c.context.peer_name, Some(PeerName::Email(_)))
+                && keep(c)
+        })
         .expect("a case")
 }
 
