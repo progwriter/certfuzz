@@ -20,7 +20,7 @@ use super::br::{
     BrEdge, BrInput, LeafNames, check_key_kind, edge_time_days, edge_validity, entity_ca_name,
     generate_parts,
 };
-use super::br_rules::{BrRole, check_br, max_leaf_validity_days};
+use super::br_rules::{BrRole, DOMAIN_VALIDATED, check_br, max_leaf_validity_days};
 use super::catalog::{remove, set};
 use super::certificate::Extension;
 use super::certificate::Tbs;
@@ -39,11 +39,15 @@ use super::chain_violation::{
 };
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, draw_order, issuer_algorithms, sign_parts_node};
+use super::inhibit_any_policy::InhibitAnyPolicy;
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KEY_SLOTS, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
 use super::name_constraints::{GeneralSubtree, NameConstraints};
 use super::oid;
+use super::policies::{CertificatePolicies, PolicyInformation};
+use super::policy_constraints::PolicyConstraints;
+use super::policy_mappings::{PolicyMapping, PolicyMappings};
 use super::profile::{ConfigError, signing_times};
 use super::serial::Serial;
 use super::signer::{SignedWith, Signer};
@@ -839,13 +843,10 @@ pub(super) fn build_graph(
                 (parts, edge_build)
             }
         };
-        // The CAs below the certificate on the shortest path from the leaf.
-        let cas_below = placements
-            .get(at)
-            .and_then(|p| p.depth)
-            .map_or(0, |depth| depth.saturating_sub(1));
+        // The issuer steps on the shortest path from the leaf.
+        let depth = placements.get(at).and_then(|p| p.depth).unwrap_or(0);
         for &(_, defect) in build.defects.iter().filter(|(edge, _)| *edge == at) {
-            edge_build.apply(defect, &mut parts, build.time, cas_below, tc)?;
+            edge_build.apply(defect, &mut parts, build.time, depth, tc)?;
         }
         let (not_before, not_after) = edge_build.validity;
         parts.tbs.validity = Validity {
@@ -1201,6 +1202,10 @@ struct Shape {
     eku: Option<ExtKeyUsage>,
     san: Option<SubjectAltName>,
     constraints: Option<NameConstraints>,
+    policies: Option<CertificatePolicies>,
+    mappings: Option<PolicyMappings>,
+    policy_constraints: Option<PolicyConstraints>,
+    inhibit_any: Option<InhibitAnyPolicy>,
 }
 
 impl Shape {
@@ -1221,6 +1226,10 @@ impl Shape {
                 names: names.iter().map(PeerName::general_name).collect(),
             }),
             constraints: None,
+            policies: None,
+            mappings: None,
+            policy_constraints: None,
+            inhibit_any: None,
         }
     }
 
@@ -1238,6 +1247,18 @@ impl Shape {
         list.extend(self.eku.as_ref().map(ExtKeyUsage::to_extension));
         list.extend(self.san.as_ref().map(|san| san.to_extension(false)));
         list.extend(self.constraints.as_ref().map(NameConstraints::to_extension));
+        list.extend(
+            self.policies
+                .as_ref()
+                .map(CertificatePolicies::to_extension),
+        );
+        list.extend(self.mappings.as_ref().map(PolicyMappings::to_extension));
+        list.extend(
+            self.policy_constraints
+                .as_ref()
+                .map(PolicyConstraints::to_extension),
+        );
+        list.extend(self.inhibit_any.map(InhibitAnyPolicy::to_extension));
         list.extend(SubjectKeyIdentifier::from_spki(&parts.tbs.spki).map(|v| v.to_extension()));
         list.extend(
             aki.map(AuthorityKeyIdentifier::from_key_id)
@@ -1260,6 +1281,24 @@ enum Change {
     Eku(ExtKeyUsage),
     /// nameConstraints.
     Constraints(NameConstraints),
+    /// certificatePolicies.
+    Policies(CertificatePolicies),
+    /// policyMappings.
+    Mappings(PolicyMappings),
+    /// policyConstraints.
+    PolicyLimits(PolicyConstraints),
+    /// inhibitAnyPolicy.
+    InhibitAny(InhibitAnyPolicy),
+}
+
+/// The private policy a context may ask for (1.3.6.1.4.1.32473.2, under
+/// the documentation arc of RFC 5612).
+const PRIVATE_POLICY: &[u64] = &[1, 3, 6, 1, 4, 1, 32473, 2];
+
+fn asserting(policy: &[u64]) -> CertificatePolicies {
+    CertificatePolicies {
+        policies: vec![PolicyInformation::new(policy)],
+    }
 }
 
 /// A certificate being made: its shape and validity, the pathLenConstraint
@@ -1281,7 +1320,8 @@ struct EdgeBuild {
 impl EdgeBuild {
     /// Applies `defect` to the certificate, unless one of its family has
     /// been applied (a certificate has one basicConstraints, one validity).
-    /// `cas_below` is the number of CAs between the subject and the leaf.
+    /// `depth` is the number of issuer steps from the leaf to the subject on
+    /// the shortest path (0 for the leaf), so `depth` certificates follow it.
     /// A validity defect keeps the length of the validity, up to a year and,
     /// for a BR leaf, up to what 6.3.2 allows at its new notBefore.
     fn apply(
@@ -1289,9 +1329,11 @@ impl EdgeBuild {
         defect: EdgeDefect,
         parts: &mut CertParts,
         time: i64,
-        cas_below: usize,
+        depth: usize,
         tc: &mut TestCase,
     ) -> Result<(), Stop> {
+        // The CAs between the subject and the leaf.
+        let cas_below = depth.saturating_sub(1);
         if self.applied.iter().any(|d| d.family() == defect.family()) {
             return Ok(());
         }
@@ -1351,9 +1393,37 @@ impl EdgeBuild {
                 excluded: Some(vec![GeneralSubtree::new(GeneralName::dns(EXCLUDED_DNS))]),
             })),
             EdgeDefect::LeafPeerNameMismatch => None,
+            EdgeDefect::AssertsPolicy => Some(Change::Policies(asserting(PRIVATE_POLICY))),
+            EdgeDefect::AssertsAnyPolicy => Some(Change::Policies(asserting(oid::ANY_POLICY))),
+            EdgeDefect::AssertsDomainPolicy | EdgeDefect::MapsPolicy => {
+                Some(Change::Policies(asserting(DOMAIN_VALIDATED)))
+            }
+            EdgeDefect::RequiresExplicitPolicy | EdgeDefect::RequiresExplicitPolicyLate => {
+                let after = u64::try_from(depth).map_err(|_| tc.reject())?;
+                let late = defect == EdgeDefect::RequiresExplicitPolicyLate;
+                Some(Change::PolicyLimits(PolicyConstraints {
+                    require_explicit_policy: Some(after + u64::from(late)),
+                    inhibit_policy_mapping: None,
+                }))
+            }
+            EdgeDefect::InhibitsPolicyMapping => Some(Change::PolicyLimits(PolicyConstraints {
+                require_explicit_policy: None,
+                inhibit_policy_mapping: Some(0),
+            })),
+            EdgeDefect::InhibitsAnyPolicy => Some(Change::InhibitAny(InhibitAnyPolicy(0))),
         };
         if let Some(change) = change {
             self.change(change, parts).map_err(|_| tc.reject())?;
+        }
+        if defect == EdgeDefect::MapsPolicy {
+            let mapping = PolicyMappings {
+                mappings: vec![PolicyMapping {
+                    issuer_domain_policy: DOMAIN_VALIDATED.to_vec(),
+                    subject_domain_policy: PRIVATE_POLICY.to_vec(),
+                }],
+            };
+            self.change(Change::Mappings(mapping), parts)
+                .map_err(|_| tc.reject())?;
         }
         self.applied.push(defect);
         Ok(())
@@ -1369,6 +1439,10 @@ impl EdgeBuild {
                 Change::Usage(usage) => shape.usage = usage,
                 Change::Eku(eku) => shape.eku = Some(eku),
                 Change::Constraints(constraints) => shape.constraints = Some(constraints),
+                Change::Policies(policies) => shape.policies = Some(policies),
+                Change::Mappings(mappings) => shape.mappings = Some(mappings),
+                Change::PolicyLimits(limits) => shape.policy_constraints = Some(limits),
+                Change::InhibitAny(inhibit) => shape.inhibit_any = Some(inhibit),
             }
             return Ok(());
         }
@@ -1379,6 +1453,10 @@ impl EdgeBuild {
             Change::Usage(None) => remove(parts, oid::KEY_USAGE),
             Change::Eku(eku) => set(parts, &eku.to_extension())?,
             Change::Constraints(constraints) => set(parts, &constraints.to_extension())?,
+            Change::Policies(policies) => set(parts, &policies.to_extension())?,
+            Change::Mappings(mappings) => set(parts, &mappings.to_extension())?,
+            Change::PolicyLimits(limits) => set(parts, &limits.to_extension())?,
+            Change::InhibitAny(inhibit) => set(parts, &inhibit.to_extension())?,
         }
         Ok(())
     }
@@ -1661,16 +1739,11 @@ mod tests {
         {
             ids.push("pki.chain.max-depth-exceeded");
         }
-        // A BR chain's certificates assert the domain-validated policy
-        // (leaves also another at times), which the context's private
-        // policy is not.
-        let br = case.profile.contains("profile=br");
-        if context
-            .policy
-            .as_ref()
-            .is_some_and(|p| p.explicit && !(br && br_policy_met(&p.initial)))
-        {
-            ids.push("pki.chain.explicit-policy-unmet");
+        // The policy processing of the backbone (the links up to the leaf,
+        // before any extra); its own rules are tested in `chain_policy`.
+        if let Some(input) = &context.policy {
+            let backbone: Vec<usize> = (0..=case.graph.leaf).rev().collect();
+            ids.extend(case.graph.policy_blocks(&backbone, input).map(|l| l.id));
         }
         if context
             .peer_name
@@ -1702,7 +1775,7 @@ mod tests {
         let mut ids = context_ids(case);
         let stops = match defect {
             EdgeDefect::EkuMissingServerAuth => case.context.purpose == Some(Purpose::ServerAuth),
-            EdgeDefect::CaNoKeyUsage => false,
+            stimulus if stimulus.is_stimulus() => false,
             _ => true,
         };
         if stops {
@@ -1911,14 +1984,20 @@ mod tests {
                     assert_eq!(got, ids, "seed {seed}: {defect:?}");
                 }
             }
-            seen.insert(defect.label().id);
+            seen.insert(format!("{defect:?}"));
             if matches!(case.expected, Expectation::Unreachable(_)) && ids == [defect.label().id] {
                 reasons.insert(defect.label().id);
             }
         }
         assert_eq!(seen.len(), EdgeDefect::ALL.len(), "{seen:?}");
-        // Every defect but the keyUsage-free CA, which stops nothing.
-        assert_eq!(reasons.len(), EdgeDefect::ALL.len() - 1, "{reasons:?}");
+        // Every defect but the stimuli, which stop nothing alone.
+        let stimuli = EdgeDefect::ALL.iter().filter(|d| d.is_stimulus()).count();
+        assert_eq!(stimuli, 9);
+        assert_eq!(
+            reasons.len(),
+            EdgeDefect::ALL.len() - stimuli,
+            "{reasons:?}"
+        );
         assert!(!reasons.contains("pki.chain.ca-no-key-usage"));
         let anchor = Placement {
             anchor: true,
@@ -2016,6 +2095,140 @@ else:
             assert_eq!(defects.len(), 1, "{kind:?}");
             assert_eq!(defects[0].1, kind);
         }
+    }
+
+    /// The case that shrinks to one `defect` of a straight chain, with the
+    /// edge it sits on and what the policy processing reads of it.
+    fn policy_case(defect: EdgeDefect) -> (PathCase, usize, crate::pki::chain_policy::PolicyCert) {
+        let pool = KeyPool::new(23);
+        let profile = straight(kinds()).with_defects_max(1);
+        let case = shrunk(&profile, &pool, |c| {
+            defects_of(c).iter().any(|&(_, d)| d == defect)
+        });
+        let [(edge, found)] = defects_of(&case)[..] else {
+            panic!("{:?}", defects_of(&case));
+        };
+        assert_eq!(found, defect);
+        let cert = crate::pki::chain_policy::PolicyCert::of(&case.graph.edges[edge]);
+        (case, edge, cert)
+    }
+
+    #[test]
+    fn the_private_and_domain_validated_policies_are_those_the_context_asks_for() {
+        for (arcs, octets) in [
+            (PRIVATE_POLICY, POLICY_OIDS[1]),
+            (DOMAIN_VALIDATED, POLICY_OIDS[2]),
+        ] {
+            let der = encode(&crate::asn1::oid(arcs), &EncodeLimits::default()).expect("encodes");
+            assert_eq!(der.get(2..), Some(octets));
+        }
+    }
+
+    #[test]
+    fn a_policy_stimulus_puts_its_extension_on_its_certificate_and_stops_nothing_alone() {
+        let content = |arcs: &[u64]| match &crate::asn1::oid(arcs).body {
+            crate::asn1::Body::Primitive(octets) => octets.clone(),
+            _ => unreachable!("an OID"),
+        };
+        let [private, any, dv] = [PRIVATE_POLICY, oid::ANY_POLICY, DOMAIN_VALIDATED].map(content);
+        for (defect, policies) in [
+            (EdgeDefect::AssertsPolicy, &private),
+            (EdgeDefect::AssertsAnyPolicy, &any),
+            (EdgeDefect::AssertsDomainPolicy, &dv),
+            (EdgeDefect::MapsPolicy, &dv),
+        ] {
+            let (case, edge, cert) = policy_case(defect);
+            assert_eq!(cert.policies, Some(vec![policies.clone()]), "{defect:?}");
+            assert_eq!(cert.mappings.is_empty(), defect != EdgeDefect::MapsPolicy);
+            assert!(case.graph.edges[edge].policies == [policies.clone()]);
+            assert!(cert.require_explicit.is_none() && cert.inhibit_any.is_none());
+            let at = case.graph.pool.iter().position(|&e| e == edge).unwrap();
+            assert!(case.labels[at].iter().any(|l| l.id == defect.label().id));
+        }
+        let (_, _, maps) = policy_case(EdgeDefect::MapsPolicy);
+        assert_eq!(maps.mappings, [(dv.clone(), private.clone())]);
+        let (_, _, inhibits) = policy_case(EdgeDefect::InhibitsPolicyMapping);
+        assert_eq!(inhibits.inhibit_mapping, Some(0));
+        assert_eq!(inhibits.policies, None);
+        let (_, _, inhibits) = policy_case(EdgeDefect::InhibitsAnyPolicy);
+        assert_eq!(inhibits.inhibit_any, Some(0));
+        // Each of them stops no path alone, with no policy asked for.
+        for defect in EdgeDefect::ALL.into_iter().filter(|d| d.is_stimulus()) {
+            let (case, _, _) = policy_case(defect);
+            if case.context.policy.is_none() {
+                assert!(
+                    matches!(case.expected, Expectation::Reachable(_))
+                        == context_ids(&case).is_empty()
+                        || defect == EdgeDefect::CaNoKeyUsage,
+                    "{defect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_required_explicit_policy_is_the_number_of_certificates_after_it_or_one_more() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11
+        //= type=test
+        //# If the requireExplicitPolicy field is present, the value of
+        //# requireExplicitPolicy indicates the number of additional
+        //# certificates that may appear in the path before an explicit policy
+        //# is required for the entire path.
+        for (defect, extra) in [
+            (EdgeDefect::RequiresExplicitPolicy, 0),
+            (EdgeDefect::RequiresExplicitPolicyLate, 1),
+        ] {
+            let (case, edge, cert) = policy_case(defect);
+            // The root is edge 0 and the leaf the last: edge k has
+            // `leaf - k` certificates after it.
+            assert_eq!(
+                cert.require_explicit,
+                Some(u64::try_from(case.graph.leaf - edge).unwrap() + extra),
+                "{defect:?}"
+            );
+            assert!(cert.inhibit_mapping.is_none());
+        }
+    }
+
+    #[test]
+    fn a_required_explicit_policy_that_reaches_the_leaf_stops_a_path_that_asks_for_policy_processing()
+     {
+        let pool = KeyPool::new(24);
+        let profile = straight(kinds()).with_defects_max(1);
+        let (mut effective, mut late) = (0, 0);
+        for seed in 0..600 {
+            let mut case = random(&profile, &pool, seed);
+            let Some(&(_, defect)) = defects_of(&case).first() else {
+                continue;
+            };
+            if !matches!(
+                defect,
+                EdgeDefect::RequiresExplicitPolicy | EdgeDefect::RequiresExplicitPolicyLate
+            ) {
+                continue;
+            }
+            case.context.policy = Some(crate::pki::chain_context::PolicyInput::default());
+            let graph = &case.graph;
+            let backbone: Vec<usize> = (0..=graph.leaf).rev().collect();
+            let result = graph.check_path(&backbone, &case.context);
+            // No certificate of a chain asserts a policy, so the tree is
+            // NULL and a requirement that takes effect is unmet.
+            let unmet = result
+                .as_ref()
+                .err()
+                .is_some_and(|l| l.iter().any(|l| l.id == "pki.chain.explicit-policy-unmet"));
+            assert_eq!(
+                unmet,
+                defect == EdgeDefect::RequiresExplicitPolicy,
+                "seed {seed}"
+            );
+            if unmet {
+                effective += 1;
+            } else {
+                late += 1;
+            }
+        }
+        assert!(effective > 5 && late > 5, "{effective} {late}");
     }
 
     #[test]
@@ -2695,8 +2908,22 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
         let profile = br_profile(vec![KeyKind::Ecdsa(crate::pki::Curve::P256)])
             .with_extras_max(0)
             .with_defects_max(1);
-        for seed in [1401, 1592, 2004, 2263, 2449] {
+        // Each of these seeds has a period that the limit shortens (found by
+        // drawing it without the limit), so the leaf's period is the later
+        // band's less two days; a seed the limit leaves alone tests nothing.
+        for seed in [2004, 2474, 3737, 7063, 9219] {
             let case = random(&profile, &pool, seed);
+            let leaf = &case.graph.edges[case.graph.leaf];
+            assert!(
+                leaf.defects.contains(&EdgeDefect::NotYetValid),
+                "seed {seed}"
+            );
+            let band = max_leaf_validity_days(leaf.validity.0 - 2 * 86_400);
+            assert_eq!(
+                leaf.validity.1 - leaf.validity.0,
+                (band - 2) * 86_400,
+                "seed {seed}"
+            );
             for ((der, role), labels) in case.certs.iter().zip(br_roles(&case)).zip(&case.labels) {
                 let br: Vec<&str> = check_br(role, &tree(der)).iter().map(|l| l.id).collect();
                 assert_eq!(br, Vec::<&str>::new(), "seed {seed}: {labels:?}");

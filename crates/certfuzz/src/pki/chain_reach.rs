@@ -280,7 +280,7 @@ impl ChainGraph {
     /// What the policy processing of RFC 5280 6.1 says of `path` (edges,
     /// anchor last) with the policy inputs `input`: the certificates below
     /// the anchor, the first one the anchor issued first.
-    fn policy_blocks(&self, path: &[usize], input: &PolicyInput) -> Option<Label> {
+    pub(super) fn policy_blocks(&self, path: &[usize], input: &PolicyInput) -> Option<Label> {
         let certs: Vec<PolicyCert> = path
             .iter()
             .take(path.len().saturating_sub(1))

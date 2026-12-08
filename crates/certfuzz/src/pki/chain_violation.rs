@@ -137,6 +137,9 @@ pub(super) enum Field {
     AuthorityKeyId,
     SubjectKeyId,
     Policies,
+    PolicyMappings,
+    PolicyConstraints,
+    InhibitAnyPolicy,
     CrlDp,
     Aia,
     /// An extension of no type above, or the unique identifiers.
@@ -153,6 +156,9 @@ const EXTENSIONS: &[Field] = &[
     Field::AuthorityKeyId,
     Field::SubjectKeyId,
     Field::Policies,
+    Field::PolicyMappings,
+    Field::PolicyConstraints,
+    Field::InhibitAnyPolicy,
     Field::CrlDp,
     Field::Aia,
     Field::Other,
@@ -264,6 +270,9 @@ static USES: &[ChainUse] = &[
             F::AuthorityKeyId,
             F::SubjectKeyId,
             F::Policies,
+            F::PolicyMappings,
+            F::PolicyConstraints,
+            F::InhibitAnyPolicy,
             F::CrlDp,
             F::Aia,
             F::Other,
@@ -286,6 +295,9 @@ static USES: &[ChainUse] = &[
             F::AuthorityKeyId,
             F::SubjectKeyId,
             F::Policies,
+            F::PolicyMappings,
+            F::PolicyConstraints,
+            F::InhibitAnyPolicy,
             F::CrlDp,
             F::Aia,
             F::Other,
@@ -627,6 +639,14 @@ pub(super) fn defect_fields(defect: EdgeDefect) -> &'static [Field] {
         EdgeDefect::EkuMissingServerAuth => &[Field::ExtKeyUsage],
         EdgeDefect::NameConstraintsExclude => &[Field::NameConstraints],
         EdgeDefect::LeafPeerNameMismatch => &[],
+        EdgeDefect::AssertsPolicy
+        | EdgeDefect::AssertsAnyPolicy
+        | EdgeDefect::AssertsDomainPolicy => &[Field::Policies],
+        EdgeDefect::MapsPolicy => &[Field::Policies, Field::PolicyMappings],
+        EdgeDefect::RequiresExplicitPolicy
+        | EdgeDefect::RequiresExplicitPolicyLate
+        | EdgeDefect::InhibitsPolicyMapping => &[Field::PolicyConstraints],
+        EdgeDefect::InhibitsAnyPolicy => &[Field::InhibitAnyPolicy],
     }
 }
 

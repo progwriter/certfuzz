@@ -343,7 +343,9 @@ fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
 /// Over 1000 generated chains each library agrees with the generator on
 /// every case without an ambiguous issuer, except OpenSSL's X509_STRICT
 /// refusal of a CA without keyUsage (RFC 5280 4.2.1.3 says a CA's
-/// certificate MUST have it; 6.1.4 (n) does not ask for it); it accepts no
+/// certificate MUST have it; 6.1.4 (n) does not ask for it) and BoringSSL's
+/// refusal of a chain whose requireExplicitPolicy takes effect, which it
+/// applies without being asked for a policy check; it accepts no
 /// chain the generator expects unreachable, and where the path is unique it
 /// reports the generator's path. Greedy issuer choices are counted, not
 /// asserted (`BacktrackingPathBuilder` is not declared). Run with
@@ -365,7 +367,10 @@ fn generated_chains_agree_with_the_expectation_but_for_greedy_choices() {
                 kind.starts_with("ambiguous")
                     || (lib == "openssl"
                         && kind.contains("CA cert does not include key usage extension")
-                        && kind.contains("pki.chain.ca-no-key-usage")),
+                        && kind.contains("pki.chain.ca-no-key-usage"))
+                    || (lib == "boringssl"
+                        && kind.contains("no explicit policy")
+                        && kind.contains("pki.chain.policy-requires-explicit")),
                 "{lib}: {kind}"
             );
         }
@@ -388,7 +393,19 @@ fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
         | EdgeDefect::PathLenExceeded
         | EdgeDefect::WrongIssuerName
         | EdgeDefect::NameConstraintsExclude => &[RejectClass::Path],
-        EdgeDefect::CaNoKeyUsage => &[],
+        // Stimuli of the policy processing: they stop no path alone. With a
+        // policy item the tree decides, and these runs ask for none, but
+        // BoringSSL and BC check the policy constraints of a chain
+        // regardless (a requireExplicitPolicy that takes effect).
+        EdgeDefect::CaNoKeyUsage
+        | EdgeDefect::AssertsPolicy
+        | EdgeDefect::AssertsAnyPolicy
+        | EdgeDefect::AssertsDomainPolicy
+        | EdgeDefect::MapsPolicy
+        | EdgeDefect::RequiresExplicitPolicy
+        | EdgeDefect::RequiresExplicitPolicyLate
+        | EdgeDefect::InhibitsPolicyMapping
+        | EdgeDefect::InhibitsAnyPolicy => &[],
     }
 }
 
@@ -398,7 +415,7 @@ fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
 fn each_enforced_defect_is_rejected_with_its_class() {
     let pool = KeyPool::new(POOL_SEED);
     let profile = profile().with_extras_max(0);
-    let mut found: BTreeMap<&'static str, PathCase> = BTreeMap::new();
+    let mut found: BTreeMap<String, PathCase> = BTreeMap::new();
     for seed in 0..4000 {
         let case = generate(&profile, &pool, seed);
         let c = &case.context;
@@ -406,12 +423,19 @@ fn each_enforced_defect_is_rejected_with_its_class() {
             Expectation::Unreachable(labels) => labels.iter().map(|l| l.id).collect(),
             Expectation::Reachable(_) => Vec::new(),
         };
+        let defects: Vec<EdgeDefect> = case
+            .graph
+            .edges
+            .iter()
+            .flat_map(|e| e.defects.clone())
+            .collect();
         if c.max_depth.is_none()
             && c.policy.is_none()
+            && let [defect] = defects[..]
             && let [id] = ids(&case)[..]
             && (expected.is_empty() || expected == [id])
         {
-            found.entry(id).or_insert(case);
+            found.entry(format!("{defect:?}")).or_insert(case);
         }
         if found.len() == EdgeDefect::ALL.len() {
             break;
@@ -420,7 +444,9 @@ fn each_enforced_defect_is_rejected_with_its_class() {
     each_lib(|lib, driver| {
         for defect in EdgeDefect::ALL {
             let id = defect.label().id;
-            let case = found.get(id).unwrap_or_else(|| panic!("no case of {id}"));
+            let case = found
+                .get(&format!("{defect:?}"))
+                .unwrap_or_else(|| panic!("no case of {defect:?}"));
             let answer = ask(driver, case);
             eprintln!("{lib} {id}: {answer:?}");
             if defect == EdgeDefect::CaNoKeyUsage {
@@ -428,6 +454,16 @@ fn each_enforced_defect_is_rejected_with_its_class() {
                 match lib {
                     "openssl" => assert_eq!(answer.class(), Some(RejectClass::Policy), "{lib}"),
                     _ => assert!(answer.accepted(), "{lib} {id}: {answer:?}"),
+                }
+                continue;
+            }
+            if defect.is_stimulus() {
+                assert!(reachable(case).is_some(), "{id}");
+                // BoringSSL checks policy constraints whatever it is asked.
+                if lib == "boringssl" && defect == EdgeDefect::RequiresExplicitPolicy {
+                    assert_eq!(answer.class(), Some(RejectClass::Path), "{lib} {id}");
+                } else {
+                    assert!(answer.accepted(), "{lib} {id}: {answer:?}");
                 }
                 continue;
             }

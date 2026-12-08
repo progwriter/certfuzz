@@ -140,6 +140,65 @@ pub(crate) const POLICY_MAPPING_ANY_POLICY: Label = Label {
     visibility: Visibility::Schema,
 };
 
+/// Not a defect: a certificate that asserts a policy (4.2.1.4), which a
+/// context that asks for policy processing matches against (6.1.3 (d)).
+/// The label is intent: it says what the draw put on the certificate.
+pub(crate) const POLICY_ASSERTED: Label = Label {
+    id: "pki.chain.policy-asserted",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// Not a defect: a CA certificate that maps a policy it asserts to another
+/// (4.2.1.5, 6.1.4 (b)). Intent, as [`POLICY_ASSERTED`].
+pub(crate) const POLICY_MAPPED: Label = Label {
+    id: "pki.chain.policy-mapped",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// Not a defect: a certificate with a requireExplicitPolicy (4.2.1.11,
+/// 6.1.4 (i), 6.1.5 (b)). Whether it takes effect depends on the
+/// certificates after it and on the policies of the path. Intent, as
+/// [`POLICY_ASSERTED`].
+pub(crate) const REQUIRES_EXPLICIT_POLICY: Label = Label {
+    id: "pki.chain.policy-requires-explicit",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// Not a defect: a CA certificate with an inhibitPolicyMapping of 0
+/// (4.2.1.11, 6.1.4 (i)). Intent, as [`POLICY_ASSERTED`].
+pub(crate) const INHIBITS_POLICY_MAPPING: Label = Label {
+    id: "pki.chain.policy-mapping-inhibited",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// Not a defect: a CA certificate with an inhibitAnyPolicy of 0 (4.2.1.14,
+/// 6.1.4 (j)). Intent, as [`POLICY_ASSERTED`].
+pub(crate) const INHIBITS_ANY_POLICY: Label = Label {
+    id: "pki.chain.any-policy-inhibited",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.14",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 /// How a certificate of a chain is made wrong. Each applies to one edge, the
 /// certificate of that edge's subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +235,37 @@ pub enum EdgeDefect {
     /// without keyUsage, which 6.1.4 (n) allows. Drawn like the defects so
     /// that it shrinks away the same way.
     CaNoKeyUsage,
+    /// Not a defect but a policy stimulus: a certificatePolicies that
+    /// asserts the private policy 1.3.6.1.4.1.32473.2, one of the policies
+    /// a context may ask for (4.2.1.4). Whether it stops a path depends on
+    /// the context's policy item and on the other certificates (6.1.3 (d)
+    /// to (f)), which reachability decides.
+    AssertsPolicy,
+    /// A certificatePolicies that asserts anyPolicy, as
+    /// [`EdgeDefect::AssertsPolicy`] a stimulus.
+    AssertsAnyPolicy,
+    /// A certificatePolicies that asserts the domain-validated policy
+    /// 2.23.140.1.2.1, as [`EdgeDefect::AssertsPolicy`] a stimulus.
+    AssertsDomainPolicy,
+    /// A CA certificate that asserts the domain-validated policy and maps
+    /// it to the private one in a critical policyMappings (4.2.1.5), as
+    /// [`EdgeDefect::AssertsPolicy`] a stimulus.
+    MapsPolicy,
+    /// A certificate with a critical policyConstraints whose
+    /// requireExplicitPolicy is the number of certificates after it, so
+    /// that it takes effect with the last one (6.1.4 (i), 6.1.5 (b)); on
+    /// the leaf it is 0. A stimulus.
+    RequiresExplicitPolicy,
+    /// A requireExplicitPolicy one above the number of certificates after
+    /// the certificate, so that it never takes effect: the boundary of
+    /// [`EdgeDefect::RequiresExplicitPolicy`]. A stimulus.
+    RequiresExplicitPolicyLate,
+    /// A CA certificate with a critical policyConstraints whose
+    /// inhibitPolicyMapping is 0 (6.1.4 (i)(2)). A stimulus.
+    InhibitsPolicyMapping,
+    /// A CA certificate with a critical inhibitAnyPolicy of 0 (6.1.4 (j)).
+    /// A stimulus.
+    InhibitsAnyPolicy,
 }
 
 /// The extension or field a defect changes: two defects of one family on
@@ -185,13 +275,16 @@ pub(super) enum Family {
     Validity,
     BasicConstraints,
     KeyUsage,
+    /// certificatePolicies (with the policyMappings that goes with it).
+    Policies,
+    PolicyConstraints,
     Other(EdgeDefect),
 }
 
 impl EdgeDefect {
     /// Every defect, in the order a draw shrinks through: the first is the
     /// simplest.
-    pub const ALL: [EdgeDefect; 12] = [
+    pub const ALL: [EdgeDefect; 20] = [
         Self::Expired,
         Self::NotYetValid,
         Self::NotCa,
@@ -204,6 +297,14 @@ impl EdgeDefect {
         Self::NameConstraintsExclude,
         Self::LeafPeerNameMismatch,
         Self::CaNoKeyUsage,
+        Self::AssertsPolicy,
+        Self::AssertsAnyPolicy,
+        Self::AssertsDomainPolicy,
+        Self::MapsPolicy,
+        Self::RequiresExplicitPolicy,
+        Self::RequiresExplicitPolicyLate,
+        Self::InhibitsPolicyMapping,
+        Self::InhibitsAnyPolicy,
     ];
 
     /// The label of the rule this defect breaks (for
@@ -222,7 +323,35 @@ impl EdgeDefect {
             Self::NameConstraintsExclude => NAME_CONSTRAINTS_EXCLUDE,
             Self::LeafPeerNameMismatch => LEAF_PEER_NAME_MISMATCH,
             Self::CaNoKeyUsage => CA_NO_KEY_USAGE,
+            Self::AssertsPolicy | Self::AssertsAnyPolicy | Self::AssertsDomainPolicy => {
+                POLICY_ASSERTED
+            }
+            Self::MapsPolicy => POLICY_MAPPED,
+            Self::RequiresExplicitPolicy | Self::RequiresExplicitPolicyLate => {
+                REQUIRES_EXPLICIT_POLICY
+            }
+            Self::InhibitsPolicyMapping => INHIBITS_POLICY_MAPPING,
+            Self::InhibitsAnyPolicy => INHIBITS_ANY_POLICY,
         }
+    }
+
+    /// Whether the defect is a stimulus, not a defect: it breaks no rule
+    /// of section 6 by itself and so stops nothing alone. The policy
+    /// stimuli can stop a path with others and a context that asks for
+    /// policy processing (reachability decides).
+    pub fn is_stimulus(self) -> bool {
+        matches!(
+            self,
+            Self::CaNoKeyUsage
+                | Self::AssertsPolicy
+                | Self::AssertsAnyPolicy
+                | Self::AssertsDomainPolicy
+                | Self::MapsPolicy
+                | Self::RequiresExplicitPolicy
+                | Self::RequiresExplicitPolicyLate
+                | Self::InhibitsPolicyMapping
+                | Self::InhibitsAnyPolicy
+        )
     }
 
     /// Whether the label belongs on the case and not on the certificate:
@@ -251,6 +380,13 @@ impl EdgeDefect {
                 Family::BasicConstraints
             }
             Self::NoKeyCertSign | Self::CaNoKeyUsage => Family::KeyUsage,
+            Self::AssertsPolicy
+            | Self::AssertsAnyPolicy
+            | Self::AssertsDomainPolicy
+            | Self::MapsPolicy => Family::Policies,
+            Self::RequiresExplicitPolicy
+            | Self::RequiresExplicitPolicyLate
+            | Self::InhibitsPolicyMapping => Family::PolicyConstraints,
             other => Family::Other(other),
         }
     }
@@ -271,7 +407,15 @@ impl EdgeDefect {
             | Self::NoBasicConstraints
             | Self::NoKeyCertSign
             | Self::NameConstraintsExclude
-            | Self::CaNoKeyUsage => is_ca,
+            | Self::CaNoKeyUsage
+            | Self::MapsPolicy
+            | Self::InhibitsPolicyMapping
+            | Self::InhibitsAnyPolicy => is_ca,
+            Self::AssertsPolicy
+            | Self::AssertsAnyPolicy
+            | Self::AssertsDomainPolicy
+            | Self::RequiresExplicitPolicy
+            | Self::RequiresExplicitPolicyLate => true,
             Self::PathLenExceeded => is_ca && depth >= 2,
             Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch => at.leaf,
         }

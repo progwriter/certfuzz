@@ -767,6 +767,7 @@ mod tests {
         };
         let case = ChainProfile::new(vec![KeyKind::Ed25519])
             .expect("kinds")
+            .with_defects_max(0)
             .generate(
                 &mut TestCase::random(0, Budget::default()),
                 &KeyPool::new(1),

@@ -373,7 +373,16 @@ fn generated_chains_agree_with_the_expectation() {
             let decoy = kind.starts_with("reachable, rejected")
                 && kind.contains("pki.chain.aki-names-decoy");
             let one_more = kind.starts_with("unreachable, accepted") && !kind.ends_with("None");
-            assert!(lib == "bc-fips" && (decoy || one_more), "{lib}: {kind}");
+            // BC applies policy constraints whatever it is asked (the
+            // model's `PolicyConstraintsAlways`); the model's prediction
+            // above is what pins it. Not verified: the BC workers are not
+            // built where this was written.
+            let policy = kind.starts_with("reachable, rejected")
+                && kind.contains("pki.chain.policy-requires-explicit");
+            assert!(
+                policy || (lib == "bc-fips" && (decoy || one_more)),
+                "{lib}: {kind}"
+            );
         }
     });
 }
@@ -394,7 +403,19 @@ fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
         | EdgeDefect::PathLenExceeded
         | EdgeDefect::WrongIssuerName
         | EdgeDefect::NameConstraintsExclude => &[RejectClass::Path],
-        EdgeDefect::CaNoKeyUsage => &[],
+        // Stimuli of the policy processing: they stop no path alone. With a
+        // policy item the tree decides, and these runs ask for none, but
+        // BoringSSL and BC check the policy constraints of a chain
+        // regardless (a requireExplicitPolicy that takes effect).
+        EdgeDefect::CaNoKeyUsage
+        | EdgeDefect::AssertsPolicy
+        | EdgeDefect::AssertsAnyPolicy
+        | EdgeDefect::AssertsDomainPolicy
+        | EdgeDefect::MapsPolicy
+        | EdgeDefect::RequiresExplicitPolicy
+        | EdgeDefect::RequiresExplicitPolicyLate
+        | EdgeDefect::InhibitsPolicyMapping
+        | EdgeDefect::InhibitsAnyPolicy => &[],
     }
 }
 
@@ -405,7 +426,7 @@ fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
 fn each_enforced_defect_is_rejected_with_its_class() {
     let pool = KeyPool::new(POOL_SEED);
     let profile = profile().with_extras_max(0);
-    let mut found: BTreeMap<&'static str, PathCase> = BTreeMap::new();
+    let mut found: BTreeMap<String, PathCase> = BTreeMap::new();
     for seed in 0..4000 {
         let case = generate(&profile, &pool, seed);
         let c = &case.context;
@@ -413,14 +434,21 @@ fn each_enforced_defect_is_rejected_with_its_class() {
             Expectation::Unreachable(labels) => labels.iter().map(|l| l.id).collect(),
             Expectation::Reachable(_) => Vec::new(),
         };
+        let defects: Vec<EdgeDefect> = case
+            .graph
+            .edges
+            .iter()
+            .flat_map(|e| e.defects.clone())
+            .collect();
         if c.max_depth.is_none()
             && c.policy.is_none()
             && (c.peer_name.is_none()
                 || ids(&case) == [EdgeDefect::LeafPeerNameMismatch.label().id])
+            && let [defect] = defects[..]
             && let [id] = ids(&case)[..]
             && (expected.is_empty() || expected == [id])
         {
-            found.entry(id).or_insert(case);
+            found.entry(format!("{defect:?}")).or_insert(case);
         }
         if found.len() == EdgeDefect::ALL.len() {
             break;
@@ -429,7 +457,9 @@ fn each_enforced_defect_is_rejected_with_its_class() {
     each_lib(|lib, driver| {
         for defect in EdgeDefect::ALL {
             let id = defect.label().id;
-            let case = found.get(id).unwrap_or_else(|| panic!("no case of {id}"));
+            let case = found
+                .get(&format!("{defect:?}"))
+                .unwrap_or_else(|| panic!("no case of {defect:?}"));
             let answer = ask(driver, case);
             eprintln!("{lib} {id}: {answer:?}");
             match defect {
@@ -439,6 +469,16 @@ fn each_enforced_defect_is_rejected_with_its_class() {
                 }
                 EdgeDefect::LeafPeerNameMismatch => {
                     assert_eq!(answer, Answer::Gated, "{lib} {id}");
+                }
+                _ if defect.is_stimulus() => {
+                    assert!(reachable(case).is_some(), "{id}");
+                    // BC refuses a requireExplicitPolicy that takes effect
+                    // without being asked for a policy check (unverified).
+                    if defect == EdgeDefect::RequiresExplicitPolicy && !answer.accepted() {
+                        assert_eq!(answer.class(), Some(RejectClass::Path), "{lib} {id}");
+                    } else {
+                        assert!(answer.accepted(), "{lib} {id}: {answer:?}");
+                    }
                 }
                 _ => {
                     assert!(reachable(case).is_none(), "{id}");

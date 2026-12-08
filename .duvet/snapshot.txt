@@ -275,6 +275,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:       GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree
 
   SECTION: [Policy Constraints](#section-4.2.1.11)
+    TEXT[test]:    If the requireExplicitPolicy field is present, the value of
+    TEXT[test]:    requireExplicitPolicy indicates the number of additional certificates
+    TEXT[test]:    that may appear in the path before an explicit policy is required for
+    TEXT[test]:    the entire path.
     TEXT[implementation,test]:    Conforming CAs MUST NOT issue certificates where policy constraints
     TEXT[implementation,test]:    is an empty sequence.
     TEXT[implementation,test]: That is, either the inhibitPolicyMapping field
