@@ -473,6 +473,33 @@ static USES: &[ChainUse] = &[
         L,
         &[F::BasicConstraints, F::NameConstraints, F::KeyUsage],
     ),
+    // Only the policy tree reads these, and only when the context asks for
+    // policy processing; a mapping to or from anyPolicy then stops the path
+    // (6.1.4 (a)), which `policy_blocks` reports with its own label.
+    on(
+        "pki.policy-mappings.any-policy",
+        L,
+        L,
+        &[F::BasicConstraints, F::PolicyMappings, F::SubjectKeyId],
+    ),
+    on(
+        "pki.policy-constraints.empty",
+        L,
+        L,
+        &[F::BasicConstraints, F::PolicyConstraints, F::SubjectKeyId],
+    ),
+    on(
+        "pki.policy-constraints.not-critical",
+        L,
+        L,
+        &[F::BasicConstraints, F::PolicyConstraints, F::SubjectKeyId],
+    ),
+    on(
+        "pki.inhibit-any-policy.not-critical",
+        L,
+        L,
+        &[F::BasicConstraints, F::InhibitAnyPolicy, F::SubjectKeyId],
+    ),
     on("pki.crl-dp.empty", L, L, &[F::CrlDp]),
     on("pki.crl-dp.empty-point", L, L, &[F::CrlDp]),
     on("pki.crl-dp.empty-general-names", L, L, &[F::CrlDp]),
@@ -826,10 +853,6 @@ mod tests {
                 "pki.san.missing-with-empty-subject",
                 "pki.aki.critical",
                 "pki.aki.no-key-identifier",
-                "pki.policy-mappings.any-policy",
-                "pki.policy-constraints.empty",
-                "pki.policy-constraints.not-critical",
-                "pki.inhibit-any-policy.not-critical",
                 "pki.name-constraints.not-critical",
                 "pki.name-constraints.empty-subtrees",
                 "pki.name-constraints.minimum-zero-explicit",
@@ -927,6 +950,7 @@ mod tests {
 mod chain_tests {
     use super::*;
     use crate::engine::{Budget, Failure, RunConfig, Tail, run};
+    use crate::pki::chain_context::PolicyInput;
     use crate::pki::tbs_view::{Decoded, ca_asserted, is_v3, key_usage, path_len_constraint};
     use crate::pki::{
         ChainProfile, Curve, Edge, EdgeProfile, Expectation, KeyUsage, PathCase, chain_cases,
@@ -1219,6 +1243,34 @@ mod chain_tests {
         let failure = report.failure.expect("the case comes up");
         let mut tc = TestCase::replay(failure.case.choices, Tail::Simplest, Budget::default());
         profile.generate(&mut tc, pool).expect("replays")
+    }
+
+    #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+    fn a_mapping_to_any_policy_stops_a_path_that_asks_for_policy_processing() {
+        let pool = KeyPool::new(9);
+        let profile = profile(2);
+        let id = "pki.policy-mappings.any-policy";
+        let mut stopped = 0;
+        for seed in 0..1_500 {
+            let Some(case) = random(&profile, &pool, seed) else {
+                continue;
+            };
+            let on_ca = applied(&case).into_iter().any(|(edge, v)| {
+                matches!(v, CertViolation::Entry(i) if catalog()[i].label.id == id)
+                    && edge < case.graph.leaf
+            });
+            if !on_ca {
+                continue;
+            }
+            let backbone: Vec<usize> = (0..=case.graph.leaf).rev().collect();
+            let blocked = case.graph.policy_blocks(&backbone, &PolicyInput::default());
+            if let Some(label) = blocked {
+                assert_eq!(label.id, "pki.chain.policy-mapping-any-policy", "{seed}");
+                stopped += 1;
+            }
+        }
+        assert!(stopped > 0, "never stopped a path");
     }
 
     #[test]
