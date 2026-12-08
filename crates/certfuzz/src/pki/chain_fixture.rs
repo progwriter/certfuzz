@@ -302,6 +302,7 @@ pub fn bettertls_case(
         topology,
         &Build {
             defects: &defects,
+            forms: &[],
             violations: &[],
             validity: (signing - 86_400, signing + 365 * 86_400),
             form: LeafForm::plain(false),

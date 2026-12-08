@@ -103,13 +103,35 @@ pub(super) struct LeafForm {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct LeafKinds {
     pub(super) dns: bool,
+    pub(super) ip: bool,
+    pub(super) email: bool,
+    pub(super) uri: bool,
+    /// The DNS name is only the commonName of the subject.
+    pub(super) cn_dns: bool,
+}
+
+impl LeafKinds {
+    /// A leaf with a dNSName only.
+    #[cfg(all(test, feature = "ed25519"))]
+    pub(super) const DNS: Self = Self {
+        dns: true,
+        ip: false,
+        email: false,
+        uri: false,
+        cn_dns: false,
+    };
 }
 
 impl LeafForm {
     /// The kinds of name the leaf's subjectAltName holds.
     pub(super) fn kinds(&self) -> LeafKinds {
+        let has = |kind: fn(&PeerName) -> bool| self.names.iter().any(kind);
         LeafKinds {
-            dns: self.names.iter().any(|n| matches!(n, PeerName::Dns(_))),
+            dns: has(|n| matches!(n, PeerName::Dns(_))),
+            ip: has(|n| matches!(n, PeerName::Ip(_))),
+            email: has(|n| matches!(n, PeerName::Email(_))),
+            uri: self.uri.is_some(),
+            cn_dns: self.cn_only,
         }
     }
 

@@ -82,16 +82,30 @@ pub fn path_requirements(case: &PathCase) -> PathRequirements {
 /// [`Feature::AkidIssuerMatching`].
 #[must_use]
 pub fn exercised_features(case: &PathCase) -> BTreeSet<Feature> {
-    let defects = case
-        .graph
-        .edges
-        .iter()
-        .flat_map(|edge| &edge.defects)
-        .filter_map(|defect| match defect {
-            EdgeDefect::NameConstraintsExclude => Some(Feature::NameConstraintsDns),
-            EdgeDefect::NoKeyCertSign => Some(Feature::KeyUsageCheck),
-            _ => None,
-        });
+    let defects =
+        case.graph
+            .edges
+            .iter()
+            .flat_map(|edge| &edge.defects)
+            .filter_map(|defect| match defect {
+                EdgeDefect::NameConstraintsExclude
+                | EdgeDefect::NameConstraintsPermitted
+                | EdgeDefect::NameConstraintsCommonName
+                | EdgeDefect::NameConstraintsPermitsLeaf => Some(Feature::NameConstraintsDns),
+                EdgeDefect::NameConstraintsExcludeIp | EdgeDefect::NameConstraintsPermittedIp => {
+                    Some(Feature::NameConstraintsIp)
+                }
+                EdgeDefect::NameConstraintsExcludeEmail
+                | EdgeDefect::NameConstraintsPermittedEmail => Some(Feature::NameConstraintsEmail),
+                EdgeDefect::NameConstraintsExcludeUri | EdgeDefect::NameConstraintsPermittedUri => {
+                    Some(Feature::NameConstraintsUri)
+                }
+                EdgeDefect::NameConstraintsExcludeDn | EdgeDefect::NameConstraintsPermittedDn => {
+                    Some(Feature::NameConstraintsDn)
+                }
+                EdgeDefect::NoKeyCertSign => Some(Feature::KeyUsageCheck),
+                _ => None,
+            });
     let anchors = case
         .graph
         .anchors
@@ -228,37 +242,81 @@ mod tests {
             .expect("kinds")
             .with_defects_max(2)
             .with_extras_max(0);
-        let mut seen = [[false; 2]; 2];
-        for seed in 0..400 {
+        let table = [
+            (
+                EdgeDefect::NameConstraintsExclude,
+                Feature::NameConstraintsDns,
+            ),
+            (
+                EdgeDefect::NameConstraintsPermitted,
+                Feature::NameConstraintsDns,
+            ),
+            (
+                EdgeDefect::NameConstraintsCommonName,
+                Feature::NameConstraintsDns,
+            ),
+            (
+                EdgeDefect::NameConstraintsPermitsLeaf,
+                Feature::NameConstraintsDns,
+            ),
+            (
+                EdgeDefect::NameConstraintsExcludeIp,
+                Feature::NameConstraintsIp,
+            ),
+            (
+                EdgeDefect::NameConstraintsPermittedIp,
+                Feature::NameConstraintsIp,
+            ),
+            (
+                EdgeDefect::NameConstraintsExcludeEmail,
+                Feature::NameConstraintsEmail,
+            ),
+            (
+                EdgeDefect::NameConstraintsPermittedEmail,
+                Feature::NameConstraintsEmail,
+            ),
+            (
+                EdgeDefect::NameConstraintsExcludeUri,
+                Feature::NameConstraintsUri,
+            ),
+            (
+                EdgeDefect::NameConstraintsPermittedUri,
+                Feature::NameConstraintsUri,
+            ),
+            (
+                EdgeDefect::NameConstraintsExcludeDn,
+                Feature::NameConstraintsDn,
+            ),
+            (
+                EdgeDefect::NameConstraintsPermittedDn,
+                Feature::NameConstraintsDn,
+            ),
+            (EdgeDefect::NoKeyCertSign, Feature::KeyUsageCheck),
+        ];
+        let mut seen = Vec::new();
+        for seed in 0..3000 {
             let case = profile
                 .generate(&mut TestCase::random(seed, Budget::default()), &pool)
                 .expect("generates");
-            let excludes = case
-                .graph
-                .edges
-                .iter()
-                .any(|e| e.defects.contains(&EdgeDefect::NameConstraintsExclude));
-            let no_cert_sign = case
-                .graph
-                .edges
-                .iter()
-                .any(|e| e.defects.contains(&EdgeDefect::NoKeyCertSign));
             let mut expected = BTreeSet::new();
-            if excludes {
-                expected.insert(Feature::NameConstraintsDns);
-            }
-            if no_cert_sign {
-                expected.insert(Feature::KeyUsageCheck);
+            for edge in &case.graph.edges {
+                for defect in &edge.defects {
+                    if let Some((_, feature)) = table.iter().find(|(d, _)| d == defect) {
+                        expected.insert(*feature);
+                        if !seen.contains(defect) {
+                            seen.push(*defect);
+                        }
+                    }
+                }
             }
             assert_eq!(exercised_features(&case), expected, "seed {seed}");
-            seen[0][usize::from(excludes)] = true;
-            seen[1][usize::from(no_cert_sign)] = true;
             // Descriptive: the requirements that gate the case do not change.
             let gating = path_requirements(&case).features;
-            assert!(!gating.contains(&Feature::NameConstraintsDns));
-            assert!(!gating.contains(&Feature::KeyUsageCheck));
+            for (_, feature) in &table {
+                assert!(!gating.contains(feature));
+            }
         }
-        assert_eq!(seen, [[true; 2]; 2]);
+        assert_eq!(seen.len(), table.len());
     }
 
     #[test]

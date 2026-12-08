@@ -386,6 +386,8 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("pki.chain.eku-missing-server-auth", CHAIN_LABEL),
     ("pki.chain.name-constraints-exclude", CHAIN_LABEL),
     ("pki.chain.name-constraints-permitted", CHAIN_LABEL),
+    ("pki.chain.name-constraints-permits-leaf", CHAIN_LABEL),
+    ("pki.chain.name-constraints-common-name", CHAIN_LABEL),
     ("pki.chain.leaf-peer-name-mismatch", CHAIN_LABEL),
     ("pki.chain.max-depth-exceeded", CHAIN_LABEL),
     ("pki.chain.explicit-policy-unmet", CHAIN_LABEL),

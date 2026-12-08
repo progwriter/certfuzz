@@ -402,7 +402,16 @@ fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
         | EdgeDefect::NoBasicConstraints
         | EdgeDefect::PathLenExceeded
         | EdgeDefect::WrongIssuerName
-        | EdgeDefect::NameConstraintsExclude => &[RejectClass::Path],
+        | EdgeDefect::NameConstraintsExclude
+        | EdgeDefect::NameConstraintsPermitted
+        | EdgeDefect::NameConstraintsExcludeIp
+        | EdgeDefect::NameConstraintsPermittedIp
+        | EdgeDefect::NameConstraintsExcludeEmail
+        | EdgeDefect::NameConstraintsPermittedEmail
+        | EdgeDefect::NameConstraintsExcludeUri
+        | EdgeDefect::NameConstraintsPermittedUri
+        | EdgeDefect::NameConstraintsExcludeDn
+        | EdgeDefect::NameConstraintsPermittedDn => &[RejectClass::Path],
         // Stimuli of the policy processing: they stop no path alone. With a
         // policy item the tree decides, and these runs ask for none, but
         // BoringSSL and BC check the policy constraints of a chain
@@ -415,7 +424,9 @@ fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
         | EdgeDefect::RequiresExplicitPolicy
         | EdgeDefect::RequiresExplicitPolicyLate
         | EdgeDefect::InhibitsPolicyMapping
-        | EdgeDefect::InhibitsAnyPolicy => &[],
+        | EdgeDefect::InhibitsAnyPolicy
+        | EdgeDefect::NameConstraintsCommonName
+        | EdgeDefect::NameConstraintsPermitsLeaf => &[],
     }
 }
 

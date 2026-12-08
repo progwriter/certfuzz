@@ -153,6 +153,7 @@ mod br_rules;
 mod catalog;
 mod certificate;
 mod chain;
+mod chain_constraints;
 mod chain_context;
 mod chain_defect;
 mod chain_extra;
@@ -297,8 +298,9 @@ pub(crate) use certificate::SIGNATURE_STALE;
 pub(crate) use chain_defect::POLICY_MAPPING_ANY_POLICY;
 pub(crate) use chain_defect::{
     BAD_SIGNATURE, CA_NO_KEY_USAGE, EKU_MISSING_SERVER_AUTH, EXPIRED, EXPLICIT_POLICY_UNMET,
-    LEAF_PEER_NAME_MISMATCH, MAX_DEPTH_EXCEEDED, NAME_CONSTRAINTS_EXCLUDE, NO_BASIC_CONSTRAINTS,
-    NO_KEY_CERT_SIGN, NOT_CA, NOT_YET_VALID, PATH_LEN_EXCEEDED, WRONG_ISSUER_NAME,
+    LEAF_PEER_NAME_MISMATCH, MAX_DEPTH_EXCEEDED, NAME_CONSTRAINTS_EXCLUDE,
+    NAME_CONSTRAINTS_PERMITTED, NO_BASIC_CONSTRAINTS, NO_KEY_CERT_SIGN, NOT_CA, NOT_YET_VALID,
+    PATH_LEN_EXCEEDED, WRONG_ISSUER_NAME,
 };
 pub(crate) use chain_extra::{AKI_NAMES_DECOY, AMBIGUOUS_ISSUER};
 #[cfg(all(test, feature = "ed25519"))]

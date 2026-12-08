@@ -24,9 +24,10 @@ use super::br_rules::{BrRole, DOMAIN_VALIDATED, check_br, max_leaf_validity_days
 use super::catalog::{remove, set};
 use super::certificate::Extension;
 use super::certificate::Tbs;
+use super::chain_constraints as constraints;
 use super::chain_context::{
-    ChainContext, EXCLUDED_DNS, LEAF_DNS, LeafForm, LeafKinds, MINIMAL_POLICY_OIDS, POLICY_OIDS,
-    PeerName, TIME_DAYS_MAX, draw_context, mismatching,
+    ChainContext, LEAF_DNS, LeafForm, LeafKinds, MINIMAL_POLICY_OIDS, POLICY_OIDS, PeerName,
+    TIME_DAYS_MAX, draw_context, mismatching,
 };
 use super::chain_defect::{EdgeDefect, Placement};
 use super::chain_extra::{
@@ -43,7 +44,7 @@ use super::inhibit_any_policy::InhibitAnyPolicy;
 use super::key_id::{AuthorityKeyIdentifier, SubjectKeyIdentifier, key_identifier};
 use super::keys::{KEY_SLOTS, KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
-use super::name_constraints::{GeneralSubtree, NameConstraints};
+use super::name_constraints::NameConstraints;
 use super::oid;
 use super::policies::{CertificatePolicies, PolicyInformation};
 use super::policy_constraints::PolicyConstraints;
@@ -64,7 +65,9 @@ pub const DEFAULT_DEPTH_MAX: u8 = 4;
 
 /// The largest index drawn to pick among candidates, which is taken modulo
 /// their number: above the number of links of any chain, so every
-/// candidate can be picked (of a defect or of an extra).
+/// candidate can be picked (of a defect or of an extra). For a defect the
+/// quotient by the number of candidates, taken modulo `FORM_MAX + 1`, is its
+/// form.
 pub(super) const INDEX_MAX: u64 = 63;
 
 /// The default most edge defects a generated chain has.
@@ -589,7 +592,7 @@ impl ChainProfile {
             validity.not_before.unix_seconds(),
             validity.not_after.unix_seconds(),
         );
-        let defects = draw_defects(
+        let (defects, forms) = draw_defects(
             tc,
             usize::from(self.defects_max),
             &topology.placements(form.kinds()),
@@ -633,6 +636,7 @@ impl ChainProfile {
             topology,
             &Build {
                 defects: &defects,
+                forms: &forms,
                 violations: &violations,
                 validity,
                 form,
@@ -787,6 +791,9 @@ impl Topology {
 pub(super) struct Build<'a> {
     /// The defects, as `(link, defect)`.
     pub(super) defects: &'a [(usize, EdgeDefect)],
+    /// The form each defect takes where it has more than one, parallel to
+    /// `defects`; a missing one is 0, the simplest.
+    pub(super) forms: &'a [u64],
     /// The certificate violations, as `(link, violation)`.
     pub(super) violations: &'a [(usize, CertViolation)],
     /// `notBefore` and `notAfter` of every minimal certificate a defect does
@@ -845,6 +852,11 @@ pub(super) fn build_graph(
             entity.name = Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, &dns))]);
         }
     }
+    let leaf_subject = topology
+        .entities
+        .get(topology.leaf)
+        .map(|entity| entity.name.clone())
+        .ok_or_else(|| tc.reject())?;
     let mut edges = Vec::with_capacity(topology.links.len());
     for (at, link) in topology.links.iter().enumerate() {
         let subject = entity_ref(&topology.entities, link.subject, tc)?;
@@ -861,6 +873,7 @@ pub(super) fn build_graph(
                     applied: Vec::new(),
                     wrong_issuer: wrong_issuer_name(),
                     br_leaf: false,
+                    leaf: (build.form.clone(), leaf_subject.clone()),
                 };
                 (parts, edge_build)
             }
@@ -885,14 +898,21 @@ pub(super) fn build_graph(
                     applied: Vec::new(),
                     wrong_issuer: entity_ca_name(&wrong_issuer_name()),
                     br_leaf: role == BrRole::Leaf,
+                    leaf: (build.form.clone(), leaf_subject.clone()),
                 };
                 (parts, edge_build)
             }
         };
         // The issuer steps on the shortest path from the leaf.
         let depth = placements.get(at).and_then(|p| p.depth).unwrap_or(0);
-        for &(_, defect) in build.defects.iter().filter(|(edge, _)| *edge == at) {
-            edge_build.apply(defect, &mut parts, build.time, depth, tc)?;
+        for (index, &(_, defect)) in build
+            .defects
+            .iter()
+            .enumerate()
+            .filter(|(_, (edge, _))| *edge == at)
+        {
+            let form = build.forms.get(index).copied().unwrap_or(0);
+            edge_build.apply(defect, form, &mut parts, build.time, depth, tc)?;
         }
         let (not_before, not_after) = edge_build.validity;
         parts.tbs.validity = Validity {
@@ -1366,6 +1386,9 @@ struct EdgeBuild {
     /// Whether it is a BR Subscriber certificate, whose validity a defect
     /// keeps within 6.3.2.
     br_leaf: bool,
+    /// The names of the leaf and its subject, which the nameConstraints of
+    /// a defect are written against.
+    leaf: (LeafForm, Name),
 }
 
 impl EdgeBuild {
@@ -1378,6 +1401,7 @@ impl EdgeBuild {
     fn apply(
         &mut self,
         defect: EdgeDefect,
+        form: u64,
         parts: &mut CertParts,
         time: i64,
         depth: usize,
@@ -1439,10 +1463,21 @@ impl EdgeBuild {
             EdgeDefect::EkuMissingServerAuth => {
                 Some(Change::Eku(ExtKeyUsage::new(&[oid::KP_CLIENT_AUTH])))
             }
-            EdgeDefect::NameConstraintsExclude => Some(Change::Constraints(NameConstraints {
-                permitted: None,
-                excluded: Some(vec![GeneralSubtree::new(GeneralName::dns(EXCLUDED_DNS))]),
-            })),
+            d @ (EdgeDefect::NameConstraintsExclude
+            | EdgeDefect::NameConstraintsPermitted
+            | EdgeDefect::NameConstraintsExcludeIp
+            | EdgeDefect::NameConstraintsPermittedIp
+            | EdgeDefect::NameConstraintsExcludeEmail
+            | EdgeDefect::NameConstraintsPermittedEmail
+            | EdgeDefect::NameConstraintsExcludeUri
+            | EdgeDefect::NameConstraintsPermittedUri
+            | EdgeDefect::NameConstraintsExcludeDn
+            | EdgeDefect::NameConstraintsPermittedDn
+            | EdgeDefect::NameConstraintsCommonName
+            | EdgeDefect::NameConstraintsPermitsLeaf) => {
+                constraints::for_defect(d, form, &self.leaf.0, &self.leaf.1)
+                    .map(Change::Constraints)
+            }
             EdgeDefect::LeafPeerNameMismatch => None,
             EdgeDefect::AssertsPolicy => Some(Change::Policies(asserting(PRIVATE_POLICY))),
             EdgeDefect::AssertsAnyPolicy => Some(Change::Policies(asserting(oid::ANY_POLICY))),
@@ -1513,16 +1548,20 @@ impl EdgeBuild {
     }
 }
 
+/// The (link, defect) pairs a draw gives, and the form of each.
+type DrawnDefects = (Vec<(usize, EdgeDefect)>, Vec<u64>);
+
 /// At most `max` defects, each a kind and an index among the links it
 /// applies to ([`EdgeDefect::applies`] at their `placements`), as
-/// `(link, defect)`. A draw that applies to no link is dropped, so every
+/// `(link, defect)`, and the form each takes where it has more than one
+/// (the simplest is 0; it comes from the same draw as the index). A draw that applies to no link is dropped, so every
 /// defect shrinks to nothing, and then to [`EdgeDefect::Expired`] on the
 /// first link it applies to.
 fn draw_defects(
     tc: &mut TestCase,
     max: usize,
     placements: &[Placement],
-) -> Result<Vec<(usize, EdgeDefect)>, Stop> {
+) -> Result<DrawnDefects, Stop> {
     let last = u64::try_from(EdgeDefect::ALL.len() - 1).map_err(|_| Stop::Invalid)?;
     let drawn = vec(0..=max, |tc: &mut TestCase| {
         let kind = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
@@ -1531,17 +1570,25 @@ fn draw_defects(
     })
     .draw(tc)?;
     let mut defects = Vec::new();
+    let mut forms = Vec::new();
     for (kind, at) in drawn {
         let defect = *EdgeDefect::ALL.get(kind).ok_or(Stop::Invalid)?;
         let links: Vec<usize> = (0..placements.len())
             .filter(|&link| placements.get(link).is_some_and(|p| defect.applies(p)))
             .collect();
-        if let Some(&link) = links.get(at % links.len().max(1)) {
+        let n = links.len().max(1);
+        if let Some(&link) = links.get(at % n) {
             defects.push((link, defect));
+            // Taken from the same draw so a defect shrinks as one element.
+            forms.push(u64::try_from(at / n).map_err(|_| Stop::Invalid)? % (FORM_MAX + 1));
         }
     }
-    Ok(defects)
+    Ok((defects, forms))
 }
+
+/// The largest form of a defect: the forms of a nameConstraints defect
+/// pick among at most four subtrees.
+const FORM_MAX: u64 = 3;
 
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
@@ -2086,13 +2133,23 @@ mod tests {
         //# zero or (2) the valid_policy_tree is not NULL, then path processing
         //# has succeeded.
         let pool = KeyPool::new(12);
-        each_defect_has_its_label_and_answer(&straight(kinds()).with_defects_max(1), &pool, 1_500);
+        each_defect_has_its_label_and_answer(
+            &straight(kinds()).with_defects_max(1),
+            &pool,
+            1_500,
+            &[],
+        );
     }
 
     /// Every defect comes up in `seeds` cases of `profile`, alone, and
     /// labels its certificate or the case, and the expected answer is what
     /// each rule says.
-    fn each_defect_has_its_label_and_answer(profile: &ChainProfile, pool: &KeyPool, seeds: u64) {
+    fn each_defect_has_its_label_and_answer(
+        profile: &ChainProfile,
+        pool: &KeyPool,
+        seeds: u64,
+        never: &[EdgeDefect],
+    ) {
         let mut seen = std::collections::BTreeSet::new();
         let mut reasons = std::collections::BTreeSet::new();
         for seed in 0..seeds {
@@ -2138,22 +2195,27 @@ mod tests {
                 reasons.insert(defect.label().id);
             }
         }
-        assert_eq!(seen.len(), EdgeDefect::ALL.len(), "{seen:?}");
+        assert_eq!(seen.len(), EdgeDefect::ALL.len() - never.len(), "{seen:?}");
         // Every defect but the stimuli, which stop nothing alone.
-        let stimuli = EdgeDefect::ALL.iter().filter(|d| d.is_stimulus()).count();
-        assert_eq!(stimuli, 9);
+        let drawn = || EdgeDefect::ALL.iter().filter(|d| !never.contains(d));
+        let stimuli = drawn().filter(|d| d.is_stimulus()).count();
         assert_eq!(
-            reasons.len(),
-            EdgeDefect::ALL.len() - stimuli,
-            "{reasons:?}"
+            stimuli,
+            11 - never.iter().filter(|d| d.is_stimulus()).count()
         );
+        // Defects on the same rule share a label.
+        let labels: std::collections::BTreeSet<&str> = drawn()
+            .filter(|d| !d.is_stimulus())
+            .map(|d| d.label().id)
+            .collect();
+        assert_eq!(reasons, labels);
         assert!(!reasons.contains("pki.chain.ca-no-key-usage"));
         let anchor = Placement {
             anchor: true,
             leaf: false,
             ca: true,
             depth: Some(4),
-            names: LeafKinds { dns: true },
+            names: LeafKinds::DNS,
         };
         for defect in EdgeDefect::ALL {
             assert!(!defect.applies(&anchor), "{defect:?}");
@@ -2440,7 +2502,7 @@ else:
             leaf,
             ca: !leaf,
             depth,
-            names: LeafKinds { dns: true },
+            names: LeafKinds::DNS,
         };
         // A pathLen defect needs a CA below the one it sits on.
         assert!(!EdgeDefect::PathLenExceeded.applies(&at(false, Some(1))));
@@ -2459,7 +2521,7 @@ else:
         let kinds = [KeyKind::Ed25519; 4];
         let placements = Topology::backbone(&kinds)
             .expect("fits")
-            .placements(LeafKinds { dns: true });
+            .placements(LeafKinds::DNS);
         let depths: Vec<Option<usize>> = placements.iter().map(|p| p.depth).collect();
         assert_eq!(depths, [Some(3), Some(2), Some(1), Some(0)]);
         assert!(placements[0].anchor && placements[3].leaf);
@@ -2479,19 +2541,15 @@ else:
             extras: Vec::new(),
         });
         let depths: Vec<Option<usize>> = topology
-            .placements(LeafKinds { dns: true })
+            .placements(LeafKinds::DNS)
             .iter()
             .map(|p| p.depth)
             .collect();
         assert_eq!(depths, [Some(2), Some(2), Some(1), Some(0), Some(1)]);
         // The cross-signed CA has no CA below it, so no pathLen defect; the
         // first CA has one on every path through it.
-        assert!(
-            !EdgeDefect::PathLenExceeded.applies(&topology.placements(LeafKinds { dns: true })[4])
-        );
-        assert!(
-            EdgeDefect::PathLenExceeded.applies(&topology.placements(LeafKinds { dns: true })[1])
-        );
+        assert!(!EdgeDefect::PathLenExceeded.applies(&topology.placements(LeafKinds::DNS)[4]));
+        assert!(EdgeDefect::PathLenExceeded.applies(&topology.placements(LeafKinds::DNS)[1]));
     }
 
     const SAN: &str = "
@@ -2981,7 +3039,18 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
         let profile = br_profile(br_kinds())
             .with_extras_max(0)
             .with_defects_max(1);
-        each_defect_has_its_label_and_answer(&profile, &pool, 1_500);
+        // A BR leaf names its DNS name alone, so no defect about another
+        // kind of name or the CN applies.
+        let dns_only = [
+            EdgeDefect::NameConstraintsExcludeIp,
+            EdgeDefect::NameConstraintsPermittedIp,
+            EdgeDefect::NameConstraintsExcludeEmail,
+            EdgeDefect::NameConstraintsPermittedEmail,
+            EdgeDefect::NameConstraintsExcludeUri,
+            EdgeDefect::NameConstraintsPermittedUri,
+            EdgeDefect::NameConstraintsCommonName,
+        ];
+        each_defect_has_its_label_and_answer(&profile, &pool, 3_000, &dns_only);
     }
 
     #[cfg(all(feature = "ec", feature = "rsa"))]
@@ -3044,11 +3113,12 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
                             applied: Vec::new(),
                             wrong_issuer: wrong_issuer_name(),
                             br_leaf: true,
+                            leaf: (LeafForm::plain(false), wrong_issuer_name()),
                         };
                         let mut parts = parts.clone();
                         let time = signing + after * day;
                         build
-                            .apply(defect, &mut parts, time, 0, &mut tc)
+                            .apply(defect, 0, &mut parts, time, 0, &mut tc)
                             .expect("applies");
                         let (from, to) = build.validity;
                         // The bound check_br flags at (validity-not-recommended).
@@ -3072,7 +3142,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
         // Each of these seeds has a period that the limit shortens (found by
         // drawing it without the limit), so the leaf's period is the later
         // band's less two days; a seed the limit leaves alone tests nothing.
-        for seed in [2004, 2474, 3737, 7063, 9219] {
+        for seed in [57, 80, 170, 620, 744] {
             let case = random(&profile, &pool, seed);
             let leaf = &case.graph.edges[case.graph.leaf];
             assert!(

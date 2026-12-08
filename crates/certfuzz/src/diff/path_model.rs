@@ -270,6 +270,7 @@ const AMBIGUOUS_ISSUER: &str = pki::AMBIGUOUS_ISSUER.id;
 const BAD_SIGNATURE: &str = pki::BAD_SIGNATURE.id;
 const PATH_LEN_EXCEEDED: &str = pki::PATH_LEN_EXCEEDED.id;
 const NAME_CONSTRAINTS_EXCLUDE: &str = pki::NAME_CONSTRAINTS_EXCLUDE.id;
+const NAME_CONSTRAINTS_PERMITTED: &str = pki::NAME_CONSTRAINTS_PERMITTED.id;
 const PEER_NAME_MISMATCH: &str = pki::LEAF_PEER_NAME_MISMATCH.id;
 const AKI_NAMES_DECOY: &str = pki::AKI_NAMES_DECOY.id;
 const NO_KEY_CERT_SIGN: &str = pki::NO_KEY_CERT_SIGN.id;
@@ -456,7 +457,9 @@ fn rule_texts(rule: &str, family: Family) -> &'static [&'static str] {
         (PATH_LEN_EXCEEDED, Webpki) => &["PathLenConstraintViolated"],
         (PATH_LEN_EXCEEDED, Bc) => &["Max path length not greater than zero"],
         (NAME_CONSTRAINTS_EXCLUDE, Ossl) => &["excluded subtree violation"],
-        (NAME_CONSTRAINTS_EXCLUDE, Webpki) => &["NameConstraintViolation"],
+        (NAME_CONSTRAINTS_EXCLUDE | NAME_CONSTRAINTS_PERMITTED, Webpki) => {
+            &["NameConstraintViolation"]
+        }
         (NAME_CONSTRAINTS_EXCLUDE, Bc) => &["Subtree check for certificate"],
         (EXPLICIT_POLICY_UNMET, Ossl) => &["no explicit policy"],
         (EXPLICIT_POLICY_UNMET, Bc) => &[
@@ -1657,12 +1660,17 @@ impl Walk<'_> {
         }
         let mut chain = path.to_vec();
         chain.push(anchor);
-        let excluded = self
+        let names = self
             .graph
             .check_path(&chain, self.context)
-            .is_err_and(|labels| labels.iter().any(|l| l.id == NAME_CONSTRAINTS_EXCLUDE));
-        if excluded {
-            search.rules.insert(NAME_CONSTRAINTS_EXCLUDE);
+            .err()
+            .and_then(|labels| {
+                [NAME_CONSTRAINTS_EXCLUDE, NAME_CONSTRAINTS_PERMITTED]
+                    .into_iter()
+                    .find(|id| labels.iter().any(|l| l.id == *id))
+            });
+        if let Some(rule) = names {
+            search.rules.insert(rule);
             return SearchEnd::Exhausted;
         }
         SearchEnd::Found

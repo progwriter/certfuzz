@@ -353,6 +353,7 @@ fn analyze(
 mod tests {
     use super::*;
     use crate::engine::{Budget, TestCase};
+    use crate::pki::EdgeDefect;
     use crate::pki::KeyKind;
     use certfuzz_adapter::{Feature, Handshake, Reject, RejectClass, SigAlg};
 
@@ -644,6 +645,8 @@ mod tests {
     fn a_reject_for_a_reason_the_model_does_not_give_is_a_model_mismatch() {
         let case = case_where(|c| {
             plain(c)
+                // Another defect may be one webpki refuses for its own reason.
+                && c.graph.edges.iter().flat_map(|e| &e.defects).all(|d| *d == EdgeDefect::BadSignature)
                 && matches!(&c.expected, Expectation::Unreachable(l)
                     if l.len() == 1 && l[0].id == pki::BAD_SIGNATURE.id)
         });

@@ -112,6 +112,33 @@ pub(crate) const NAME_CONSTRAINTS_PERMITTED: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// Not a defect: a nameConstraints that permits every name the leaf holds
+/// (4.2.1.10), whose subtrees a validator that reads them wrongly may
+/// refuse. Intent, as [`POLICY_ASSERTED`].
+pub(crate) const NAME_CONSTRAINTS_PERMITS_LEAF: Label = Label {
+    id: "pki.chain.name-constraints-permits-leaf",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// Not a defect: a nameConstraints whose dNSName subtree a leaf's
+/// commonName falls under (or outside of the permitted ones) while its
+/// subjectAltName has no dNSName. RFC 5280 4.2.1.10 constrains the subject
+/// as a directoryName and the subjectAltName's names, not the commonName
+/// as a host name, so it stops nothing; a validator that falls back to the
+/// commonName reads it as a name. Intent, as [`POLICY_ASSERTED`].
+pub(crate) const NAME_CONSTRAINTS_COMMON_NAME: Label = Label {
+    id: "pki.chain.name-constraints-common-name",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 /// Context-dependent: the peer name is the context's. Not a rule of
 /// section 6; 4.2.1.6 is where the leaf's names are bound.
 pub(crate) const LEAF_PEER_NAME_MISMATCH: Label = Label {
@@ -279,6 +306,36 @@ pub enum EdgeDefect {
     /// A CA certificate with a critical inhibitAnyPolicy of 0 (6.1.4 (j)).
     /// A stimulus.
     InhibitsAnyPolicy,
+    /// A CA certificate whose nameConstraints permit only a dNSName subtree
+    /// that the leaf's dNSName is outside of (6.1.3 (b), 4.2.1.10).
+    NameConstraintsPermitted,
+    /// An excluded iPAddress range that holds the leaf's addresses.
+    NameConstraintsExcludeIp,
+    /// Permitted iPAddress ranges that hold none of the leaf's addresses.
+    NameConstraintsPermittedIp,
+    /// An excluded rfc822Name subtree that holds the leaf's mailbox.
+    NameConstraintsExcludeEmail,
+    /// A permitted rfc822Name subtree that does not hold the leaf's
+    /// mailbox.
+    NameConstraintsPermittedEmail,
+    /// An excluded URI subtree that holds the host of the leaf's URI.
+    NameConstraintsExcludeUri,
+    /// A permitted URI subtree that does not hold the host of the leaf's
+    /// URI.
+    NameConstraintsPermittedUri,
+    /// An excluded directoryName subtree that holds the leaf's subject
+    /// (and, if empty, every name).
+    NameConstraintsExcludeDn,
+    /// A permitted directoryName subtree that holds no subject below the
+    /// CA.
+    NameConstraintsPermittedDn,
+    /// A stimulus: a nameConstraints on a leaf whose DNS name is only its
+    /// commonName, a dNSName subtree that holds it (excluded) or does not
+    /// (permitted). RFC 5280 does not check the commonName, so it stops
+    /// nothing.
+    NameConstraintsCommonName,
+    /// A stimulus: permitted subtrees that hold every name the leaf has.
+    NameConstraintsPermitsLeaf,
 }
 
 /// The extension or field a defect changes: two defects of one family on
@@ -291,13 +348,14 @@ pub(super) enum Family {
     /// certificatePolicies (with the policyMappings that goes with it).
     Policies,
     PolicyConstraints,
+    NameConstraints,
     Other(EdgeDefect),
 }
 
 impl EdgeDefect {
     /// Every defect, in the order a draw shrinks through: the first is the
     /// simplest.
-    pub const ALL: [EdgeDefect; 20] = [
+    pub const ALL: [EdgeDefect; 31] = [
         Self::Expired,
         Self::NotYetValid,
         Self::NotCa,
@@ -318,6 +376,17 @@ impl EdgeDefect {
         Self::RequiresExplicitPolicyLate,
         Self::InhibitsPolicyMapping,
         Self::InhibitsAnyPolicy,
+        Self::NameConstraintsPermitted,
+        Self::NameConstraintsExcludeIp,
+        Self::NameConstraintsPermittedIp,
+        Self::NameConstraintsExcludeEmail,
+        Self::NameConstraintsPermittedEmail,
+        Self::NameConstraintsExcludeUri,
+        Self::NameConstraintsPermittedUri,
+        Self::NameConstraintsExcludeDn,
+        Self::NameConstraintsPermittedDn,
+        Self::NameConstraintsCommonName,
+        Self::NameConstraintsPermitsLeaf,
     ];
 
     /// The label of the rule this defect breaks (for
@@ -333,7 +402,18 @@ impl EdgeDefect {
             Self::BadSignature => BAD_SIGNATURE,
             Self::WrongIssuerName => WRONG_ISSUER_NAME,
             Self::EkuMissingServerAuth => EKU_MISSING_SERVER_AUTH,
-            Self::NameConstraintsExclude => NAME_CONSTRAINTS_EXCLUDE,
+            Self::NameConstraintsExclude
+            | Self::NameConstraintsExcludeIp
+            | Self::NameConstraintsExcludeEmail
+            | Self::NameConstraintsExcludeUri
+            | Self::NameConstraintsExcludeDn => NAME_CONSTRAINTS_EXCLUDE,
+            Self::NameConstraintsPermitted
+            | Self::NameConstraintsPermittedIp
+            | Self::NameConstraintsPermittedEmail
+            | Self::NameConstraintsPermittedUri
+            | Self::NameConstraintsPermittedDn => NAME_CONSTRAINTS_PERMITTED,
+            Self::NameConstraintsCommonName => NAME_CONSTRAINTS_COMMON_NAME,
+            Self::NameConstraintsPermitsLeaf => NAME_CONSTRAINTS_PERMITS_LEAF,
             Self::LeafPeerNameMismatch => LEAF_PEER_NAME_MISMATCH,
             Self::CaNoKeyUsage => CA_NO_KEY_USAGE,
             Self::AssertsPolicy | Self::AssertsAnyPolicy | Self::AssertsDomainPolicy => {
@@ -364,6 +444,8 @@ impl EdgeDefect {
                 | Self::RequiresExplicitPolicyLate
                 | Self::InhibitsPolicyMapping
                 | Self::InhibitsAnyPolicy
+                | Self::NameConstraintsCommonName
+                | Self::NameConstraintsPermitsLeaf
         )
     }
 
@@ -400,6 +482,18 @@ impl EdgeDefect {
             Self::RequiresExplicitPolicy
             | Self::RequiresExplicitPolicyLate
             | Self::InhibitsPolicyMapping => Family::PolicyConstraints,
+            Self::NameConstraintsExclude
+            | Self::NameConstraintsPermitted
+            | Self::NameConstraintsExcludeIp
+            | Self::NameConstraintsPermittedIp
+            | Self::NameConstraintsExcludeEmail
+            | Self::NameConstraintsPermittedEmail
+            | Self::NameConstraintsExcludeUri
+            | Self::NameConstraintsPermittedUri
+            | Self::NameConstraintsExcludeDn
+            | Self::NameConstraintsPermittedDn
+            | Self::NameConstraintsCommonName
+            | Self::NameConstraintsPermitsLeaf => Family::NameConstraints,
             other => Family::Other(other),
         }
     }
@@ -416,7 +510,20 @@ impl EdgeDefect {
         let is_ca = at.ca && !at.leaf;
         match self {
             Self::Expired | Self::NotYetValid | Self::BadSignature | Self::WrongIssuerName => true,
-            Self::NameConstraintsExclude => is_ca && at.names.dns,
+            Self::NameConstraintsExclude | Self::NameConstraintsPermitted => is_ca && at.names.dns,
+            Self::NameConstraintsExcludeIp | Self::NameConstraintsPermittedIp => {
+                is_ca && at.names.ip
+            }
+            Self::NameConstraintsExcludeEmail | Self::NameConstraintsPermittedEmail => {
+                is_ca && at.names.email
+            }
+            Self::NameConstraintsExcludeUri | Self::NameConstraintsPermittedUri => {
+                is_ca && at.names.uri
+            }
+            Self::NameConstraintsExcludeDn
+            | Self::NameConstraintsPermittedDn
+            | Self::NameConstraintsPermitsLeaf => is_ca,
+            Self::NameConstraintsCommonName => is_ca && at.names.cn_dns,
             Self::NotCa
             | Self::NoBasicConstraints
             | Self::NoKeyCertSign

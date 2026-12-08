@@ -654,7 +654,18 @@ pub(super) fn defect_fields(defect: EdgeDefect) -> &'static [Field] {
         EdgeDefect::BadSignature => &[Field::Signature],
         EdgeDefect::WrongIssuerName => &[Field::Issuer],
         EdgeDefect::EkuMissingServerAuth => &[Field::ExtKeyUsage],
-        EdgeDefect::NameConstraintsExclude => &[Field::NameConstraints],
+        EdgeDefect::NameConstraintsExclude
+        | EdgeDefect::NameConstraintsPermitted
+        | EdgeDefect::NameConstraintsExcludeIp
+        | EdgeDefect::NameConstraintsPermittedIp
+        | EdgeDefect::NameConstraintsExcludeEmail
+        | EdgeDefect::NameConstraintsPermittedEmail
+        | EdgeDefect::NameConstraintsExcludeUri
+        | EdgeDefect::NameConstraintsPermittedUri
+        | EdgeDefect::NameConstraintsExcludeDn
+        | EdgeDefect::NameConstraintsPermittedDn
+        | EdgeDefect::NameConstraintsCommonName
+        | EdgeDefect::NameConstraintsPermitsLeaf => &[Field::NameConstraints],
         EdgeDefect::LeafPeerNameMismatch => &[],
         EdgeDefect::AssertsPolicy
         | EdgeDefect::AssertsAnyPolicy
@@ -1335,7 +1346,7 @@ mod chain_tests {
                 leaf: edge == case.graph.leaf,
                 ca: edge != case.graph.leaf,
                 depth: Some(1),
-                names: crate::pki::chain_context::LeafKinds { dns: true },
+                names: crate::pki::chain_context::LeafKinds::DNS,
             };
             let defects = &case.graph.edges[edge].defects;
             let at = format!("seed {seed} {violation:?}: {:?} {defects:?}", case.expected);
