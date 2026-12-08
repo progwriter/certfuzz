@@ -124,7 +124,7 @@ pub(super) fn drop_extensions_read_with_policies(edge: &mut Edge) -> bool {
 /// Whether two names encode to the same octets, which is what the
 /// self-issued test of RFC 5280 6.1.4 (h) compares (a `Node` also holds
 /// the labels of its deviations).
-fn same_name(a: &Node, b: &Node) -> bool {
+pub(super) fn same_name(a: &Node, b: &Node) -> bool {
     let limits = EncodeLimits::default();
     matches!((encode(a, &limits), encode(b, &limits)), (Ok(a), Ok(b)) if a == b)
 }

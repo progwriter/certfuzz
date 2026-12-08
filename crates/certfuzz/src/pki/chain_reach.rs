@@ -26,14 +26,14 @@
 //! 6.1.5 (g)(iii) would delete the asserted policies that are not in such a
 //! set.
 
-use super::chain::ChainGraph;
-use super::chain_context::{ChainContext, EXCLUDED_DNS, PeerName, PolicyInput};
+use super::chain::{ChainGraph, Edge};
+use super::chain_context::{ChainContext, PolicyInput};
 use super::chain_defect::{
     BAD_SIGNATURE, EKU_MISSING_SERVER_AUTH, EXPIRED, EXPLICIT_POLICY_UNMET, EdgeDefect,
-    LEAF_PEER_NAME_MISMATCH, MAX_DEPTH_EXCEEDED, NAME_CONSTRAINTS_EXCLUDE, NO_BASIC_CONSTRAINTS,
-    NO_KEY_CERT_SIGN, NOT_CA, NOT_YET_VALID, PATH_LEN_EXCEEDED, POLICY_MAPPING_ANY_POLICY,
-    WRONG_ISSUER_NAME,
+    LEAF_PEER_NAME_MISMATCH, MAX_DEPTH_EXCEEDED, NO_BASIC_CONSTRAINTS, NO_KEY_CERT_SIGN, NOT_CA,
+    NOT_YET_VALID, PATH_LEN_EXCEEDED, POLICY_MAPPING_ANY_POLICY, WRONG_ISSUER_NAME,
 };
+use super::chain_names as names;
 use super::chain_policy::{self as policy, PolicyCert, PolicyFailure};
 use crate::asn1::{Label, LabelKind, Visibility};
 
@@ -245,12 +245,13 @@ impl ChainGraph {
             {
                 blocks.push(PATH_LEN_EXCEEDED);
             }
-            if edge.defects.contains(&EdgeDefect::NameConstraintsExclude)
-                && self.leaf_names.iter().any(excluded)
-            {
-                blocks.push(NAME_CONSTRAINTS_EXCLUDE);
-            }
         }
+        let below_anchor: Vec<&Edge> = path
+            .iter()
+            .take(path.len().saturating_sub(1))
+            .filter_map(|&edge| self.edges.get(edge))
+            .collect();
+        blocks.extend(names::path_blocks(&below_anchor));
         if context
             .peer_name
             .as_ref()
@@ -306,16 +307,6 @@ impl ChainGraph {
         };
         self.policy_blocks(path, &input).is_some()
     }
-}
-
-/// Whether a name is a dNSName within the excluded domain.
-fn excluded(name: &PeerName) -> bool {
-    let PeerName::Dns(dns) = name else {
-        return false;
-    };
-    let dns = dns.to_ascii_lowercase();
-    let domain = EXCLUDED_DNS.as_bytes();
-    dns == domain || dns.ends_with(&[b".", domain].concat())
 }
 
 /// The most edges [`ChainGraph::reachable`] visits.

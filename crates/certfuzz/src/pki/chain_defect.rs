@@ -87,10 +87,23 @@ pub(crate) const EKU_MISSING_SERVER_AUTH: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
-/// The constraint is recorded at 6.1.4 (g) and the leaf's names are checked
-/// against its excluded subtrees at 6.1.3 (c).
+/// The constraint is recorded at 6.1.4 (g) and the names of the certificates
+/// below the CA are checked against its excluded subtrees at 6.1.3 (c).
 pub(crate) const NAME_CONSTRAINTS_EXCLUDE: Label = Label {
     id: "pki.chain.name-constraints-exclude",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+/// A name of a certificate below a CA is outside the permitted subtrees of
+/// the CA's nameConstraints, which have subtrees of its type (6.1.3 (b),
+/// recorded at 6.1.4 (g)).
+pub(crate) const NAME_CONSTRAINTS_PERMITTED: Label = Label {
+    id: "pki.chain.name-constraints-permitted",
     clause: &[
         "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
         "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
