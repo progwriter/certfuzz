@@ -15,8 +15,8 @@
 use super::alt_name::context;
 use super::oid;
 use crate::asn1::{
-    Body, Class, EncodeLimits, Limits, Node, StringKind, UniversalKind, decode_integer, encode,
-    oid as oid_node, parse,
+    Body, Class, EncodeLimits, Limits, Node, StringKind, Tag, UniversalKind, decode_integer,
+    encode, oid as oid_node, parse,
 };
 
 /// The index of the subject and the `[3]` extensions wrapper among the
@@ -120,7 +120,7 @@ pub(super) fn find_extension<'a>(extensions: &'a [Node], arcs: &[u64]) -> Option
 
 /// The extnIDs of the four policy extensions, which a validator that does
 /// not process them refuses when one is critical (RFC 5280 4.2).
-const POLICY_EXTENSIONS: [super::oid::Arcs; 4] = [
+const POLICY_EXTENSIONS: [oid::Arcs; 4] = [
     oid::CERTIFICATE_POLICIES,
     oid::POLICY_MAPPINGS,
     oid::POLICY_CONSTRAINTS,
@@ -128,10 +128,12 @@ const POLICY_EXTENSIONS: [super::oid::Arcs; 4] = [
 ];
 
 /// Whether the certificate `der` marks certificatePolicies, policyMappings,
-/// policyConstraints or inhibitAnyPolicy critical. A certificate the reader
-/// of [`crate::asn1`] cannot read, or whose extensions it cannot find,
-/// has none: the bytes decide for the targets, not this reader.
-pub(super) fn has_critical_policy_extension(der: &[u8]) -> bool {
+/// policyConstraints or inhibitAnyPolicy critical, which a target that
+/// processes none of them refuses (RFC 5280 4.2). Read from the bytes, so
+/// it holds for a case made again by a replay or a shrinker. A certificate
+/// the reader of [`crate::asn1`] cannot read, or whose extensions it cannot
+/// find, has none: the bytes decide for the targets, not this reader.
+pub fn has_critical_policy_extension(der: &[u8]) -> bool {
     let Some(tree) = parse(der, Limits::default())
         .ok()
         .and_then(|parsed| parsed.to_node())
@@ -147,8 +149,28 @@ pub(super) fn has_critical_policy_extension(der: &[u8]) -> bool {
     POLICY_EXTENSIONS.into_iter().any(|arcs| {
         extensions
             .iter()
-            .any(|e| extension_flags(e, arcs) == Some(true))
+            .any(|e| extension_flags(e, arcs).is_some() && marked_critical(e))
     })
+}
+
+/// Whether `extension` is `{extnID, BOOLEAN true, extnValue}`. Unlike
+/// [`extension_flags`] it checks that the second element is a BOOLEAN: a
+/// target refuses an extension whose second element is something else for
+/// its encoding, not for being critical, so that reject is not excused.
+fn marked_critical(extension: &Node) -> bool {
+    let Body::Constructed(parts) = &extension.body else {
+        return false;
+    };
+    let boolean = Tag {
+        class: Class::Universal,
+        constructed: false,
+        number: 1,
+    };
+    parts.len() == 3
+        && parts.get(1).is_some_and(|flag| {
+            flag.tag == boolean
+                && matches!(&flag.body, Body::Primitive(v) if v.iter().any(|&b| b != 0))
+        })
 }
 
 /// What a reader makes of a value that may be absent or not decodable.
@@ -577,9 +599,9 @@ mod tests {
     /// A certificate shell with the extensions `(extnID content, critical
     /// flag octet)`; the flag is left out when it is `None`.
     fn certificate(extensions: &[(&[u8], Option<u8>)]) -> Vec<u8> {
-        let list: Vec<u8> = extensions
+        let raw: Vec<Vec<u8>> = extensions
             .iter()
-            .flat_map(|(id, critical)| {
+            .map(|(id, critical)| {
                 let mut parts = tlv(0x06, id);
                 if let Some(flag) = critical {
                     parts.extend(tlv(0x01, &[*flag]));
@@ -588,6 +610,12 @@ mod tests {
                 tlv(0x30, &parts)
             })
             .collect();
+        certificate_of(&raw)
+    }
+
+    /// A certificate shell with these encoded Extension SEQUENCEs.
+    fn certificate_of(extensions: &[Vec<u8>]) -> Vec<u8> {
+        let list: Vec<u8> = extensions.concat();
         let mut tbs = tlv(0xa0, &tlv(0x02, &[2]));
         tbs.extend(tlv(0x02, &[1]));
         for _ in 0..5 {
@@ -626,6 +654,37 @@ mod tests {
                 let der = certificate(&[(id, critical)]);
                 assert!(!has_critical_policy_extension(&der), "{id:02x?}");
             }
+        }
+    }
+
+    /// The second element must be a BOOLEAN: a target refuses the other
+    /// forms for their encoding, which a critical flag does not excuse.
+    #[test]
+    fn a_second_element_that_is_not_a_boolean_is_not_a_critical_flag() {
+        let value = tlv(0x04, &tlv(0x30, &[]));
+        for id in POLICY_IDS {
+            let oid = tlv(0x06, id);
+            let forms = [
+                // {OID, OCTET STRING, NULL}: a trailing element.
+                [oid.clone(), value.clone(), tlv(0x05, &[])].concat(),
+                // {OID, INTEGER 0xff, OCTET STRING}.
+                [oid.clone(), tlv(0x02, &[0xff]), value.clone()].concat(),
+                // {OID, constructed BOOLEAN, OCTET STRING}.
+                [oid.clone(), tlv(0x21, &[0xff]), value.clone()].concat(),
+                // {OID, [1] 0xff, OCTET STRING}.
+                [oid.clone(), tlv(0x81, &[0xff]), value.clone()].concat(),
+            ];
+            for form in forms {
+                let der = certificate_of(&[tlv(0x30, &form)]);
+                assert!(
+                    !has_critical_policy_extension(&der),
+                    "{id:02x?} {form:02x?}"
+                );
+            }
+            let genuine = [oid, tlv(0x01, &[0xff]), value.clone()].concat();
+            assert!(has_critical_policy_extension(&certificate_of(&[tlv(
+                0x30, &genuine
+            )])));
         }
     }
 

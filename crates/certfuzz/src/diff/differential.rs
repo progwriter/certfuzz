@@ -10,7 +10,7 @@ use super::report::{Finding, Kind, Report, TargetReport, is_adapter_reject};
 use super::signing::{extra_hash, signing};
 use crate::asn1::{EncodeLimits, encode};
 use crate::engine::{Budget, TestCase};
-use crate::pki::{Case, KeyKind, KeyPool, Profile, Signer};
+use crate::pki::{Case, KeyKind, KeyPool, Profile, Signer, has_critical_policy_extension};
 use certfuzz_adapter::{
     Capability, Feature, FieldView, Handshake, Op, Outcome, Request, Response, SigAlg, Verdict,
     Violation,
@@ -400,7 +400,7 @@ fn analyze(
     processes_policy: &[bool],
     targets: &[TargetResult],
 ) -> Vec<Finding> {
-    let critical_policy = case.has_critical_policy_extension();
+    let critical_policy = has_critical_policy_extension(&case.der);
     let mut findings = Vec::new();
     for op in [Op::Parse, Op::Verify] {
         let observed: Vec<(usize, &Observed)> = targets
@@ -769,7 +769,7 @@ mod tests {
                     .generate(&mut TestCase::random(seed, Budget::default()), &pool)
                     .ok()
             })
-            .find(|case| case.has_critical_policy_extension() == critical_policy)
+            .find(|case| has_critical_policy_extension(&case.der) == critical_policy)
             .expect("a case within 500 seeds");
         (pool, case)
     }

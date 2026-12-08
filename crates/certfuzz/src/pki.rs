@@ -289,6 +289,7 @@ pub use rules::{
 };
 pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
 pub use signer::{KeySigner, SigScheme, SignError, SignedWith, Signer};
+pub use tbs_view::has_critical_policy_extension;
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
 
 // The path differential matches these labels by id; naming the constants

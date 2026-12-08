@@ -71,18 +71,6 @@ pub struct Case {
     pub labels: Vec<(Path, Label)>,
 }
 
-impl Case {
-    /// Whether the certificate marks certificatePolicies, policyMappings,
-    /// policyConstraints or inhibitAnyPolicy critical, which a target that
-    /// processes none of them refuses (RFC 5280 4.2). Read from the bytes,
-    /// so it holds for a case a shrinker or a replay made again; a
-    /// certificate the reader cannot parse has none.
-    #[must_use]
-    pub fn has_critical_policy_extension(&self) -> bool {
-        super::tbs_view::has_critical_policy_extension(&self.der)
-    }
-}
-
 /// A rule set that generates certificates and checks them.
 pub trait Profile {
     /// A stable id of the kind of profile.
