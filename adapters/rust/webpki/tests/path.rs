@@ -134,6 +134,9 @@ struct Tally {
     gated: usize,
     /// As generated, asking for no context item at all.
     no_context_feature: usize,
+    /// Where webpki's refusal of a certificate with a critical policy
+    /// extension, which RFC 5280 6.1 processes, changes the answer.
+    critical_policy: usize,
     /// The reachability search gave up; not compared.
     search_limit: usize,
     unexplained: Vec<String>,
@@ -187,6 +190,16 @@ fn generated_chains_agree_with_the_reachability_label() {
             max_depth: Some(WEBPKI_MAX_INTERMEDIATES),
             ..case.context.clone()
         };
+        // webpki supports no policy extension, so it refuses a certificate
+        // that marks one critical: a leaf ends the search, and an
+        // intermediate or anchor is not offered as an issuer.
+        let model_rfc = blind.reachable(&capped);
+        for edge in 0..blind.edges.len() {
+            if blind.edges[edge].has_critical_policy_extension() {
+                blind.edges[edge].validity = (i64::MAX, i64::MAX);
+                blind.anchors.retain(|anchor| anchor.edge() != edge);
+            }
+        }
         let model = blind.reachable(&capped);
         if let Err(labels) = &expected
             && has_label(labels, "pki.chain.search-limit")
@@ -220,6 +233,10 @@ fn generated_chains_agree_with_the_reachability_label() {
             assert!(issued_in_order(&case, chain), "{at}: {chain:?}");
         }
         assert_eq!(got.is_ok(), model.is_ok(), "{at}: {got:?} vs {model:?}");
+        if model.is_ok() != model_rfc.is_ok() {
+            tally.critical_policy += 1;
+            continue;
+        }
         match (&expected, &got) {
             (Ok(_), Ok(chain)) => {
                 assert!(chain.len() <= 8, "{at}: {chain:?}");
@@ -245,6 +262,7 @@ fn generated_chains_agree_with_the_reachability_label() {
     assert!(tally.agreed_reachable > 100, "{tally:?}");
     assert!(tally.agreed_unreachable > 100, "{tally:?}");
     assert!(tally.gated > 0, "{tally:?}");
+    assert!(tally.critical_policy > 0, "{tally:?}");
     assert!(ambiguous_reachable.0 > 100, "{ambiguous_reachable:?}");
     assert_eq!(ambiguous_reachable.0, ambiguous_reachable.1);
 

@@ -87,6 +87,12 @@ pub enum PathClass {
     /// policy common to the certificates below the anchor (for BC: none of
     /// them in the initial set, when the request gives one).
     PolicyConstraintsAlways,
+    /// OpenSSL reads a certificate's policyMappings and inhibitAnyPolicy
+    /// only when it has certificatePolicies (`policy_cache_new` returns at
+    /// an absent one), so a mapping to anyPolicy or an inhibitAnyPolicy on
+    /// such a certificate does not take effect, where AWS-LC and BoringSSL
+    /// refuse it.
+    PoliciesGateMappings,
     /// The leaf is a trust anchor: BoringSSL trusts it at once, AWS-LC and
     /// OpenSSL build and check above it first, BC trusts it only as its own
     /// issuer (a self-signed leaf, whose validity it checks). Given to a
@@ -105,6 +111,11 @@ pub enum PathClass {
     /// to a leaf with such a key, and an anchor with such a key that names
     /// an issuer ends the branch unverified.
     MissingKeyFactory,
+    /// webpki supports none of the policy extensions, so it refuses a
+    /// certificate that marks one critical: the leaf with
+    /// UnsupportedCriticalExtension, an intermediate or anchor by leaving
+    /// it out of the path search.
+    UnsupportedCritical,
     /// The reachability search gave up, so the expectation is not known.
     SearchLimit,
 }
@@ -305,6 +316,8 @@ pub struct TargetModel {
     anchor_basic_constraints: bool,
     strict: bool,
     policy_always: bool,
+    /// See [`PathClass::PoliciesGateMappings`].
+    policies_gate_mappings: bool,
     depth_cap: Option<u8>,
     /// The target is webpki, whose search, budgets and error ranking
     /// [`WebpkiSearch`] models.
@@ -498,6 +511,7 @@ impl TargetModel {
             policy_always: handshake
                 .build
                 .contains("policy constraints always enforced"),
+            policies_gate_mappings: name == "openssl",
             depth_cap: (name == WEBPKI).then_some(WEBPKI_MAX_INTERMEDIATES),
             webpki: name == WEBPKI,
             bc,
@@ -595,6 +609,11 @@ impl TargetModel {
         breaks: &[&str],
     ) -> Explanation {
         let only = |id: &str| !breaks.is_empty() && breaks.iter().all(|&b| b == id);
+        let edges: Vec<usize> = chain
+            .iter()
+            .filter_map(|&at| usize::try_from(at).ok())
+            .filter_map(|at| case.graph.pool.get(at).copied())
+            .collect();
         if !self.key_usage && only(NO_KEY_CERT_SIGN) {
             Explanation::of(vec![PathClass::KeyUsageIgnored])
         } else if only(MAX_DEPTH_EXCEEDED)
@@ -603,6 +622,10 @@ impl TargetModel {
                 .is_some_and(|flavour| bc::within_depth(case, chain, flavour.depth()))
         {
             Explanation::of(vec![PathClass::DepthRule])
+        } else if let Some(graph) = self.policy_view(case, &edges)
+            && graph.check_path(&edges, &case.context).is_ok()
+        {
+            Explanation::of(vec![PathClass::PoliciesGateMappings])
         } else if let Some(class) = only(BAD_SIGNATURE)
             .then_some(self.bc)
             .flatten()
@@ -803,7 +826,12 @@ impl TargetModel {
                     reasons: Vec::new(),
                 };
             }
-            Some(SearchEnd::Budget(_) | SearchEnd::Exhausted | SearchEnd::LeafUndecodable) => false,
+            Some(
+                SearchEnd::Budget(_)
+                | SearchEnd::Exhausted
+                | SearchEnd::LeafUndecodable
+                | SearchEnd::LeafUnsupportedCritical,
+            ) => false,
             Some(SearchEnd::Found) => case
                 .context
                 .peer_name
@@ -817,6 +845,8 @@ impl TargetModel {
         let mut causes = Vec::new();
         if accept != expected && matches!(end, Some(SearchEnd::Budget(_))) {
             causes.push(PathClass::Budget);
+        } else if accept != expected && end == Some(SearchEnd::LeafUnsupportedCritical) {
+            causes.push(PathClass::UnsupportedCritical);
         } else if accept != expected && end != Some(SearchEnd::LeafUndecodable) {
             if let Some(blind) = &blind
                 && reach(blind, &case.context) != expected
@@ -827,6 +857,15 @@ impl TargetModel {
                 && reach(&case.graph, capped) != expected
             {
                 causes.push(PathClass::DepthCap);
+            }
+            if self.webpki
+                && case
+                    .graph
+                    .edges
+                    .iter()
+                    .any(crate::pki::Edge::has_critical_policy_extension)
+            {
+                causes.push(PathClass::UnsupportedCritical);
             }
             if causes.is_empty() {
                 // Only both together change the answer.
@@ -859,6 +898,12 @@ impl TargetModel {
                 SearchEnd::Budget(budget) => vec![Reason::texts(RejectClass::Path, budget.error())],
                 SearchEnd::Found => label_reasons(PEER_NAME_MISMATCH),
                 SearchEnd::LeafUndecodable => vec![Reason::class(RejectClass::Encoding)],
+                SearchEnd::LeafUnsupportedCritical => {
+                    vec![Reason::texts(
+                        RejectClass::Policy,
+                        &["UnsupportedCriticalExtension"],
+                    )]
+                }
                 SearchEnd::Exhausted | SearchEnd::ComparisonsUnbounded => {
                     let mut reasons: Vec<Reason> = search
                         .rules
@@ -1062,6 +1107,23 @@ impl TargetModel {
         true
     }
 
+    /// The graph as the target reads the policy extensions of `chain`, if
+    /// that differs from the certificates' ([`PathClass::PoliciesGateMappings`]).
+    fn policy_view(&self, case: &PathCase, chain: &[usize]) -> Option<ChainGraph> {
+        if !self.policies_gate_mappings {
+            return None;
+        }
+        let mut graph = case.graph.clone();
+        let mut dropped = false;
+        for &edge in chain {
+            dropped |= graph
+                .edges
+                .get_mut(edge)
+                .is_some_and(crate::pki::Edge::drop_extensions_read_with_policies);
+        }
+        dropped.then_some(graph)
+    }
+
     /// Whether the target accepts `chain` (edges), and, if it does not,
     /// the classes of why a valid path may still exist.
     fn evaluate(
@@ -1074,7 +1136,17 @@ impl TargetModel {
         let mut reasons = Vec::new();
         // No anchor reached: the library finds no issuer.
         let breaks = if trusted {
-            case.graph.check_path(chain, &case.context).err()
+            let rfc = case.graph.check_path(chain, &case.context).err();
+            match self.policy_view(case, chain) {
+                Some(graph) => {
+                    let seen = graph.check_path(chain, &case.context).err();
+                    if seen.is_none() != rfc.is_none() {
+                        causes.push(PathClass::PoliciesGateMappings);
+                    }
+                    seen
+                }
+                None => rfc,
+            }
         } else {
             reasons.push(Reason::class(RejectClass::Path));
             Some(Vec::new())
@@ -1272,7 +1344,10 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
             .unwrap_or(""),
     };
     let own: &'static [&'static str] = match family {
-        "certificate-policies" => &["invalid or inconsistent certificate policy extension"],
+        "certificate-policies"
+        | "policy-mappings"
+        | "policy-constraints"
+        | "inhibit-any-policy" => &["invalid or inconsistent certificate policy extension"],
         "spki" => &[
             "Unable to parse public key",
             "failed to recover public key",
@@ -1370,6 +1445,8 @@ enum SearchEnd {
     /// The leaf has a subjectAltName or nameConstraints that cannot be
     /// read, so webpki does not decode it (BadDer).
     LeafUndecodable,
+    /// The leaf marks a policy extension critical (UnsupportedCriticalExtension).
+    LeafUnsupportedCritical,
 }
 
 /// What webpki 0.103.17's path search (verify_cert.rs `build_chain_inner`)
@@ -1412,7 +1489,9 @@ fn webpki_search(case: &PathCase) -> WebpkiSearch {
     let graph = &case.graph;
     let decodable = |edge: usize| {
         graph.edges.get(edge).is_some_and(|e| {
-            e.subject_alt_name_count().is_some() && e.name_constraint_subtree_count().is_some()
+            e.subject_alt_name_count().is_some()
+                && e.name_constraint_subtree_count().is_some()
+                && !e.has_critical_policy_extension()
         })
     };
     // The adapter leaves out an anchor or intermediate webpki cannot
@@ -1442,7 +1521,10 @@ fn webpki_search(case: &PathCase) -> WebpkiSearch {
         capped: false,
         entered: BTreeSet::from([graph.leaf]),
     };
-    search.end = if decodable(graph.leaf) {
+    let leaf = graph.edges.get(graph.leaf);
+    search.end = if leaf.is_some_and(|e| e.has_critical_policy_extension()) {
+        SearchEnd::LeafUnsupportedCritical
+    } else if decodable(graph.leaf) {
         walk.from(&mut vec![graph.leaf], 0, &mut search)
     } else {
         SearchEnd::LeafUndecodable
@@ -2940,6 +3022,7 @@ mod tests {
     fn the_search_agrees_with_reachability_within_the_budgets() {
         let pool = KeyPool::new(41);
         let mut budgets = 0;
+        let (mut critical_leaf, mut critical_other) = (0, 0);
         for (depth, defects, extras) in [(4, 2, 2), (8, 3, 4), (8, 0, 8)] {
             let profile = ChainProfile::new(vec![KeyKind::Ed25519])
                 .expect("kinds")
@@ -2966,6 +3049,29 @@ mod tests {
                 for edge in &mut graph.edges {
                     edge.defects.retain(|d| *d != EdgeDefect::NoKeyCertSign);
                 }
+                // webpki refuses a certificate with a critical policy
+                // extension, which RFC 5280 6.1 processes: its search
+                // leaves it out, so reachability must too. A leaf with one
+                // ends the search at once.
+                let critical: Vec<usize> = (0..graph.edges.len())
+                    .filter(|&e| graph.edges[e].has_critical_policy_extension())
+                    .collect();
+                if critical.contains(&graph.leaf) {
+                    critical_leaf += 1;
+                    assert_eq!(
+                        search.end,
+                        SearchEnd::LeafUnsupportedCritical,
+                        "{depth}/{defects}/{extras} seed {seed}"
+                    );
+                    continue;
+                }
+                critical_other += usize::from(!critical.is_empty());
+                for &edge in &critical {
+                    graph.edges[edge].validity = (i64::MAX, i64::MAX);
+                }
+                graph
+                    .anchors
+                    .retain(|anchor| !critical.contains(&anchor.edge()));
                 let context = ChainContext {
                     max_depth: Some(WEBPKI_MAX_INTERMEDIATES),
                     ..case.context.clone()
@@ -2983,6 +3089,10 @@ mod tests {
             }
         }
         assert_eq!(budgets, 0);
+        assert!(
+            critical_leaf > 0 && critical_other > 0,
+            "{critical_leaf} {critical_other}"
+        );
     }
 
     #[test]
@@ -3033,6 +3143,145 @@ mod tests {
             .tbs
             .extensions
             .push(extension.to_node().expect("encodes"));
+    }
+
+    /// Generated chains reach `PolicyConstraintsAlways`: a path whose
+    /// requireExplicitPolicy takes effect that BoringSSL, asked for no
+    /// policy check, still refuses, and OpenSSL accepts.
+    #[test]
+    fn generated_chains_reach_the_class_of_a_library_that_applies_policy_constraints_unasked() {
+        let case = find(4, 3, 0, |c| {
+            reachable(c)
+                && c.context.policy.is_none()
+                && boringssl().predicts_accept(c) == Some(false)
+        });
+        assert_eq!(
+            boringssl().explain_verdict(
+                &case,
+                Some(&rejected(RejectClass::Path, "no explicit policy"))
+            ),
+            expected(&[PathClass::PolicyConstraintsAlways])
+        );
+        assert_eq!(openssl().predicts_accept(&case), Some(true));
+    }
+
+    /// The families of the policy extensions give BoringSSL's text for an
+    /// extension it finds invalid.
+    #[test]
+    fn a_violation_of_a_policy_extension_may_be_refused_as_an_invalid_policy_extension() {
+        let entry = |id: &str| {
+            crate::pki::catalog()
+                .iter()
+                .position(|e| e.label.id == id)
+                .map(CertViolation::Entry)
+                .expect("an entry")
+        };
+        for id in [
+            "pki.policy-mappings.any-policy",
+            "pki.policy-constraints.empty",
+            "pki.inhibit-any-policy.not-critical",
+        ] {
+            let reasons = violation_reasons(entry(id), &[]);
+            assert!(
+                reasons.iter().any(|r| r.allows(&rejected(
+                    RejectClass::Path,
+                    "invalid or inconsistent certificate policy extension"
+                ))),
+                "{id}"
+            );
+        }
+    }
+
+    /// OpenSSL's `policy_cache_new` returns at an absent certificatePolicies
+    /// before it parses policyMappings, so a mapping to anyPolicy on such a
+    /// CA is not refused, where AWS-LC and BoringSSL refuse it.
+    #[test]
+    fn openssl_ignores_a_mapping_to_any_policy_on_a_certificate_without_policies() {
+        use crate::asn1::{oid as oid_node, sequence};
+        let mut case = find(2, 0, 0, |c| {
+            matches!(&c.expected, Expectation::Reachable(p) if p.len() == 4)
+                && c.context.policy.is_none()
+        });
+        let Expectation::Reachable(path) = case.expected.clone() else {
+            unreachable!("reachable");
+        };
+        let ca = case.graph.pool[usize::try_from(path[2]).expect("an index")];
+        for edge in &mut case.graph.edges {
+            edge.policies.clear();
+        }
+        let any = crate::pki::oid::ANY_POLICY;
+        let pair = sequence(vec![oid_node(any), oid_node(any)]);
+        let mappings = crate::pki::Extension::new(&[2, 5, 29, 33], true, sequence(vec![pair]));
+        case.graph.edges[ca]
+            .parts
+            .tbs
+            .extensions
+            .push(mappings.to_node().expect("encodes"));
+        case.context.policy = Some(crate::pki::PolicyInput::default());
+        assert_eq!(aws_lc().predicts_accept(&case), Some(false));
+        assert_eq!(openssl().predicts_accept(&case), Some(true));
+        assert_eq!(
+            openssl().explain_chain(&case, &path, &[crate::pki::POLICY_MAPPING_ANY_POLICY.id]),
+            expected(&[PathClass::PoliciesGateMappings])
+        );
+        assert_eq!(
+            aws_lc().explain_chain(&case, &path, &[crate::pki::POLICY_MAPPING_ANY_POLICY.id]),
+            Explanation::Unexplained
+        );
+        // With certificatePolicies it reads the mapping and refuses.
+        case.graph.edges[ca].policies = vec![match &oid_node(any).body {
+            crate::asn1::Body::Primitive(octets) => octets.clone(),
+            _ => unreachable!("an OID"),
+        }];
+        assert_eq!(openssl().predicts_accept(&case), Some(false));
+        assert_eq!(
+            openssl().explain_chain(&case, &path, &[crate::pki::POLICY_MAPPING_ANY_POLICY.id]),
+            Explanation::Unexplained
+        );
+    }
+
+    /// webpki supports no policy extension: a critical one on the leaf is
+    /// its UnsupportedCriticalExtension, on an intermediate the certificate
+    /// is left out and the path has no issuer.
+    #[test]
+    fn webpki_refuses_a_critical_policy_extension() {
+        let case = find(2, 0, 0, |c| {
+            matches!(&c.expected, Expectation::Reachable(p) if p.len() == 4)
+                && c.context.policy.is_none()
+        });
+        let Expectation::Reachable(path) = case.expected.clone() else {
+            unreachable!("reachable");
+        };
+        let edge_at = |at: usize| case.graph.pool[usize::try_from(path[at]).expect("an index")];
+        assert_eq!(webpki().predicts_accept(&case), Some(true));
+        let unsupported = rejected(RejectClass::Policy, "UnsupportedCriticalExtension");
+        let unknown = rejected(RejectClass::Path, "UnknownIssuer");
+
+        let mut on_leaf = case.clone();
+        require_explicit_policy(&mut on_leaf.graph.edges[edge_at(0)], 5);
+        assert_eq!(webpki().predicts_accept(&on_leaf), Some(false));
+        assert_eq!(
+            webpki().explain_verdict(&on_leaf, Some(&predicted(&webpki(), &on_leaf))),
+            expected(&[PathClass::UnsupportedCritical])
+        );
+        assert_eq!(
+            webpki().explain_verdict(&on_leaf, Some(&unsupported)),
+            expected(&[PathClass::UnsupportedCritical])
+        );
+        assert_eq!(
+            webpki().explain_verdict(&on_leaf, Some(&unknown)),
+            Explanation::Unexplained
+        );
+
+        let mut on_ca = case.clone();
+        require_explicit_policy(&mut on_ca.graph.edges[edge_at(1)], 5);
+        assert_eq!(webpki().predicts_accept(&on_ca), Some(false));
+        assert_eq!(
+            webpki().explain_verdict(&on_ca, Some(&unknown)),
+            expected(&[PathClass::UnsupportedCritical])
+        );
+        // OpenSSL processes the extension.
+        assert_eq!(openssl().predicts_accept(&on_ca), Some(true));
     }
 
     /// The reject text alone does not explain a policy reject: a

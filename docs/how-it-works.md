@@ -55,7 +55,9 @@ differential runner does not yet shrink its findings.
 
 A chain case is a graph of entities whose edges are certificates. The generator starts from a straight chain and then
 applies **edge defects** (each breaks one step of RFC 5280 section 6) and **graph extras** (each adds another candidate
-path). The validation context is drawn from the same choices.
+path). Some defects only put a policy extension (certificatePolicies, policyMappings, policyConstraints,
+inhibitAnyPolicy) on a certificate; they stop a path only when the context asks for policy processing, where the
+RFC 5280 6.1 valid policy tree decides. The validation context is drawn from the same choices.
 
 ```mermaid
 flowchart BT

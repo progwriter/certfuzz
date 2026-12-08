@@ -66,8 +66,10 @@ A target that declares the signatures and the context items a case needs gets it
 (gated). The report lists splits of accept against reject, each verdict that is not the case's expectation and each
 accepted chain that is not a valid path of the case's graph, every one classified by a model of the target's path
 builder (`diff::path_model`: greedy issuer choice, an AKI that names a decoy, keyUsage ignored, webpki's depth cap and
-budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's and BC's policy constraints, a leaf that is an anchor, BC's
-signatures over the DER re-encoding of each TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory).
+budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's and BC's policy constraints, webpki's refusal of a critical
+policy extension, OpenSSL's reading of policyMappings only with certificatePolicies, a leaf that is an anchor, BC's
+signatures over the DER re-encoding of each TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key
+factory).
 The unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake
 name, whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell
 says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint comparisons,

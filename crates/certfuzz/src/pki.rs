@@ -292,6 +292,8 @@ pub use time::{Time, TimeError, TimeViolation, Validity, validity};
 // rather than copying their ids keeps a renamed label from silently
 // falling out of its model.
 pub(crate) use certificate::SIGNATURE_STALE;
+#[cfg(all(test, feature = "ed25519"))]
+pub(crate) use chain_defect::POLICY_MAPPING_ANY_POLICY;
 pub(crate) use chain_defect::{
     BAD_SIGNATURE, CA_NO_KEY_USAGE, EKU_MISSING_SERVER_AUTH, EXPIRED, EXPLICIT_POLICY_UNMET,
     LEAF_PEER_NAME_MISMATCH, MAX_DEPTH_EXCEEDED, NAME_CONSTRAINTS_EXCLUDE, NO_BASIC_CONSTRAINTS,

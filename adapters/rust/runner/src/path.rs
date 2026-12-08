@@ -172,6 +172,8 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::ReEncodedSignature => "reencoded-signature",
         PathClass::DepthRule => "depth-rule",
         PathClass::MissingKeyFactory => "missing-key-factory",
+        PathClass::UnsupportedCritical => "unsupported-critical",
+        PathClass::PoliciesGateMappings => "policies-gate-mappings",
         PathClass::SearchLimit => "search-limit",
         PathClass::ModelUndetermined(Undetermined::SeveralAnchors) => {
             "model-undetermined (several matching anchors)"

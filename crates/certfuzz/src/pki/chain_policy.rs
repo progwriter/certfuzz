@@ -87,6 +87,40 @@ impl PolicyCert {
     }
 }
 
+/// Whether `edge` marks one of the policy extensions critical, which a
+/// validator that processes none of them (webpki) refuses as an extension
+/// it does not support.
+pub(super) fn has_critical_policy_extension(edge: &Edge) -> bool {
+    [
+        oid::CERTIFICATE_POLICIES,
+        oid::POLICY_MAPPINGS,
+        oid::POLICY_CONSTRAINTS,
+        oid::INHIBIT_ANY_POLICY,
+    ]
+    .into_iter()
+    .any(|arcs| {
+        find_extension(&edge.parts.tbs.extensions, arcs).is_some_and(|(_, critical)| critical)
+    })
+}
+
+/// Takes the policyMappings and inhibitAnyPolicy extensions off `edge` when
+/// it has no certificatePolicies, as OpenSSL reads it: `policy_cache_new`
+/// (crypto/x509/pcy_cache.c) returns at an absent certificatePolicies
+/// before it parses either. Returns whether it took any.
+pub(super) fn drop_extensions_read_with_policies(edge: &mut Edge) -> bool {
+    if !edge.policies.is_empty() {
+        return false;
+    }
+    let extensions = &mut edge.parts.tbs.extensions;
+    let before = extensions.len();
+    extensions.retain(|e| {
+        let one = std::slice::from_ref(e);
+        find_extension(one, oid::POLICY_MAPPINGS).is_none()
+            && find_extension(one, oid::INHIBIT_ANY_POLICY).is_none()
+    });
+    extensions.len() != before
+}
+
 /// Whether two names encode to the same octets, which is what the
 /// self-issued test of RFC 5280 6.1.4 (h) compares (a `Node` also holds
 /// the labels of its deviations).

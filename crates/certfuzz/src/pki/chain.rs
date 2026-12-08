@@ -150,6 +150,21 @@ pub struct Edge {
 }
 
 impl Edge {
+    /// Takes the extensions OpenSSL reads only with certificatePolicies
+    /// (policyMappings, inhibitAnyPolicy) off a certificate that has none;
+    /// whether any was taken.
+    pub fn drop_extensions_read_with_policies(&mut self) -> bool {
+        super::chain_policy::drop_extensions_read_with_policies(self)
+    }
+
+    /// Whether it marks certificatePolicies, policyMappings,
+    /// policyConstraints or inhibitAnyPolicy critical, which a validator
+    /// that processes none of them (webpki) refuses.
+    #[must_use]
+    pub fn has_critical_policy_extension(&self) -> bool {
+        super::chain_policy::has_critical_policy_extension(self)
+    }
+
     /// Whether the signature verifies with the key of whoever made it:
     /// not when a violation broke it after signing, which counts as an
     /// [`EdgeDefect::BadSignature`] (a bad signature drawn as a defect is
