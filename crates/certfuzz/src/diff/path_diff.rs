@@ -564,6 +564,11 @@ mod tests {
             plain(c)
                 && matches!(&c.expected, Expectation::Unreachable(l)
                     if l.len() == 1 && l[0].id == pki::NO_KEY_CERT_SIGN.id)
+                && !c
+                    .graph
+                    .edges
+                    .iter()
+                    .any(pki::Edge::has_critical_policy_extension)
         });
         let unreported = || Outcome::Returned(Verdict::Accept(Response::Path { chain: None }));
         let webpki = || {

@@ -28,6 +28,7 @@ pub fn path_context(context: &ChainContext) -> certfuzz_adapter::PathContext {
         peer_name: context.peer_name.as_ref().map(|name| match name {
             PeerName::Dns(name) => certfuzz_adapter::PeerName::Dns(name.clone()),
             PeerName::Ip(address) => certfuzz_adapter::PeerName::Ip(address.clone()),
+            PeerName::Email(mailbox) => certfuzz_adapter::PeerName::Email(mailbox.clone()),
         }),
         max_depth: context.max_depth,
         policy: context.policy.as_ref().map(

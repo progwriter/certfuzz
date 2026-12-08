@@ -522,8 +522,10 @@ mod tests {
             let with = case.graph.search(&case.context, super::SEARCH_STEPS, true);
             let without = case.graph.search(&case.context, super::SEARCH_STEPS, false);
             assert_eq!(with.is_ok(), without.is_ok(), "seed {seed}");
+            // A path that loops can pass a CA that no loop-free path does, and
+            // that CA's constraints (a decoy's nameConstraints) add labels.
             if let (Err(a), Err(b)) = (&with, &without) {
-                assert_eq!(a, b, "seed {seed}");
+                assert!(a.iter().all(|label| b.contains(label)), "seed {seed}");
             }
             if let Ok(path) = &without {
                 let path: Vec<u32> = path

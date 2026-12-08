@@ -28,6 +28,8 @@ pub enum PeerName {
     Dns(Vec<u8>),
     /// An IP address: 4 or 16 octets.
     Ip(Vec<u8>),
+    /// An rfc822Name as ASCII octets.
+    Email(Vec<u8>),
 }
 
 impl PeerName {
@@ -36,6 +38,7 @@ impl PeerName {
         match self {
             Self::Dns(name) => GeneralName::Dns(name.clone()),
             Self::Ip(address) => GeneralName::Ip(address.clone()),
+            Self::Email(mailbox) => GeneralName::Rfc822(mailbox.clone()),
         }
     }
 }
@@ -79,8 +82,73 @@ pub(super) fn leaf_names(with_ip: bool) -> Vec<PeerName> {
     names
 }
 
+/// The names of a leaf certificate: what its subjectAltName holds, and
+/// where the DNS name is if not there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LeafForm {
+    /// The names a context can ask for, in the order of the
+    /// subjectAltName: DNS, IPv4, IPv6, email.
+    pub(super) names: Vec<PeerName>,
+    /// A uniformResourceIdentifier, the last name of the subjectAltName: no
+    /// context asks for one.
+    pub(super) uri: Option<Vec<u8>>,
+    /// The DNS name is the commonName of the subject only, not in a
+    /// subjectAltName (which then has the other names, or is absent): the
+    /// form that a validator that falls back to the commonName reads.
+    pub(super) cn_only: bool,
+}
+
+/// Which kinds of name a leaf's subjectAltName holds, which decides the
+/// defects that need one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LeafKinds {
+    pub(super) dns: bool,
+}
+
+impl LeafForm {
+    /// The kinds of name the leaf's subjectAltName holds.
+    pub(super) fn kinds(&self) -> LeafKinds {
+        LeafKinds {
+            dns: self.names.iter().any(|n| matches!(n, PeerName::Dns(_))),
+        }
+    }
+
+    /// A leaf of the DNS name, and the IPv4 address if `with_ip`.
+    pub(super) fn plain(with_ip: bool) -> Self {
+        Self {
+            names: leaf_names(with_ip),
+            uri: None,
+            cn_only: false,
+        }
+    }
+
+    /// The names of a leaf drawn from `tc` whose IPv4 address is `with_ip`.
+    /// Every other name is a draw whose smallest value leaves it out.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop`] if the case ends.
+    pub(super) fn draw(tc: &mut TestCase, with_ip: bool) -> Result<Self, Stop> {
+        let mut form = Self::plain(with_ip);
+        if present(tc, EXTRA_NAME_ONE_IN)? {
+            form.names.push(PeerName::Ip(LEAF_IPV6.to_vec()));
+        }
+        if present(tc, EXTRA_NAME_ONE_IN)? {
+            form.names.push(PeerName::Email(LEAF_EMAIL.to_vec()));
+        }
+        if present(tc, EXTRA_NAME_ONE_IN)? {
+            form.uri = Some(LEAF_URI.to_vec());
+        }
+        if present(tc, CN_ONLY_ONE_IN)? {
+            form.names.retain(|n| !matches!(n, PeerName::Dns(_)));
+            form.cn_only = true;
+        }
+        Ok(form)
+    }
+}
+
 /// The DNS name of the leaf.
-const LEAF_DNS: &[u8] = b"leaf.example.com";
+pub(super) const LEAF_DNS: &[u8] = b"leaf.example.com";
 /// The domain that a name-constraints defect excludes.
 pub(super) const EXCLUDED_DNS: &str = "example.com";
 /// A name that is not in the SAN of the leaf.
@@ -88,11 +156,21 @@ const OTHER_DNS: &[u8] = b"other.example.net";
 const OTHER_IP: [u8; 4] = [192, 0, 2, 99];
 /// The IP address of the leaf.
 const LEAF_IP: [u8; 4] = [192, 0, 2, 1];
+/// The IPv6 address of the leaf, in the documentation prefix of RFC 3849.
+const LEAF_IPV6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const OTHER_IPV6: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 99];
+/// The mailbox of the leaf: a host in the leaf's domain.
+const LEAF_EMAIL: &[u8] = b"user@leaf.example.com";
+const OTHER_EMAIL: &[u8] = b"other@example.net";
+/// The URI of the leaf: its host is the leaf's DNS name.
+const LEAF_URI: &[u8] = b"https://leaf.example.com/";
 
 /// A peer name that the leaf's SAN does not hold, of the kind of `like`.
 pub(super) fn mismatching(like: Option<&PeerName>) -> PeerName {
     match like {
+        Some(PeerName::Ip(address)) if address.len() == 16 => PeerName::Ip(OTHER_IPV6.to_vec()),
         Some(PeerName::Ip(_)) => PeerName::Ip(OTHER_IP.to_vec()),
+        Some(PeerName::Email(_)) => PeerName::Email(OTHER_EMAIL.to_vec()),
         _ => PeerName::Dns(OTHER_DNS.to_vec()),
     }
 }
@@ -128,6 +206,10 @@ const PURPOSE_ONE_IN: u64 = 7;
 const PEER_NAME_ONE_IN: u64 = 7;
 const MAX_DEPTH_ONE_IN: u64 = 10;
 const POLICY_ONE_IN: u64 = 10;
+/// How rarely each of the leaf's extra names (an IPv6 address, a mailbox, a
+/// URI) is drawn, and its DNS name only in the commonName.
+const EXTRA_NAME_ONE_IN: u64 = 4;
+const CN_ONLY_ONE_IN: u64 = 6;
 
 /// Whether an optional item is drawn: true for one value of `one_in`, the
 /// largest, so the simplest draw leaves it out.

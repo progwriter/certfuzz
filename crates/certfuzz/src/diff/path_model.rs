@@ -2472,21 +2472,21 @@ mod tests {
         let cases = [
             (
                 "i2,b1,i1,b1,i2,b1,i0,b1,i2,b1,i1,b1,i0,b1,i1,b0,i0,b1,i5,i16,i30,b1,i4,i14,i40,b1,i3,\
-                 i15,i25,b1,i5,i16,i53,i2027,i7,i7,i19,i26,i35,b1,b1,i5,i44,b1,i2,i17,b1,i11,i11,i110,\
+                 i15,i25,b1,i5,i16,i53,i2027,i7,i7,i19,i26,i35,b1,i0,i0,i0,i0,b1,i5,i44,b1,i2,i17,b1,i11,i11,i110,\
                  i4,i1,i8,i2,i1,i2,i4,i0,i5,i2,i3,i2,i4,i1,i1,i0",
                 RejectClass::Path,
                 "PathLenConstraintViolated",
             ),
             (
                 "i2,b1,i0,b1,i0,b1,i0,b1,i2,b1,i1,b1,i1,b1,i1,b1,i2,i2,b1,i5,i1,i39,b1,i3,i17,i53,b1,i2,\
-                 i61,i6,b1,i5,i28,i31,i2019,i9,i10,i19,i51,i16,b1,b1,i0,i62,b0,i260,i2,i1,i4,i0,i11,\
+                 i61,i6,b1,i5,i28,i31,i2019,i9,i10,i19,i51,i16,b1,i0,i0,i0,i0,b1,i0,i62,b0,i260,i2,i1,i4,i0,i11,\
                  i12,i3,i2,i0,i8,i6,i2,i0,i4,i2,i0,i0",
                 RejectClass::Time,
                 "CertExpired",
             ),
             (
                 "i0,b1,i2,b1,i1,b1,i2,b1,i1,b1,i2,b1,i0,b1,i0,b1,i1,i1,b1,i5,i8,i62,b1,i3,i20,i27,b1,\
-                 i4,i42,i47,b1,i1,i49,i6,i2032,i11,i17,i20,i14,i49,b0,b0,i226,i0,i6,i0,i6,i8,i10,i6,\
+                 i4,i42,i47,b1,i1,i49,i6,i2032,i11,i17,i20,i14,i49,b0,i0,i0,i0,i0,b0,i226,i0,i6,i0,i6,i8,i10,i6,\
                  i3,i5,i4,i2,i2,i5,i3,i1,i2,i0",
                 RejectClass::Signature,
                 "InvalidSignatureForPublicKey",
@@ -2528,7 +2528,7 @@ mod tests {
             ChainProfile::from_config("chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519")
                 .expect("a profile");
         let choices: Vec<Choice> = "i0,b1,i0,b1,i0,b1,i0,b1,i0,i0,b1,i6,i54,i9,b1,i2,i50,i11,\
-                                    i2015,i6,i27,i7,i1,i3,b0,b1,i11,i46,b1,i5,i18,i338,i3,i4,i8,i2,\
+                                    i2015,i6,i27,i7,i1,i3,b0,i0,i0,i0,i0,b1,i11,i46,b1,i5,i18,i338,i3,i4,i8,i2,\
                                     i1,i0,i7,i3,i4,i4,i0,i0,i0"
             .split(',')
             .map(|c| match c.split_at(1) {
@@ -2765,9 +2765,10 @@ mod tests {
         );
     }
 
-    /// The case of the review that the bound over every branch explained:
-    /// 108 signature checks over all its branches, where webpki's search
-    /// finds the path after 46.
+    /// A case like the one of the review that the bound over every branch
+    /// explained, where webpki's search finds the path after 40 signature
+    /// checks, well inside its budget of 100 (the review's had 108 over all
+    /// its branches and 46 to the path).
     #[test]
     fn the_reviews_fake_budget_reject_is_unexplained() {
         let profile =
@@ -2775,7 +2776,7 @@ mod tests {
                 .expect("a profile");
         let case = profile
             .generate(
-                &mut TestCase::random(1209, Budget::default()),
+                &mut TestCase::random(2198, Budget::default()),
                 &KeyPool::new(41),
             )
             .expect("generates");

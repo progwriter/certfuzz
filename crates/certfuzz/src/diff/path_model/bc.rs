@@ -817,7 +817,7 @@ mod tests {
         let profile = ChainProfile::new(vec![KeyKind::Ed25519])
             .expect("kinds")
             .with_violations_max(2);
-        (0..1500)
+        (0..4000)
             .filter_map(|seed| {
                 profile
                     .generate(&mut TestCase::random(seed, Budget::default()), &pool)

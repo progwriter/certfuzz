@@ -409,6 +409,7 @@ fn context_lines(out: &mut String, context: &ChainContext) {
         None => String::new(),
         Some(PeerName::Dns(name)) => format!("dns:{}", String::from_utf8_lossy(name)),
         Some(PeerName::Ip(octets)) => format!("ip:{}", hex(octets)),
+        Some(PeerName::Email(address)) => format!("email:{}", String::from_utf8_lossy(address)),
     };
     let _ = writeln!(out, "peer_name={peer}");
     let _ = writeln!(

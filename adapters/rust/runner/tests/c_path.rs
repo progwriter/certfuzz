@@ -416,7 +416,7 @@ fn each_enforced_defect_is_rejected_with_its_class() {
     let pool = KeyPool::new(POOL_SEED);
     let profile = profile().with_extras_max(0);
     let mut found: BTreeMap<String, PathCase> = BTreeMap::new();
-    for seed in 0..4000 {
+    for seed in 0..12000 {
         let case = generate(&profile, &pool, seed);
         let c = &case.context;
         let expected: Vec<&str> = match &case.expected {

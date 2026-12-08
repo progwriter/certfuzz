@@ -495,7 +495,7 @@ mod tests {
         let mut edge = case.graph.edges[case.graph.leaf].clone();
         assert_eq!(
             edge.subject_alt_name_count(),
-            Some(case.graph.leaf_names.len())
+            Some(case.graph.leaf_names.len() + usize::from(case.graph.leaf_uri.is_some()))
         );
         assert_eq!(edge.name_constraint_subtree_count(), Some(0));
         let subtree = |name| GeneralSubtree::new(GeneralName::dns(name));

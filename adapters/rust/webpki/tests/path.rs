@@ -357,6 +357,8 @@ fn peer_names_of_the_leaf_match_and_others_do_not() {
                     seen_ip = true;
                     certfuzz_adapter::PeerName::Ip(a.clone())
                 }
+                // webpki checks no email address against a certificate.
+                PeerName::Email(_) => continue,
             };
             let context = PathContext {
                 peer_name: Some(peer),

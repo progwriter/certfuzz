@@ -25,8 +25,8 @@ use super::catalog::{remove, set};
 use super::certificate::Extension;
 use super::certificate::Tbs;
 use super::chain_context::{
-    ChainContext, EXCLUDED_DNS, MINIMAL_POLICY_OIDS, POLICY_OIDS, PeerName, TIME_DAYS_MAX,
-    draw_context, leaf_names, mismatching,
+    ChainContext, EXCLUDED_DNS, LEAF_DNS, LeafForm, LeafKinds, MINIMAL_POLICY_OIDS, POLICY_OIDS,
+    PeerName, TIME_DAYS_MAX, draw_context, mismatching,
 };
 use super::chain_defect::{EdgeDefect, Placement};
 use super::chain_extra::{
@@ -198,8 +198,12 @@ pub struct ChainGraph {
     pub anchors: Vec<Anchor>,
     /// The extras applied to the straight chain, in the order applied.
     pub extras: Vec<Extra>,
-    /// The names in the subjectAltName of the leaf certificate.
+    /// The names in the subjectAltName of the leaf certificate that a
+    /// context can ask for.
     pub leaf_names: Vec<PeerName>,
+    /// The uniformResourceIdentifier in the subjectAltName of the leaf
+    /// certificate, which no context asks for.
+    pub leaf_uri: Option<Vec<u8>>,
     /// The order of the certificates in the pool a target sees: the edge at
     /// each position.
     pub pool: Vec<usize>,
@@ -567,9 +571,15 @@ impl ChainProfile {
         };
         // A BR leaf has no iPAddress: an address it may hold (not reserved,
         // 7.1.2.7.12) is someone's, so IP peer names stay with minimal chains.
-        let (names, days_max) = match self.edges {
-            EdgeProfile::Minimal => (leaf_names(booleans().draw(tc)?), TIME_DAYS_MAX),
-            EdgeProfile::Br => (leaf_names(false), edge_time_days(signing.unix_seconds())),
+        let (form, days_max) = match self.edges {
+            EdgeProfile::Minimal => {
+                let with_ip = booleans().draw(tc)?;
+                (LeafForm::draw(tc, with_ip)?, TIME_DAYS_MAX)
+            }
+            EdgeProfile::Br => (
+                LeafForm::plain(false),
+                edge_time_days(signing.unix_seconds()),
+            ),
         };
         let validity = Validity {
             not_before: signing.add_seconds(-86_400).map_err(|_| tc.reject())?,
@@ -579,12 +589,17 @@ impl ChainProfile {
             validity.not_before.unix_seconds(),
             validity.not_after.unix_seconds(),
         );
-        let defects = draw_defects(tc, usize::from(self.defects_max), &topology.placements())?;
+        let defects = draw_defects(
+            tc,
+            usize::from(self.defects_max),
+            &topology.placements(form.kinds()),
+        )?;
         let policies = match self.edges {
             EdgeProfile::Minimal => MINIMAL_POLICY_OIDS,
             EdgeProfile::Br => POLICY_OIDS.len(),
         };
-        let mut context = draw_context(tc, signing.unix_seconds(), days_max, &names, policies)?;
+        let mut context =
+            draw_context(tc, signing.unix_seconds(), days_max, &form.names, policies)?;
         if defects.contains(&(topology.leaf, EdgeDefect::LeafPeerNameMismatch)) {
             context.peer_name = Some(mismatching(context.peer_name.as_ref()));
         }
@@ -602,12 +617,12 @@ impl ChainProfile {
                 .collect::<Result<Vec<_>, _>>()?;
             let site = Site {
                 context: &context,
-                leaf_has_ip: names.iter().any(|n| matches!(n, PeerName::Ip(_))),
+                leaf_has_ip: form.names.iter().any(|n| matches!(n, PeerName::Ip(_))),
             };
             draw_violations(
                 tc,
                 usize::from(self.violations_max),
-                &topology.placements(),
+                &topology.placements(form.kinds()),
                 &issuers,
                 &site,
             )?
@@ -620,7 +635,7 @@ impl ChainProfile {
                 defects: &defects,
                 violations: &violations,
                 validity,
-                names,
+                form,
                 time: context.time,
                 order,
                 profile: self.edges,
@@ -714,7 +729,7 @@ impl Topology {
     }
 
     /// Where each link sits, for [`EdgeDefect::applies`].
-    pub(super) fn placements(&self) -> Vec<Placement> {
+    pub(super) fn placements(&self, names: LeafKinds) -> Vec<Placement> {
         let depths = self.depths();
         self.links
             .iter()
@@ -727,6 +742,7 @@ impl Topology {
                     .get(link.subject)
                     .is_some_and(|e| e.role != Role::Leaf),
                 depth: depths.get(at).copied().flatten(),
+                names,
             })
             .collect()
     }
@@ -776,8 +792,8 @@ pub(super) struct Build<'a> {
     /// `notBefore` and `notAfter` of every minimal certificate a defect does
     /// not change.
     pub(super) validity: (i64, i64),
-    /// The names of the leaf's subjectAltName.
-    pub(super) names: Vec<PeerName>,
+    /// The names of the leaf.
+    pub(super) form: LeafForm,
     /// The validation time, which validity defects are relative to.
     pub(super) time: i64,
     /// The link at each position of the pool.
@@ -796,13 +812,18 @@ pub(super) fn build_graph(
     mut topology: Topology,
     build: &Build<'_>,
 ) -> Result<ChainGraph, Stop> {
-    let placements = topology.placements();
+    let placements = topology.placements(build.form.kinds());
     let leaf_names = LeafNames {
-        names: build.names.iter().map(PeerName::general_name).collect(),
+        names: build
+            .form
+            .names
+            .iter()
+            .map(PeerName::general_name)
+            .collect(),
         country: None,
-        common_name: build.names.iter().find_map(|name| match name {
+        common_name: build.form.names.iter().find_map(|name| match name {
             PeerName::Dns(dns) => Some(String::from_utf8_lossy(dns).into_owned()),
-            PeerName::Ip(_) => None,
+            PeerName::Ip(_) | PeerName::Email(_) => None,
         }),
     };
     if build.profile == EdgeProfile::Br {
@@ -812,6 +833,16 @@ pub(super) fn build_graph(
                 Role::Leaf => leaf_names.subject(),
                 Role::Root | Role::Ca => entity_ca_name(&entity.name),
             };
+        }
+    }
+    if build.form.cn_only {
+        let dns = String::from_utf8_lossy(LEAF_DNS);
+        for entity in topology
+            .entities
+            .iter_mut()
+            .filter(|e| e.role == Role::Leaf)
+        {
+            entity.name = Name(vec![Rdn::single(Attribute::new(oid::COMMON_NAME, &dns))]);
         }
     }
     let mut edges = Vec::with_capacity(topology.links.len());
@@ -824,7 +855,7 @@ pub(super) fn build_graph(
                 parts.tbs.issuer = issuer.name.to_node();
                 parts.tbs.subject = subject.name.to_node();
                 let edge_build = EdgeBuild {
-                    shape: Some(Shape::of(subject.role, &build.names)),
+                    shape: Some(Shape::of(subject.role, &build.form)),
                     validity: build.validity,
                     path_len: None,
                     applied: Vec::new(),
@@ -926,7 +957,8 @@ pub(super) fn build_graph(
         leaf: topology.leaf,
         anchors: topology.anchors,
         extras: topology.extras,
-        leaf_names: build.names.clone(),
+        leaf_names: build.form.names.clone(),
+        leaf_uri: build.form.uri.clone(),
         pool: build.order.clone(),
     })
 }
@@ -1227,8 +1259,14 @@ impl Shape {
     /// What a certificate of `role` has: a CA has basicConstraints cA and
     /// keyCertSign, the leaf has the subjectAltName `names` so that a peer
     /// name can match.
-    fn of(role: Role, names: &[PeerName]) -> Self {
+    fn of(role: Role, form: &LeafForm) -> Self {
         let ca = matches!(role, Role::Root | Role::Ca);
+        let names: Vec<GeneralName> = form
+            .names
+            .iter()
+            .map(PeerName::general_name)
+            .chain(form.uri.iter().map(|uri| GeneralName::Uri(uri.clone())))
+            .collect();
         Self {
             basic: ca.then(|| BasicConstraints::ca(None)),
             usage: Some(if ca {
@@ -1237,9 +1275,7 @@ impl Shape {
                 KeyUsage::DIGITAL_SIGNATURE
             }),
             eku: None,
-            san: (role == Role::Leaf).then(|| SubjectAltName {
-                names: names.iter().map(PeerName::general_name).collect(),
-            }),
+            san: (role == Role::Leaf && !names.is_empty()).then_some(SubjectAltName { names }),
             constraints: None,
             policies: None,
             mappings: None,
@@ -1510,8 +1546,10 @@ fn draw_defects(
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
     use super::*;
+    use crate::asn1::Body;
     use crate::engine::{Budget, Failure, RunConfig, Tail, run};
     use crate::pki::Purpose;
+    use crate::pki::tbs_view::{der, find_extension, value_root};
     use crate::pki::testing::python_runs;
 
     fn kinds() -> Vec<KeyKind> {
@@ -1693,20 +1731,113 @@ mod tests {
             ),
             (None, None, None, None)
         );
-        let mut seen = [false; 5];
-        for seed in 0..120 {
+        let mut seen = [false; 7];
+        for seed in 0..240 {
             let case = random(&profile, &pool, seed);
-            assert!(!case.graph.leaf_names.is_empty());
             if let Some(name) = &case.context.peer_name {
                 assert!(case.graph.leaf_names.contains(name), "seed {seed}");
             }
             seen[0] |= matches!(case.context.peer_name, Some(PeerName::Dns(_)));
-            seen[1] |= matches!(case.context.peer_name, Some(PeerName::Ip(_)));
+            seen[1] |= matches!(&case.context.peer_name, Some(PeerName::Ip(a)) if a.len() == 4);
             seen[2] |= case.context.purpose.is_some();
             seen[3] |= case.context.max_depth.is_some();
             seen[4] |= case.context.policy.is_some();
+            seen[5] |= matches!(&case.context.peer_name, Some(PeerName::Ip(a)) if a.len() == 16);
+            seen[6] |= matches!(case.context.peer_name, Some(PeerName::Email(_)));
         }
-        assert_eq!(seen, [true; 5]);
+        assert_eq!(seen, [true; 7]);
+    }
+
+    /// The names of the leaf's subjectAltName, as GeneralName tags.
+    fn san_tags(case: &PathCase) -> Vec<u32> {
+        let leaf = &case.graph.edges[case.graph.leaf].parts.tbs.extensions;
+        let Some((san, _)) = find_extension(leaf, oid::SUBJECT_ALT_NAME) else {
+            return Vec::new();
+        };
+        let Some(root) = value_root(san) else {
+            return Vec::new();
+        };
+        match &root.body {
+            Body::Constructed(names) => names.iter().map(|n| n.tag.number).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn leaf_subject_cn(case: &PathCase) -> Vec<u8> {
+        let subject = &case.graph.edges[case.graph.leaf].parts.tbs.subject;
+        let der = der(subject).expect("encodes");
+        let tail = &der[der.len() - LEAF_DNS.len()..];
+        tail.to_vec()
+    }
+
+    /// Each form of leaf name is drawn within a fixed number of seeds, and
+    /// the simplest draw keeps the DNS name alone in the subjectAltName.
+    #[test]
+    fn the_leaf_takes_an_ipv6_address_a_mailbox_a_uri_or_its_dns_name_only_in_the_common_name() {
+        let pool = KeyPool::new(6);
+        let profile = straight(vec![KeyKind::Ed25519]).with_defects_max(0);
+        assert_eq!(san_tags(&simplest(&profile, &pool)), [2]);
+        // GeneralName tags: 1 rfc822Name, 2 dNSName, 6 URI, 7 iPAddress.
+        let mut seen = [0usize; 5];
+        for seed in 0..200 {
+            let case = random(&profile, &pool, seed);
+            let tags = san_tags(&case);
+            let ips = case
+                .graph
+                .leaf_names
+                .iter()
+                .filter(|n| matches!(n, PeerName::Ip(a) if a.len() == 16))
+                .count();
+            seen[0] += usize::from(ips == 1);
+            seen[1] += usize::from(tags.contains(&1));
+            seen[2] += usize::from(tags.contains(&6));
+            let cn_only = !tags.contains(&2);
+            seen[3] += usize::from(cn_only);
+            seen[4] += usize::from(!cn_only);
+            if cn_only {
+                assert_eq!(leaf_subject_cn(&case), LEAF_DNS, "seed {seed}");
+                assert!(
+                    !case
+                        .graph
+                        .leaf_names
+                        .iter()
+                        .any(|n| matches!(n, PeerName::Dns(_)))
+                );
+            } else {
+                assert_ne!(leaf_subject_cn(&case), LEAF_DNS, "seed {seed}");
+            }
+            assert_eq!(
+                tags.len(),
+                case.graph.leaf_names.len() + usize::from(case.graph.leaf_uri.is_some()),
+                "seed {seed}"
+            );
+        }
+        assert!(seen.iter().all(|&n| n >= 4), "{seen:?}");
+    }
+
+    /// A mismatching peer name is of the kind of the one it replaces, and
+    /// is not among the leaf's names.
+    #[test]
+    fn a_mismatching_peer_name_is_of_the_same_kind_and_not_the_leaf_s() {
+        let form =
+            LeafForm::draw(&mut TestCase::random(0, Budget::default()), true).expect("draws");
+        for like in [
+            PeerName::Dns(LEAF_DNS.to_vec()),
+            PeerName::Ip(vec![192, 0, 2, 1]),
+            PeerName::Ip(vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            PeerName::Email(b"user@leaf.example.com".to_vec()),
+        ] {
+            let other = mismatching(Some(&like));
+            assert_ne!(other, like);
+            assert_eq!(
+                std::mem::discriminant(&other),
+                std::mem::discriminant(&like)
+            );
+            if let (PeerName::Ip(a), PeerName::Ip(b)) = (&like, &other) {
+                assert_eq!(a.len(), b.len());
+            }
+            assert!(!form.names.contains(&other));
+        }
     }
 
     /// Targets may reject a time before the epoch (spec 5.7), so the
@@ -1731,8 +1862,11 @@ mod tests {
         for seed in 0..40 {
             let case = random(&profile, &pool, seed);
             let leaf = &case.certs[case.leaf as usize];
-            if let Some(result) = python_runs(SAN, &[], &[leaf.as_slice()]) {
-                let count = case.graph.leaf_names.len();
+            let count = case.graph.leaf_names.len() + usize::from(case.graph.leaf_uri.is_some());
+            // A leaf whose only name is its commonName has no extension.
+            if count > 0
+                && let Some(result) = python_runs(SAN, &[], &[leaf.as_slice()])
+            {
                 assert_eq!(result, Ok(count), "seed {seed}");
             }
             let at = case.context.time;
@@ -2019,6 +2153,7 @@ mod tests {
             leaf: false,
             ca: true,
             depth: Some(4),
+            names: LeafKinds { dns: true },
         };
         for defect in EdgeDefect::ALL {
             assert!(!defect.applies(&anchor), "{defect:?}");
@@ -2305,6 +2440,7 @@ else:
             leaf,
             ca: !leaf,
             depth,
+            names: LeafKinds { dns: true },
         };
         // A pathLen defect needs a CA below the one it sits on.
         assert!(!EdgeDefect::PathLenExceeded.applies(&at(false, Some(1))));
@@ -2321,7 +2457,9 @@ else:
         }
         // The topology of a straight chain: root, two CAs, leaf.
         let kinds = [KeyKind::Ed25519; 4];
-        let placements = Topology::backbone(&kinds).expect("fits").placements();
+        let placements = Topology::backbone(&kinds)
+            .expect("fits")
+            .placements(LeafKinds { dns: true });
         let depths: Vec<Option<usize>> = placements.iter().map(|p| p.depth).collect();
         assert_eq!(depths, [Some(3), Some(2), Some(1), Some(0)]);
         assert!(placements[0].anchor && placements[3].leaf);
@@ -2340,12 +2478,20 @@ else:
             aki: AkiMode::Match,
             extras: Vec::new(),
         });
-        let depths: Vec<Option<usize>> = topology.placements().iter().map(|p| p.depth).collect();
+        let depths: Vec<Option<usize>> = topology
+            .placements(LeafKinds { dns: true })
+            .iter()
+            .map(|p| p.depth)
+            .collect();
         assert_eq!(depths, [Some(2), Some(2), Some(1), Some(0), Some(1)]);
         // The cross-signed CA has no CA below it, so no pathLen defect; the
         // first CA has one on every path through it.
-        assert!(!EdgeDefect::PathLenExceeded.applies(&topology.placements()[4]));
-        assert!(EdgeDefect::PathLenExceeded.applies(&topology.placements()[1]));
+        assert!(
+            !EdgeDefect::PathLenExceeded.applies(&topology.placements(LeafKinds { dns: true })[4])
+        );
+        assert!(
+            EdgeDefect::PathLenExceeded.applies(&topology.placements(LeafKinds { dns: true })[1])
+        );
     }
 
     const SAN: &str = "

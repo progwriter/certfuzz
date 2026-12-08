@@ -21,7 +21,7 @@
 use super::chain::{
     AkiMode, Anchor, Build, EdgeProfile, Link, PathCase, Role, Topology, build_graph, sign_graph,
 };
-use super::chain_context::{ChainContext, leaf_names};
+use super::chain_context::{ChainContext, LeafForm};
 use super::chain_defect::EdgeDefect;
 use super::keys::{KeyKind, KeyPool};
 use super::name::{Attribute, Name, Rdn};
@@ -288,7 +288,6 @@ pub fn bettertls_case(
     let mut tc = TestCase::replay(Vec::new(), Tail::Simplest, Budget::default());
     let signing_time = signing_times(2000..=2060).draw(&mut tc)?;
     let signing = signing_time.unix_seconds();
-    let names = leaf_names(false);
     let context = ChainContext {
         time: signing,
         purpose: None,
@@ -305,7 +304,7 @@ pub fn bettertls_case(
             defects: &defects,
             violations: &[],
             validity: (signing - 86_400, signing + 365 * 86_400),
-            names,
+            form: LeafForm::plain(false),
             time: signing,
             order,
             profile: EdgeProfile::Minimal,

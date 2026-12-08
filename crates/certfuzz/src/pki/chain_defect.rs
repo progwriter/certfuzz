@@ -18,7 +18,7 @@
 //! never on a certificate. The labels are facts about a certificate or its
 //! context, not about its bytes, so they are `Schema` labels.
 
-use super::chain_context::{ChainContext, Purpose};
+use super::chain_context::{ChainContext, LeafKinds, Purpose};
 use crate::asn1::{Label, LabelKind, Visibility};
 
 /// 6.1.3 (a)(2): the validity period does not include the time.
@@ -416,10 +416,10 @@ impl EdgeDefect {
         let is_ca = at.ca && !at.leaf;
         match self {
             Self::Expired | Self::NotYetValid | Self::BadSignature | Self::WrongIssuerName => true,
+            Self::NameConstraintsExclude => is_ca && at.names.dns,
             Self::NotCa
             | Self::NoBasicConstraints
             | Self::NoKeyCertSign
-            | Self::NameConstraintsExclude
             | Self::CaNoKeyUsage
             | Self::MapsPolicy
             | Self::InhibitsPolicyMapping
@@ -448,4 +448,6 @@ pub(super) struct Placement {
     /// The fewest issuer steps from the leaf to it (0 for the leaf), or
     /// `None` if no path from the leaf reaches it.
     pub(super) depth: Option<usize>,
+    /// The kinds of name in the leaf's subjectAltName.
+    pub(super) names: LeafKinds,
 }

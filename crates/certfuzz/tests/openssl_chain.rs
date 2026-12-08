@@ -140,9 +140,22 @@ fn openssl_verify(case: &PathCase, dir: &Path) -> std::process::Output {
                 std::str::from_utf8(name).expect("ascii"),
             ]);
         }
+        Some(PeerName::Ip(ip)) if ip.len() == 16 => {
+            let groups: Vec<String> = ip
+                .chunks(2)
+                .map(|pair| format!("{:x}", u16::from_be_bytes([pair[0], pair[1]])))
+                .collect();
+            command.args(["-verify_ip", &groups.join(":")]);
+        }
         Some(PeerName::Ip(ip)) => {
             let text: Vec<String> = ip.iter().map(u8::to_string).collect();
             command.args(["-verify_ip", &text.join(".")]);
+        }
+        Some(PeerName::Email(mailbox)) => {
+            command.args([
+                "-verify_email",
+                std::str::from_utf8(mailbox).expect("ascii"),
+            ]);
         }
         None => {}
     }

@@ -164,6 +164,26 @@ const EXTENSIONS: &[Field] = &[
     Field::Other,
 ];
 
+/// The version and every extension: an entry that makes the certificate not
+/// v3 changes what its extensions' rules say.
+const VERSION_AND_EXTENSIONS: &[Field] = &[
+    Field::Version,
+    Field::BasicConstraints,
+    Field::KeyUsage,
+    Field::ExtKeyUsage,
+    Field::SubjectAltName,
+    Field::NameConstraints,
+    Field::AuthorityKeyId,
+    Field::SubjectKeyId,
+    Field::Policies,
+    Field::PolicyMappings,
+    Field::PolicyConstraints,
+    Field::InhibitAnyPolicy,
+    Field::CrlDp,
+    Field::Aia,
+    Field::Other,
+];
+
 /// What a violation does to path validation on a certificate below the
 /// anchor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,33 +270,19 @@ static USES: &[ChainUse] = &[
     // A v1 or v2 intermediate is rejected (6.1.4 (k)); these two also drop
     // every extension, basicConstraints with them. A v1/v2 leaf with
     // extensions is a profile rule (4.1.2.1).
+    // The rules about extensions are those of a v3 certificate, so the
+    // labels of an extension's entry go with a version that is not v3.
     on(
         "pki.version.not-v3-with-extensions",
         None,
         L,
-        &[F::Version, F::Other],
+        VERSION_AND_EXTENSIONS,
     ),
     on(
         "pki.version.v1-explicit",
         implies(EdgeDefect::NoBasicConstraints),
         None,
-        &[
-            F::Version,
-            F::BasicConstraints,
-            F::KeyUsage,
-            F::ExtKeyUsage,
-            F::SubjectAltName,
-            F::NameConstraints,
-            F::AuthorityKeyId,
-            F::SubjectKeyId,
-            F::Policies,
-            F::PolicyMappings,
-            F::PolicyConstraints,
-            F::InhibitAnyPolicy,
-            F::CrlDp,
-            F::Aia,
-            F::Other,
-        ],
+        VERSION_AND_EXTENSIONS,
     ),
     on("pki.extension.duplicate", L, L, EXTENSIONS),
     on("pki.extension.critical-false-explicit", L, L, &[F::Other]),
@@ -285,23 +291,7 @@ static USES: &[ChainUse] = &[
         "pki.unique-id.v1",
         implies(EdgeDefect::NoBasicConstraints),
         None,
-        &[
-            F::Version,
-            F::BasicConstraints,
-            F::KeyUsage,
-            F::ExtKeyUsage,
-            F::SubjectAltName,
-            F::NameConstraints,
-            F::AuthorityKeyId,
-            F::SubjectKeyId,
-            F::Policies,
-            F::PolicyMappings,
-            F::PolicyConstraints,
-            F::InhibitAnyPolicy,
-            F::CrlDp,
-            F::Aia,
-            F::Other,
-        ],
+        VERSION_AND_EXTENSIONS,
     ),
     on("pki.serial.too-long", L, L, &[F::Serial]),
     on("pki.serial.non-positive", L, L, &[F::Serial]),
@@ -1145,11 +1135,22 @@ mod chain_tests {
                 .leaf_names
                 .iter()
                 .map(|n| n.general_name())
+                .chain(
+                    case.graph
+                        .leaf_uri
+                        .iter()
+                        .map(|uri| crate::pki::GeneralName::Uri(uri.clone())),
+                )
                 .collect();
-            let want = crate::pki::SubjectAltName { names }
-                .to_extension(false)
-                .to_node();
-            if san.map(|(n, _)| n.clone()) != want.ok() {
+            let want = (!names.is_empty())
+                .then(|| {
+                    crate::pki::SubjectAltName { names }
+                        .to_extension(false)
+                        .to_node()
+                        .ok()
+                })
+                .flatten();
+            if san.map(|(n, _)| n.clone()) != want {
                 return Err("leaf subjectAltName".into());
             }
             return Ok(());
@@ -1334,6 +1335,7 @@ mod chain_tests {
                 leaf: edge == case.graph.leaf,
                 ca: edge != case.graph.leaf,
                 depth: Some(1),
+                names: crate::pki::chain_context::LeafKinds { dns: true },
             };
             let defects = &case.graph.edges[edge].defects;
             let at = format!("seed {seed} {violation:?}: {:?} {defects:?}", case.expected);
