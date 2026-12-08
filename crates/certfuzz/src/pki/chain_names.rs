@@ -792,4 +792,54 @@ mod tests {
         constrain(&mut edges[2], vec![GeneralName::dns("example.net")], vec![]);
         assert_eq!(blocks(&edges), [PERMITTED], "outside the upper CA's");
     }
+
+    #[test]
+    fn matching_edge_cases_follow_rfc_5280_4_2_1_10() {
+        // A leading-dot base names the subdomains, not the domain itself.
+        assert!(!within(&email(".example.com"), &email("a@example.com")));
+        assert!(within(&email(".example.com"), &email("a@x.example.com")));
+        assert!(!within(&uri(".example.com"), &uri("https://example.com/")));
+        assert!(within(&uri(".example.com"), &uri("https://x.example.com/")));
+        // The host part of a mailbox is compared, not its suffix.
+        assert!(!within(&email("a@example.com"), &email("a@example.org")));
+        assert!(within(&email("a@example.com"), &email("a@EXAMPLE.com")));
+        assert!(!within(&uri(".example.com"), &uri("https://.example.com/")));
+        assert!(within(&email("example.com"), &email("a@b@example.com")));
+        // An address of another length is not within a range.
+        let range = ip(&[10, 0, 0, 0], 8);
+        assert!(within(&range, &NameValue::Ip(vec![10, 1, 2, 3])));
+        assert!(!within(&range, &NameValue::Ip(vec![10, 1, 2, 3, 4])));
+        assert!(!within(&range, &NameValue::Ip(vec![10, 1])));
+        // An IP literal host and the last `@` of the authority.
+        assert!(uri_host(b"https://[::1]/").is_none());
+        assert_eq!(
+            uri_host(b"https://a@b@host.test:80/"),
+            Some(&b"host.test"[..])
+        );
+    }
+
+    #[test]
+    fn an_empty_subject_is_no_directory_name_and_a_multi_valued_rdn_is_unordered() {
+        // OpenSSL and BoringSSL skip an empty subject, so a permitted
+        // directoryName subtree has nothing to stop.
+        let mut edges = path(1);
+        edges[0].parts.tbs.subject = Name(vec![]).to_node();
+        let base = Name(vec![Rdn::single(Attribute::new(
+            oid::ORGANIZATION_NAME,
+            "acme",
+        ))]);
+        let subtree = GeneralName::Directory(base);
+        constrain(&mut edges[1], vec![subtree], vec![]);
+        assert!(blocks(&edges).is_empty());
+        // The attributes of one RDN compare as a set.
+        fn multi(a: (&'static [u64], &str), b: (&'static [u64], &str)) -> DnKey {
+            let rdn = Rdn::new(vec![Attribute::new(a.0, a.1), Attribute::new(b.0, b.1)])
+                .expect("attributes");
+            dn_key(&Name(vec![rdn]).to_node()).expect("a name")
+        }
+        assert_eq!(
+            multi((oid::ORGANIZATION_NAME, "a"), (oid::COMMON_NAME, "b")),
+            multi((oid::COMMON_NAME, "b"), (oid::ORGANIZATION_NAME, "a")),
+        );
+    }
 }

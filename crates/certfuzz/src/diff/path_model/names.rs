@@ -392,4 +392,32 @@ mod tests {
         assert!(!boringssl().judge(&none, 2).refused);
         assert!(!openssl().judge(&with_cn, 2).refused);
     }
+
+    #[test]
+    fn bouncy_castle_leaves_the_constraints_of_the_anchor_out() {
+        let dns = only(true, false, false, false, false);
+        let mut at_anchor = pair(dns, dns, true);
+        at_anchor.holder = 2;
+        let bc = NameRules::of("bc", Family::Bc, &caps(&ALL));
+        assert!(!bc.judge(&scan(vec![at_anchor]), 2).refused);
+    }
+
+    #[test]
+    fn the_without_san_refusal_needs_the_leaf_to_meet_constraints_and_is_no_deviation_when_rfc_refuses()
+     {
+        let dns = only(true, false, false, false, false);
+        // Constraints met by a certificate that is not the leaf only.
+        let mut above = pair(dns, NameKinds::default(), false);
+        above.below = 1;
+        let mut with_cn = scan(vec![above]);
+        with_cn.leaf_cn_without_san = true;
+        assert!(!boringssl().judge(&with_cn, 2).refused);
+        // RFC 5280 refuses the path too: the text is the library's, the
+        // verdict is no deviation.
+        let mut blocked = scan(vec![pair(dns, NameKinds::default(), true)]);
+        blocked.leaf_cn_without_san = true;
+        let verdict = boringssl().judge(&blocked, 2);
+        assert!(verdict.refused && verdict.texts == [BORING_WITHOUT_SAN]);
+        assert!(verdict.causes.is_empty());
+    }
 }
