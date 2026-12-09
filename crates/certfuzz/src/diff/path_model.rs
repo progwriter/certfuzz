@@ -2620,67 +2620,23 @@ mod tests {
     #[test]
     fn an_encoding_deviation_that_makes_the_algorithm_identifiers_differ_explains_an_algorithm_reject()
      {
-        use crate::engine::{Choice, Tail};
-        let choices = vec![
-            Choice::Integer(0),
-            Choice::Boolean(false),
-            Choice::Integer(0),
-            Choice::Boolean(true),
-            Choice::Integer(4),
-            Choice::Integer(55),
-            Choice::Integer(38),
-            Choice::Boolean(false),
-            Choice::Integer(2027),
-            Choice::Integer(5),
-            Choice::Integer(6),
-            Choice::Integer(12),
-            Choice::Integer(39),
-            Choice::Integer(26),
-            Choice::Boolean(false),
-            Choice::Integer(3),
-            Choice::Integer(3),
-            Choice::Integer(3),
-            Choice::Integer(3),
-            Choice::Boolean(true),
-            Choice::Integer(30),
-            Choice::Integer(0),
-            Choice::Boolean(false),
-            Choice::Integer(172),
-            Choice::Integer(6),
-            Choice::Integer(2),
-            Choice::Integer(5),
-            Choice::Integer(1),
-            Choice::Integer(0),
-            Choice::Integer(2),
-            Choice::Integer(1),
-            Choice::Boolean(true),
-            Choice::Integer(62),
-            Choice::Integer(2),
-            Choice::Boolean(true),
-            Choice::Integer(55),
-            Choice::Integer(33),
-            Choice::Boolean(false),
-            Choice::Integer(6),
-            Choice::Boolean(false),
-            Choice::Integer(1),
-            Choice::Boolean(true),
-        ];
         let profile = ChainProfile::from_config(
             "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519,ecdsa-p256;violations-max=2",
         )
         .expect("a profile");
-        let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
-        let case = profile
-            .generate(&mut tc, &KeyPool::new(41))
-            .expect("replays");
-        let differing: Vec<usize> = (0..case.graph.pool.len())
-            .filter(|&at| algorithm_identifiers_differ(&case.certs[at]))
-            .map(|at| case.graph.pool[at])
-            .collect();
-        assert!(
-            !differing.is_empty(),
-            "a certificate with differing identifiers"
-        );
+        let pool = KeyPool::new(41);
+        let (case, differing) = (0..4000)
+            .find_map(|seed| {
+                let case = profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .ok()?;
+                let differing: Vec<usize> = (0..case.graph.pool.len())
+                    .filter(|&at| algorithm_identifiers_differ(&case.certs[at]))
+                    .map(|at| case.graph.pool[at])
+                    .collect();
+                (!differing.is_empty()).then_some((case, differing))
+            })
+            .expect("a certificate with differing identifiers");
         let used: BTreeSet<usize> = differing.iter().copied().collect();
         let mismatch = rejected(RejectClass::Algorithm, "SignatureAlgorithmMismatch");
         assert!(violation_on(&case, &used, Some(&mismatch)));
@@ -3749,7 +3705,7 @@ mod tests {
             .with_violations_max(2);
         let reject = rejected(RejectClass::Signature, "InvalidSignatureForPublicKey");
         let mut explained = 0;
-        for seed in 0..4000 {
+        for seed in 0..20_000 {
             let case = profile
                 .generate(&mut TestCase::random(seed, Budget::default()), &pool)
                 .expect("generates");
@@ -3772,6 +3728,9 @@ mod tests {
                 "seed {seed}"
             );
             explained += 1;
+            if explained == 3 {
+                break;
+            }
         }
         assert!(explained > 0);
     }

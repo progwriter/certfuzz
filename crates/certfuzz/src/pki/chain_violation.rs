@@ -319,6 +319,7 @@ static USES: &[ChainUse] = &[
     on("pki.serial.too-long", L, L, &[F::Serial]),
     on("pki.serial.non-positive", L, L, &[F::Serial]),
     on("pki.serial.zero", L, L, &[F::Serial]),
+    on("pki.serial.sign-octet-at-limit", L, L, &[F::Serial]),
     // The model reads the validity back from the certificate, a UTCTime
     // year as RFC 5280 4.1.2.5.1 reads it.
     on("pki.time.utc-after-2049", L, L, &[F::Validity]),
@@ -546,6 +547,8 @@ static USES: &[ChainUse] = &[
         &[F::BasicConstraints, F::InhibitAnyPolicy, F::SubjectKeyId],
     ),
     on("pki.crl-dp.empty", L, L, &[F::CrlDp]),
+    on("pki.crl-dp.relative-name", L, L, &[F::CrlDp]),
+    on("pki.crl-dp.reasons-present", L, L, &[F::CrlDp]),
     on("pki.crl-dp.empty-point", L, L, &[F::CrlDp]),
     on("pki.crl-dp.empty-general-names", L, L, &[F::CrlDp]),
     on(
@@ -995,7 +998,7 @@ mod tests {
     /// Entries of increment 5 of milestone M16, which are drawn on single
     /// certificates only: their use on chain edges (what each does to
     /// reachability) is increments 7 to 9.
-    const SINGLE_CERTIFICATE_ONLY: [&str; 22] = [
+    const SINGLE_CERTIFICATE_ONLY: [&str; 19] = [
         "pki.basic-constraints.pathlen-negative",
         "pki.name.empty-subject-ca",
         "pki.name.country-syntax",
@@ -1005,7 +1008,6 @@ mod tests {
         "pki.san.dns-space",
         "pki.san.uri-relative",
         "pki.version.unknown",
-        "pki.serial.sign-octet-at-limit",
         "pki.validity.reversed",
         "pki.algorithm.rsa-null-absent",
         "pki.algorithm.ecdsa-params-present",
@@ -1016,8 +1018,6 @@ mod tests {
         "pki.subject-directory-attributes.critical",
         "pki.subject-info-access.critical",
         "pki.ext-key-usage.critical-with-any",
-        "pki.crl-dp.relative-name",
-        "pki.crl-dp.reasons-present",
     ];
 
     #[test]
