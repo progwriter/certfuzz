@@ -820,7 +820,8 @@ pub(super) fn apply_to_parts(
 
 /// What the model reads of a certificate that [`apply_br`] checks an entry
 /// leaves as it was: the names, the keys, the algorithm, and the extensions
-/// that path validation or the peer name read, bar a basicConstraints that
+/// that path validation or the peer name read, the version (a version 1
+/// certificate has no extensions to read), bar a basicConstraints that
 /// keeps its cA and a validity, which are read back.
 fn model_reads(before: &CertParts, after: &CertParts) -> bool {
     use super::tbs_view::{ca_asserted, find_extension};
@@ -829,7 +830,8 @@ fn model_reads(before: &CertParts, after: &CertParts) -> bool {
         find_extension(&a.extensions, arcs).map(|(e, c)| (e.clone(), c))
             == find_extension(&b.extensions, arcs).map(|(e, c)| (e.clone(), c))
     };
-    a.subject == b.subject
+    a.version == b.version
+        && a.subject == b.subject
         && a.issuer == b.issuer
         && a.spki == b.spki
         && a.signature == b.signature
@@ -1234,7 +1236,7 @@ mod chain_tests {
             for (edge, violation) in applied(&case) {
                 let labels = labels_of(&case, edge);
                 let at = format!("seed {seed} edge {edge} {violation:?}");
-                assert!(!case.graph.is_anchor(edge), "{at}");
+                assert!(!case.graph.is_anchor(edge) || violation.is_v1(), "{at}");
                 let graph_edge = &case.graph.edges[edge];
                 match violation {
                     CertViolation::Entry(index) => {
@@ -1588,6 +1590,10 @@ mod chain_tests {
             let [(edge, violation)] = applied(&case)[..] else {
                 continue;
             };
+            // An anchor is not path-checked (RFC 5280 6.1.1).
+            if case.graph.is_anchor(edge) {
+                continue;
+            }
             // The same case without the violation: nothing is drawn after
             // the violations but by them.
             let mut tc = TestCase::replay(case.choices.clone(), Tail::Simplest, Budget::default());
