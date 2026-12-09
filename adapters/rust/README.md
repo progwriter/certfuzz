@@ -77,7 +77,8 @@ policy extension, each library's name constraints (BoringSSL's refusal of an iPA
 webpki's refusal of directoryName, URI and email subtrees and of a self-issued certificate's names, the anchor's
 constraints, which every library but BC applies; generated chains put validity, CA-ness and name-constraint defects on
 an anchor's certificate, which RFC 5280 6.1.1 does not validate, and reach the anchor classes), OpenSSL's reading of
-policyMappings only with certificatePolicies, a leaf that is an anchor, BC's signatures over the DER re-encoding of each
+policyMappings only with certificatePolicies, a leaf that is an anchor (an extra of generated chains: BoringSSL
+trusts it at once, the others build above it, which the model leaves undetermined), BC's signatures over the DER re-encoding of each
 TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory, the OpenSSL family's reading of a
 self-issued certificate without an AKI as self-signed, and the self-issued certificates of a key rollover that
 the OpenSSL family counts against a depth limit and webpki against a depth limit and a pathLenConstraint, where RFC

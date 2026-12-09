@@ -98,6 +98,9 @@ fn differential() -> Differential<Box<dyn Driver>> {
 struct Model {
     predicted: BTreeMap<String, (u64, u64)>,
     wrong: Vec<String>,
+    /// Verdicts the models of the libraries that build above a leaf that
+    /// is an anchor leave undetermined by design (`LeafIsAnchor`).
+    leaf_anchor: u64,
 }
 
 fn run(
@@ -127,6 +130,7 @@ fn run(
             .map(|at| u32::try_from(at).expect("fits"))
             .collect();
         let has_violations = case.graph.edges.iter().any(|e| !e.violations.is_empty());
+        let leaf_anchor = case.graph.is_anchor(case.graph.leaf);
         let mut without = case.clone();
         without.intermediates.retain(|at| !violated.contains(at));
         without.anchors.retain(|at| !violated.contains(at));
@@ -162,6 +166,7 @@ fn run(
                 Some(predicted) if predicted == accepted => entry.0 += 1,
                 Some(_) if has_violations && violation_explains() => {}
                 None if has_violations => {}
+                None if leaf_anchor => model.leaf_anchor += 1,
                 Some(_) => model.wrong.push(format!(
                     "{name}: {} choices {:?}: {}",
                     case.profile,
@@ -218,6 +223,9 @@ fn check(name: &str, report: &PathReport, model: &Model) {
             "{name}: {target}: {unknown} of {} not told",
             predicted + unknown
         );
+    }
+    if name.starts_with("chain") {
+        assert!(model.leaf_anchor > 0, "{name}: no leaf anchor");
     }
     assert_eq!(report.crashes().count(), 0, "{name}: crashes");
     assert_eq!(

@@ -407,6 +407,7 @@ pub const EXCLUDED: &[(&str, &str)] = &[
     ("pki.chain.alternate-root", CHAIN_GRAPH_LABEL),
     ("pki.chain.bridge", CHAIN_GRAPH_LABEL),
     ("pki.chain.self-issued", CHAIN_GRAPH_LABEL),
+    ("pki.chain.leaf-as-anchor", CHAIN_GRAPH_LABEL),
     ("pki.chain.ambiguous-issuer", CHAIN_GRAPH_LABEL),
     ("pki.chain.aki-mismatch", CHAIN_GRAPH_LABEL),
     ("pki.chain.aki-names-decoy", CHAIN_GRAPH_LABEL),

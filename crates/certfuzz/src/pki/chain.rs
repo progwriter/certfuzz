@@ -2825,7 +2825,9 @@ print('OK', len(ders))
             }
             assert!(case.anchors.is_sorted() && case.intermediates.is_sorted());
             assert_eq!(
-                case.intermediates.len() + case.anchors.len() + 1,
+                case.intermediates.len()
+                    + case.anchors.len()
+                    + usize::from(!case.anchors.contains(&case.leaf)),
                 case.certs.len()
             );
             if let Expectation::Reachable(path) = &case.expected {

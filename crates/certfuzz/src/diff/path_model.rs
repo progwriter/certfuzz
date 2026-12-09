@@ -3574,7 +3574,9 @@ mod tests {
     fn a_generated_rollover_below_constraints_is_a_webpki_name_cause() {
         let case = find(4, 3, 4, |c| {
             labelled(c, "pki.chain.self-issued")
+                && !c.graph.is_anchor(c.graph.leaf)
                 && reachable(c)
+                && webpki().predicts_accept(c) == Some(false)
                 && webpki_search(c)
                     .name_causes
                     .contains(&PathClass::NameConstraintsSelfIssued)
@@ -3822,6 +3824,16 @@ mod tests {
         let mut on_leaf = later;
         require_explicit_policy(&mut on_leaf.graph.edges[leaf], 0);
         assert_eq!(boringssl().predicts_accept(&on_leaf), Some(false));
+    }
+
+    #[test]
+    fn a_generated_leaf_anchor_is_undetermined_for_a_library_that_builds_above_it() {
+        let case = find(3, 0, 3, |c| {
+            c.graph.extras.contains(&crate::pki::Extra::LeafAnchor)
+                && matches!(c.expected, Expectation::Reachable(_))
+        });
+        assert_eq!(openssl().predicts_accept(&case), None);
+        assert_eq!(boringssl().predicts_accept(&case), Some(true));
     }
 
     #[test]

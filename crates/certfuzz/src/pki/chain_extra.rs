@@ -139,6 +139,20 @@ pub(super) const SELF_ISSUED: Label = Label {
     visibility: Visibility::Schema,
 };
 
+/// The leaf's own certificate as a trust anchor (6.1.1 (d): trust anchor
+/// information is a name and a key, which a certificate for an end entity
+/// has as well; 6: any certificate may be chosen as the anchor), a path of
+/// one certificate.
+pub(super) const LEAF_AS_ANCHOR: Label = Label {
+    id: "pki.chain.leaf-as-anchor",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.1",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 /// An edit of a chain's graph, with the entities and edges it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extra {
@@ -212,11 +226,14 @@ pub enum Extra {
         /// The CA with the new key.
         new: EntityId,
     },
+    /// The leaf's certificate is a trust anchor, and a chain of one
+    /// certificate.
+    LeafAnchor,
 }
 
 impl Extra {
     /// The number of kinds of extra, the range of the kind a draw picks.
-    pub(super) const KINDS: u64 = 8;
+    pub(super) const KINDS: u64 = 9;
 
     /// The label of the certificates the extra adds or changes.
     pub fn label(self) -> Label {
@@ -229,6 +246,7 @@ impl Extra {
             Self::Loop { .. } => LOOP,
             Self::Bridge { .. } => BRIDGE,
             Self::SelfIssued { .. } => SELF_ISSUED,
+            Self::LeafAnchor => LEAF_AS_ANCHOR,
         }
     }
 }
@@ -460,6 +478,16 @@ fn add_extra(topology: &mut Topology, kind: u64, a: usize, b: usize) -> Option<O
             topology.links.push(Link::new(of, new, extra));
             Some(extra)
         }
+        8 => {
+            if topology.is_anchor(topology.leaf) {
+                return Some(None);
+            }
+            topology.anchors.push(Anchor::Certificate(topology.leaf));
+            let extra = Extra::LeafAnchor;
+            let leaf = topology.leaf;
+            topology.links.get_mut(leaf)?.extras.push(extra);
+            Some(extra)
+        }
         _ => {
             let targets = with_role(&[Role::Root, Role::Ca]);
             let Some(to) = pick(&targets, a) else {
@@ -612,6 +640,7 @@ mod tests {
             Extra::Loop { .. } => 5,
             Extra::Bridge { .. } => 6,
             Extra::SelfIssued { .. } => 7,
+            Extra::LeafAnchor => 8,
         }
     }
 
@@ -662,7 +691,7 @@ mod tests {
         //#    certification path.
         let pool = KeyPool::new(21);
         let profile = profile().with_extras_max(3);
-        let ambiguous = [false, false, true, true, true, true, true, true];
+        let ambiguous = [false, false, true, true, true, true, true, true, false];
         for wanted in 0..Extra::KINDS {
             let case = shrunk(&profile, &pool, |c| {
                 c.graph.extras.iter().any(|e| kind(e) == wanted)
@@ -688,6 +717,19 @@ mod tests {
     }
 
     #[test]
+    fn a_leaf_that_is_an_anchor_is_a_path_of_one_certificate() {
+        let pool = KeyPool::new(24);
+        let profile = profile().with_extras_max(1);
+        let case = shrunk(&profile, &pool, |c| {
+            matches!(c.graph.extras[..], [Extra::LeafAnchor])
+        });
+        assert!(case.graph.is_anchor(case.graph.leaf));
+        assert!(has_label(&case, LEAF_AS_ANCHOR.id));
+        assert_eq!(case.expected, Expectation::Reachable(vec![case.leaf]));
+        assert!(case.anchors.contains(&case.leaf));
+    }
+
+    #[test]
     fn a_graph_without_defects_is_reachable_through_any_extras() {
         let pool = KeyPool::new(22);
         let profile = profile().with_extras_max(EXTRAS_LIMIT);
@@ -703,11 +745,11 @@ mod tests {
             };
             assert_eq!(path.first(), Some(&case.leaf));
             assert!(case.anchors.contains(path.last().expect("a path")));
-            for middle in &path[1..path.len() - 1] {
+            for middle in path.iter().skip(1).take(path.len().saturating_sub(2)) {
                 assert!(case.intermediates.contains(middle), "seed {seed}");
             }
         }
-        assert_eq!(kinds.len(), 8, "{kinds:?}");
+        assert_eq!(kinds.len(), 9, "{kinds:?}");
     }
 
     #[test]

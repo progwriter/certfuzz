@@ -110,7 +110,7 @@ pub fn exercised_features(case: &PathCase) -> BTreeSet<Feature> {
         .graph
         .anchors
         .iter()
-        .filter(|anchor| matches!(anchor, Anchor::Certificate(_)))
+        .filter(|anchor| matches!(anchor, Anchor::Certificate(e) if *e != case.graph.leaf))
         .map(|_| Feature::CaCertAsAnchor);
     let labelled = |id: &str| case.labels.iter().flatten().any(|label| label.id == id);
     let ambiguous = labelled(AMBIGUOUS_ISSUER).then_some(Feature::BacktrackingPathBuilder);

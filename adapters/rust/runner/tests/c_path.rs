@@ -287,6 +287,11 @@ fn the_path_declaration_follows_each_librarys_source() {
 
 // ---- Generated chains ----
 
+/// Whether the leaf of `case` is a trust anchor.
+fn leaf_anchor(case: &PathCase) -> bool {
+    case.graph.is_anchor(case.graph.leaf)
+}
+
 /// Whether a certificate of an anchor of `case` has a defect.
 fn anchor_defects(case: &PathCase) -> bool {
     case.graph
@@ -302,6 +307,8 @@ struct Tally {
     agreed: usize,
     plain: usize,
     plain_agreed: usize,
+    /// Leaf-anchor cases the model leaves undetermined.
+    undetermined: usize,
     /// Disagreements by kind.
     differ: BTreeMap<String, usize>,
 }
@@ -326,12 +333,17 @@ fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
             let expected = reachable(case);
             // RFC 5280 6.1.1 does not validate an anchor's certificate,
             // which some libraries do: their model gives the answer.
-            if anchor_defects(case)
-                && TargetModel::of(driver.handshake()).predicts_accept(case)
-                    == Some(answer.accepted())
-            {
+            let model = TargetModel::of(driver.handshake()).predicts_accept(case);
+            if (anchor_defects(case) || leaf_anchor(case)) && model == Some(answer.accepted()) {
                 t.agreed += 1;
                 t.plain_agreed += usize::from(!greedy);
+                continue;
+            }
+            // The libraries that build above a leaf that is an anchor
+            // are undetermined (`ModelUndetermined(LeafIsAnchor)`):
+            // counted apart, not held to the expectation.
+            if leaf_anchor(case) && model.is_none() {
+                t.undetermined += 1;
                 continue;
             }
             if expected.is_some() == answer.accepted() {
@@ -373,9 +385,10 @@ fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
 fn generated_chains_agree_with_the_expectation_but_for_greedy_choices() {
     for (lib, t) in tallies(1000) {
         eprintln!(
-            "{lib}: {} of {} agree; without an ambiguous issuer {} of {}",
-            t.agreed, t.cases, t.plain_agreed, t.plain
+            "{lib}: {} of {} agree; without an ambiguous issuer {} of {}; {} undetermined",
+            t.agreed, t.cases, t.plain_agreed, t.plain, t.undetermined
         );
+        assert!(t.undetermined > 0 || lib == "boringssl", "{lib}");
         for (kind, n) in &t.differ {
             eprintln!("  {n:4} {kind}");
             assert!(
@@ -1247,7 +1260,7 @@ fn a_defect_on_an_anchor_is_answered_as_its_model_says() {
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| !e.defects.is_empty());
-            anchor_defects(case) && defects.all(|(e, _)| on_anchor(e))
+            !leaf_anchor(case) && anchor_defects(case) && defects.all(|(e, _)| on_anchor(e))
         })
         .collect();
     assert!(cases.len() > 20, "{}", cases.len());
