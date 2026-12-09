@@ -3566,6 +3566,23 @@ mod tests {
         );
     }
 
+    /// A key rollover below a CA with name constraints is exempt under
+    /// RFC 5280 6.1.3 (b), (c) and refused by webpki, which applies them
+    /// to a self-issued certificate: generated chains reach
+    /// `NameConstraintsSelfIssued`.
+    #[test]
+    fn a_generated_rollover_below_constraints_is_a_webpki_name_cause() {
+        let case = find(4, 3, 4, |c| {
+            labelled(c, "pki.chain.self-issued")
+                && reachable(c)
+                && webpki_search(c)
+                    .name_causes
+                    .contains(&PathClass::NameConstraintsSelfIssued)
+        });
+        assert_eq!(webpki().predicts_accept(&case), Some(false));
+        assert!(case.graph.reachable(&case.context).is_ok());
+    }
+
     /// Generated chains put validity defects on the anchor's certificate,
     /// which RFC 5280 6.1.1 does not validate: a target that checks its
     /// anchors refuses them, webpki does not.
