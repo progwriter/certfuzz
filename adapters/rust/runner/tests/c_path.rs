@@ -24,7 +24,7 @@ use certfuzz::pki::generate::sign_parts;
 use certfuzz::pki::{
     AkiMode, AuthorityKeyIdentifier, BetterTlsCase, CertificatePolicies, ChainProfile, Curve,
     EdgeDefect, Expectation, Extension, GeneralName, InvalidReason, KeyKind, KeyPool, PathCase,
-    PolicyInformation, Role, Serial, TrustGraph, bettertls_cases,
+    PolicyInformation, Role, Serial, TrustGraph, Version, bettertls_cases,
 };
 use certfuzz_adapter::{
     Feature, Op, Outcome, PathContext, PathRequirements, PeerName, PolicyInput, Purpose, Reject,
@@ -342,6 +342,10 @@ fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
             // The libraries that build above a leaf that is an anchor
             // are undetermined (`ModelUndetermined(LeafIsAnchor)`):
             // counted apart, not held to the expectation.
+            assert!(
+                model.is_some() || !leaf_anchor(case) || lib != "boringssl",
+                "{lib}: a leaf anchor is BoringSSL's model to say"
+            );
             if leaf_anchor(case) && model.is_none() {
                 t.undetermined += 1;
                 continue;
@@ -1266,19 +1270,238 @@ fn a_defect_on_an_anchor_is_answered_as_its_model_says() {
     assert!(cases.len() > 20, "{}", cases.len());
     each_lib(|lib, driver| {
         let model = TargetModel::of(driver.handshake());
-        let mut refused = 0;
+        let (mut refused, mut determined) = (0, 0);
         for case in &cases {
             let answer = ask(driver, case);
+            // Two anchors that match the leaf's issuer, one without a
+            // subjectKeyIdentifier to compare, leave the model undetermined.
+            let Some(accept) = model.predicts_accept(case) else {
+                continue;
+            };
+            determined += 1;
             assert_eq!(
-                Some(answer.accepted()),
-                model.predicts_accept(case),
+                accept,
+                answer.accepted(),
                 "{lib}: {answer:?} {:?} {case:?}",
                 ids(case)
             );
             refused += usize::from(reachable(case).is_some() && !answer.accepted());
         }
-        eprintln!("{lib}: {refused} of {} refused", cases.len());
+        eprintln!("{lib}: {refused} of {determined} determined refused");
+        assert!(determined > 20, "{lib}: {determined}");
         assert!(refused > 0, "{lib}");
+    });
+}
+
+/// The cases of the seeds of the profile with violations that `keep` keeps
+/// (a seed whose violation leaves no label is rejected), with one violation
+/// at most: the model of a case with several is the classifier's to leave
+/// undetermined, not these tests'.
+fn violated_cases(seeds: u64, keep: impl Fn(&PathCase) -> bool) -> Vec<PathCase> {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = ChainProfile::from_config(&format!("{};violations-max=3", profile().config()))
+        .expect("a profile");
+    (0..seeds)
+        .filter_map(|seed| {
+            profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .ok()
+        })
+        .filter(|case| {
+            case.graph
+                .edges
+                .iter()
+                .map(|e| e.violations.len())
+                .sum::<usize>()
+                <= 1
+                && keep(case)
+        })
+        .collect()
+}
+
+/// Whether `edge` is self-issued by name and signed by another key, as a
+/// key rollover is.
+fn is_rollover(edge: &certfuzz::pki::Edge) -> bool {
+    edge.issuer != edge.subject && edge.parts.tbs.subject == edge.parts.tbs.issuer
+}
+
+/// Each library's answers to `cases` are its model's; `rule` says which
+/// libraries have the rule under test, and for those at least one answer
+/// differs from the generator's expectation, so the model's rule is what
+/// the answers pin.
+fn answered_as_the_model_says(cases: &[PathCase], rule: impl Fn(&str) -> bool) {
+    assert!(cases.len() > 3, "{}", cases.len());
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        let (mut differing, mut determined) = (0, 0);
+        for case in cases {
+            let answer = ask(driver, case);
+            // Several matching anchors leave the model undetermined.
+            let Some(accept) = model.predicts_accept(case) else {
+                continue;
+            };
+            determined += 1;
+            assert_eq!(
+                accept,
+                answer.accepted(),
+                "{lib}: {answer:?} {:?} {case:?}",
+                ids(case)
+            );
+            differing += usize::from(reachable(case).is_some() != answer.accepted());
+        }
+        eprintln!("{lib}: {differing} of {determined} differ from the expectation");
+        assert!(determined > 3, "{lib}: {determined}");
+        assert!(!rule(lib) || differing > 0, "{lib}");
+    });
+}
+
+/// A key rollover on the path with a depth limit of the intermediates that
+/// are not self-issued: RFC 5280 6.1.4 (l) counts no more, the libraries
+/// count the rollover too and refuse, and the model says so (`DepthRule`).
+#[test]
+fn a_rollover_under_a_depth_limit_is_answered_as_its_model_says() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile();
+    let cases: Vec<PathCase> = (0..6000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .filter_map(|mut case| {
+            let path = reachable(&case)?;
+            if leaf_anchor(&case) || anchor_defects(&case) || case.context.policy.is_some() {
+                return None;
+            }
+            let inner: Vec<usize> = path
+                .get(1..path.len() - 1)?
+                .iter()
+                .map(|&at| case.graph.pool[usize::try_from(at).expect("an index")])
+                .collect();
+            let plain = inner
+                .iter()
+                .filter(|&&e| {
+                    case.graph.edges[e].parts.tbs.subject != case.graph.edges[e].parts.tbs.issuer
+                })
+                .count();
+            if plain == inner.len() {
+                return None;
+            }
+            case.context.max_depth = Some(u8::try_from(plain).expect("small"));
+            Some(case)
+        })
+        .collect();
+    answered_as_the_model_says(&cases, |_| true);
+}
+
+/// A rollover without a subjectKeyIdentifier, or without an
+/// authorityKeyIdentifier on its child: the OpenSSL family marks a
+/// certificate self-signed by its names (EXFLAG_SS), comparing the
+/// identifiers only when both exist, and ends the chain there; the model
+/// says so (`SelfSignedByNames`).
+#[test]
+fn a_rollover_without_key_identifiers_is_answered_as_its_model_says() {
+    let without_ski = |case: &PathCase| {
+        case.graph
+            .edges
+            .iter()
+            .any(|e| is_rollover(e) && !e.has_subject_key_identifier())
+    };
+    let without_aki = |case: &PathCase| {
+        case.graph
+            .edges
+            .iter()
+            .any(|e| is_rollover(e) && e.aki == AkiMode::Absent)
+    };
+    for missing in [&without_ski as &dyn Fn(&PathCase) -> bool, &without_aki] {
+        // Not with a version 1 certificate in the pool: a self-signed
+        // looking decoy without extensions ahead of the rollover is picked
+        // differently by the model (the version 1 tests hold those).
+        let cases = violated_cases(30000, |case| {
+            missing(case)
+                && !leaf_anchor(case)
+                && !anchor_defects(case)
+                && case
+                    .graph
+                    .edges
+                    .iter()
+                    .all(|e| !matches!(e.parts.tbs.version, Version::V1 | Version::V1Explicit))
+        });
+        answered_as_the_model_says(&cases, |_| false);
+    }
+}
+
+/// A self-signed version 1 anchor, which has no basicConstraints: the
+/// OpenSSL family takes it as a CA (V1_ROOT), so a library that checks the
+/// CA-ness of its anchors still accepts it.
+#[test]
+fn a_version_1_anchor_is_answered_as_its_model_says() {
+    let v1_anchor = |case: &PathCase| {
+        case.graph.anchors.iter().any(|a| {
+            let e = &case.graph.edges[a.edge()];
+            e.issuer == e.subject
+                && matches!(e.parts.tbs.version, Version::V1 | Version::V1Explicit)
+        })
+    };
+    // A violation elsewhere than on the anchor is the classifier's: the
+    // model predicts the path.
+    let cases = violated_cases(12000, |case| {
+        v1_anchor(case)
+            && !leaf_anchor(case)
+            && case.graph.edges.iter().enumerate().all(|(at, e)| {
+                e.violations.is_empty() || case.graph.anchors.iter().any(|a| a.edge() == at)
+            })
+    });
+    assert!(cases.len() > 5, "{}", cases.len());
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        let mut taken = 0;
+        for case in &cases {
+            let answer = ask(driver, case);
+            let Some(accept) = model.predicts_accept(case) else {
+                continue;
+            };
+            assert_eq!(
+                accept,
+                answer.accepted(),
+                "{lib}: {answer:?} {:?} {case:?}",
+                ids(case)
+            );
+            let lacks = case.graph.anchors.iter().any(|a| {
+                case.graph
+                    .edge_blocks(a.edge(), &case.context)
+                    .iter()
+                    .any(|l| l.id == "pki.chain.issuer-no-basic-constraints")
+            });
+            taken += usize::from(lacks && answer.accepted());
+        }
+        eprintln!("{lib}: {taken} of {} taken as a CA", cases.len());
+        assert!(taken > 0, "{lib}");
+    });
+}
+
+/// A leaf that is a trust anchor: BoringSSL trusts it at once and its model
+/// says every answer (the libraries that build above it first are
+/// undetermined).
+#[test]
+fn a_leaf_that_is_an_anchor_is_answered_as_boringssls_model_says() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile();
+    let cases: Vec<PathCase> = (0..3000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .filter(leaf_anchor)
+        .collect();
+    assert!(cases.len() > 5, "{}", cases.len());
+    each_lib(|lib, driver| {
+        if lib != "boringssl" {
+            return;
+        }
+        let model = TargetModel::of(driver.handshake());
+        for case in &cases {
+            let answer = ask(driver, case);
+            assert_eq!(
+                model.predicts_accept(case),
+                Some(answer.accepted()),
+                "{lib}: {answer:?} {:?}",
+                ids(case)
+            );
+        }
     });
 }
 

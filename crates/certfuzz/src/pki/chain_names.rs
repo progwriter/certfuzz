@@ -139,6 +139,11 @@ fn general_name(node: &Node) -> Option<NameValue> {
 }
 
 /// The comparison key of a parsed Name.
+/// Whether two names are the same under RFC 5280 7.1.
+pub(super) fn same_canonical(a: &Node, b: &Node) -> bool {
+    matches!((dn_key(a), dn_key(b)), (Some(a), Some(b)) if a == b)
+}
+
 fn dn_key(name: &Node) -> Option<DnKey> {
     let Body::Constructed(rdns) = &name.body else {
         return None;

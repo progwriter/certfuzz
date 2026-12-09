@@ -187,6 +187,11 @@ pub enum Undetermined {
     /// made over it as received: whether BC's re-encoding gives back the
     /// octets that were signed depends on the deviation.
     ReEncoding,
+    /// Two names are the same under RFC 5280 7.1 but differ in their bytes,
+    /// or a violation changes the keyUsage of a self-issued certificate:
+    /// whether the library takes the certificate for the issuer, or for
+    /// self-signed, is its comparison's and not the model's.
+    NameOrKeyUsageForm,
     /// The target rejected where the model predicts an accept, or for a
     /// reason the model does not give, and a certificate the model's path
     /// builder uses carries a single-certificate violation
@@ -715,6 +720,12 @@ impl TargetModel {
                 .is_some_and(|flavour| bc::within_depth(case, chain, flavour.depth()))
         {
             Explanation::of(vec![PathClass::DepthRule])
+        } else if let Some(classes) = self
+            .bc
+            .and_then(|_| bc::accepting_rules(case, &edges))
+            .filter(|_| !breaks.is_empty())
+        {
+            Explanation::of(classes)
         } else if let Some(graph) = self.policy_view(case, &edges)
             && graph.check_path(&edges, &case.context).is_ok()
         {
@@ -1056,6 +1067,20 @@ impl TargetModel {
             }
         }
         let untrusted: Vec<usize> = case.intermediates.iter().filter_map(edge).collect();
+        if (self.self_signed_by_names && graph.has_canonical_name_variants())
+            || (self.key_cert_sign_in_match
+                && graph.edges.iter().any(|e| {
+                    e.parts.tbs.subject == e.parts.tbs.issuer && e.violation_changes_key_usage()
+                }))
+        {
+            return Prediction {
+                accept: None,
+                causes: vec![PathClass::ModelUndetermined(
+                    Undetermined::NameOrKeyUsageForm,
+                )],
+                reasons: Vec::new(),
+            };
+        }
         let chains = if anchors.contains(&graph.leaf) {
             if !self.trusts_leaf_anchor {
                 return Prediction {
@@ -1194,18 +1219,20 @@ impl TargetModel {
     /// [`PathClass::SelfSignedByNames`].
     fn marks_self_signed(&self, graph: &ChainGraph, edge: usize) -> bool {
         graph.edges.get(edge).is_some_and(|e| {
-            e.issuer == e.subject || (self.self_signed_by_names && Self::by_names(e))
+            e.issuer == e.subject || (self.self_signed_by_names && self.by_names(e))
         })
     }
 
     /// Whether the certificate has equal names and no authorityKeyIdentifier
     /// to say another key signed it, which is how EXFLAG_SS reads it:
     /// X509_check_akid compares the key identifiers only if the certificate
-    /// has a subjectKeyIdentifier.
-    fn by_names(edge: &crate::pki::Edge) -> bool {
+    /// has a subjectKeyIdentifier. AWS-LC and BoringSSL also have it fail
+    /// the keyUsage check (`ku_reject` in v3_purp.c and v3_purp.cc);
+    /// OpenSSL does not (`check_sig_alg_match`).
+    fn by_names(&self, edge: &crate::pki::Edge) -> bool {
         edge.parts.tbs.subject == edge.parts.tbs.issuer
             && (edge.aki == AkiMode::Absent || !edge.has_subject_key_identifier())
-            && !edge.defects.contains(&EdgeDefect::NoKeyCertSign)
+            && !(self.key_cert_sign_in_match && edge.defects.contains(&EdgeDefect::NoKeyCertSign))
     }
 
     /// Whether the builder takes the certificate of `candidate` as a
@@ -1422,9 +1449,29 @@ impl TargetModel {
             .iter()
             .any(|label| match label.id {
                 EXPIRED | NOT_YET_VALID => self.anchor_validity,
-                NOT_CA | NO_BASIC_CONSTRAINTS => self.anchor_basic_constraints,
+                // The OpenSSL family takes a version 1 certificate that it
+                // marks self-signed, which has no extensions, as a CA
+                // (V1_ROOT in check_ca of v3_purp.c), but not under
+                // X509_STRICT, which wants the answer 1.
+                NOT_CA | NO_BASIC_CONSTRAINTS => {
+                    self.anchor_basic_constraints && !self.v1_root(case, anchor)
+                }
                 NO_KEY_CERT_SIGN => self.anchor_basic_constraints && self.key_usage,
                 _ => false,
+            })
+    }
+
+    /// Whether the library takes the anchor `anchor` for a CA although it
+    /// has no basicConstraints: a version 1 certificate it marks
+    /// self-signed, unless strict.
+    fn v1_root(&self, case: &PathCase, anchor: usize) -> bool {
+        !self.strict
+            && self.self_signed_by_names
+            && case.graph.edges.get(anchor).is_some_and(|e| {
+                matches!(
+                    e.parts.tbs.version,
+                    crate::pki::Version::V1 | crate::pki::Version::V1Explicit
+                ) && self.marks_self_signed(&case.graph, anchor)
             })
     }
 
@@ -1762,22 +1809,32 @@ fn webpki_search(case: &PathCase) -> WebpkiSearch {
         })
     };
     // The adapter leaves out an anchor or intermediate webpki cannot
-    // decode, so the search never sees it.
-    let edges = |list: &[u32]| -> Vec<usize> {
+    // decode, or that is not version 3 (`version3` of cert.rs). An anchor
+    // that fails there is read by a parser for version 1 certificates
+    // (`extract_trust_anchor_from_v1_cert_der`), which takes the implicit
+    // encoding if nothing follows the key: an anchor of that kind is kept.
+    let edges = |list: &[u32], anchors: bool| -> Vec<usize> {
         list.iter()
             .filter_map(|&at| {
                 usize::try_from(at)
                     .ok()
                     .and_then(|at| graph.pool.get(at).copied())
             })
-            .filter(|&edge| decodable(edge))
+            .filter(|&edge| {
+                let tbs = &graph.edges[edge].parts.tbs;
+                let bare_v1 = tbs.version == crate::pki::Version::V1
+                    && tbs.extensions.is_empty()
+                    && tbs.issuer_unique_id.is_none()
+                    && tbs.subject_unique_id.is_none();
+                decodable(edge) && (tbs.version == crate::pki::Version::V3 || anchors && bare_v1)
+            })
             .collect()
     };
     let walk = Walk {
         graph,
         context: &case.context,
-        anchors: edges(&case.anchors),
-        intermediates: edges(&case.intermediates),
+        anchors: edges(&case.anchors, true),
+        intermediates: edges(&case.intermediates, false),
     };
     let mut search = WebpkiSearch {
         end: SearchEnd::Exhausted,
@@ -2926,6 +2983,59 @@ mod tests {
         );
     }
 
+    /// The cases of the search below, pinned by their choices so that the
+    /// fast tier covers each error class.
+    #[cfg(feature = "ec")]
+    #[test]
+    fn a_shorter_branchs_error_is_a_reason_of_the_depth_cap() {
+        use crate::engine::{Choice, Tail};
+        let profile = ChainProfile::from_config(
+            "chain;depth-max=8;defects-max=3;extras-max=4;kinds=ecdsa-p256,ecdsa-p384,ecdsa-p521",
+        )
+        .expect("a profile");
+        let pinned = [
+            (
+                RejectClass::Path,
+                "PathLenConstraintViolated",
+                "i2,b1,i0,b1,i0,b1,i2,b1,i1,b1,i1,b1,i1,b1,i2,b0,i1,b0,i2002,i10,i3,i7,i17,i56,b1,i3,i1,i1,i1,b0,i342,i6,i0,i0,i0,i2,i6,i0,i3,i2,i4,i3,i0,i0",
+            ),
+            (
+                RejectClass::Time,
+                "CertExpired",
+                "i0,b1,i0,b1,i1,b1,i1,b1,i0,b1,i1,b1,i1,b1,i0,b1,i2,i2,b1,i5,i40,i20,b1,i5,i51,i21,b1,i3,i12,i9,b1,i4,i22,i8,i2010,i5,i4,i1,i42,i24,b0,i2,i0,i0,i2,b1,i1,i11,b0,i4,i1,i2,i3,i1,i1,i11,i6,i0,i1,i7,i7,i4,i2,i1,i0,i2,i0",
+            ),
+            (
+                RejectClass::Signature,
+                "InvalidSignatureForPublicKey",
+                "i0,b1,i0,b1,i0,b1,i0,b1,i1,b1,i1,b1,i2,b1,i0,b1,i2,i1,b1,i3,i59,i38,b1,i3,i59,i47,b1,i6,i23,i53,b1,i2,i31,i12,i2005,i4,i30,i22,i27,i24,b0,i0,i0,i1,i5,b1,i12,i8,b0,i68,i4,i2,i7,i5,i12,i12,i10,i0,i1,i5,i7,i1,i5,i4,i3,i1,i1,i1",
+            ),
+        ];
+        for (class, detail, choices) in pinned {
+            let choices: Vec<Choice> = choices
+                .split(',')
+                .map(|c| match c.split_at(1) {
+                    ("b", v) => Choice::Boolean(v == "1"),
+                    (_, v) => Choice::Integer(v.parse().expect("an integer")),
+                })
+                .collect();
+            let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+            let case = profile
+                .generate(&mut tc, &KeyPool::new(15_000_000))
+                .expect("replays");
+            assert_eq!(webpki().predicts_accept(&case), Some(false), "{detail}");
+            assert_eq!(
+                webpki().explain_verdict(&case, Some(&rejected(class, detail))),
+                expected(&[PathClass::DepthCap]),
+                "{detail}"
+            );
+            assert_eq!(
+                webpki().explain_verdict(&case, Some(&rejected(RejectClass::Name, "x"))),
+                Explanation::Unexplained,
+                "{detail}"
+            );
+        }
+    }
+
     /// Cases (pool seed 15000000, c8-ec) where webpki rejects a chain
     /// over its cap with the error of a shorter branch, which it ranks
     /// above the cap: each such error is a rule a branch within the cap
@@ -2934,7 +3044,7 @@ mod tests {
     #[cfg(feature = "ec")]
     #[test]
     #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
-    fn a_shorter_branchs_error_is_a_reason_of_the_depth_cap() {
+    fn a_shorter_branchs_error_is_a_reason_of_the_depth_cap_over_seeds() {
         let profile = ChainProfile::from_config(
             "chain;depth-max=8;defects-max=3;extras-max=4;kinds=ecdsa-p256,ecdsa-p384,ecdsa-p521",
         )
@@ -3482,6 +3592,7 @@ mod tests {
         let (mut with_constraints, mut explained_by_names) = (0, 0);
         let (mut critical_leaf, mut critical_other) = (0, 0);
         let mut leaf_anchors = 0;
+        let (mut budgets, mut total) = (0, 0);
         for (depth, defects, extras) in [(4, 2, 2), (8, 3, 4), (8, 0, 8)] {
             let profile = ChainProfile::new(vec![KeyKind::Ed25519])
                 .expect("kinds")
@@ -3499,10 +3610,12 @@ mod tests {
                 {
                     continue;
                 }
+                total += 1;
                 let search = webpki_search(&case);
                 // A budget that runs out ends the search with its error,
                 // which is a refusal whatever the graph says.
                 if let SearchEnd::Budget(_) = search.end {
+                    budgets += 1;
                     assert_eq!(
                         webpki().predicts_accept(&case),
                         Some(false),
@@ -3579,6 +3692,8 @@ mod tests {
                 );
             }
         }
+        eprintln!("{budgets} of {total} cases end in a budget");
+        assert!(budgets * 100 < total, "{budgets} of {total}");
         assert!(with_constraints > 0 && explained_by_names > 0 && leaf_anchors > 0);
         assert!(
             critical_leaf > 0 && critical_other > 0,
@@ -3706,6 +3821,153 @@ mod tests {
         assert_eq!(webpki().predicts_accept(&case), Some(true));
     }
 
+    /// A version 1 self-signed anchor, which has no basicConstraints: the
+    /// OpenSSL family takes it as a CA (V1_ROOT), a target that checks
+    /// anchors and has no such rule refuses it, and webpki leaves it out
+    /// of its search, as it reads only version 3.
+    #[test]
+    fn a_version_1_anchor_is_a_ca_for_the_openssl_family_and_unknown_to_webpki() {
+        let mut case = find(2, 0, 0, |c| {
+            reachable(c)
+                && c.graph.anchors.len() == 1
+                && c.graph.edges[c.graph.anchors[0].edge()].issuer
+                    == c.graph.edges[c.graph.anchors[0].edge()].subject
+        });
+        assert_eq!(webpki().predicts_accept(&case), Some(true));
+        let anchor = case.graph.anchors[0].edge();
+        case.graph.edges[anchor].parts.tbs.version = crate::pki::Version::V1;
+        assert_eq!(webpki().predicts_accept(&case), Some(false));
+        let before = aws_lc().anchor_rejected(&case, anchor);
+        assert!(!before);
+        case.graph.edges[anchor]
+            .defects
+            .push(EdgeDefect::NoBasicConstraints);
+        assert!(!aws_lc().anchor_rejected(&case, anchor));
+        // OpenSSL asks for X509_STRICT, which wants a CA of kind 1: it
+        // refuses the version 1 root the others take.
+        assert!(openssl().anchor_rejected(&case, anchor));
+        // The names mark it self-signed whichever key signed it.
+        let other = (0..case.graph.entities.len())
+            .find(|&e| e != case.graph.edges[anchor].subject)
+            .expect("another entity");
+        case.graph.edges[anchor].issuer = other;
+        case.graph.edges[anchor].parts.tbs.extensions.clear();
+        assert!(!aws_lc().anchor_rejected(&case, anchor));
+        case.graph.edges[anchor].parts.tbs.version = crate::pki::Version::V3;
+        assert!(aws_lc().anchor_rejected(&case, anchor));
+    }
+
+    /// A CA without basicConstraints may be a conforming version 1
+    /// certificate (no version field, no extensions, no unique
+    /// identifiers), so that RFC 5280 6.1.4 (k) is stimulated by one that
+    /// breaks no rule of its encoding: no label of the tree says so, and
+    /// every library refuses the path, webpki because it reads only
+    /// version 3.
+    #[test]
+    fn a_ca_without_basic_constraints_may_be_a_conforming_version_1_certificate() {
+        let version_1 = |c: &PathCase| {
+            c.graph.edges.iter().enumerate().any(|(at, e)| {
+                at != c.graph.leaf
+                    && !c.graph.is_anchor(at)
+                    && e.parts.tbs.version == crate::pki::Version::V1
+                    && e.defects == [EdgeDefect::NoBasicConstraints]
+            })
+        };
+        let case = find(3, 2, 0, |c| version_1(c) && !reachable(c));
+        let edge = case
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.parts.tbs.version == crate::pki::Version::V1 && !e.defects.is_empty())
+            .expect("a version 1 CA");
+        assert!(edge.parts.tbs.extensions.is_empty());
+        assert!(
+            edge.parts.tbs.issuer_unique_id.is_none() && edge.parts.tbs.subject_unique_id.is_none()
+        );
+        assert!(
+            edge.labels.iter().all(|l| {
+                !l.id.starts_with("pki.version") && !l.id.starts_with("pki.unique-id")
+            })
+        );
+        for model in [webpki(), aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&case), Some(false));
+        }
+    }
+
+    /// A name that is the same under RFC 5280 7.1 and differs in its bytes,
+    /// or a violation of the keyUsage of a self-issued certificate: whether
+    /// a library takes it for the issuer, or self-signed, is its
+    /// comparison's, so the greedy models are undetermined.
+    #[test]
+    fn a_name_equal_only_canonically_or_a_key_usage_violation_is_undetermined() {
+        fn upper(node: &mut crate::asn1::Node) {
+            match &mut node.body {
+                crate::asn1::Body::Primitive(octets) => octets.make_ascii_uppercase(),
+                crate::asn1::Body::Constructed(children) => children.iter_mut().for_each(upper),
+                crate::asn1::Body::Raw(_) => {}
+            }
+        }
+        let case = find(3, 0, 4, |c| {
+            self_issued(c)
+                && reachable(c)
+                && c.graph
+                    .edges
+                    .iter()
+                    .any(|e| e.parts.tbs.subject == e.parts.tbs.issuer && e.issuer != e.subject)
+        });
+        assert!(
+            case.graph
+                .edges
+                .iter()
+                .all(|e| !e.violation_changes_key_usage())
+        );
+        assert!(!case.graph.has_canonical_name_variants());
+        assert!(aws_lc().predicts_accept(&case).is_some());
+        let mut varied = case.clone();
+        let leaf = varied.graph.leaf;
+        let name = varied.graph.edges[leaf].parts.tbs.issuer.clone();
+        let mut folded = name.clone();
+        // A name is a SEQUENCE of RDNs; the upper-cased values and the OIDs
+        // are all that differs, and the OID octets must stay as they are.
+        if let crate::asn1::Body::Constructed(rdns) = &mut folded.body {
+            for rdn in rdns {
+                if let crate::asn1::Body::Constructed(attributes) = &mut rdn.body {
+                    for attribute in attributes {
+                        if let crate::asn1::Body::Constructed(parts) = &mut attribute.body
+                            && let Some(value) = parts.get_mut(1)
+                        {
+                            upper(value);
+                        }
+                    }
+                }
+            }
+        }
+        assert_ne!(folded, name);
+        varied.graph.edges[leaf].parts.tbs.issuer = folded;
+        assert!(varied.graph.has_canonical_name_variants());
+        for model in [aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&varied), None);
+        }
+        let mut changed = case.clone();
+        let rollover = (0..changed.graph.edges.len())
+            .find(|&e| {
+                let e = &changed.graph.edges[e];
+                e.parts.tbs.subject == e.parts.tbs.issuer && e.issuer != e.subject
+            })
+            .expect("a rollover");
+        let entry = (0..crate::pki::catalog().len())
+            .find(|&i| {
+                changed.graph.edges[rollover].violations = vec![CertViolation::Entry(i)];
+                changed.graph.edges[rollover].violation_changes_key_usage()
+            })
+            .expect("an entry that changes the keyUsage");
+        assert!(entry < crate::pki::catalog().len());
+        // The libraries that read keyCertSign into the match are undetermined.
+        assert_eq!(aws_lc().predicts_accept(&changed), None);
+        assert_eq!(boringssl().predicts_accept(&changed), None);
+        assert!(openssl().predicts_accept(&changed).is_some());
+    }
+
     /// The case of one defect `defect`, on a certificate that is not the
     /// leaf nor an anchor, that `keep` keeps.
     fn find_with_one_defect(defect: EdgeDefect, keep: impl Fn(&PathCase) -> bool) -> PathCase {
@@ -3748,6 +4010,9 @@ mod tests {
             .defects
             .push(EdgeDefect::EkuMissingServerAuth);
         case.context.purpose = Some(crate::pki::Purpose::ServerAuth);
+        let Expectation::Reachable(chain) = case.expected.clone() else {
+            unreachable!("kept reachable")
+        };
         case.expected = Expectation::Unreachable(
             case.graph
                 .reachable(&case.context)
@@ -3763,6 +4028,15 @@ mod tests {
                 if c.contains(&PathClass::IntermediateEkuIgnored)),
             "{reasons:?}"
         );
+        let accepted =
+            bcprov().explain_chain(&case, &chain, &["pki.chain.eku-missing-server-auth"]);
+        assert!(
+            matches!(&accepted, Explanation::Expected(c)
+                if c.contains(&PathClass::IntermediateEkuIgnored)),
+            "{accepted:?}"
+        );
+        let other = aws_lc().explain_chain(&case, &chain, &["pki.chain.eku-missing-server-auth"]);
+        assert!(!matches!(other, Explanation::Expected(_)), "{other:?}");
     }
 
     /// BC excludes nothing by a directoryName subtree with an empty base,
@@ -4969,7 +5243,7 @@ mod tests {
             })
             .expect("a rollover")
             .clone();
-        assert!(!TargetModel::by_names(&edge));
+        assert!(!openssl().by_names(&edge));
         let at = (0..edge.parts.tbs.extensions.len())
             .find(|&at| {
                 let mut without = edge.clone();
@@ -4978,7 +5252,13 @@ mod tests {
             })
             .expect("a subjectKeyIdentifier");
         edge.parts.tbs.extensions.remove(at);
-        assert!(TargetModel::by_names(&edge));
+        assert!(openssl().by_names(&edge));
+        // AWS-LC and BoringSSL fail the keyUsage check of a certificate
+        // without keyCertSign; OpenSSL does not look at it.
+        edge.defects.push(EdgeDefect::NoKeyCertSign);
+        assert!(openssl().by_names(&edge));
+        assert!(!aws_lc().by_names(&edge));
+        assert!(!boringssl().by_names(&edge));
     }
 
     /// webpki counts a self-issued CA against a pathLenConstraint above it

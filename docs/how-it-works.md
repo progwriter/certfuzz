@@ -76,7 +76,9 @@ flowchart BT
 Each case carries its **expectation**: whether some path from the leaf to an anchor is valid under certfuzz's model of
 the RFC 5280 rules, and if not, the labels of what blocks every path. This is a model, not a reference validator.
 Defects may also sit on a trust anchor's certificate (validity, CA-ness, name constraints): RFC 5280 6.1.1 takes the
-anchor as given, so the expectation ignores them, and a library that checks its anchors shows up as a divergence.
+anchor as given, so the expectation ignores them, and a library that checks its anchors shows up as a divergence. A
+CA anchor may also be a version 1 certificate (no extensions): the OpenSSL family takes a self-signed one as a CA,
+webpki reads only version 3 and leaves it out.
 
 ## Labels
 

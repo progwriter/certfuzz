@@ -464,6 +464,38 @@ fn reason(id: &'static str) -> Reason {
     .of_rule(id)
 }
 
+/// The rules of BC that make it accept the path `chain` (edges, anchor
+/// last) that the graph says breaks a rule: the extKeyUsage it reads for
+/// the leaf only and the empty directoryName subtree that excludes
+/// nothing, each alone or both, if the path holds with them; else `None`.
+pub(super) fn accepting_rules(case: &PathCase, chain: &[usize]) -> Option<Vec<PathClass>> {
+    let view = |chain_eku: bool, empty_dn: bool| {
+        let mut graph = case.graph.clone();
+        graph.empty_dn_excludes_nothing = empty_dn;
+        if !chain_eku {
+            let leaf = graph.leaf;
+            for (at, edge) in graph.edges.iter_mut().enumerate() {
+                if at != leaf {
+                    edge.defects
+                        .retain(|d| *d != EdgeDefect::EkuMissingServerAuth);
+                }
+            }
+        }
+        graph.check_path(chain, &case.context).is_ok()
+    };
+    // `view(chain_eku, empty_dn_excludes_nothing)`: the rule is BC's where
+    // the first is false and the second true.
+    match (view(false, false), view(true, true), view(false, true)) {
+        (true, _, _) => Some(vec![PathClass::IntermediateEkuIgnored]),
+        (_, true, _) => Some(vec![PathClass::EmptyDnExcludesNothing]),
+        (_, _, true) => Some(vec![
+            PathClass::IntermediateEkuIgnored,
+            PathClass::EmptyDnExcludesNothing,
+        ]),
+        _ => None,
+    }
+}
+
 /// BC's search of `case` under `rules`, over the anchors and the
 /// intermediates of the request, each once, giving up after `limit` calls.
 pub(super) fn search_within(case: &PathCase, rules: Rules, limit: u64) -> Search {

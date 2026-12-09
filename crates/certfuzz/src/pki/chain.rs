@@ -24,7 +24,7 @@ use super::br_catalog::br_catalog;
 use super::br_rules::{BrRole, DOMAIN_VALIDATED, check_br, max_leaf_validity_days};
 use super::catalog::{remove, set};
 use super::certificate::Extension;
-use super::certificate::Tbs;
+use super::certificate::{Tbs, Version};
 use super::chain_constraints as constraints;
 use super::chain_context::{
     ChainContext, LEAF_DNS, LeafForm, LeafKinds, MINIMAL_POLICY_OIDS, POLICY_OIDS, PeerName,
@@ -170,6 +170,13 @@ impl Edge {
     #[must_use]
     pub fn has_critical_policy_extension(&self) -> bool {
         super::chain_policy::has_critical_policy_extension(self)
+    }
+
+    /// Whether a violation of the certificate changes its keyUsage with no
+    /// edge defect to say what it does to keyCertSign.
+    #[must_use]
+    pub fn violation_changes_key_usage(&self) -> bool {
+        self.violations.iter().any(|v| v.changes_key_usage_unseen())
     }
 
     /// Whether the signature verifies with the key of whoever made it:
@@ -964,6 +971,34 @@ pub(super) fn build_graph(
             let form = build.forms.get(index).copied().unwrap_or(0);
             edge_build.apply(defect, form, &mut parts, build.time, depth, tc)?;
         }
+        // A CA without basicConstraints may be a version 1 certificate,
+        // which has no extensions at all (RFC 5280 4.1.2.1): only where
+        // nothing else of the certificate rests on an extension.
+        let version_1 = build.profile == EdgeProfile::Minimal
+            && !build.violations.iter().any(|(link, _)| *link == at)
+            && build
+                .defects
+                .iter()
+                .enumerate()
+                .any(|(index, (edge, defect))| {
+                    *edge == at
+                        && *defect == EdgeDefect::NoBasicConstraints
+                        && build.forms.get(index).copied().unwrap_or(0) % 2 == 1
+                })
+            && build
+                .defects
+                .iter()
+                .filter(|(edge, _)| *edge == at)
+                .all(|(_, defect)| {
+                    matches!(
+                        defect,
+                        EdgeDefect::NoBasicConstraints
+                            | EdgeDefect::Expired
+                            | EdgeDefect::NotYetValid
+                            | EdgeDefect::BadSignature
+                            | EdgeDefect::WrongIssuerName
+                    )
+                });
         let (not_before, not_after) = edge_build.validity;
         parts.tbs.validity = Validity {
             not_before: Time::from_unix_seconds(not_before).map_err(|_| tc.reject())?,
@@ -994,6 +1029,11 @@ pub(super) fn build_graph(
             },
         }
         let mut aki = link.aki;
+        if version_1 {
+            parts.tbs.version = Version::V1;
+            parts.tbs.extensions.clear();
+            aki = AkiMode::Absent;
+        }
         let (violations, claims) = match placements.get(at) {
             Some(placement) => apply_violations(
                 build.violations,

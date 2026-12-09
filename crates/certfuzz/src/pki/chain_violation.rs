@@ -16,6 +16,9 @@
 //! 6 and the certificate is labelled. Of the 63 entries about a third are
 //! applied: the others change one of those, or are the root's.
 //!
+//! Only a version 1 certificate goes on an anchor (RFC 5280 6.1.1 reads nothing else of it; the OpenSSL family
+//! takes a self-signed one as a CA, and webpki leaves a non-version-3 anchor out).
+//!
 //! Owns [`CertViolation`], the table of which catalog entries a chain
 //! takes and their effect, and the draw that places them on edges. It must
 //! not contain how an entry or a deviation changes a certificate (the
@@ -610,6 +613,12 @@ impl CertViolation {
         }
     }
 
+    /// Whether it changes the keyUsage of a CA without an edge defect that
+    /// says what it does to keyCertSign (one that implies a defect does).
+    pub(super) fn changes_key_usage_unseen(self) -> bool {
+        self.touches().contains(&Field::KeyUsage) && use_of(self).is_some_and(|u| u.ca == L)
+    }
+
     /// The fields it changes.
     pub(super) fn touches(self) -> &'static [Field] {
         match self {
@@ -637,10 +646,24 @@ impl CertViolation {
         }
     }
 
+    /// Whether it makes the certificate version 1.
+    fn is_v1(self) -> bool {
+        matches!(self, Self::Entry(index)
+        if catalog().get(index).is_some_and(|e| {
+            matches!(e.label.id, "pki.version.v1-explicit")
+        }))
+    }
+
     /// Whether it may go on the certificate placed `at`, signed by a key of
     /// `issuer`, in a case of `context` whose leaf has an iPAddress or not.
     fn applies(self, at: &Placement, issuer: KeyKind, site: &Site<'_>) -> bool {
-        if at.anchor || at.depth.is_none() || !(at.leaf || at.ca) {
+        if at.depth.is_none() || !(at.leaf || at.ca) {
+            return false;
+        }
+        // An anchor is not path-checked, so only what a library may still
+        // read of it goes there: a version 1 certificate, which the OpenSSL
+        // family takes as a CA when it is self-signed.
+        if at.anchor && !(at.ca && !at.leaf && self.is_v1()) {
             return false;
         }
         if let Self::Br(index) = self {
@@ -1278,6 +1301,30 @@ mod chain_tests {
     /// where what they change is none of what the model reads: each has its
     /// rule's label on the certificate, the chain keeps the expectation of
     /// the chain without it, and many of the entries are applied.
+    /// Only a version 1 certificate goes on an anchor, and it does.
+    #[test]
+    fn only_a_version_1_certificate_goes_on_an_anchor() {
+        let pool = KeyPool::new(9);
+        let profile = profile(3);
+        let mut on_anchor = 0;
+        for seed in 0..600 {
+            let Some(case) = random(&profile, &pool, seed) else {
+                continue;
+            };
+            for anchor in &case.graph.anchors {
+                let edge = &case.graph.edges[anchor.edge()];
+                for violation in &edge.violations {
+                    assert!(
+                        matches!(violation, CertViolation::Entry(_)) && violation.is_v1(),
+                        "{violation:?} on an anchor"
+                    );
+                    on_anchor += 1;
+                }
+            }
+        }
+        assert!(on_anchor > 0, "no anchor took a violation");
+    }
+
     #[test]
     #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_br_chain_takes_the_baseline_requirements_entries_with_their_labels() {

@@ -111,6 +111,20 @@ impl ChainGraph {
         }
     }
 
+    /// Whether a subject and an issuer name of the graph differ in their
+    /// bytes and are the same name under RFC 5280 7.1 (the comparison of
+    /// 4.1.2.4 and 6.1.3 (a)(4)), which a library may or may not take for
+    /// equal.
+    #[must_use]
+    pub fn has_canonical_name_variants(&self) -> bool {
+        self.edges.iter().any(|child| {
+            self.edges.iter().any(|parent| {
+                child.parts.tbs.issuer != parent.parts.tbs.subject
+                    && names::same_canonical(&child.parts.tbs.issuer, &parent.parts.tbs.subject)
+            })
+        })
+    }
+
     pub(super) fn reachable_within(
         &self,
         context: &ChainContext,

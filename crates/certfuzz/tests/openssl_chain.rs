@@ -15,6 +15,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use certfuzz::diff::TargetModel;
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{ChainProfile, KeyKind, KeyPool, PathCase, PeerName, Purpose, bettertls_cases};
 
@@ -166,30 +167,83 @@ fn labelled(case: &PathCase, id: &str) -> bool {
     case.labels.iter().flatten().any(|l| l.id == id)
 }
 
-/// Whether OpenSSL and the generator may differ by design: an issuer step
-/// with more than one candidate by name (OpenSSL takes the first
-/// time-valid, AKID-matching one, trust store first, where the generator
-/// backtracks), or an AKI that names a decoy (OpenSSL matches issuers by
-/// AKID and takes the decoy); or a deviation the path model of the
-/// differential names (`diff::path_model`, checked against the libraries by
-/// the c_path tests): a leaf that is an anchor, which it builds above
-/// (`LeafIsAnchor`), a defect on an anchor's certificate, which it checks
-/// (`AnchorChecks`, `NameConstraintsAnchor`), and a self-issued certificate
-/// without an AKI, which it takes for self-signed (`SelfSignedByNames`).
-fn ambiguous(case: &PathCase) -> bool {
+/// Whether the issuer of a step may be one the generator does not take: an
+/// issuer step with more than one candidate by name (OpenSSL takes the
+/// first time-valid, AKID-matching one, trust store first, where the
+/// generator backtracks), or an AKI that names a decoy (OpenSSL matches
+/// issuers by AKID and takes the decoy). Counted only.
+fn greedy(case: &PathCase) -> bool {
+    labelled(case, "pki.chain.ambiguous-issuer") || labelled(case, "pki.chain.aki-names-decoy")
+}
+
+/// Whether the path model of the differential (`diff::path_model`, checked
+/// against the libraries by the c_path tests) names a deviation of OpenSSL
+/// from the generator in the case: a leaf that is an anchor, which it builds
+/// above (`LeafIsAnchor`), and a self-issued certificate without an AKI or a
+/// subjectKeyIdentifier, which it takes for self-signed
+/// (`SelfSignedByNames`). The model's answer is asserted.
+fn named_by_the_model(case: &PathCase) -> bool {
     let graph = &case.graph;
-    labelled(case, "pki.chain.ambiguous-issuer")
-        || labelled(case, "pki.chain.aki-names-decoy")
-        || graph.is_anchor(graph.leaf)
-        || graph
-            .anchors
-            .iter()
-            .any(|a| !graph.edges[a.edge()].defects.is_empty())
+    graph.is_anchor(graph.leaf)
         || graph.edges.iter().any(|e| {
             e.parts.tbs.subject == e.parts.tbs.issuer
                 && e.issuer != e.subject
-                && e.aki == certfuzz::pki::AkiMode::Absent
+                && (e.aki == certfuzz::pki::AkiMode::Absent || !e.has_subject_key_identifier())
         })
+}
+
+/// Whether a defect sits on the certificate of an anchor, which `openssl
+/// verify` checks without X509_STRICT where the shim of adapters/c, which
+/// the model describes, checks with it (a CA without basicConstraints but
+/// with keyUsage is tolerated by `check_ca` unless strict): counted only.
+fn anchor_defect(case: &PathCase) -> bool {
+    case.graph
+        .anchors
+        .iter()
+        .any(|a| !case.graph.edges[a.edge()].defects.is_empty())
+}
+
+/// Whether the case is one that the generator's answer is not held to.
+fn ambiguous(case: &PathCase) -> bool {
+    greedy(case) || named_by_the_model(case) || anchor_defect(case)
+}
+
+/// The path model of the `openssl verify` command: non-strict, with
+/// `-partial_chain`, and the features the shims of adapters/c declare.
+fn model() -> TargetModel {
+    use certfuzz_adapter::{Capabilities, Feature, Handshake, Op};
+    let mut capabilities = Capabilities::default();
+    capabilities.ops.insert(Op::Path);
+    capabilities.features.extend([
+        Feature::KeyUsageCheck,
+        Feature::ChecksAnchorValidity,
+        Feature::ChecksAnchorBasicConstraints,
+        Feature::AnchorOfferedAsIntermediate,
+        Feature::CaCertAsAnchor,
+        Feature::ReportsChain,
+        Feature::AkidIssuerMatching,
+        Feature::NameConstraintsDns,
+        Feature::NameConstraintsEmail,
+        Feature::NameConstraintsDn,
+        Feature::NameConstraintsUri,
+        Feature::NameConstraintsIp,
+    ]);
+    TargetModel::of(&Handshake {
+        contract_version: certfuzz_adapter::CONTRACT_VERSION,
+        name: "openssl".to_owned(),
+        version: "3.5".to_owned(),
+        build: "PARTIAL_CHAIN".to_owned(),
+        capabilities,
+    })
+}
+
+/// Asserts the model's answer for `case` where it has one; whether it had.
+fn holds_the_model(case: &PathCase, accepted: bool, seed: u64) -> bool {
+    let Some(predicted) = model().predicts_accept(case) else {
+        return false;
+    };
+    assert_eq!(predicted, accepted, "seed {seed}: the model, for {case:?}");
+    true
 }
 
 #[test]
@@ -206,7 +260,7 @@ fn openssl_finds_a_path_where_the_generator_expects_one() {
     .expect("kinds")
     .with_defects_max(2)
     .with_extras_max(2);
-    let (mut agreed, mut unreachable) = (0, 0);
+    let (mut agreed, mut unreachable, mut modelled) = (0, 0, 0);
     let (mut ambiguous_cases, mut ambiguous_agreed) = (0, 0);
     let mut differ = std::collections::BTreeMap::new();
     for seed in 0..1_000 {
@@ -220,6 +274,9 @@ fn openssl_finds_a_path_where_the_generator_expects_one() {
         let reachable = case.graph.reachable(&case.context).is_ok();
         let accepted = openssl_accepts(&case, &dir);
         if ambiguous(&case) {
+            if !greedy(&case) && !anchor_defect(&case) {
+                modelled += usize::from(holds_the_model(&case, accepted, seed));
+            }
             // Greedy and backtracking builders may differ: counted only.
             ambiguous_cases += 1;
             ambiguous_agreed += usize::from(accepted == reachable);
@@ -243,6 +300,33 @@ fn openssl_finds_a_path_where_the_generator_expects_one() {
             }
         }
     }
+    // A rollover without a subjectKeyIdentifier or an authorityKeyIdentifier
+    // comes of a violation: the same checks over chains with one.
+    let violated = profile.clone().with_violations_max(3);
+    for seed in 0..6_000 {
+        let Ok(mut case) = violated.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+        else {
+            continue;
+        };
+        if case
+            .graph
+            .edges
+            .iter()
+            .map(|e| e.violations.len())
+            .sum::<usize>()
+            > 1
+            || !named_by_the_model(&case)
+            || case.graph.is_anchor(case.graph.leaf)
+            || greedy(&case)
+            || anchor_defect(&case)
+        {
+            continue;
+        }
+        case.context.max_depth = None;
+        case.context.policy = None;
+        let accepted = openssl_accepts(&case, &dir);
+        modelled += usize::from(holds_the_model(&case, accepted, seed));
+    }
     // BetterTLS's explicit cases: as BetterTLS expects, but where an issuer
     // is ambiguous (TWO_ROOTS, FIGURE_SEVEN), which is counted only.
     let mut fixtures_differ = Vec::new();
@@ -265,7 +349,8 @@ fn openssl_finds_a_path_where_the_generator_expects_one() {
     eprintln!(
         "reachable and accepted: {agreed}; unreachable and rejected: \
          {unreachable}; ambiguous issuer or AKI naming a decoy, same answer: \
-         {ambiguous_agreed} of {ambiguous_cases}; differing: {differ:#?}; \
+         {ambiguous_agreed} of {ambiguous_cases}, of which {modelled} held to the \
+         path model; differing: {differ:#?}; \
          BetterTLS cases otherwise answered: {fixtures_differ:#?}"
     );
     assert!(agreed > 100, "{agreed}");
@@ -303,6 +388,9 @@ fn openssl_finds_a_path_through_br_chains_where_the_generator_expects_one() {
             explicit_agreed += usize::from(accepted == reachable);
         }
         let is_ambiguous = ambiguous(&case);
+        if is_ambiguous && !greedy(&case) && !anchor_defect(&case) {
+            holds_the_model(&case, accepted, seed);
+        }
         if accepted != reachable {
             *differ
                 .entry(format!(

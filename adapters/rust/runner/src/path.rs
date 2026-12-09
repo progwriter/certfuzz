@@ -197,6 +197,9 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::ModelUndetermined(Undetermined::ReEncoding) => {
             "model-undetermined (a signature over a TBS BC may not re-encode back)"
         }
+        PathClass::ModelUndetermined(Undetermined::NameOrKeyUsageForm) => {
+            "model-undetermined (names equal only canonically, or a keyUsage violation)"
+        }
         PathClass::ModelUndetermined(Undetermined::CertificateViolation) => {
             "model-undetermined (a certificate violation the library may enforce)"
         }
