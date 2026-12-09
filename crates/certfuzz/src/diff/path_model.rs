@@ -1191,10 +1191,12 @@ impl TargetModel {
     }
 
     /// Whether the certificate has equal names and no authorityKeyIdentifier
-    /// to say another key signed it, which is how EXFLAG_SS reads it.
+    /// to say another key signed it, which is how EXFLAG_SS reads it:
+    /// X509_check_akid compares the key identifiers only if the certificate
+    /// has a subjectKeyIdentifier.
     fn by_names(edge: &crate::pki::Edge) -> bool {
         edge.parts.tbs.subject == edge.parts.tbs.issuer
-            && edge.aki == AkiMode::Absent
+            && (edge.aki == AkiMode::Absent || !edge.has_subject_key_identifier())
             && !edge.defects.contains(&EdgeDefect::NoKeyCertSign)
     }
 
@@ -4867,6 +4869,43 @@ mod tests {
                 expected(&[PathClass::SelfSignedByNames])
             );
         }
+    }
+
+    /// X509_check_akid compares the key identifiers only if the certificate
+    /// has a subjectKeyIdentifier: without one, an AKI does not tell a
+    /// rollover from a self-signed certificate either.
+    #[test]
+    fn a_self_issued_certificate_without_a_ski_is_self_signed_whatever_its_aki() {
+        let case = find(3, 0, 4, |c| {
+            self_issued(c)
+                && c.graph.edges.iter().any(|e| {
+                    e.parts.tbs.subject == e.parts.tbs.issuer
+                        && e.issuer != e.subject
+                        && e.aki == AkiMode::Match
+                        && e.has_subject_key_identifier()
+                })
+        });
+        let mut edge = case
+            .graph
+            .edges
+            .iter()
+            .find(|e| {
+                e.parts.tbs.subject == e.parts.tbs.issuer
+                    && e.issuer != e.subject
+                    && e.aki == AkiMode::Match
+            })
+            .expect("a rollover")
+            .clone();
+        assert!(!TargetModel::by_names(&edge));
+        let at = (0..edge.parts.tbs.extensions.len())
+            .find(|&at| {
+                let mut without = edge.clone();
+                without.parts.tbs.extensions.remove(at);
+                !without.has_subject_key_identifier()
+            })
+            .expect("a subjectKeyIdentifier");
+        edge.parts.tbs.extensions.remove(at);
+        assert!(TargetModel::by_names(&edge));
     }
 
     /// webpki counts a self-issued CA against a pathLenConstraint above it
