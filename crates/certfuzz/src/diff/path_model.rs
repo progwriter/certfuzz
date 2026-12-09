@@ -825,8 +825,15 @@ impl TargetModel {
             any && gives(&broken)
         };
         let refusal = Reason::texts(RejectClass::Path, REFUSAL_TEXTS);
+        // webpki reads the subtrees of a nameConstraints (a minimum that is
+        // not zero is BadDer) only when it checks the names of a path it
+        // has found, so the other branches' errors, which it ranks higher
+        // (a signature that does not verify with an alternate root's key),
+        // are what it reports for a certificate it refuses there.
+        let reported_by_another_branch = self.webpki && reject.class == RejectClass::Signature;
         broken(EdgeDefect::BadSignature, &|v| {
-            violation_classes(v, &[]).contains(&RejectClass::Signature)
+            reported_by_another_branch
+                || violation_classes(v, &[]).contains(&RejectClass::Signature)
         }) || ((reject.class != RejectClass::Path || refusal.allows(reject))
             && broken(EdgeDefect::NotCa, &|_| true))
     }
@@ -3586,6 +3593,48 @@ mod tests {
             webpki().explain_verdict(&case, Some(&predicted(&webpki(), &case))),
             Explanation::Unexplained
         );
+    }
+
+    /// webpki refuses a nameConstraints with a minimum that is not zero
+    /// only when it checks the names of a path it has found, so a signature
+    /// that fails on an alternate root's key, in another branch, is the
+    /// error it reports: the violation explains it.
+    #[test]
+    fn a_name_constraint_violation_is_explained_by_the_signature_error_of_another_branch() {
+        let pool = KeyPool::new(12_000);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+            .expect("kinds")
+            .with_depth_max(4)
+            .with_defects_max(0)
+            .with_extras_max(3)
+            .with_violations_max(2);
+        let reject = rejected(RejectClass::Signature, "InvalidSignatureForPublicKey");
+        let mut explained = 0;
+        for seed in 0..4000 {
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            if !labelled(&case, "pki.chain.alternate-root")
+                || !labelled(&case, "pki.name-constraints.minimum-non-zero")
+                || webpki().predicts_accept(&case) != Some(true)
+                || !webpki_search(&case).rules.contains(BAD_SIGNATURE)
+                || !webpki_search(&case).entered.iter().any(|&e| {
+                    case.graph.edges[e]
+                        .labels
+                        .iter()
+                        .any(|l| l.id == "pki.name-constraints.minimum-non-zero")
+                })
+            {
+                continue;
+            }
+            assert_ne!(
+                webpki().explain_verdict(&case, Some(&reject)),
+                Explanation::Unexplained,
+                "seed {seed}"
+            );
+            explained += 1;
+        }
+        assert!(explained > 0);
     }
 
     /// A key rollover below a CA with name constraints is exempt under
