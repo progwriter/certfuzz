@@ -229,7 +229,8 @@ pub use certificate::{
 };
 pub use chain::{
     AkiMode, Anchor, CHAIN, ChainGraph, ChainProfile, DEFAULT_DEFECTS_MAX, DEFAULT_DEPTH_MAX,
-    DEPTH_LIMIT, Edge, EdgeProfile, Entity, EntityId, Expectation, PathCase, Role, chain_cases,
+    DEPTH_LIMIT, Edge, EdgeProfile, Entity, EntityId, Expectation, PathCase, Role,
+    SelfIssuedCounted, chain_cases,
 };
 pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
 pub use chain_defect::EdgeDefect;

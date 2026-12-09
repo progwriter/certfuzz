@@ -188,9 +188,23 @@ pub enum Anchor {
     Certificate(usize),
 }
 
+/// Which limits count a self-issued certificate, which RFC 5280 6.1.4 (h)
+/// and (l) leave out of both: a what-if of the models of libraries that
+/// count it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelfIssuedCounted {
+    /// A context's depth limit counts it.
+    pub depth: bool,
+    /// A pathLenConstraint counts it.
+    pub path_len: bool,
+}
+
 /// The entities and certificates of a case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainGraph {
+    /// Where the rules of RFC 5280 are read otherwise; never set by the
+    /// generator.
+    pub counts: SelfIssuedCounted,
     /// The entities.
     pub entities: Vec<Entity>,
     /// The certificates.
@@ -746,6 +760,7 @@ impl Topology {
                     .get(link.subject)
                     .is_some_and(|e| e.role != Role::Leaf),
                 depth: depths.get(at).copied().flatten(),
+                self_issued: self.is_self_issued(link),
                 names,
             })
             .collect()
@@ -753,7 +768,10 @@ impl Topology {
 
     /// The fewest issuer steps from the leaf to each link, matching issuers
     /// by name as a path builder does, and not past a trust anchor; `None`
-    /// for a link that no path from the leaf reaches.
+    /// for a link that no path from the leaf reaches. A step to a
+    /// self-issued certificate (a rollover, not a self-signed root) costs
+    /// nothing: RFC 5280 6.1.4 (h) and (l) do not count it, so the depth is
+    /// the number of certificates path length and policy limits count.
     fn depths(&self) -> Vec<Option<usize>> {
         let mut depths = vec![None; self.links.len()];
         let mut queue = std::collections::VecDeque::new();
@@ -762,7 +780,7 @@ impl Topology {
             queue.push_back((self.leaf, 0));
         }
         while let Some((at, depth)) = queue.pop_front() {
-            if self.is_anchor(at) {
+            if self.is_anchor(at) || depths.get(at).copied().flatten() != Some(depth) {
                 continue;
             }
             let Some(issuer) = self
@@ -777,13 +795,33 @@ impl Topology {
                     .entities
                     .get(link.subject)
                     .is_some_and(|s| s.name == issuer.name);
-                if let Some(slot) = depths.get_mut(next).filter(|d| named && d.is_none()) {
-                    *slot = Some(depth + 1);
-                    queue.push_back((next, depth + 1));
+                let step = usize::from(!self.is_self_issued(link));
+                let better = depths
+                    .get(next)
+                    .is_some_and(|d| d.is_none_or(|d| depth + step < d));
+                if named && better {
+                    if let Some(slot) = depths.get_mut(next) {
+                        *slot = Some(depth + step);
+                    }
+                    if step == 0 {
+                        queue.push_front((next, depth));
+                    } else {
+                        queue.push_back((next, depth + 1));
+                    }
                 }
             }
         }
         depths
+    }
+
+    /// Whether `link` is a certificate of a name for itself that is not
+    /// self-signed: the subject has the issuer's name and another key.
+    fn is_self_issued(&self, link: &Link) -> bool {
+        link.issuer != link.subject
+            && matches!(
+                (self.entities.get(link.issuer), self.entities.get(link.subject)),
+                (Some(issuer), Some(subject)) if issuer.name == subject.name
+            )
     }
 }
 
@@ -972,6 +1010,7 @@ pub(super) fn build_graph(
         });
     }
     Ok(ChainGraph {
+        counts: SelfIssuedCounted::default(),
         entities: topology.entities,
         edges,
         leaf: topology.leaf,
@@ -1450,6 +1489,10 @@ impl EdgeBuild {
             EdgeDefect::PathLenExceeded => {
                 let limit = cas_below.checked_sub(1).ok_or_else(|| tc.reject())?;
                 let limit = u64::try_from(limit).map_err(|_| tc.reject())?;
+                Some(Change::Basic(Some(BasicConstraints::ca(Some(limit)))))
+            }
+            EdgeDefect::PathLenTight => {
+                let limit = u64::try_from(cas_below).map_err(|_| tc.reject())?;
                 Some(Change::Basic(Some(BasicConstraints::ca(Some(limit)))))
             }
             EdgeDefect::BadSignature => {
@@ -2215,6 +2258,7 @@ mod tests {
             leaf: false,
             ca: true,
             depth: Some(4),
+            self_issued: false,
             names: LeafKinds::DNS,
         };
         for defect in EdgeDefect::ALL {
@@ -2502,6 +2546,7 @@ else:
             leaf,
             ca: !leaf,
             depth,
+            self_issued: false,
             names: LeafKinds::DNS,
         };
         // A pathLen defect needs a CA below the one it sits on.

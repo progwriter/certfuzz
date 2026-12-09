@@ -125,6 +125,20 @@ pub(super) const AKI_MISMATCH: Label = Label {
     visibility: Visibility::Schema,
 };
 
+/// A CA's key rollover: a certificate for its own name and a new key, issued
+/// by the old key (3.2: self-issued certificates support changes in policy
+/// or operations; 6.1.4 (h), (l) do not count them), whose key signs what
+/// the CA signed.
+pub(super) const SELF_ISSUED: Label = Label {
+    id: "pki.chain.self-issued",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-3.2",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
+
 /// An edit of a chain's graph, with the entities and edges it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Extra {
@@ -189,11 +203,20 @@ pub enum Extra {
         /// The bridge's own root.
         root: EntityId,
     },
+    /// `new` has the name of the CA or root `of` and a key of its own, a
+    /// certificate from `of`, and signs the certificate `of` signed on the
+    /// way to the leaf: a key rollover, whose certificate is self-issued.
+    SelfIssued {
+        /// The CA whose name `new` has.
+        of: EntityId,
+        /// The CA with the new key.
+        new: EntityId,
+    },
 }
 
 impl Extra {
     /// The number of kinds of extra, the range of the kind a draw picks.
-    pub(super) const KINDS: u64 = 7;
+    pub(super) const KINDS: u64 = 8;
 
     /// The label of the certificates the extra adds or changes.
     pub fn label(self) -> Label {
@@ -205,6 +228,7 @@ impl Extra {
             Self::AlternateRoot { .. } => ALTERNATE_ROOT,
             Self::Loop { .. } => LOOP,
             Self::Bridge { .. } => BRIDGE,
+            Self::SelfIssued { .. } => SELF_ISSUED,
         }
     }
 }
@@ -410,6 +434,32 @@ fn add_extra(topology: &mut Topology, kind: u64, a: usize, b: usize) -> Option<O
                 extra
             })
         }
+        7 => {
+            // Only a backbone CA or root whose certificate for the next
+            // entity is still its own: the entities of the backbone come
+            // first, and link `n + 1` is the one that signs entity `n + 1`.
+            let candidates: Vec<EntityId> = (0..topology.leaf)
+                .filter(|&of| {
+                    topology.links.get(of + 1).is_some_and(|l| l.issuer == of)
+                        && !topology
+                            .extras
+                            .iter()
+                            .any(|e| matches!(e, Extra::SelfIssued { of: o, .. } if *o == of))
+                })
+                .collect();
+            let Some(of) = pick(&candidates, a) else {
+                return Some(None);
+            };
+            let (name, kind) = {
+                let entity = topology.entities.get(of)?;
+                (entity.name.clone(), entity.key.0)
+            };
+            let new = topology.add_entity(name, kind, Role::Ca)?;
+            let extra = Extra::SelfIssued { of, new };
+            topology.links.get_mut(of + 1)?.issuer = new;
+            topology.links.push(Link::new(of, new, extra));
+            Some(extra)
+        }
         _ => {
             let targets = with_role(&[Role::Root, Role::Ca]);
             let Some(to) = pick(&targets, a) else {
@@ -561,6 +611,7 @@ mod tests {
             Extra::AlternateRoot { .. } => 4,
             Extra::Loop { .. } => 5,
             Extra::Bridge { .. } => 6,
+            Extra::SelfIssued { .. } => 7,
         }
     }
 
@@ -611,7 +662,7 @@ mod tests {
         //#    certification path.
         let pool = KeyPool::new(21);
         let profile = profile().with_extras_max(3);
-        let ambiguous = [false, false, true, true, true, true, true];
+        let ambiguous = [false, false, true, true, true, true, true, true];
         for wanted in 0..Extra::KINDS {
             let case = shrunk(&profile, &pool, |c| {
                 c.graph.extras.iter().any(|e| kind(e) == wanted)
@@ -656,7 +707,7 @@ mod tests {
                 assert!(case.intermediates.contains(middle), "seed {seed}");
             }
         }
-        assert_eq!(kinds.len(), 7, "{kinds:?}");
+        assert_eq!(kinds.len(), 8, "{kinds:?}");
     }
 
     #[test]
@@ -770,6 +821,56 @@ mod tests {
             }
         }
         assert!(decoys > 50, "{decoys}");
+    }
+
+    #[test]
+    fn a_rollover_is_self_issued_and_does_not_count_against_a_path_length_or_a_depth() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-3.2
+        //= type=test
+        //# Self-issued certificates are CA certificates in which
+        //#    the issuer and subject are the same entity.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If the certificate was not self-issued, verify that
+        //# max_path_length is greater than zero and decrement
+        //# max_path_length by 1.
+        let pool = KeyPool::new(28);
+        let profile = profile().with_extras_max(1);
+        let case = shrunk(
+            &profile,
+            &pool,
+            |c| matches!(c.graph.extras[..], [Extra::SelfIssued { of, .. }] if of != 0),
+        );
+        let [Extra::SelfIssued { of, new }] = case.graph.extras[..] else {
+            panic!("{:?}", case.graph.extras);
+        };
+        let graph = &case.graph;
+        assert_eq!(graph.entities[of].name, graph.entities[new].name);
+        assert_ne!(graph.entities[of].key, graph.entities[new].key);
+        let own = |entity: usize| {
+            (0..graph.edges.len())
+                .find(|&e| graph.edges[e].subject == entity)
+                .expect("a certificate")
+        };
+        let (old, rolled) = (own(of), own(new));
+        assert_eq!(graph.edges[rolled].issuer, of);
+        assert_eq!(graph.edges[graph.leaf].issuer, new);
+        let at = |edge: usize| graph.pool.iter().position(|&p| p == edge).unwrap();
+        assert!(has_label(&case, SELF_ISSUED.id));
+        assert!(case.labels[at(rolled)].iter().any(|l| l == &SELF_ISSUED));
+        // Root, the CA `of`, its rollover, the leaf: one counted CA.
+        assert_eq!(graph.reachable(&case.context).map(|p| p.len()), Ok(4));
+        let mut tight = graph.clone();
+        tight.edges[old].path_len = Some(0);
+        assert!(
+            tight.reachable(&case.context).is_ok(),
+            "the rollover is free"
+        );
+        let mut context = case.context.clone();
+        context.max_depth = Some(1);
+        assert!(graph.reachable(&context).is_ok());
+        context.max_depth = Some(0);
+        assert!(graph.reachable(&context).is_err(), "the CA itself counts");
     }
 
     #[test]

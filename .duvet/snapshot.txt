@@ -35,6 +35,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    CA certificates in which the issuer and subject are different
     TEXT[test]:    entities.  Cross-certificates describe a trust relationship between
     TEXT[test]:    the two CAs.
+    TEXT[test]: Self-issued certificates are CA certificates in which
+    TEXT[test]:    the issuer and subject are the same entity.
 
   SECTION: [Basic Certificate Fields](#section-4.1)
     TEXT[implementation]: For signature
@@ -399,9 +401,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]: If certificate i is a version 3 certificate, verify that the
     TEXT[test]:            basicConstraints extension is present and that cA is set to
     TEXT[test]:            TRUE.
-    TEXT[test]: If the certificate was not self-issued, verify that
-    TEXT[test]:            max_path_length is greater than zero and decrement
-    TEXT[test]:            max_path_length by 1.
+    TEXT[implementation,test]: If the certificate was not self-issued, verify that
+    TEXT[implementation,test]:            max_path_length is greater than zero and decrement
+    TEXT[implementation,test]:            max_path_length by 1.
     TEXT[test]: If pathLenConstraint is present in the certificate and is
     TEXT[test]:            less than max_path_length, set max_path_length to the value
     TEXT[test]:            of pathLenConstraint.

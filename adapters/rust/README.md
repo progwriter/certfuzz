@@ -78,7 +78,10 @@ webpki's refusal of directoryName, URI and email subtrees and of a self-issued c
 constraints, which every library but BC applies; the classes for these and for a self-issued certificate are reached
 only by synthetic tests until a chain generator makes a self-issued CA or anchor with constraints), OpenSSL's reading of
 policyMappings only with certificatePolicies, a leaf that is an anchor, BC's signatures over the DER re-encoding of each
-TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory).
+TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory, the OpenSSL family's reading of a
+self-issued certificate without an AKI as self-signed, and the self-issued certificates of a key rollover that
+the OpenSSL family counts against a depth limit and webpki against a depth limit and a pathLenConstraint, where RFC
+5280 6.1.4 (l) does not).
 The unexplained divergences come first, then the flagged ones: a target without a model (models are known by handshake
 name, whatever the target's builder) is explained from its features alone (feature-only), and a model that cannot tell
 says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint comparisons,

@@ -170,9 +170,26 @@ fn labelled(case: &PathCase, id: &str) -> bool {
 /// with more than one candidate by name (OpenSSL takes the first
 /// time-valid, AKID-matching one, trust store first, where the generator
 /// backtracks), or an AKI that names a decoy (OpenSSL matches issuers by
-/// AKID and takes the decoy).
+/// AKID and takes the decoy); or a deviation the path model of the
+/// differential names (`diff::path_model`, checked against the libraries by
+/// the c_path tests): a leaf that is an anchor, which it builds above
+/// (`LeafIsAnchor`), a defect on an anchor's certificate, which it checks
+/// (`AnchorChecks`, `NameConstraintsAnchor`), and a self-issued certificate
+/// without an AKI, which it takes for self-signed (`SelfSignedByNames`).
 fn ambiguous(case: &PathCase) -> bool {
-    labelled(case, "pki.chain.ambiguous-issuer") || labelled(case, "pki.chain.aki-names-decoy")
+    let graph = &case.graph;
+    labelled(case, "pki.chain.ambiguous-issuer")
+        || labelled(case, "pki.chain.aki-names-decoy")
+        || graph.is_anchor(graph.leaf)
+        || graph
+            .anchors
+            .iter()
+            .any(|a| !graph.edges[a.edge()].defects.is_empty())
+        || graph.edges.iter().any(|e| {
+            e.parts.tbs.subject == e.parts.tbs.issuer
+                && e.issuer != e.subject
+                && e.aki == certfuzz::pki::AkiMode::Absent
+        })
 }
 
 #[test]

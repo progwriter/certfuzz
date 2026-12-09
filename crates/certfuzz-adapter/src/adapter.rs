@@ -93,7 +93,9 @@ pub struct PathContext {
     pub purpose: Option<Purpose>,
     /// The name the leaf must match.
     pub peer_name: Option<PeerName>,
-    /// The most intermediate certificates a chain may have.
+    /// The most intermediate certificates a chain may have, not counting a
+    /// self-issued one (RFC 5280 6.1.4 (l)); a library that counts it
+    /// differs by design (`DepthRule` of the path classifier).
     pub max_depth: Option<u8>,
     /// The policy inputs.
     pub policy: Option<PolicyInput>,

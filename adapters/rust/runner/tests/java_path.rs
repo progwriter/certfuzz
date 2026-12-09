@@ -427,7 +427,8 @@ fn defect_classes(defect: EdgeDefect) -> &'static [RejectClass] {
         | EdgeDefect::InhibitsPolicyMapping
         | EdgeDefect::InhibitsAnyPolicy
         | EdgeDefect::NameConstraintsCommonName
-        | EdgeDefect::NameConstraintsPermitsLeaf => &[],
+        | EdgeDefect::NameConstraintsPermitsLeaf
+        | EdgeDefect::PathLenTight => &[],
     }
 }
 

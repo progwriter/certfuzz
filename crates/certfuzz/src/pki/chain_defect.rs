@@ -58,6 +58,20 @@ pub(crate) const PATH_LEN_EXCEEDED: Label = Label {
     kind: LabelKind::ValidDer,
     visibility: Visibility::Schema,
 };
+/// Not a defect: a CA certificate whose pathLenConstraint is the number of
+/// non-self-issued CAs below it, the most it allows (4.2.1.9; 6.1.4 (l) and
+/// (m) do not count a self-issued certificate). Intent, as
+/// [`POLICY_ASSERTED`]; a validator that counts the self-issued
+/// certificates below it refuses the path.
+pub(crate) const PATH_LEN_TIGHT: Label = Label {
+    id: "pki.chain.path-len-tight",
+    clause: &[
+        "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9",
+        "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+    ],
+    kind: LabelKind::ValidDer,
+    visibility: Visibility::Schema,
+};
 pub(crate) const BAD_SIGNATURE: Label = Label {
     id: "pki.chain.bad-signature",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
@@ -336,6 +350,10 @@ pub enum EdgeDefect {
     NameConstraintsCommonName,
     /// A stimulus: permitted subtrees that hold every name the leaf has.
     NameConstraintsPermitsLeaf,
+    /// A stimulus: a CA certificate whose pathLenConstraint is the number
+    /// of non-self-issued CAs below it (6.1.4 (l), (m)), so that a path
+    /// that counts a self-issued one is refused.
+    PathLenTight,
 }
 
 /// The extension or field a defect changes: two defects of one family on
@@ -355,7 +373,7 @@ pub(super) enum Family {
 impl EdgeDefect {
     /// Every defect, in the order a draw shrinks through: the first is the
     /// simplest.
-    pub const ALL: [EdgeDefect; 31] = [
+    pub const ALL: [EdgeDefect; 32] = [
         Self::Expired,
         Self::NotYetValid,
         Self::NotCa,
@@ -387,6 +405,7 @@ impl EdgeDefect {
         Self::NameConstraintsPermittedDn,
         Self::NameConstraintsCommonName,
         Self::NameConstraintsPermitsLeaf,
+        Self::PathLenTight,
     ];
 
     /// The label of the rule this defect breaks (for
@@ -414,6 +433,7 @@ impl EdgeDefect {
             | Self::NameConstraintsPermittedDn => NAME_CONSTRAINTS_PERMITTED,
             Self::NameConstraintsCommonName => NAME_CONSTRAINTS_COMMON_NAME,
             Self::NameConstraintsPermitsLeaf => NAME_CONSTRAINTS_PERMITS_LEAF,
+            Self::PathLenTight => PATH_LEN_TIGHT,
             Self::LeafPeerNameMismatch => LEAF_PEER_NAME_MISMATCH,
             Self::CaNoKeyUsage => CA_NO_KEY_USAGE,
             Self::AssertsPolicy | Self::AssertsAnyPolicy | Self::AssertsDomainPolicy => {
@@ -451,6 +471,7 @@ impl EdgeDefect {
                 | Self::InhibitsAnyPolicy
                 | Self::NameConstraintsCommonName
                 | Self::NameConstraintsPermitsLeaf
+                | Self::PathLenTight
         )
     }
 
@@ -476,7 +497,7 @@ impl EdgeDefect {
     pub(super) fn family(self) -> Family {
         match self {
             Self::Expired | Self::NotYetValid => Family::Validity,
-            Self::NotCa | Self::NoBasicConstraints | Self::PathLenExceeded => {
+            Self::NotCa | Self::NoBasicConstraints | Self::PathLenExceeded | Self::PathLenTight => {
                 Family::BasicConstraints
             }
             Self::NoKeyCertSign | Self::CaNoKeyUsage => Family::KeyUsage,
@@ -536,12 +557,13 @@ impl EdgeDefect {
             | Self::MapsPolicy
             | Self::InhibitsPolicyMapping
             | Self::InhibitsAnyPolicy => is_ca,
-            Self::AssertsPolicy
-            | Self::AssertsAnyPolicy
-            | Self::AssertsDomainPolicy
-            | Self::RequiresExplicitPolicy
-            | Self::RequiresExplicitPolicyLate => true,
-            Self::PathLenExceeded => is_ca && depth >= 2,
+            Self::AssertsPolicy | Self::AssertsAnyPolicy | Self::AssertsDomainPolicy => true,
+            // The value is the number of certificates after this one,
+            // which the depth gives only for a certificate that counts
+            // itself.
+            Self::RequiresExplicitPolicy | Self::RequiresExplicitPolicyLate => !at.self_issued,
+            Self::PathLenExceeded => is_ca && depth >= 2 && !at.self_issued,
+            Self::PathLenTight => is_ca && depth >= 1 && !at.self_issued,
             Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch => at.leaf,
         }
     }
@@ -560,6 +582,9 @@ pub(super) struct Placement {
     /// The fewest issuer steps from the leaf to it (0 for the leaf), or
     /// `None` if no path from the leaf reaches it.
     pub(super) depth: Option<usize>,
+    /// Its subject has its issuer's name and another key: a rollover,
+    /// which the limits that count certificates leave out.
+    pub(super) self_issued: bool,
     /// The kinds of name in the leaf's subjectAltName.
     pub(super) names: LeafKinds,
 }

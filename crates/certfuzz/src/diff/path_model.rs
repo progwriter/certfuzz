@@ -106,9 +106,12 @@ pub enum PathClass {
     /// (design 0009 D8): a certificate whose TBS is not DER, signed over
     /// its octets as certfuzz signs them, does not verify.
     ReEncodedSignature,
-    /// The target counts the intermediates against a MaxDepth otherwise
-    /// than the contract: bcprov leaves out the self-issued ones, bc-fips
-    /// allows one more.
+    /// The target counts the certificates of a path against a depth limit
+    /// or a pathLenConstraint otherwise than RFC 5280 6.1.4 (l), which does
+    /// not count a self-issued one: bc-fips allows one more than the depth
+    /// asked, the OpenSSL family counts the self-issued certificates against
+    /// the depth (`max_depth` of `build_chain`; AWS-LC and BoringSSL's
+    /// `max_chain`), webpki against both (`sub_ca_count`).
     DepthRule,
     /// bc-fips 2.0.0 has no key factory for ML-DSA: it refuses every path
     /// to a leaf with such a key, and an anchor with such a key that names
@@ -139,6 +142,15 @@ pub enum PathClass {
     /// constraint cannot be applied to the identity a verifier would take
     /// from it.
     NameConstraintsWithoutSan,
+    /// The OpenSSL family marks a certificate self-signed (`EXFLAG_SS`)
+    /// when its subject and issuer names are equal and its
+    /// authorityKeyIdentifier is absent or names its own key, without
+    /// looking at the signature, so a self-issued certificate of a key
+    /// rollover without an authorityKeyIdentifier ends the chain it is on
+    /// ("self-signed certificate in certificate chain") unless it is
+    /// trusted, where RFC 5280 6.1.4 (h) and (l) treat it as one more
+    /// certificate of the path.
+    SelfSignedByNames,
     /// The reachability search gave up, so the expectation is not known.
     SearchLimit,
 }
@@ -351,6 +363,12 @@ pub struct TargetModel {
     bc: Option<bc::Bc>,
     key_cert_sign_in_match: bool,
     key_type_in_match: bool,
+    /// Which limits count a self-issued certificate
+    /// ([`PathClass::DepthRule`]).
+    counts: pki::SelfIssuedCounted,
+    /// See [`PathClass::SelfSignedByNames`]; AWS-LC and BoringSSL also
+    /// need the keyUsage not to reject keyCertSign.
+    self_signed_by_names: bool,
     trusts_leaf_anchor: bool,
     /// See [`NameRules`].
     names: NameRules,
@@ -515,6 +533,25 @@ fn model_name(name: &str) -> &str {
     }
 }
 
+/// What the library counts a self-issued certificate against: the OpenSSL
+/// family every certificate of the chain against its depth (`max_depth`
+/// of `build_chain`, AWS-LC and BoringSSL's `max_chain`) but not against
+/// a pathLenConstraint (`plen`), webpki both (`sub_ca_count`); BC is
+/// modelled by its own search.
+fn counts_self_issued(family: Family) -> pki::SelfIssuedCounted {
+    match family {
+        Family::Ossl => pki::SelfIssuedCounted {
+            depth: true,
+            path_len: false,
+        },
+        Family::Webpki => pki::SelfIssuedCounted {
+            depth: true,
+            path_len: true,
+        },
+        _ => pki::SelfIssuedCounted::default(),
+    }
+}
+
 impl TargetModel {
     /// The model of the target of `handshake`.
     #[must_use]
@@ -555,6 +592,12 @@ impl TargetModel {
             bc,
             key_cert_sign_in_match: matches!(name, "aws-lc" | "boringssl"),
             key_type_in_match: name == "openssl",
+            counts: if selection.is_some() || name == WEBPKI {
+                counts_self_issued(family)
+            } else {
+                pki::SelfIssuedCounted::default()
+            },
+            self_signed_by_names: selection.is_some(),
             trusts_leaf_anchor: name == "boringssl",
             names: NameRules::of(name, family, caps),
             modelled: name == WEBPKI || selection.is_some() || bc.is_some(),
@@ -843,13 +886,22 @@ impl TargetModel {
     /// the errors of its search ([`WebpkiSearch`]), which also runs out of
     /// its budgets.
     fn backtracking(&self, case: &PathCase, expected: bool) -> Prediction {
-        let blind = (!self.key_usage).then(|| {
-            let mut graph = case.graph.clone();
+        let counting = self.counting_graph(&case.graph);
+        let blinded = |graph: &ChainGraph| {
+            let mut graph = graph.clone();
             for edge in &mut graph.edges {
                 edge.defects.retain(|d| *d != EdgeDefect::NoKeyCertSign);
             }
             graph
-        });
+        };
+        // The causes are told apart on RFC 5280's reading of the graph; the
+        // verdict is the one with every deviation of the target.
+        let blind = (!self.key_usage).then(|| blinded(&case.graph));
+        let seen = match (&counting, &blind) {
+            (Some(counting), Some(_)) => Some(blinded(counting)),
+            (Some(graph), None) => Some(graph.clone()),
+            (None, blind) => blind.clone(),
+        };
         let capped = self.depth_cap.map(|cap| ChainContext {
             max_depth: Some(case.context.max_depth.map_or(cap, |d| d.min(cap))),
             ..case.context.clone()
@@ -877,7 +929,7 @@ impl TargetModel {
                 .as_ref()
                 .is_none_or(|name| case.graph.leaf_names.contains(name)),
             None => reach(
-                blind.as_ref().unwrap_or(&case.graph),
+                blind.as_ref().or(counting.as_ref()).unwrap_or(&case.graph),
                 capped.as_ref().unwrap_or(&case.context),
             ),
         };
@@ -897,6 +949,11 @@ impl TargetModel {
             {
                 causes.push(PathClass::DepthCap);
             }
+            if let Some(counting) = &counting
+                && reach(counting, &case.context) != expected
+            {
+                causes.push(PathClass::DepthRule);
+            }
             if self.webpki
                 && case
                     .graph
@@ -913,6 +970,7 @@ impl TargetModel {
                 // Only both together change the answer.
                 causes.extend(blind.as_ref().map(|_| PathClass::KeyUsageIgnored));
                 causes.extend(capped.as_ref().map(|_| PathClass::DepthCap));
+                causes.extend(counting.as_ref().map(|_| PathClass::DepthRule));
             }
         }
         // Another backtracking builder may report any rule that leaves no
@@ -927,7 +985,7 @@ impl TargetModel {
         let reasons = match &search {
             None => {
                 let mut reasons = vec![Reason::class(RejectClass::Path)];
-                if let Err(labels) = blind
+                if let Err(labels) = seen
                     .as_ref()
                     .unwrap_or(&case.graph)
                     .reachable(capped.as_ref().unwrap_or(&case.context))
@@ -1050,10 +1108,14 @@ impl TargetModel {
         // A chain longer than every pool ends any loop the rules allow.
         while chain.len() <= graph.edges.len() + 1 {
             let Some(&current) = chain.last() else { break };
+            // An untrusted certificate that looks self-signed is matched
+            // against the trust store only by being the same certificate
+            // (x509_vfy.c `X509_cmp(curr, issuer)`, 3.5.9 line 3522).
+            let mimic = self.marks_self_signed(graph, current) && !anchors.contains(&current);
             let trusted: Vec<usize> = anchors
                 .iter()
                 .copied()
-                .filter(|&a| self.issued(graph, current, a))
+                .filter(|&a| !mimic && self.issued(graph, current, a))
                 .collect();
             if !trusted.is_empty() {
                 let picks: Vec<usize> = match selection {
@@ -1073,11 +1135,7 @@ impl TargetModel {
                     })
                     .collect();
             }
-            if graph
-                .edges
-                .get(current)
-                .is_some_and(|e| e.issuer == e.subject)
-            {
+            if self.marks_self_signed(graph, current) {
                 break;
             }
             let candidates: Vec<usize> = untrusted
@@ -1111,6 +1169,23 @@ impl TargetModel {
             }
         }
         vec![(chain, false)]
+    }
+
+    /// Whether the library takes the certificate of `edge` for self-signed
+    /// and builds no further: the entity signed itself, or
+    /// [`PathClass::SelfSignedByNames`].
+    fn marks_self_signed(&self, graph: &ChainGraph, edge: usize) -> bool {
+        graph.edges.get(edge).is_some_and(|e| {
+            e.issuer == e.subject || (self.self_signed_by_names && Self::by_names(e))
+        })
+    }
+
+    /// Whether the certificate has equal names and no authorityKeyIdentifier
+    /// to say another key signed it, which is how EXFLAG_SS reads it.
+    fn by_names(edge: &crate::pki::Edge) -> bool {
+        edge.parts.tbs.subject == edge.parts.tbs.issuer
+            && edge.aki == AkiMode::Absent
+            && !edge.defects.contains(&EdgeDefect::NoKeyCertSign)
     }
 
     /// Whether the builder takes the certificate of `candidate` as a
@@ -1149,6 +1224,21 @@ impl TargetModel {
         true
     }
 
+    /// The graph as the target counts the self-issued certificates of a
+    /// path against its limits, if that differs from RFC 5280's
+    /// ([`PathClass::DepthRule`]) and the graph has one.
+    fn counting_graph(&self, graph: &ChainGraph) -> Option<ChainGraph> {
+        let has_self_issued = graph
+            .edges
+            .iter()
+            .any(|e| e.issuer != e.subject && e.parts.tbs.subject == e.parts.tbs.issuer);
+        (self.counts != pki::SelfIssuedCounted::default() && has_self_issued).then(|| {
+            let mut graph = graph.clone();
+            graph.counts = self.counts;
+            graph
+        })
+    }
+
     /// The graph as the target reads the policy extensions of `chain`, if
     /// that differs from the certificates' ([`PathClass::PoliciesGateMappings`]).
     fn policy_view(&self, case: &PathCase, chain: &[usize]) -> Option<ChainGraph> {
@@ -1178,18 +1268,29 @@ impl TargetModel {
         let mut reasons = Vec::new();
         // No anchor reached: the library finds no issuer.
         let mut names = names::NameVerdict::default();
+        let mut depth_rule = false;
         let breaks = if trusted {
             let rfc = case.graph.check_path(chain, &case.context).err();
+            let counting = self.counting_graph(&case.graph);
+            let counted = counting.as_ref().map_or_else(
+                || rfc.clone(),
+                |graph| graph.check_path(chain, &case.context).err(),
+            );
             let seen = match self.policy_view(case, chain) {
-                Some(graph) => {
+                Some(mut graph) => {
+                    graph.counts = self.counts;
                     let seen = graph.check_path(chain, &case.context).err();
-                    if seen.is_none() != rfc.is_none() {
+                    if seen.is_none() != counted.is_none() {
                         causes.push(PathClass::PoliciesGateMappings);
                     }
                     seen
                 }
-                None => rfc,
+                None => counted,
             };
+            depth_rule = rfc.is_none()
+                && seen
+                    .as_ref()
+                    .is_some_and(|b| !b.is_empty() && b.iter().all(|l| l.id == MAX_DEPTH_EXCEEDED));
             names = self
                 .names
                 .judge(&case.graph.name_scan(chain), chain.len().saturating_sub(1));
@@ -1205,8 +1306,13 @@ impl TargetModel {
                 .as_ref()
                 .is_none_or(|labels| labels.iter().all(|l| !not_names(&l)))
             && !names.refused;
+        if depth_rule {
+            causes.push(PathClass::DepthRule);
+        }
         if let Some(breaks) = breaks {
-            causes.push(self.wrong_issuer(case, chain));
+            if !depth_rule {
+                causes.push(self.wrong_issuer(case, chain));
+            }
             reasons.extend(
                 breaks
                     .iter()
@@ -1274,7 +1380,13 @@ impl TargetModel {
                 None => true,
             }
         });
-        if self.akid && followed_decoy {
+        let ended_by_names = chain.last().is_some_and(|&last| {
+            graph.edges.get(last).is_some_and(|e| e.issuer != e.subject)
+                && self.marks_self_signed(graph, last)
+        });
+        if ended_by_names {
+            PathClass::SelfSignedByNames
+        } else if self.akid && followed_decoy {
             PathClass::AkidIssuerMatching
         } else {
             PathClass::GreedyBuilder
@@ -4519,7 +4631,9 @@ mod tests {
             Explanation::Unexplained
         );
         // A CA whose issuer is its subject name (self-issued) does not count
-        // for bcprov.
+        // against a depth, as RFC 5280 6.1.4 (l) has it: bcprov agrees with
+        // the expectation, bc-fips allows one more, the OpenSSL family
+        // counts it.
         let mut issued = short();
         let (leaf, ca, root) = short_edges(&issued);
         let root_name = issued.graph.edges[root].parts.tbs.subject.clone();
@@ -4527,10 +4641,104 @@ mod tests {
         issued.graph.edges[leaf].parts.tbs.issuer = root_name;
         issued.context.max_depth = Some(0);
         let issued = reexpected(issued);
-        assert!(!reachable(&issued));
+        assert!(reachable(&issued));
         assert_eq!(bcprov().predicts_accept(&issued), Some(true));
+        assert_eq!(bc_fips().predicts_accept(&issued), Some(true));
+        for model in [aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&issued), Some(false));
+            assert_eq!(
+                model.explain_verdict(
+                    &issued,
+                    Some(&rejected(RejectClass::Path, "certificate chain too long"))
+                ),
+                expected(&[PathClass::DepthRule])
+            );
+        }
+    }
+
+    /// Whether the expected path of `case` passes through the certificate
+    /// of `edge`.
+    fn on_expected_path(case: &PathCase, edge: usize) -> bool {
+        matches!(&case.expected, Expectation::Reachable(path)
+            if path.iter().any(|&at| usize::try_from(at).ok()
+                .and_then(|at| case.graph.pool.get(at)) == Some(&edge)))
+    }
+
+    fn self_issued(case: &PathCase) -> bool {
+        case.graph
+            .extras
+            .iter()
+            .any(|e| matches!(e, crate::pki::Extra::SelfIssued { .. }))
+    }
+
+    /// A rollover certificate without an authorityKeyIdentifier (the decoy
+    /// of its CA has none to name) is self-signed to the OpenSSL family,
+    /// whatever its signature, so the chain ends there unless it is
+    /// trusted.
+    #[test]
+    fn a_self_issued_certificate_without_an_aki_ends_the_chain_of_the_openssl_family() {
+        let case = find(3, 0, 4, |c| {
+            reachable(c)
+                && self_issued(c)
+                && c.context.peer_name.is_none()
+                && c.context.max_depth.is_none()
+                && c.context.policy.is_none()
+                && c.graph.edges.iter().enumerate().any(|(at, e)| {
+                    e.parts.tbs.subject == e.parts.tbs.issuer
+                        && e.issuer != e.subject
+                        && e.aki == AkiMode::Absent
+                        && !c.graph.is_anchor(at)
+                        && on_expected_path(c, at)
+                })
+                && !c.graph.is_anchor(c.graph.leaf)
+        });
+        let reject = rejected(
+            RejectClass::Path,
+            "self-signed certificate in certificate chain",
+        );
+        for model in [aws_lc(), openssl(), boringssl()] {
+            assert_eq!(model.predicts_accept(&case), Some(false));
+            let explanation = model.explain_verdict(&case, Some(&reject));
+            assert!(
+                matches!(&explanation, Explanation::Expected(c) if c.contains(&PathClass::SelfSignedByNames)),
+                "{explanation:?}"
+            );
+        }
+        // Another key identifier is what tells the certificate apart.
+        let mut named = case.clone();
+        for edge in &mut named.graph.edges {
+            if edge.parts.tbs.subject == edge.parts.tbs.issuer && edge.issuer != edge.subject {
+                edge.aki = AkiMode::Match;
+            }
+        }
+        for model in [aws_lc(), openssl(), boringssl()] {
+            assert_ne!(
+                model.explain_verdict(&named, Some(&reject)),
+                expected(&[PathClass::SelfSignedByNames])
+            );
+        }
+    }
+
+    /// webpki counts a self-issued CA against a pathLenConstraint above it
+    /// (`sub_ca_count`), which RFC 5280 6.1.4 (l) does not.
+    #[test]
+    fn webpki_counts_a_self_issued_ca_against_a_path_length() {
+        let case = find(4, 3, 4, |c| {
+            reachable(c)
+                && self_issued(c)
+                && c.context.peer_name.is_none()
+                && c.context.max_depth.is_none()
+                && c.context.policy.is_none()
+                && c.context.purpose.is_none()
+                && webpki().predicts_accept(c) == Some(false)
+                && c.graph.edges.iter().any(|e| e.path_len.is_some())
+                && c.graph
+                    .edges
+                    .iter()
+                    .all(|e| e.violations.is_empty() && !e.has_critical_policy_extension())
+        });
         assert_eq!(
-            bcprov().explain_verdict(&issued, None),
+            webpki().explain_verdict(&case, Some(&predicted(&webpki(), &case))),
             expected(&[PathClass::DepthRule])
         );
     }

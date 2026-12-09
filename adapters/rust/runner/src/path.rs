@@ -178,6 +178,7 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::NameConstraintsSelfIssued => "name-constraints-self-issued",
         PathClass::NameConstraintsAnchor => "name-constraints-anchor",
         PathClass::NameConstraintsWithoutSan => "name-constraints-without-san",
+        PathClass::SelfSignedByNames => "self-signed-by-names",
         PathClass::SearchLimit => "search-limit",
         PathClass::ModelUndetermined(Undetermined::SeveralAnchors) => {
             "model-undetermined (several matching anchors)"

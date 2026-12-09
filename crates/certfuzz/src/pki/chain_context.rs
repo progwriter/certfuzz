@@ -66,7 +66,8 @@ pub struct ChainContext {
     pub purpose: Option<Purpose>,
     /// The name the leaf must match.
     pub peer_name: Option<PeerName>,
-    /// The most intermediates the chain may have.
+    /// The most intermediates the chain may have, not counting a
+    /// self-issued one (RFC 5280 6.1.4 (l)).
     pub max_depth: Option<u8>,
     /// The policy inputs.
     pub policy: Option<PolicyInput>,

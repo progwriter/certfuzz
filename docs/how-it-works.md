@@ -69,6 +69,7 @@ flowchart BT
     ca1 -->|"issued by"| root(("root<br/>anchor"))
     ca1 -.->|"cross-sign (extra)"| root2(("other root<br/>anchor"))
     leaf -.->|"same name, other key<br/>(decoy extra)"| decoy["decoy CA"]
+    ca2 -.->|"same name, new key<br/>(self-issued extra)"| ca2b["CA 2, new key"]
     ctx["context: time, purpose,<br/>peer name, max depth, policies"] --- leaf
 ```
 

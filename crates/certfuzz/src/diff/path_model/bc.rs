@@ -20,7 +20,8 @@
 //! - a certificate already on the path ends the branch (`:161`; bc-fips
 //!   `:128`), and so does one past the request's MaxDepth: bcprov counts
 //!   the intermediates that are not self-issued, this one included
-//!   (`:172-178`, `countIntermediates` `:305-321`), bc-fips the
+//!   (`:172-178`, `countIntermediates` `:305-321`; as RFC 5280 6.1.4 (l)
+//!   and the case's expectation count), bc-fips the
 //!   intermediates already on the path (`tbvPath.size() - 1 > max`,
 //!   `:141`), so it allows one more than asked;
 //! - if a trust anchor names the certificate's issuer and its key verifies
@@ -148,12 +149,11 @@ impl Bc {
 /// How a builder counts the intermediates against a MaxDepth of k.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Depth {
-    /// At most k that are not self-issued (bcprov).
+    /// At most k that are not self-issued (bcprov; RFC 5280 6.1.4 (l) and
+    /// the contract).
     NotSelfIssued,
-    /// At most k + 1 (bc-fips).
+    /// At most k + 1 of all of them (bc-fips).
     OneMore,
-    /// At most k (the contract).
-    All,
 }
 
 /// The rules of BC that the generic reachability does not have, each of
@@ -262,7 +262,6 @@ pub(super) fn within_depth(case: &PathCase, chain: &[u32], depth: Depth) -> bool
                 <= max
         }
         Depth::OneMore => intermediates.len() <= max + 1,
-        Depth::All => intermediates.len() <= max,
     }
 }
 
@@ -642,7 +641,6 @@ impl Walk<'_> {
                 counted > max
             }
             Depth::OneMore => below > max,
-            Depth::All => below + 1 > max,
         }
     }
 
@@ -767,7 +765,7 @@ impl TargetModel {
             let generic = Rules {
                 reencoding: None,
                 policy_always: false,
-                depth: Depth::All,
+                depth: Depth::NotSelfIssued,
                 akid: false,
                 leaf_anchor_signs: false,
                 missing_keys: None,

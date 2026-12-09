@@ -677,9 +677,10 @@ pub(super) fn draw_violations(
 pub(super) fn defect_fields(defect: EdgeDefect) -> &'static [Field] {
     match defect {
         EdgeDefect::Expired | EdgeDefect::NotYetValid => &[Field::Validity],
-        EdgeDefect::NotCa | EdgeDefect::NoBasicConstraints | EdgeDefect::PathLenExceeded => {
-            &[Field::BasicConstraints]
-        }
+        EdgeDefect::NotCa
+        | EdgeDefect::NoBasicConstraints
+        | EdgeDefect::PathLenExceeded
+        | EdgeDefect::PathLenTight => &[Field::BasicConstraints],
         EdgeDefect::NoKeyCertSign | EdgeDefect::CaNoKeyUsage => &[Field::KeyUsage],
         EdgeDefect::BadSignature => &[Field::Signature],
         EdgeDefect::WrongIssuerName => &[Field::Issuer],
@@ -1371,6 +1372,7 @@ mod chain_tests {
                 leaf: edge == case.graph.leaf,
                 ca: edge != case.graph.leaf,
                 depth: Some(1),
+                self_issued: false,
                 names: crate::pki::chain_context::LeafKinds::DNS,
             };
             let defects = &case.graph.edges[edge].defects;

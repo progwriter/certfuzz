@@ -34,7 +34,7 @@ use super::chain_defect::{
     NOT_YET_VALID, PATH_LEN_EXCEEDED, POLICY_MAPPING_ANY_POLICY, WRONG_ISSUER_NAME,
 };
 use super::chain_names::{self as names, NameScan};
-use super::chain_policy::{self as policy, PolicyCert, PolicyFailure};
+use super::chain_policy::{self as policy, PolicyCert, PolicyFailure, same_name};
 use crate::asn1::{Label, LabelKind, Visibility};
 
 impl ChainGraph {
@@ -239,11 +239,24 @@ impl ChainGraph {
         blocks
     }
 
+    /// How many of `edges` count against a limit: those that are not
+    /// self-issued (6.1.4 (l); the same DN in subject and issuer), or all
+    /// of them for a graph that counts them (`counts`).
+    fn counted(&self, edges: &[usize], with_self_issued: bool) -> usize {
+        edges
+            .iter()
+            .filter_map(|&edge| self.edges.get(edge))
+            .filter(|edge| {
+                with_self_issued || !same_name(&edge.parts.tbs.subject, &edge.parts.tbs.issuer)
+            })
+            .count()
+    }
+
     /// What stops `path` (edges, leaf first, anchor last) as a whole.
     fn path_blocks(&self, path: &[usize], context: &ChainContext) -> Vec<Label> {
         let mut blocks = Vec::new();
         // The CAs below the certificate at position `at` are the ones at
-        // positions 1..at.
+        // positions 1..at; a self-issued one is not counted.
         for (at, &edge) in path
             .iter()
             .enumerate()
@@ -253,9 +266,15 @@ impl ChainGraph {
             let Some(edge) = self.edges.get(edge) else {
                 continue;
             };
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+            //= type=implementation
+            //# If the certificate was not self-issued, verify that
+            //# max_path_length is greater than zero and decrement
+            //# max_path_length by 1.
+            let below = self.counted(path.get(1..at).unwrap_or_default(), self.counts.path_len);
             if edge
                 .path_len
-                .is_some_and(|limit| u64::try_from(at - 1).is_ok_and(|n| n > limit))
+                .is_some_and(|limit| u64::try_from(below).is_ok_and(|n| n > limit))
             {
                 blocks.push(PATH_LEN_EXCEEDED);
             }
@@ -273,7 +292,11 @@ impl ChainGraph {
         {
             blocks.push(LEAF_PEER_NAME_MISMATCH);
         }
-        let intermediates = path.len().saturating_sub(2);
+        let intermediates = self.counted(
+            path.get(1..path.len().saturating_sub(1))
+                .unwrap_or_default(),
+            self.counts.depth,
+        );
         if context
             .max_depth
             .is_some_and(|limit| intermediates > usize::from(limit))
