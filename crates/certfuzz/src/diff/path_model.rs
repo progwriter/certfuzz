@@ -117,6 +117,15 @@ pub enum PathClass {
     /// to a leaf with such a key, and an anchor with such a key that names
     /// an issuer ends the branch unverified.
     MissingKeyFactory,
+    /// BC reads the extKeyUsage of the leaf only (the target selector of
+    /// its builder), not of an intermediate: it accepts a path whose
+    /// intermediate lacks serverAuth, which the expectation refuses as
+    /// every library that chains the extension does.
+    IntermediateEkuIgnored,
+    /// BC excludes nothing by a directoryName subtree with an empty base,
+    /// which RFC 5280 4.2.1.10 makes every name below it (both flavours,
+    /// verified against the workers).
+    EmptyDnExcludesNothing,
     /// webpki supports none of the policy extensions, so it refuses a
     /// certificate that marks one critical: the leaf with
     /// UnsupportedCriticalExtension, an intermediate or anchor by leaving
@@ -162,7 +171,8 @@ pub enum Undetermined {
     /// order of the library's trust store, not of the request, decides.
     SeveralAnchors,
     /// The leaf is an anchor, and the library builds and checks above it
-    /// before it trusts it (AWS-LC, OpenSSL; findings P1).
+    /// before it trusts it (AWS-LC, OpenSSL; findings P1), or BC may build
+    /// above it and meet a certificate whose key it cannot read.
     LeafIsAnchor,
     /// The bound of webpki's name-constraint comparisons exceeds their
     /// budget, so whether its search runs out of it is not known.
@@ -3436,9 +3446,9 @@ mod tests {
     #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_search_agrees_with_reachability_within_the_budgets() {
         let pool = KeyPool::new(41);
-        let mut budgets = 0;
         let (mut with_constraints, mut explained_by_names) = (0, 0);
         let (mut critical_leaf, mut critical_other) = (0, 0);
+        let mut leaf_anchors = 0;
         for (depth, defects, extras) in [(4, 2, 2), (8, 3, 4), (8, 0, 8)] {
             let profile = ChainProfile::new(vec![KeyKind::Ed25519])
                 .expect("kinds")
@@ -3457,8 +3467,14 @@ mod tests {
                     continue;
                 }
                 let search = webpki_search(&case);
+                // A budget that runs out ends the search with its error,
+                // which is a refusal whatever the graph says.
                 if let SearchEnd::Budget(_) = search.end {
-                    budgets += 1;
+                    assert_eq!(
+                        webpki().predicts_accept(&case),
+                        Some(false),
+                        "{depth}/{defects}/{extras} seed {seed}"
+                    );
                     continue;
                 }
                 let mut graph = case.graph.clone();
@@ -3488,6 +3504,11 @@ mod tests {
                 graph
                     .anchors
                     .retain(|anchor| !critical.contains(&anchor.edge()));
+                // webpki checks the leaf as an end entity and builds
+                // above it, whether or not it is an anchor too.
+                let leaf = graph.leaf;
+                leaf_anchors += usize::from(graph.is_anchor(leaf));
+                graph.anchors.retain(|anchor| anchor.edge() != leaf);
                 let context = ChainContext {
                     max_depth: Some(WEBPKI_MAX_INTERMEDIATES),
                     ..case.context.clone()
@@ -3525,8 +3546,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(budgets, 0);
-        assert!(with_constraints > 0 && explained_by_names > 0);
+        assert!(with_constraints > 0 && explained_by_names > 0 && leaf_anchors > 0);
         assert!(
             critical_leaf > 0 && critical_other > 0,
             "{critical_leaf} {critical_other}"
@@ -3609,6 +3629,89 @@ mod tests {
             "{reasons:?}"
         );
         assert_eq!(webpki().predicts_accept(&case), Some(true));
+    }
+
+    /// The case of one defect `defect`, on a certificate that is not the
+    /// leaf nor an anchor, that `keep` keeps.
+    fn find_with_one_defect(defect: EdgeDefect, keep: impl Fn(&PathCase) -> bool) -> PathCase {
+        find(3, 1, 0, |c| {
+            let all: Vec<(usize, EdgeDefect)> = c
+                .graph
+                .edges
+                .iter()
+                .enumerate()
+                .flat_map(|(at, e)| e.defects.iter().map(move |&d| (at, d)))
+                .collect();
+            matches!(all[..], [(at, d)] if d == defect
+                && at != c.graph.leaf && !c.graph.is_anchor(at))
+                && c.context.max_depth.is_none()
+                && c.context.policy.is_none()
+                && keep(c)
+        })
+    }
+
+    /// BC reads the extKeyUsage of the leaf only: it accepts a path whose
+    /// intermediate lacks serverAuth for a context that asks for it, which
+    /// the other libraries refuse.
+    #[test]
+    fn bc_ignores_the_extended_key_usage_of_an_intermediate() {
+        let mut case = find(3, 0, 0, |c| {
+            reachable(c)
+                && c.graph.anchors.len() == 1
+                && c.context.max_depth.is_none()
+                && c.context.policy.is_none()
+                && c.graph
+                    .edges
+                    .iter()
+                    .enumerate()
+                    .any(|(at, _)| at != c.graph.leaf && !c.graph.is_anchor(at))
+        });
+        let ca = (0..case.graph.edges.len())
+            .find(|&at| at != case.graph.leaf && !case.graph.is_anchor(at))
+            .expect("an intermediate");
+        case.graph.edges[ca]
+            .defects
+            .push(EdgeDefect::EkuMissingServerAuth);
+        case.context.purpose = Some(crate::pki::Purpose::ServerAuth);
+        case.expected = Expectation::Unreachable(
+            case.graph
+                .reachable(&case.context)
+                .expect_err("the defect blocks the path"),
+        );
+        assert!(!reachable(&case));
+        assert_eq!(aws_lc().predicts_accept(&case), Some(false));
+        assert_eq!(bcprov().predicts_accept(&case), Some(true));
+        assert_eq!(bc_fips().predicts_accept(&case), Some(true));
+        let reasons = bcprov().explain_verdict(&case, None);
+        assert!(
+            matches!(&reasons, Explanation::Expected(c)
+                if c.contains(&PathClass::IntermediateEkuIgnored)),
+            "{reasons:?}"
+        );
+    }
+
+    /// BC excludes nothing by a directoryName subtree with an empty base,
+    /// which every other library takes as every name; with the subject as
+    /// base it excludes the certificate like the others.
+    #[test]
+    fn bc_excludes_nothing_by_an_empty_directory_name_subtree() {
+        let empty = find_with_one_defect(EdgeDefect::NameConstraintsExcludeDn, |c| {
+            bcprov().predicts_accept(c) == Some(true)
+        });
+        for model in [bcprov(), bc_fips()] {
+            assert_eq!(model.predicts_accept(&empty), Some(true));
+        }
+        assert_eq!(aws_lc().predicts_accept(&empty), Some(false));
+        let reasons = bcprov().explain_verdict(&empty, None);
+        assert!(
+            matches!(&reasons, Explanation::Expected(c)
+                if c.contains(&PathClass::EmptyDnExcludesNothing)),
+            "{reasons:?}"
+        );
+        let subject = find_with_one_defect(EdgeDefect::NameConstraintsExcludeDn, |c| {
+            bcprov().predicts_accept(c) == Some(false)
+        });
+        assert_eq!(bc_fips().predicts_accept(&subject), Some(false));
     }
 
     /// `edge` with a critical policyConstraints whose requireExplicitPolicy
@@ -4912,6 +5015,32 @@ mod tests {
             bcprov().explain_verdict(&case, Some(&expired)),
             expected(&[PathClass::AnchorAsLeaf])
         );
+    }
+
+    /// A leaf that is an anchor, in a pool with a certificate whose key
+    /// bc-fips cannot read: which error it reports first is the order of
+    /// the JDK's sets, so its refusal is left undetermined, where
+    /// bcprov's is not.
+    #[cfg(feature = "ml-dsa")]
+    #[test]
+    fn bc_fips_leaves_a_leaf_anchor_with_an_unreadable_key_undetermined() {
+        let mut case = short();
+        let (leaf, ca, _) = short_edges(&case);
+        case.graph.anchors.push(Anchor::Certificate(leaf));
+        case.anchors.push(case.leaf);
+        case.expected = Expectation::Reachable(vec![case.leaf]);
+        let time = case.context.time;
+        case.graph.edges[leaf].validity = (time - 2, time - 1);
+        let entity = case.graph.edges[ca].subject;
+        case.graph.entities[entity].key = (KeyKind::MlDsa(crate::pki::Level::L65), 0);
+        assert_eq!(bcprov().predicts_accept(&case), Some(false));
+        assert_eq!(bc_fips().predicts_accept(&case), None);
+        assert_eq!(
+            bc_fips().explain_verdict(&case, Some(&rejected(RejectClass::Path, "x"))),
+            expected(&[PathClass::ModelUndetermined(Undetermined::LeafIsAnchor)])
+        );
+        case.graph.entities[entity].key = (KeyKind::Ed25519, 0);
+        assert_eq!(bc_fips().predicts_accept(&case), Some(false));
     }
 
     /// A reject is BC's for a failure its search meets: an expired leaf is

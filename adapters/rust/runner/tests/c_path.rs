@@ -1282,6 +1282,49 @@ fn a_defect_on_an_anchor_is_answered_as_its_model_says() {
     });
 }
 
+/// An extKeyUsage without serverAuth on an intermediate, for a context that
+/// asks for server authentication: RFC 5280 does not read it down the
+/// chain, but the libraries read it there: every answer is its model's.
+#[test]
+fn an_intermediate_without_server_auth_is_answered_as_its_model_says() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile();
+    let cases: Vec<PathCase> = (0..30000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .filter(|case| {
+            let on_ca: Vec<usize> = (0..case.graph.edges.len())
+                .filter(|&e| {
+                    e != case.graph.leaf
+                        && case.graph.edges[e]
+                            .defects
+                            .contains(&EdgeDefect::EkuMissingServerAuth)
+                })
+                .collect();
+            !on_ca.is_empty()
+                && case.context.purpose == Some(certfuzz::pki::Purpose::ServerAuth)
+                && case.context.policy.is_none()
+                && case.context.max_depth.is_none()
+        })
+        .collect();
+    assert!(cases.len() > 5, "{}", cases.len());
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        let mut refused = 0;
+        for case in &cases {
+            let answer = ask(driver, case);
+            assert_eq!(
+                Some(answer.accepted()),
+                model.predicts_accept(case),
+                "{lib}: {answer:?} {:?}",
+                ids(case)
+            );
+            refused += usize::from(!answer.accepted());
+        }
+        assert!(refused > 0, "{lib}");
+        eprintln!("{lib}: {refused} of {} refused", cases.len());
+    });
+}
+
 /// The libraries take the first issuer that matches by name and key
 /// identifier, so the order of the intermediates decides a chain whose
 /// decoy has no authorityKeyIdentifier to tell it apart: the generated

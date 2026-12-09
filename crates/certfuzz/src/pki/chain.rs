@@ -205,6 +205,10 @@ pub struct ChainGraph {
     /// Where the rules of RFC 5280 are read otherwise; never set by the
     /// generator.
     pub counts: SelfIssuedCounted,
+    /// A directoryName subtree with an empty base excludes nothing, as BC
+    /// reads it, where RFC 5280 4.2.1.10 makes every name a name below an
+    /// empty base; never set by the generator.
+    pub empty_dn_excludes_nothing: bool,
     /// The entities.
     pub entities: Vec<Entity>,
     /// The certificates.
@@ -1011,6 +1015,7 @@ pub(super) fn build_graph(
     }
     Ok(ChainGraph {
         counts: SelfIssuedCounted::default(),
+        empty_dn_excludes_nothing: false,
         entities: topology.entities,
         edges,
         leaf: topology.leaf,
@@ -2591,9 +2596,15 @@ else:
         assert!(EdgeDefect::LeafPeerNameMismatch.applies(&at(true, Some(0))));
         assert!(!EdgeDefect::LeafPeerNameMismatch.applies(&at(false, Some(1))));
         assert!(!EdgeDefect::NotCa.applies(&at(true, Some(0))));
-        // The purpose is the leaf's (RFC 5280 4.2.1.12), not a CA's.
+        // RFC 5280 4.2.1.12 leaves the purpose to the application, which
+        // the libraries ask of an intermediate's extKeyUsage too; an
+        // anchor's is not read.
         assert!(EdgeDefect::EkuMissingServerAuth.applies(&at(true, Some(0))));
-        assert!(!EdgeDefect::EkuMissingServerAuth.applies(&at(false, Some(1))));
+        assert!(EdgeDefect::EkuMissingServerAuth.applies(&at(false, Some(1))));
+        assert!(!EdgeDefect::EkuMissingServerAuth.applies(&Placement {
+            anchor: true,
+            ..at(false, Some(1))
+        }));
         // A certificate that no path from the leaf reaches takes none.
         for defect in EdgeDefect::ALL {
             assert!(!defect.applies(&at(false, None)), "{defect:?}");

@@ -95,6 +95,10 @@ const REENCODED_LENGTHS: [&str; 3] = [
     "asn1.length.indefinite",
 ];
 
+/// The deviations whose re-encoding by BC is not known for either flavour:
+/// bcprov verified a certificate with an offset time as received.
+const UNKNOWN_REENCODING: [&str; 1] = ["asn1.time.offset-instead-of-z"];
+
 /// The flavour of a BouncyCastle target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Bc {
@@ -187,16 +191,26 @@ pub(super) struct Rules {
     /// `PKIXCertPathValidatorResult`, which refuses a null key
     /// ("subjectPublicKey must be non-null").
     pub(super) missing_keys: Option<Bc>,
+    /// The extKeyUsage of an intermediate is read for the purpose, as the
+    /// generator's expectation reads it (an application rule that most
+    /// libraries have, not RFC 5280 6.1); BC reads only the leaf's, as the
+    /// target selector of its builder.
+    pub(super) chain_eku: bool,
+    /// A directoryName subtree with an empty base is every name below it
+    /// (RFC 5280 4.2.1.10); BC (both flavours) excludes nothing by it.
+    pub(super) empty_dn_excludes: bool,
 }
 
 /// The classes of the rules of [`Rules`], one each.
-const RULE_CLASSES: [PathClass; 6] = [
+const RULE_CLASSES: [PathClass; 8] = [
     PathClass::ReEncodedSignature,
     PathClass::PolicyConstraintsAlways,
     PathClass::DepthRule,
     PathClass::AkidIssuerMatching,
     PathClass::AnchorAsLeaf,
     PathClass::MissingKeyFactory,
+    PathClass::IntermediateEkuIgnored,
+    PathClass::EmptyDnExcludesNothing,
 ];
 
 /// `rules` with the rule of `class` as `from` has it.
@@ -224,6 +238,14 @@ fn with_rule(rules: Rules, from: Rules, class: PathClass) -> Rules {
         },
         PathClass::MissingKeyFactory => Rules {
             missing_keys: from.missing_keys,
+            ..rules
+        },
+        PathClass::IntermediateEkuIgnored => Rules {
+            chain_eku: from.chain_eku,
+            ..rules
+        },
+        PathClass::EmptyDnExcludesNothing => Rules {
+            empty_dn_excludes: from.empty_dn_excludes,
             ..rules
         },
         _ => rules,
@@ -349,9 +371,14 @@ fn signed(case: &PathCase, edge: usize, flavour: Bc) -> Signed {
         .flat_map(|node| &node.facts)
         .filter(|f| matches!(f.kind, LabelKind::BerNotDer | LabelKind::InvalidBer))
         .all(|f| REENCODED_LENGTHS.contains(&f.id));
+    let unknown = tbs
+        .nodes()
+        .iter()
+        .flat_map(|node| &node.facts)
+        .any(|f| UNKNOWN_REENCODING.contains(&f.id));
     match (stale, lengths_only) {
         (false, true) => Signed::Received,
-        (false, false) if flavour == Bc::Prov => Signed::Received,
+        (false, false) if flavour == Bc::Prov && !unknown => Signed::Received,
         (true, true) => Signed::Der,
         (false | true, false) => Signed::Undecided,
     }
@@ -440,17 +467,24 @@ fn reason(id: &'static str) -> Reason {
 /// BC's search of `case` under `rules`, over the anchors and the
 /// intermediates of the request, each once, giving up after `limit` calls.
 pub(super) fn search_within(case: &PathCase, rules: Rules, limit: u64) -> Search {
-    let restored_graph = rules.reencoding.map(|_| {
-        let mut graph = case.graph.clone();
-        for edge in 0..graph.edges.len() {
-            if restored(case, edge)
-                && let Some(e) = graph.edges.get_mut(edge)
-            {
-                e.defects.retain(|d| *d != EdgeDefect::BadSignature);
+    let restored_graph =
+        (rules.reencoding.is_some() || !rules.chain_eku || !rules.empty_dn_excludes).then(|| {
+            let mut graph = case.graph.clone();
+            graph.empty_dn_excludes_nothing = !rules.empty_dn_excludes;
+            for edge in 0..graph.edges.len() {
+                let leaf = edge == graph.leaf;
+                let restore = rules.reencoding.is_some() && restored(case, edge);
+                if let Some(e) = graph.edges.get_mut(edge) {
+                    e.defects.retain(|d| {
+                        !(restore && *d == EdgeDefect::BadSignature)
+                            && !(!rules.chain_eku
+                                && !leaf
+                                && *d == EdgeDefect::EkuMissingServerAuth)
+                    });
+                }
             }
-        }
-        graph
-    });
+            graph
+        });
     let graph = restored_graph.as_ref().unwrap_or(&case.graph);
     let edges = |list: &[u32]| -> Vec<usize> {
         let mut edges: Vec<usize> = Vec::new();
@@ -718,6 +752,8 @@ impl TargetModel {
             akid: self.akid,
             leaf_anchor_signs: true,
             missing_keys: Some(flavour),
+            chain_eku: false,
+            empty_dn_excludes: false,
         }
     }
 
@@ -755,6 +791,27 @@ impl TargetModel {
             End::ReEncoding => return undetermined(Undetermined::ReEncoding),
             End::AnchorOrder => return undetermined(Undetermined::SeveralAnchors),
         };
+        // A leaf that is an anchor, with a certificate whose key the
+        // flavour cannot read among those that issue it, may be built above
+        // and fail on that key, or be trusted as it is: which one is
+        // reported depends on the order of the JDK's sets.
+        let leaf_issuer = case
+            .graph
+            .edges
+            .get(case.graph.leaf)
+            .map(|e| &e.parts.tbs.issuer);
+        if case.graph.is_anchor(case.graph.leaf)
+            && case.graph.edges.iter().any(|e| {
+                Some(&e.parts.tbs.subject) == leaf_issuer
+                    && case
+                        .graph
+                        .entities
+                        .get(e.subject)
+                        .is_some_and(|s| flavour.lacks_key(s.key.0))
+            })
+        {
+            return undetermined(Undetermined::LeafIsAnchor);
+        }
         let mut causes = Vec::new();
         if accept != expected {
             let gives_expected = |rules: Rules| match search_within(case, rules, limit).end {
@@ -769,6 +826,8 @@ impl TargetModel {
                 akid: false,
                 leaf_anchor_signs: false,
                 missing_keys: None,
+                chain_eku: true,
+                empty_dn_excludes: true,
             };
             let differing: Vec<PathClass> = RULE_CLASSES
                 .iter()
@@ -822,6 +881,24 @@ mod tests {
                     .ok()
             })
             .collect()
+    }
+
+    /// A certificate with an offset time that was signed as it is: bcprov
+    /// verified it, so which way BC's re-encoding goes is not known.
+    #[test]
+    fn an_offset_time_is_not_known_to_be_reencoded() {
+        let offset = violated_cases().into_iter().find_map(|case| {
+            let at = (0..case.certs.len()).find(|&at| {
+                case.labels[at]
+                    .iter()
+                    .any(|l| l.id == UNKNOWN_REENCODING[0])
+                    && !case.labels[at].iter().any(|l| l.id == STALE)
+            })?;
+            Some((case.graph.pool[at], case))
+        });
+        let (edge, case) = offset.expect("a certificate with an offset time");
+        assert_eq!(signed(&case, edge, Bc::Prov), Signed::Undecided);
+        assert_eq!(signed(&case, edge, Bc::Fips), Signed::Undecided);
     }
 
     /// A certificate the reader finds not signed over DER (as received,

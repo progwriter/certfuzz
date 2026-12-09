@@ -172,6 +172,8 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::ReEncodedSignature => "reencoded-signature",
         PathClass::DepthRule => "depth-rule",
         PathClass::MissingKeyFactory => "missing-key-factory",
+        PathClass::IntermediateEkuIgnored => "intermediate-eku-ignored",
+        PathClass::EmptyDnExcludesNothing => "empty-dn-excludes-nothing",
         PathClass::UnsupportedCritical => "unsupported-critical",
         PathClass::PoliciesGateMappings => "policies-gate-mappings",
         PathClass::NameConstraintsFailClosed => "name-constraints-fail-closed",

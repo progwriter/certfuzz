@@ -105,7 +105,7 @@ impl ChainGraph {
     pub fn name_scan(&self, path: &[usize]) -> NameScan {
         let edges: Vec<&Edge> = path.iter().filter_map(|&e| self.edges.get(e)).collect();
         if edges.len() == path.len() {
-            names::scan(&edges)
+            names::scan(&edges, false)
         } else {
             NameScan::default()
         }
@@ -284,7 +284,10 @@ impl ChainGraph {
             .take(path.len().saturating_sub(1))
             .filter_map(|&edge| self.edges.get(edge))
             .collect();
-        blocks.extend(names::path_blocks(&below_anchor));
+        blocks.extend(names::path_blocks(
+            &below_anchor,
+            self.empty_dn_excludes_nothing,
+        ));
         if context
             .peer_name
             .as_ref()

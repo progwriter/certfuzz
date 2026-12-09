@@ -94,7 +94,10 @@ pub(crate) const CA_NO_KEY_USAGE: Label = Label {
     visibility: Visibility::Schema,
 };
 /// Context-dependent: only a context that asks for server authentication
-/// makes a leaf without that purpose stop a path. Not a rule of section 6.
+/// makes a certificate without that purpose stop a path. Not a rule of
+/// section 6, which never processes extKeyUsage: on an intermediate it is
+/// an application rule (EKU chaining), which most libraries apply and BC
+/// does not (it reads the leaf's only).
 pub(crate) const EKU_MISSING_SERVER_AUTH: Label = Label {
     id: "pki.chain.eku-missing-server-auth",
     clause: &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
@@ -274,10 +277,11 @@ pub enum EdgeDefect {
     BadSignature,
     /// An issuer name that is not the issuer's subject (6.1.3 (a)(4)).
     WrongIssuerName,
-    /// A leaf whose extKeyUsage has clientAuth only, which stops a path
-    /// only when the context asks for server authentication (4.2.1.12).
-    /// The leaf only: RFC 5280 does not carry the purpose up the path (EKU
-    /// chaining is a convention of some validators, not of the RFC).
+    /// A leaf or an intermediate whose extKeyUsage has clientAuth only,
+    /// which stops a path only when the context asks for server
+    /// authentication (4.2.1.12). RFC 5280 does not carry the purpose up
+    /// the path: on an intermediate it is EKU chaining, an application
+    /// convention of most libraries (BC reads the leaf's only).
     EkuMissingServerAuth,
     /// A CA certificate whose nameConstraints exclude the dNSName of the
     /// leaf (6.1.4 (g), 4.2.1.10).
@@ -579,7 +583,12 @@ impl EdgeDefect {
             Self::RequiresExplicitPolicy | Self::RequiresExplicitPolicyLate => !at.self_issued,
             Self::PathLenExceeded => is_ca && depth >= 2 && !at.self_issued,
             Self::PathLenTight => is_ca && depth >= 1 && !at.self_issued,
-            Self::EkuMissingServerAuth | Self::LeafPeerNameMismatch => at.leaf,
+            // An intermediate's extKeyUsage restricts the purposes of what
+            // it certifies for the libraries that read it down the chain;
+            // RFC 5280 does not, so it is the application's purpose that
+            // makes it stop a path, as for the leaf.
+            Self::EkuMissingServerAuth => at.leaf || (is_ca && !at.anchor),
+            Self::LeafPeerNameMismatch => at.leaf,
         }
     }
 }

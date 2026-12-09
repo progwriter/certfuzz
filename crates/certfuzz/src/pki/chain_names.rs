@@ -387,7 +387,7 @@ fn cn_without_san(leaf: &Edge) -> bool {
 
 /// The constraints of every CA of `path` (the leaf first, the trust anchor
 /// last) against the names of each certificate below it.
-pub(super) fn scan(path: &[&Edge]) -> NameScan {
+pub(super) fn scan(path: &[&Edge], empty_dn_excludes_nothing: bool) -> NameScan {
     let mut scan = NameScan {
         leaf_cn_without_san: path.first().is_some_and(|leaf| cn_without_san(leaf)),
         ..NameScan::default()
@@ -421,7 +421,14 @@ pub(super) fn scan(path: &[&Edge]) -> NameScan {
                         .map(|base| within(base, name))
                         .collect::<Vec<_>>()
                 };
-                if against(&constraints.excluded).contains(&true) {
+                let excluded = constraints.excluded.iter().flatten().filter(|base| {
+                    !(empty_dn_excludes_nothing
+                        && matches!(base, NameValue::Dn(key) if key.is_empty()))
+                });
+                if excluded
+                    .filter(|base| same_type(base, name))
+                    .any(|base| within(base, name))
+                {
                     blocks.push(NAME_CONSTRAINTS_EXCLUDE);
                 }
                 let permitted = against(&constraints.permitted);
@@ -447,8 +454,8 @@ pub(super) fn scan(path: &[&Edge]) -> NameScan {
 /// every certificate below it, except a self-issued one that is not the
 /// leaf (6.1.3 (b), (c)). A name of a type with permitted subtrees must be
 /// within one of them; a name must be within none of the excluded ones.
-pub(super) fn path_blocks(path: &[&Edge]) -> Vec<Label> {
-    scan(path)
+pub(super) fn path_blocks(path: &[&Edge], empty_dn_excludes_nothing: bool) -> Vec<Label> {
+    scan(path, empty_dn_excludes_nothing)
         .pairs
         .into_iter()
         .filter(|pair| !pair.exempt)
@@ -652,7 +659,7 @@ mod tests {
 
     fn blocks(edges: &[Edge]) -> Vec<&'static str> {
         let path: Vec<&Edge> = edges.iter().collect();
-        let mut ids: Vec<_> = path_blocks(&path).iter().map(|l| l.id).collect();
+        let mut ids: Vec<_> = path_blocks(&path, false).iter().map(|l| l.id).collect();
         ids.sort_unstable();
         ids.dedup();
         ids

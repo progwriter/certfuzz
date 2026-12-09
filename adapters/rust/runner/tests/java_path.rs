@@ -308,6 +308,19 @@ fn the_path_declaration_follows_each_flavours_builder() {
 
 // ---- Generated chains ----
 
+/// Whether the leaf of `case` is a trust anchor.
+fn leaf_anchor(case: &PathCase) -> bool {
+    case.graph.is_anchor(case.graph.leaf)
+}
+
+/// Whether a certificate of an anchor of `case` has a defect.
+fn anchor_defects(case: &PathCase) -> bool {
+    case.graph
+        .anchors
+        .iter()
+        .any(|a| !case.graph.edges[a.edge()].defects.is_empty())
+}
+
 /// One flavour's answers to the generated chains.
 #[derive(Default)]
 struct Tally {
@@ -349,6 +362,13 @@ fn generated_chains_agree_with_the_expectation() {
                 "{lib}: {answer:?} {:?}",
                 ids(case)
             );
+            // RFC 5280 6.1.1 does not validate an anchor's certificate,
+            // and a leaf that is an anchor is no path to build: the
+            // model's answer, asserted above, is the one to hold.
+            if anchor_defects(case) || leaf_anchor(case) {
+                t.agreed += 1;
+                continue;
+            }
             let expected = reachable(case);
             if expected.is_some() == answer.accepted() {
                 t.agreed += 1;
@@ -380,8 +400,13 @@ fn generated_chains_agree_with_the_expectation() {
             // built where this was written.
             let policy = kind.starts_with("reachable, rejected")
                 && kind.contains("pki.chain.policy-requires-explicit");
+            // Both flavours exclude nothing by an empty directoryName
+            // subtree (`EmptyDnExcludesNothing`); the model's prediction
+            // above pins it.
+            let empty_dn = kind.starts_with("unreachable, accepted")
+                && kind.contains("pki.chain.name-constraints-exclude");
             assert!(
-                policy || (lib == "bc-fips" && (decoy || one_more)),
+                policy || empty_dn || (lib == "bc-fips" && (decoy || one_more)),
                 "{lib}: {kind}"
             );
         }
@@ -440,7 +465,7 @@ fn each_enforced_defect_is_rejected_with_its_class() {
     let pool = KeyPool::new(POOL_SEED);
     let profile = profile().with_extras_max(0);
     let mut found: BTreeMap<String, PathCase> = BTreeMap::new();
-    for seed in 0..4000 {
+    for seed in 0..30000 {
         let case = generate(&profile, &pool, seed);
         let c = &case.context;
         let expected: Vec<&str> = match &case.expected {
@@ -453,11 +478,18 @@ fn each_enforced_defect_is_rejected_with_its_class() {
             .iter()
             .flat_map(|e| e.defects.clone())
             .collect();
+        // The expectation ignores a defect on an anchor, and a leaf that is
+        // an anchor has no path to refuse.
         if c.max_depth.is_none()
+            && !anchor_defects(&case)
+            && !leaf_anchor(&case)
             && c.policy.is_none()
             && (c.peer_name.is_none()
                 || ids(&case) == [EdgeDefect::LeafPeerNameMismatch.label().id])
             && let [defect] = defects[..]
+            // BC reads the extKeyUsage of the leaf only.
+            && (defect != EdgeDefect::EkuMissingServerAuth
+                || case.graph.edges[case.graph.leaf].defects == [defect])
             && let [id] = ids(&case)[..]
             && (expected.is_empty() || expected == [id])
         {
@@ -495,9 +527,17 @@ fn each_enforced_defect_is_rejected_with_its_class() {
                 }
                 _ => {
                     assert!(reachable(case).is_none(), "{id}");
+                    // An empty directoryName subtree excludes nothing in
+                    // BC (`EmptyDnExcludesNothing`): the model says so.
+                    if answer.accepted()
+                        && defect == EdgeDefect::NameConstraintsExcludeDn
+                        && TargetModel::of(driver.handshake()).predicts_accept(case) == Some(true)
+                    {
+                        continue;
+                    }
                     let class = answer
                         .class()
-                        .unwrap_or_else(|| panic!("{lib} accepts {id}: {case:?}"));
+                        .unwrap_or_else(|| panic!("{lib} accepts {id}: {:?}", ids(case)));
                     assert!(
                         defect_classes(defect).contains(&class),
                         "{lib} {id}: {answer:?}"
@@ -535,10 +575,7 @@ fn purposes_check_the_leafs_extended_key_usage() {
     let client_only = (0..4000)
         .map(|seed| generate(&profile().with_extras_max(0), &pool, seed))
         .find(|case| {
-            case.graph
-                .edges
-                .iter()
-                .any(|e| e.defects == [EdgeDefect::EkuMissingServerAuth])
+            case.graph.edges[case.graph.leaf].defects == [EdgeDefect::EkuMissingServerAuth]
                 && case
                     .graph
                     .edges
@@ -584,6 +621,51 @@ fn purposes_check_the_leafs_extended_key_usage() {
             Answer::Rejected(r) => assert!(r.detail.starts_with("shim:"), "{lib}: {r:?}"),
             other => panic!("{lib}: {other:?}"),
         }
+    });
+}
+
+/// An extKeyUsage without serverAuth on an intermediate, for a context that
+/// asks for server authentication: BC reads the leaf's extKeyUsage only, so
+/// it accepts where the generator's expectation (EKU chaining, an
+/// application rule) refuses, and every answer is its model's.
+#[test]
+fn an_intermediate_without_server_auth_is_answered_as_its_model_says() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile();
+    let cases: Vec<PathCase> = (0..30000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .filter(|case| {
+            (0..case.graph.edges.len()).any(|e| {
+                e != case.graph.leaf
+                    && !case.graph.is_anchor(e)
+                    && case.graph.edges[e]
+                        .defects
+                        .contains(&EdgeDefect::EkuMissingServerAuth)
+            }) && case.context.purpose == Some(certfuzz::pki::Purpose::ServerAuth)
+                && case.context.policy.is_none()
+                && case.context.max_depth.is_none()
+        })
+        .take(40)
+        .collect();
+    assert!(cases.len() > 5, "{}", cases.len());
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        let mut accepted_unexpected = 0;
+        for case in &cases {
+            let answer = ask(driver, case);
+            if answer == Answer::Gated {
+                continue;
+            }
+            assert_eq!(
+                Some(answer.accepted()),
+                model.predicts_accept(case),
+                "{lib}: {answer:?} {:?}",
+                ids(case)
+            );
+            accepted_unexpected += usize::from(answer.accepted() && reachable(case).is_none());
+        }
+        assert!(accepted_unexpected > 0, "{lib}");
+        eprintln!("{lib}: {accepted_unexpected} of {} accepted", cases.len());
     });
 }
 
@@ -1575,9 +1657,10 @@ fn a_certificate_whose_aki_names_a_decoy_is_chained_by_bcprov_only() {
                         usize::from(chain.len() >= 2 && victim(case, chain[chain.len() - 2]));
                 }
                 _ if lib == "bcprov" => {
+                    // A leaf that is an anchor is the model's to say.
                     assert_eq!(
-                        answer.accepted(),
-                        reachable(case).is_some(),
+                        Some(answer.accepted()),
+                        TargetModel::of(driver.handshake()).predicts_accept(case),
                         "{lib}: {case:?}"
                     );
                 }
