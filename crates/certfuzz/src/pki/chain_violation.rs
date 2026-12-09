@@ -4,6 +4,18 @@
 //! ([`deviations`](super::deviations)) a chain edge can take, where each
 //! may go, and what it does to path validation (RFC 5280 section 6).
 //!
+//! A Baseline Requirements chain (`profile=br`) also takes the entries of the
+//! [`br_catalog`](super::br_catalog) ([`CertViolation::Br`]), by what they
+//! change instead of a table: an entry goes on the certificate (a leaf or a
+//! CA below the anchor, not a rollover) only if the names, the keys, the
+//! algorithm and the extensions the model reads (keyUsage, subjectAltName,
+//! nameConstraints, extKeyUsage, the policy extensions, the
+//! authorityKeyIdentifier, the cA of basicConstraints) are as they were
+//! ([`apply_br`]); a validity or a pathLenConstraint it moves is read back,
+//! unless a defect of the edge holds it. It then breaks no rule of section
+//! 6 and the certificate is labelled. Of the 63 entries about a third are
+//! applied: the others change one of those, or are the root's.
+//!
 //! Owns [`CertViolation`], the table of which catalog entries a chain
 //! takes and their effect, and the draw that places them on edges. It must
 //! not contain how an entry or a deviation changes a certificate (the
@@ -61,6 +73,9 @@
 //! classifier's to explain.
 
 use super::ViolationError;
+use super::br::BrParts;
+use super::br_catalog::br_catalog;
+use super::br_rules::BrRole;
 use super::catalog::{Apply, Built, catalog};
 use super::certificate::SIGNATURE_STALE;
 use super::chain_context::ChainContext;
@@ -68,6 +83,8 @@ use super::chain_defect::{EdgeDefect, Placement};
 use super::encoding::{build_except, is_deviation};
 use super::generate::CertParts;
 use super::keys::{KeyKind, KeyPool};
+use super::oid;
+use super::tbs_view::path_len_constraint;
 use super::time::Time;
 use crate::asn1::{
     Body, Label, LabelKind, Node, TimeKind, Visibility, collect_labels, decode_time,
@@ -83,6 +100,11 @@ pub enum CertViolation {
     /// to the TBSCertificate before signing or to the signed certificate,
     /// at a node the case picks.
     Encoding,
+    /// The entry of the [`br_catalog`](super::br_catalog) at this index,
+    /// applied to a certificate of a Baseline Requirements chain where
+    /// what it changes is none of what the model reads
+    /// (`apply_br`).
+    Br(usize),
 }
 
 /// A certificate whose TBSCertificate holds an encoding deviation that its
@@ -562,10 +584,15 @@ fn use_of(violation: CertViolation) -> Option<&'static ChainUse> {
 /// Every violation a chain draws, in the order a draw shrinks through: the
 /// catalog entries of the table in catalog order, then an encoding
 /// deviation.
-pub(super) fn kinds() -> Vec<CertViolation> {
+pub(super) fn kinds(br: bool) -> Vec<CertViolation> {
     (0..catalog().len())
         .map(CertViolation::Entry)
         .filter(|&v| use_of(v).is_some())
+        .chain(
+            (0..br_catalog().len())
+                .map(CertViolation::Br)
+                .filter(|_| br),
+        )
         .chain([CertViolation::Encoding])
         .collect()
 }
@@ -576,6 +603,7 @@ impl CertViolation {
     pub(super) fn after_parts(self) -> bool {
         match self {
             Self::Encoding => true,
+            Self::Br(_) => false,
             Self::Entry(index) => catalog()
                 .get(index)
                 .is_some_and(|e| matches!(e.apply, Apply::Signed(_))),
@@ -586,6 +614,8 @@ impl CertViolation {
     pub(super) fn touches(self) -> &'static [Field] {
         match self {
             Self::Encoding => &[Field::Signature],
+            // What it changes is checked against what the model reads.
+            Self::Br(_) => &[],
             Self::Entry(_) => use_of(self).map_or(&[], |u| u.touches),
         }
     }
@@ -595,7 +625,7 @@ impl CertViolation {
     /// [`Effect::Labelled`] until the signature it leaves is known.
     pub(super) fn effect(self, at: &Placement) -> Option<Effect> {
         match self {
-            Self::Encoding => Some(Effect::Labelled),
+            Self::Encoding | Self::Br(_) => Some(Effect::Labelled),
             Self::Entry(_) => {
                 let chain_use = use_of(self)?;
                 if at.leaf {
@@ -612,6 +642,18 @@ impl CertViolation {
     fn applies(self, at: &Placement, issuer: KeyKind, site: &Site<'_>) -> bool {
         if at.anchor || at.depth.is_none() || !(at.leaf || at.ca) {
             return false;
+        }
+        if let Self::Br(index) = self {
+            let role = if at.leaf {
+                BrRole::Leaf
+            } else if at.self_issued {
+                return false;
+            } else {
+                BrRole::Intermediate
+            };
+            return br_catalog()
+                .get(index)
+                .is_some_and(|entry| entry.roles.contains(&role));
         }
         let Self::Entry(index) = self else {
             return true;
@@ -645,8 +687,9 @@ pub(super) fn draw_violations(
     placements: &[Placement],
     issuers: &[KeyKind],
     site: &Site<'_>,
+    br: bool,
 ) -> Result<Vec<(usize, CertViolation)>, Stop> {
-    let all = kinds();
+    let all = kinds(br);
     let last = u64::try_from(all.len() - 1).map_err(|_| Stop::Invalid)?;
     let drawn = vec(0..=max, |tc: &mut TestCase| {
         let kind = usize::try_from(integers(0..=last).draw(tc)?).map_err(|_| Stop::Invalid)?;
@@ -749,6 +792,87 @@ pub(super) fn apply_to_parts(
     Ok(Some(effect))
 }
 
+/// What the model reads of a certificate that [`apply_br`] checks an entry
+/// leaves as it was: the names, the keys, the algorithm, and the extensions
+/// that path validation or the peer name read, bar a basicConstraints that
+/// keeps its cA and a validity, which are read back.
+fn model_reads(before: &CertParts, after: &CertParts) -> bool {
+    use super::tbs_view::{ca_asserted, find_extension};
+    let (a, b) = (&before.tbs, &after.tbs);
+    let same = |arcs: &[u64]| {
+        find_extension(&a.extensions, arcs).map(|(e, c)| (e.clone(), c))
+            == find_extension(&b.extensions, arcs).map(|(e, c)| (e.clone(), c))
+    };
+    a.subject == b.subject
+        && a.issuer == b.issuer
+        && a.spki == b.spki
+        && a.signature == b.signature
+        && before.issuer_spki == after.issuer_spki
+        && before.issuer_index == after.issuer_index
+        && before.subject_index == after.subject_index
+        && before.issuer_algorithm == after.issuer_algorithm
+        && [
+            oid::KEY_USAGE,
+            oid::SUBJECT_ALT_NAME,
+            oid::NAME_CONSTRAINTS,
+            oid::EXT_KEY_USAGE,
+            oid::CERTIFICATE_POLICIES,
+            oid::POLICY_MAPPINGS,
+            oid::POLICY_CONSTRAINTS,
+            oid::INHIBIT_ANY_POLICY,
+            oid::AUTHORITY_KEY_IDENTIFIER,
+        ]
+        .iter()
+        .all(|arcs| same(arcs))
+        && ca_asserted(&a.extensions).is_some()
+        && ca_asserted(&a.extensions) == ca_asserted(&b.extensions)
+}
+
+/// Applies the entry `index` of the Baseline Requirements catalog to the
+/// `parts` of a certificate whose [`BrParts`] are `br`, unless it changes
+/// what the model reads ([`model_reads`]) or a field a defect of the edge
+/// holds (`validity` for the validity defects, `basic` for the ones of
+/// basicConstraints): then nothing is applied and the answer is `None`.
+/// The labels its claims add (those that the tree does not show) are the
+/// second part of the answer.
+///
+/// # Errors
+///
+/// [`Stop`] if the case ends while the entry draws.
+pub(super) fn apply_br(
+    index: usize,
+    br: &mut BrParts,
+    parts: &mut CertParts,
+    validity: (i64, i64),
+    held: &[Field],
+    tc: &mut TestCase,
+    pool: &KeyPool,
+) -> Result<Option<Vec<Label>>, Stop> {
+    let Some(entry) = br_catalog().get(index) else {
+        return Ok(None);
+    };
+    br.parts = parts.clone();
+    br.not_before = validity.0;
+    br.not_after = validity.1;
+    br.claims.clear();
+    match (entry.apply)(br, tc, pool) {
+        Ok(()) => {}
+        Err(ViolationError::Draw(stop)) => return Err(stop),
+        Err(_) => return Ok(None),
+    }
+    let moved = validity_seconds(&br.parts.tbs.validity) != Some(validity);
+    let basic =
+        path_len_constraint(&br.parts.tbs.extensions) != path_len_constraint(&parts.tbs.extensions);
+    if !model_reads(parts, &br.parts)
+        || (moved && held.contains(&Field::Validity))
+        || (basic && held.contains(&Field::BasicConstraints))
+    {
+        return Ok(None);
+    }
+    *parts = br.parts.clone();
+    Ok(Some(std::mem::take(&mut br.claims)))
+}
+
 /// The certificate of `parts`, signed by the key of `issuer_kind` at
 /// `parts.issuer_index`, with `violation`, one applied after signing (an
 /// entry of [`Apply::Signed`] or an encoding deviation), as the
@@ -772,6 +896,8 @@ pub(super) fn sign_with(
             let entry = catalog().get(index).ok_or_else(|| tc.reject())?;
             entry.build_case(tc, pool, issuer_kind, parts.clone())?
         }
+        // Applied to the parts, not after signing.
+        CertViolation::Br(_) => return Err(tc.reject()),
     };
     let bad = use_of(violation).is_some_and(|u| u.ca == BAD || u.leaf == BAD)
         || collect_labels(&built.certificate)
@@ -913,7 +1039,7 @@ mod tests {
 
     #[test]
     fn an_entry_applied_after_signing_changes_the_signature_field() {
-        for violation in kinds() {
+        for violation in kinds(false) {
             assert_eq!(
                 violation.after_parts(),
                 violation.touches().contains(&Field::Signature),
@@ -1092,6 +1218,7 @@ mod chain_tests {
                         let id = catalog()[index].label.id;
                         assert!(labels.contains(id), "{at}: {labels:?}");
                     }
+                    CertViolation::Br(_) => unreachable!("only a BR chain draws them"),
                     CertViolation::Encoding => {
                         let deviation = labels
                             .iter()
@@ -1132,18 +1259,76 @@ mod chain_tests {
                 }
             }
         }
-        let missing: Vec<String> = kinds()
+        let missing: Vec<String> = kinds(false)
             .into_iter()
             .filter(|v| !seen.contains(v))
             .map(|v| match v {
                 CertViolation::Entry(i) => catalog()[i].label.id.to_owned(),
                 CertViolation::Encoding => "encoding".to_owned(),
+                CertViolation::Br(_) => unreachable!("not in the kinds of a minimal chain"),
             })
             // Only an RSA issuer signs PSS.
             .filter(|id| id != "pki.algorithm.pss-params-mismatch")
             .collect();
         assert!(missing.is_empty(), "never applied: {missing:?}");
         assert!(stale > 0 && tbs_deviation > 0 && other_deviation > 0);
+    }
+
+    /// A BR chain takes the entries of the Baseline Requirements catalog
+    /// where what they change is none of what the model reads: each has its
+    /// rule's label on the certificate, the chain keeps the expectation of
+    /// the chain without it, and many of the entries are applied.
+    #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+    fn a_br_chain_takes_the_baseline_requirements_entries_with_their_labels() {
+        use crate::pki::br_catalog;
+        let pool = KeyPool::new(9);
+        let profile = ChainProfile::from_config(
+            "chain;profile=br;depth-max=3;defects-max=0;extras-max=0;kinds=ecdsa-p256",
+        )
+        .expect("a profile")
+        .with_violations_max(3);
+        let mut seen = BTreeSet::new();
+        for seed in 0..1_500 {
+            let Some(case) = random(&profile, &pool, seed) else {
+                continue;
+            };
+            for (edge, violation) in applied(&case) {
+                let CertViolation::Br(index) = violation else {
+                    continue;
+                };
+                let id = br_catalog()[index].label.id;
+                let edge_labels = labels_of(&case, edge);
+                assert!(
+                    edge_labels.contains(id),
+                    "seed {seed}: {id} {edge_labels:?}"
+                );
+                seen.insert(index);
+            }
+            // No defect: the entries leave the chain reachable, unless an
+            // entry of the other catalog broke a rule of section 6.
+            let only_br = applied(&case)
+                .iter()
+                .all(|(_, v)| matches!(v, CertViolation::Br(_)));
+            let bare = case.context.policy.is_none()
+                && case.context.max_depth.is_none()
+                && case.context.purpose.is_none()
+                && case.context.peer_name.is_none();
+            // A validity an entry moves is read back, so it may block.
+            let blocked_by_time = matches!(&case.expected, Expectation::Unreachable(labels)
+            if labels.iter().all(|l| {
+                l.id == "pki.chain.expired" || l.id == "pki.chain.not-yet-valid"
+            }));
+            assert!(
+                !only_br
+                    || !bare
+                    || blocked_by_time
+                    || matches!(case.expected, Expectation::Reachable(_)),
+                "seed {seed}: {:?}",
+                case.expected
+            );
+        }
+        assert!(seen.len() > 15, "{} of {}", seen.len(), br_catalog().len());
     }
 
     fn encoding_ids() -> Vec<&'static str> {

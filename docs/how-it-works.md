@@ -131,6 +131,9 @@ About 250 label ids exist, in three namespaces:
 Labels are what the differential groups findings by: the group key is the finding's kind and the case's label set, so a
 split between two parsers on every certificate with `asn1.length.indefinite` lands in one group, whatever targets ran.
 
+A BR chain (`profile=br`) with `violations-max` also takes the entries of `pki::br_catalog()` that leave what path
+validation reads as it was.
+
 To list them: `pki::catalog()` and `pki::br_catalog()` return the violation entries with their labels, and
 `pki::deviations()` the encoding deviations; or, for every id in the source,
 `grep -rhoE 'id: "[a-z0-9.-]+"' crates/certfuzz/src | sort -u`.

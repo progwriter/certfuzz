@@ -43,7 +43,8 @@ use super::path_diff::expected_reachable;
 use super::path_report::case_labels;
 use crate::asn1::Label;
 use crate::pki::{
-    self, AkiMode, CertViolation, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase, catalog,
+    self, AkiMode, CertViolation, ChainContext, ChainGraph, EdgeDefect, KeyKind, PathCase,
+    br_catalog, catalog,
 };
 use certfuzz_adapter::{Feature, Handshake, Reject, RejectClass};
 use std::collections::BTreeSet;
@@ -1580,6 +1581,8 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
             .get(index)
             .and_then(|e| e.label.id.split('.').nth(1))
             .unwrap_or(""),
+        // A Baseline Requirements entry is of the family of its rule.
+        CertViolation::Br(_) => "",
     };
     let own: &'static [&'static str] = match family {
         "certificate-policies"
@@ -1652,6 +1655,27 @@ fn violation_classes(violation: CertViolation, labels: &[&str]) -> Vec<RejectCla
             return classes;
         }
         CertViolation::Entry(index) => catalog().get(index).map_or("", |e| e.label.id),
+        CertViolation::Br(index) => {
+            let id = br_catalog().get(index).map_or("", |e| e.label.id);
+            let has = |part: &str| id.contains(part);
+            let more: &[RejectClass] = if has("validity") || has("not-before") {
+                &[Time, Encoding]
+            } else if has("key-usage") || has("eku") {
+                &[Usage]
+            } else if has("signature") || has("br.key.") {
+                &[Signature, Algorithm, Policy, Encoding, Structure, Other]
+            } else if has("serial") || has("version") || has("unique-id") || has("extension") {
+                &[Encoding, Structure, Policy, Other]
+            } else if has("ski") || has("aki") || has("aia") {
+                &[Policy]
+            } else if has("basic-constraints") || has("san") || has("name") || has("subject") {
+                &[Policy, Structure]
+            } else {
+                &[]
+            };
+            classes.extend_from_slice(more);
+            return classes;
+        }
     };
     let family = id.split('.').nth(1).unwrap_or("");
     classes.extend_from_slice(match family {

@@ -17,9 +17,10 @@ use super::algorithm::signature_algorithm;
 use super::alt_name::GeneralName;
 use super::alt_name::SubjectAltName;
 use super::br::{
-    BrEdge, BrInput, LeafNames, check_key_kind, edge_time_days, edge_validity, entity_ca_name,
-    generate_parts,
+    BrEdge, BrInput, BrParts, LeafNames, check_key_kind, edge_time_days, edge_validity,
+    entity_ca_name, generate_parts,
 };
+use super::br_catalog::br_catalog;
 use super::br_rules::{BrRole, DOMAIN_VALIDATED, check_br, max_leaf_validity_days};
 use super::catalog::{remove, set};
 use super::certificate::Extension;
@@ -35,8 +36,8 @@ use super::chain_extra::{
     draw_extras,
 };
 use super::chain_violation::{
-    CertViolation, Effect, Field, Site, TBS_ENCODING_DEVIATION, apply_to_parts, defect_fields,
-    draw_violations, sign_with, tbs_has_deviation, validity_seconds,
+    CertViolation, Effect, Field, Site, TBS_ENCODING_DEVIATION, apply_br, apply_to_parts,
+    defect_fields, draw_violations, sign_with, tbs_has_deviation, validity_seconds,
 };
 use super::extensions::{BasicConstraints, ExtKeyUsage, KeyUsage};
 use super::generate::{CertParts, draw_order, issuer_algorithms, sign_parts_node};
@@ -148,6 +149,9 @@ pub struct Edge {
     /// order applied; empty unless the profile draws them
     /// ([`ChainProfile::with_violations_max`]).
     pub violations: Vec<CertViolation>,
+    /// The labels a Baseline Requirements violation claims that the tree
+    /// does not show.
+    pub claims: Vec<Label>,
     /// The labels of the signed certificate's tree; empty until signed.
     pub labels: Vec<Label>,
 }
@@ -646,6 +650,7 @@ impl ChainProfile {
                 &topology.placements(form.kinds()),
                 &issuers,
                 &site,
+                self.edges == EdgeProfile::Br,
             )?
         };
         let graph = build_graph(
@@ -903,6 +908,7 @@ pub(super) fn build_graph(
     for (at, link) in topology.links.iter().enumerate() {
         let subject = entity_ref(&topology.entities, link.subject, tc)?;
         let issuer = entity_ref(&topology.entities, link.issuer, tc)?;
+        let mut br_parts: Option<BrParts> = None;
         let (mut parts, mut edge_build) = match build.profile {
             EdgeProfile::Minimal => {
                 let mut parts = edge_parts(tc, pool, at, subject.key, issuer.key)?;
@@ -932,7 +938,9 @@ pub(super) fn build_graph(
                     validity,
                     link: at,
                 });
-                let parts = generate_parts(tc, pool, role, &input)?.parts;
+                let generated = generate_parts(tc, pool, role, &input)?;
+                let parts = generated.parts.clone();
+                br_parts = Some(generated);
                 let edge_build = EdgeBuild {
                     shape: None,
                     validity,
@@ -986,17 +994,17 @@ pub(super) fn build_graph(
             },
         }
         let mut aki = link.aki;
-        let violations = match placements.get(at) {
+        let (violations, claims) = match placements.get(at) {
             Some(placement) => apply_violations(
                 build.violations,
-                at,
-                placement,
+                (at, placement),
                 &mut parts,
                 &mut edge_build,
                 &mut aki,
-                tc,
+                br_parts.as_mut(),
+                (tc, pool),
             )?,
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
         let policies = policy_ids(&parts.tbs.extensions);
         edges.push(Edge {
@@ -1010,6 +1018,7 @@ pub(super) fn build_graph(
             defects: edge_build.applied,
             extras: link.extras.clone(),
             violations,
+            claims,
             labels: Vec::new(),
         });
     }
@@ -1036,13 +1045,13 @@ pub(super) fn build_graph(
 /// authorityKeyIdentifier) is read back.
 fn apply_violations(
     violations: &[(usize, CertViolation)],
-    link: usize,
-    at: &Placement,
+    (link, at): (usize, &Placement),
     parts: &mut CertParts,
     edge: &mut EdgeBuild,
     aki: &mut AkiMode,
-    tc: &mut TestCase,
-) -> Result<Vec<CertViolation>, Stop> {
+    mut br: Option<&mut BrParts>,
+    (tc, pool): (&mut TestCase, &KeyPool),
+) -> Result<(Vec<CertViolation>, Vec<Label>), Stop> {
     let mut touched: Vec<Field> = edge
         .applied
         .iter()
@@ -1053,7 +1062,25 @@ fn apply_violations(
     }
     let before = touched.len();
     let mut applied = Vec::new();
+    let mut claims = Vec::new();
     for &(_, violation) in violations.iter().filter(|(l, _)| *l == link) {
+        if let CertViolation::Br(index) = violation {
+            let Some(br) = br.as_deref_mut() else {
+                continue;
+            };
+            let validity = validity_seconds(&parts.tbs.validity).ok_or_else(|| tc.reject())?;
+            if let Some(labels) = apply_br(index, br, parts, validity, &touched, tc, pool)? {
+                claims.extend(labels);
+                applied.push(violation);
+                if validity_seconds(&parts.tbs.validity) != Some(validity) {
+                    touched.push(Field::Validity);
+                }
+                if path_len_constraint(&parts.tbs.extensions) != edge.path_len {
+                    touched.push(Field::BasicConstraints);
+                }
+            }
+            continue;
+        }
         let Some(effect) = apply_to_parts(violation, at, parts, &mut touched, tc)? else {
             continue;
         };
@@ -1076,7 +1103,7 @@ fn apply_violations(
     {
         *aki = AkiMode::Absent;
     }
-    Ok(applied)
+    Ok((applied, claims))
 }
 
 /// Signs every certificate of `graph` and makes the case of it, with
@@ -1142,6 +1169,16 @@ pub(super) fn sign_graph(
         );
         edge.labels
             .extend(edge.extras.iter().map(|extra| extra.label()));
+        edge.labels.extend(edge.claims.iter().copied());
+        // An entry whose rule this certificate does not break after all (the
+        // rule depends on the rest of the certificate) was not applied.
+        let labels = &edge.labels;
+        edge.violations.retain(|v| match v {
+            CertViolation::Br(index) => br_catalog()
+                .get(*index)
+                .is_some_and(|e| labels.iter().any(|l| l.id == e.label.id)),
+            _ => true,
+        });
         edge.labels.extend(match edge.aki {
             // The tree already has `pki.aki.missing`.
             AkiMode::Match | AkiMode::Absent => None,
