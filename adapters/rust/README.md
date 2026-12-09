@@ -75,8 +75,8 @@ builder (`diff::path_model`: greedy issuer choice, an AKI that names a decoy, ke
 budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's and BC's policy constraints, webpki's refusal of a critical
 policy extension, each library's name constraints (BoringSSL's refusal of an iPAddress subtree and of a CN-only leaf,
 webpki's refusal of directoryName, URI and email subtrees and of a self-issued certificate's names, the anchor's
-constraints, which every library but BC applies; the classes for these and for a self-issued certificate are reached
-only by synthetic tests until a chain generator makes a self-issued CA or anchor with constraints), OpenSSL's reading of
+constraints, which every library but BC applies; generated chains put validity, CA-ness and name-constraint defects on
+an anchor's certificate, which RFC 5280 6.1.1 does not validate, and reach the anchor classes), OpenSSL's reading of
 policyMappings only with certificatePolicies, a leaf that is an anchor, BC's signatures over the DER re-encoding of each
 TBS, its count against a MaxDepth and bc-fips's missing ML-DSA key factory, the OpenSSL family's reading of a
 self-issued certificate without an AKI as self-signed, and the self-issued certificates of a key rollover that

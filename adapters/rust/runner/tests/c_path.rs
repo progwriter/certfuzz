@@ -287,6 +287,14 @@ fn the_path_declaration_follows_each_librarys_source() {
 
 // ---- Generated chains ----
 
+/// Whether a certificate of an anchor of `case` has a defect.
+fn anchor_defects(case: &PathCase) -> bool {
+    case.graph
+        .anchors
+        .iter()
+        .any(|a| !case.graph.edges[a.edge()].defects.is_empty())
+}
+
 /// One library's answers to the generated chains.
 #[derive(Default)]
 struct Tally {
@@ -316,6 +324,16 @@ fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
             let greedy = ambiguous(case);
             t.plain += usize::from(!greedy);
             let expected = reachable(case);
+            // RFC 5280 6.1.1 does not validate an anchor's certificate,
+            // which some libraries do: their model gives the answer.
+            if anchor_defects(case)
+                && TargetModel::of(driver.handshake()).predicts_accept(case)
+                    == Some(answer.accepted())
+            {
+                t.agreed += 1;
+                t.plain_agreed += usize::from(!greedy);
+                continue;
+            }
             if expected.is_some() == answer.accepted() {
                 t.agreed += 1;
                 t.plain_agreed += usize::from(!greedy);
@@ -453,6 +471,7 @@ fn each_enforced_defect_is_rejected_with_its_class() {
             .collect();
         if c.max_depth.is_none()
             && c.policy.is_none()
+            && !anchor_defects(&case)
             && let [defect] = defects[..]
             && let [id] = ids(&case)[..]
             && (expected.is_empty() || expected == [id])
@@ -1207,6 +1226,46 @@ fn the_bettertls_explicit_cases_are_answered_as_each_library_builds() {
                 (answer, want) => panic!("{at}: {answer:?}, want {want:?}"),
             }
         }
+    });
+}
+
+/// Validity, CA-ness and name-constraint defects on an anchor's
+/// certificate, which RFC 5280 6.1.1 does not validate: each library's
+/// answer is its model's (`AnchorChecks`, `NameConstraintsAnchor`), and
+/// some library refuses a case the generator expects reachable.
+#[test]
+fn a_defect_on_an_anchor_is_answered_as_its_model_says() {
+    let pool = KeyPool::new(POOL_SEED);
+    let profile = profile();
+    let cases: Vec<PathCase> = (0..3000)
+        .map(|seed| generate(&profile, &pool, seed))
+        .filter(|case| {
+            let on_anchor = |e: usize| case.graph.anchors.iter().any(|a| a.edge() == e);
+            let mut defects = case
+                .graph
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.defects.is_empty());
+            anchor_defects(case) && defects.all(|(e, _)| on_anchor(e))
+        })
+        .collect();
+    assert!(cases.len() > 20, "{}", cases.len());
+    each_lib(|lib, driver| {
+        let model = TargetModel::of(driver.handshake());
+        let mut refused = 0;
+        for case in &cases {
+            let answer = ask(driver, case);
+            assert_eq!(
+                Some(answer.accepted()),
+                model.predicts_accept(case),
+                "{lib}: {answer:?} {:?} {case:?}",
+                ids(case)
+            );
+            refused += usize::from(reachable(case).is_some() && !answer.accepted());
+        }
+        eprintln!("{lib}: {refused} of {} refused", cases.len());
+        assert!(refused > 0, "{lib}");
     });
 }
 

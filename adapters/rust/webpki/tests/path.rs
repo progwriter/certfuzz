@@ -16,8 +16,8 @@ use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::Signer as _;
 use certfuzz::pki::{
     ChainContext, ChainProfile, Curve, EdgeDefect, Expectation, Hash, KeyKind, KeyPool, Level,
-    PathCase, PeerName, SigScheme, SignatureAlgorithm, SignedWith, bettertls_cases, resign,
-    signature_algorithm,
+    PathCase, PeerName, SelfIssuedCounted, SigScheme, SignatureAlgorithm, SignedWith,
+    bettertls_cases, resign, signature_algorithm,
 };
 use certfuzz_adapter::{
     Adapter, Feature, Outcome, PathContext, RejectClass, Request, Requirement, Response, Verdict,
@@ -193,22 +193,44 @@ fn generated_chains_agree_with_the_reachability_label() {
         // webpki's rules for names are its own (the path model's
         // `NameRules`): where a case has a kind of constraint it does not
         // follow RFC 5280 for, its verdict is the model's.
-        if case.graph.edges.iter().flat_map(|e| &e.defects).any(|d| {
-            matches!(
-                d,
-                EdgeDefect::NameConstraintsPermitted
-                    | EdgeDefect::NameConstraintsExcludeIp
-                    | EdgeDefect::NameConstraintsPermittedIp
-                    | EdgeDefect::NameConstraintsExcludeEmail
-                    | EdgeDefect::NameConstraintsPermittedEmail
-                    | EdgeDefect::NameConstraintsExcludeUri
-                    | EdgeDefect::NameConstraintsPermittedUri
-                    | EdgeDefect::NameConstraintsExcludeDn
-                    | EdgeDefect::NameConstraintsPermittedDn
-                    | EdgeDefect::NameConstraintsCommonName
-                    | EdgeDefect::NameConstraintsPermitsLeaf
-            )
-        }) {
+        // It applies the constraints of an anchor and of a self-issued
+        // certificate too (`NameConstraintsAnchor`, `NameConstraintsSelfIssued`).
+        let anchor_constraints = case.graph.anchors.iter().any(|a| {
+            case.graph.edges[a.edge()]
+                .defects
+                .iter()
+                .any(|d| d.is_name_constraint())
+        });
+        let self_issued_constraints = case
+            .graph
+            .extras
+            .iter()
+            .any(|e| matches!(e, certfuzz::pki::Extra::SelfIssued { .. }))
+            && case
+                .graph
+                .edges
+                .iter()
+                .flat_map(|e| &e.defects)
+                .any(|d| d.is_name_constraint());
+        if anchor_constraints
+            || self_issued_constraints
+            || case.graph.edges.iter().flat_map(|e| &e.defects).any(|d| {
+                matches!(
+                    d,
+                    EdgeDefect::NameConstraintsPermitted
+                        | EdgeDefect::NameConstraintsExcludeIp
+                        | EdgeDefect::NameConstraintsPermittedIp
+                        | EdgeDefect::NameConstraintsExcludeEmail
+                        | EdgeDefect::NameConstraintsPermittedEmail
+                        | EdgeDefect::NameConstraintsExcludeUri
+                        | EdgeDefect::NameConstraintsPermittedUri
+                        | EdgeDefect::NameConstraintsExcludeDn
+                        | EdgeDefect::NameConstraintsPermittedDn
+                        | EdgeDefect::NameConstraintsCommonName
+                        | EdgeDefect::NameConstraintsPermitsLeaf
+                )
+            })
+        {
             let got = answer(ask(&mut driver, &case), &at);
             let predicted = TargetModel::of(driver.handshake()).predicts_accept(&case);
             if let Some(predicted) = predicted {
@@ -225,6 +247,16 @@ fn generated_chains_agree_with_the_reachability_label() {
         for edge in &mut blind.edges {
             edge.defects.retain(|d| *d != EdgeDefect::NoKeyCertSign);
         }
+        // webpki counts a self-issued intermediate against the cap and a
+        // pathLenConstraint, and builds above a leaf that is an anchor
+        // (`SelfIssuedCounted`, `ModelUndetermined(LeafIsAnchor)` is for the
+        // libraries that trust it).
+        blind.counts = SelfIssuedCounted {
+            depth: true,
+            path_len: true,
+        };
+        let leaf = blind.leaf;
+        blind.anchors.retain(|anchor| anchor.edge() != leaf);
         let capped = ChainContext {
             max_depth: Some(WEBPKI_MAX_INTERMEDIATES),
             ..case.context.clone()
@@ -914,4 +946,127 @@ fn the_signature_budget_lets_the_pool_order_decide() {
     last.anchors = [case.anchors[0]].into_iter().chain(decoys).collect();
     let got = answer(ask(&mut driver, &last), "decoys last");
     assert_eq!(got, Ok(vec![case.leaf, case.anchors[0]]));
+}
+
+/// Every case of `cases` that webpki is asked is answered as its model
+/// says, and `differs` of them are not the generator's expectation.
+fn answered_as_the_model_says(cases: &[PathCase], differs: usize) {
+    let mut driver = driver();
+    let (mut answered, mut differing) = (0, 0);
+    for (at, case) in cases.iter().enumerate() {
+        let mut case = case.clone();
+        drop_email_peer(&mut case);
+        let Some(outcome) = ask(&mut driver, &case) else {
+            continue;
+        };
+        let got = answer(Some(outcome), &format!("case {at}"));
+        let Some(predicted) = TargetModel::of(driver.handshake()).predicts_accept(&case) else {
+            continue;
+        };
+        assert_eq!(got.is_ok(), predicted, "case {at}: {got:?}");
+        answered += 1;
+        differing += usize::from(got.is_ok() != matches!(case.expected, Expectation::Reachable(_)));
+    }
+    assert!(answered > 5, "{answered}");
+    assert!(differing >= differs, "{differing} of {answered}");
+}
+
+/// The generated cases with a reachable path whose anchors include a
+/// version 1 certificate for which `keep` holds, with at most `violations`
+/// violations (the model predicts the path, not a violation).
+fn cases_with_a_version_1_anchor(
+    violations: usize,
+    keep: impl Fn(&certfuzz::pki::Edge) -> bool,
+) -> Vec<PathCase> {
+    use certfuzz::pki::Version;
+    let pool = KeyPool::new(41);
+    let profile = ChainProfile::new(kinds())
+        .expect("kinds")
+        .with_depth_max(4)
+        .with_defects_max(2)
+        .with_extras_max(2)
+        .with_violations_max(3);
+    (0..12000)
+        .filter_map(|seed| {
+            profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .ok()
+        })
+        .filter(|case| {
+            case.graph
+                .edges
+                .iter()
+                .map(|e| e.violations.len())
+                .sum::<usize>()
+                <= violations
+                && case.graph.anchors.iter().any(|a| {
+                    let edge = &case.graph.edges[a.edge()];
+                    matches!(edge.parts.tbs.version, Version::V1 | Version::V1Explicit)
+                        && keep(edge)
+                })
+                && matches!(case.expected, Expectation::Reachable(_))
+        })
+        .collect()
+}
+
+/// webpki reads a version 3 anchor, or a version 1 one with nothing after
+/// its key (`extract_trust_anchor_from_v1_cert_der`); any other version 1
+/// anchor is no anchor to it, and the model says so.
+#[test]
+fn a_version_1_anchor_with_extensions_is_left_out() {
+    use certfuzz::pki::Version;
+    let cases = cases_with_a_version_1_anchor(1, |e| {
+        e.parts.tbs.version == Version::V1Explicit || !e.parts.tbs.extensions.is_empty()
+    });
+    answered_as_the_model_says(&cases, 1);
+}
+
+/// A version 1 anchor with no extensions and no unique identifiers is read
+/// by webpki's parser for them, which the path through it relies on.
+#[test]
+fn a_bare_version_1_anchor_is_trusted() {
+    use certfuzz::pki::Version;
+    let cases = cases_with_a_version_1_anchor(0, |e| {
+        e.parts.tbs.version == Version::V1
+            && e.parts.tbs.extensions.is_empty()
+            && e.parts.tbs.issuer_unique_id.is_none()
+            && e.parts.tbs.subject_unique_id.is_none()
+    });
+    answered_as_the_model_says(&cases, 0);
+}
+
+/// webpki counts a self-issued CA against a pathLenConstraint above it
+/// (`sub_ca_count`), which RFC 5280 6.1.4 (l) does not: a path whose limit
+/// is exactly its other intermediates is refused when a rollover is among
+/// them, and the model says so.
+#[test]
+fn a_rollover_under_a_tight_path_length_is_refused() {
+    let pool = KeyPool::new(41);
+    let profile = ChainProfile::new(kinds())
+        .expect("kinds")
+        .with_depth_max(5)
+        .with_defects_max(3)
+        .with_extras_max(3);
+    let cases: Vec<PathCase> = (0..8000)
+        .map(|seed| {
+            profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates")
+        })
+        .filter(|case| {
+            matches!(case.expected, Expectation::Reachable(_))
+                && case
+                    .graph
+                    .edges
+                    .iter()
+                    .flat_map(|e| &e.defects)
+                    .any(|d| *d == EdgeDefect::PathLenTight)
+                && case
+                    .graph
+                    .edges
+                    .iter()
+                    .any(|e| e.issuer != e.subject && e.parts.tbs.subject == e.parts.tbs.issuer)
+        })
+        .collect();
+    answered_as_the_model_says(&cases, 1);
 }

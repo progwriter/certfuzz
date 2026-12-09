@@ -2883,65 +2883,51 @@ mod tests {
         );
     }
 
-    /// Cases of the M6.10 smoke run (pool seed 15000000, c8-ec) where
-    /// webpki rejected a chain over its cap with the error of a shorter
-    /// branch, which it ranks above the cap: each such error is a rule a
-    /// branch within the cap breaks, so the depth cap explains it, and an
-    /// error no branch produces does not.
+    /// Cases (pool seed 15000000, c8-ec) where webpki rejects a chain
+    /// over its cap with the error of a shorter branch, which it ranks
+    /// above the cap: each such error is a rule a branch within the cap
+    /// breaks, so the depth cap explains it, and an error no branch
+    /// produces does not. Each error class must turn up within the seeds.
     #[cfg(feature = "ec")]
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn a_shorter_branchs_error_is_a_reason_of_the_depth_cap() {
-        use crate::engine::{Choice, Tail};
         let profile = ChainProfile::from_config(
             "chain;depth-max=8;defects-max=3;extras-max=4;kinds=ecdsa-p256,ecdsa-p384,ecdsa-p521",
         )
         .expect("a profile");
         let pool = KeyPool::new(15_000_000);
-        let cases = [
-            (
-                "i2,b1,i1,b1,i2,b1,i0,b1,i2,b1,i1,b1,i0,b1,i1,b0,i0,b1,i5,i16,i30,b1,i4,i14,i40,b1,i3,\
-                 i15,i25,b1,i5,i16,i53,i2027,i7,i7,i19,i26,i35,b1,i0,i0,i0,i0,b1,i5,i44,b1,i2,i17,b1,i11,i11,i110,\
-                 i4,i1,i8,i2,i1,i2,i4,i0,i5,i2,i3,i2,i4,i1,i1,i0",
-                RejectClass::Path,
-                "PathLenConstraintViolated",
-            ),
-            (
-                "i2,b1,i0,b1,i0,b1,i0,b1,i2,b1,i1,b1,i1,b1,i1,b1,i2,i2,b1,i5,i1,i39,b1,i3,i17,i53,b1,i2,\
-                 i61,i6,b1,i5,i28,i31,i2019,i9,i10,i19,i51,i16,b1,i0,i0,i0,i0,b1,i0,i62,b0,i260,i2,i1,i4,i0,i11,\
-                 i12,i3,i2,i0,i8,i6,i2,i0,i4,i2,i0,i0",
-                RejectClass::Time,
-                "CertExpired",
-            ),
-            (
-                "i0,b1,i2,b1,i1,b1,i2,b1,i1,b1,i2,b1,i0,b1,i0,b1,i1,i1,b1,i5,i8,i62,b1,i3,i20,i27,b1,\
-                 i4,i42,i47,b1,i1,i49,i6,i2032,i11,i17,i20,i14,i49,b0,i0,i0,i0,i0,b0,i226,i0,i6,i0,i6,i8,i10,i6,\
-                 i3,i5,i4,i2,i2,i5,i3,i1,i2,i0",
-                RejectClass::Signature,
-                "InvalidSignatureForPublicKey",
-            ),
+        let errors = [
+            (RejectClass::Path, "PathLenConstraintViolated"),
+            (RejectClass::Time, "CertExpired"),
+            (RejectClass::Signature, "InvalidSignatureForPublicKey"),
         ];
-        for (choices, class, detail) in cases {
-            let choices: Vec<Choice> = choices
-                .split(',')
-                .map(|c| match c.split_at(1) {
-                    ("b", v) => Choice::Boolean(v == "1"),
-                    (_, v) => Choice::Integer(v.parse().expect("an integer")),
-                })
-                .collect();
-            let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
-            let case = profile.generate(&mut tc, &pool).expect("replays");
-            assert_eq!(webpki().predicts_accept(&case), Some(false), "{detail}");
-            assert_eq!(
-                webpki().explain_verdict(&case, Some(&rejected(class, detail))),
-                expected(&[PathClass::DepthCap]),
-                "{detail}"
-            );
-            assert_eq!(
-                webpki().explain_verdict(&case, Some(&rejected(RejectClass::Name, "x"))),
-                Explanation::Unexplained,
-                "{detail}"
-            );
+        let mut found = [false; 3];
+        for seed in 0..20000 {
+            if found == [true; 3] {
+                break;
+            }
+            let case = profile
+                .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                .expect("generates");
+            if webpki().predicts_accept(&case) != Some(false) {
+                continue;
+            }
+            for (at, (class, detail)) in errors.into_iter().enumerate() {
+                if webpki().explain_verdict(&case, Some(&rejected(class, detail)))
+                    != expected(&[PathClass::DepthCap])
+                {
+                    continue;
+                }
+                found[at] = true;
+                assert_eq!(
+                    webpki().explain_verdict(&case, Some(&rejected(RejectClass::Name, "x"))),
+                    Explanation::Unexplained,
+                    "{detail} seed {seed}"
+                );
+            }
         }
+        assert_eq!(found, [true; 3]);
     }
 
     /// A case of the M6.10 smoke rerun (c4-ed-1, pool seed 3000000): the
@@ -3512,6 +3498,12 @@ mod tests {
                     .as_ref()
                     .is_none_or(|n| case.graph.leaf_names.contains(n));
                 let found = search.end == SearchEnd::Found && peer;
+                // webpki counts a self-issued intermediate against both
+                // the path length and the depth.
+                graph.counts = crate::pki::SelfIssuedCounted {
+                    depth: true,
+                    path_len: true,
+                };
                 let reach = graph.reachable(&context).is_ok();
                 // webpki's name constraints are stricter than RFC 5280's
                 // (it applies them to the anchor and to self-issued
@@ -3572,6 +3564,32 @@ mod tests {
             webpki().explain_verdict(&case, Some(&predicted(&webpki(), &case))),
             Explanation::Unexplained
         );
+    }
+
+    /// Generated chains put validity defects on the anchor's certificate,
+    /// which RFC 5280 6.1.1 does not validate: a target that checks its
+    /// anchors refuses them, webpki does not.
+    #[test]
+    fn a_generated_expired_anchor_is_an_anchor_check_reason() {
+        let expired = |c: &PathCase| {
+            c.graph.anchors.iter().any(|a| {
+                c.graph.edges[a.edge()]
+                    .defects
+                    .contains(&EdgeDefect::Expired)
+            })
+        };
+        let case = find(3, 3, 0, |c| {
+            let defects: usize = c.graph.edges.iter().map(|e| e.defects.len()).sum();
+            reachable(c) && expired(c) && defects == 1
+        });
+        assert!(case.graph.reachable(&case.context).is_ok());
+        assert_eq!(aws_lc().predicts_accept(&case), Some(false));
+        let reasons = aws_lc().explain_verdict(&case, Some(&predicted(&aws_lc(), &case)));
+        assert!(
+            matches!(&reasons, Explanation::Expected(c) if c.contains(&PathClass::AnchorChecks)),
+            "{reasons:?}"
+        );
+        assert_eq!(webpki().predicts_accept(&case), Some(true));
     }
 
     /// `edge` with a critical policyConstraints whose requireExplicitPolicy

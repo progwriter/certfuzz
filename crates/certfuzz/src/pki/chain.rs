@@ -1616,9 +1616,12 @@ fn draw_defects(
     let mut forms = Vec::new();
     for (kind, at) in drawn {
         let defect = *EdgeDefect::ALL.get(kind).ok_or(Stop::Invalid)?;
-        let links: Vec<usize> = (0..placements.len())
+        let mut links: Vec<usize> = (0..placements.len())
             .filter(|&link| placements.get(link).is_some_and(|p| defect.applies(p)))
             .collect();
+        // The simplest draw stays on a certificate the path validation
+        // checks: anchors come last.
+        links.sort_by_key(|&link| placements.get(link).is_some_and(|p| p.anchor));
         let n = links.len().max(1);
         if let Some(&link) = links.get(at % n) {
             defects.push((link, defect));
@@ -2179,7 +2182,7 @@ mod tests {
         each_defect_has_its_label_and_answer(
             &straight(kinds()).with_defects_max(1),
             &pool,
-            1_500,
+            2_500,
             &[],
         );
     }
@@ -2209,9 +2212,14 @@ mod tests {
                 }
                 continue;
             };
-            assert_ne!(*edge, 0, "the anchor takes no defect");
             let at = case.graph.pool.iter().position(|e| e == edge).unwrap();
-            let ids = blocking_ids(&case, *defect);
+            // Path validation does not check an anchor (6.1.1): its defect
+            // stops nothing, but it is there to be seen.
+            let ids = if case.graph.is_anchor(*edge) {
+                context_ids(&case)
+            } else {
+                blocking_ids(&case, *defect)
+            };
             let labelled = |labels: &[Label]| labels.iter().any(|l| l.id == defect.label().id);
             let on_certs = case.labels.iter().any(|l| labelled(l));
             if defect.on_case() {
@@ -2244,7 +2252,7 @@ mod tests {
         let stimuli = drawn().filter(|d| d.is_stimulus()).count();
         assert_eq!(
             stimuli,
-            11 - never.iter().filter(|d| d.is_stimulus()).count()
+            12 - never.iter().filter(|d| d.is_stimulus()).count()
         );
         // Defects on the same rule share a label.
         let labels: std::collections::BTreeSet<&str> = drawn()
@@ -2259,10 +2267,38 @@ mod tests {
             ca: true,
             depth: Some(4),
             self_issued: false,
-            names: LeafKinds::DNS,
+            names: LeafKinds {
+                dns: true,
+                ip: true,
+                email: true,
+                uri: true,
+                cn_dns: true,
+            },
+        };
+        // Only what a validator that checks its anchors, or applies their
+        // name constraints, could see: not a step to the anchor's issuer.
+        for defect in EdgeDefect::ALL {
+            let seen = matches!(
+                defect,
+                EdgeDefect::Expired
+                    | EdgeDefect::NotYetValid
+                    | EdgeDefect::NotCa
+                    | EdgeDefect::NoBasicConstraints
+                    | EdgeDefect::NoKeyCertSign
+            ) || defect.is_name_constraint();
+            assert_eq!(defect.applies(&anchor), seen, "{defect:?}");
+        }
+        let leaf_anchor = Placement {
+            leaf: true,
+            ca: false,
+            ..anchor
         };
         for defect in EdgeDefect::ALL {
-            assert!(!defect.applies(&anchor), "{defect:?}");
+            assert_eq!(
+                defect.applies(&leaf_anchor),
+                matches!(defect, EdgeDefect::Expired | EdgeDefect::NotYetValid),
+                "{defect:?}"
+            );
         }
     }
 
@@ -3187,7 +3223,7 @@ print('OK', len(san.get_values_for_type(x509.IPAddress)))
         // Each of these seeds has a period that the limit shortens (found by
         // drawing it without the limit), so the leaf's period is the later
         // band's less two days; a seed the limit leaves alone tests nothing.
-        for seed in [57, 80, 170, 620, 744] {
+        for seed in [2474, 11612, 13654, 15692, 15893] {
             let case = random(&profile, &pool, seed);
             let leaf = &case.graph.edges[case.graph.leaf];
             assert!(

@@ -524,13 +524,28 @@ impl EdgeDefect {
         }
     }
 
-    /// Whether the defect has a meaning on a certificate placed `at`. A
-    /// trust anchor's certificate is not checked by path validation (RFC
-    /// 5280 6.1.1), so no defect applies to it, nor to a certificate that
-    /// no path from the leaf reaches. The pathLen defect needs a CA below
-    /// the certificate on every path through it.
+    /// Whether the defect may go on a trust anchor's certificate. Path
+    /// validation does not check it (RFC 5280 6.1.1: the anchor is an
+    /// input), so the defect stops no path; it is there for a validator
+    /// that checks its anchors anyway (`AnchorChecks`) or applies their
+    /// name constraints (`NameConstraintsAnchor`). A defect of the path or
+    /// of a step to the issuer (a signature, a name, a policy) means
+    /// nothing on an anchor.
+    fn on_anchor(self, at: &Placement) -> bool {
+        let ca = at.ca && !at.leaf;
+        match self {
+            Self::Expired | Self::NotYetValid => true,
+            Self::NotCa | Self::NoBasicConstraints | Self::NoKeyCertSign => ca,
+            other => ca && other.is_name_constraint(),
+        }
+    }
+
+    /// Whether the defect has a meaning on a certificate placed `at`: not
+    /// on one that no path from the leaf reaches, and on a trust anchor's
+    /// only where [`EdgeDefect::on_anchor`] says. The pathLen defect needs
+    /// a CA below the certificate on every path through it.
     pub(super) fn applies(self, at: &Placement) -> bool {
-        let Some(depth) = at.depth.filter(|_| !at.anchor) else {
+        let Some(depth) = at.depth.filter(|_| !at.anchor || self.on_anchor(at)) else {
             return false;
         };
         let is_ca = at.ca && !at.leaf;
