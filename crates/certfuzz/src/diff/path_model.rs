@@ -1691,10 +1691,17 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
         CertViolation::Br(_) => "",
     };
     let own: &'static [&'static str] = match family {
-        "certificate-policies"
-        | "policy-mappings"
-        | "policy-constraints"
-        | "inhibit-any-policy" => &["invalid or inconsistent certificate policy extension"],
+        // BC checks RFC 5280 6.1.4 (a) on every CA of a path, whether or
+        // not the request asks for policy processing, which the
+        // reachability of a case applies only when it does.
+        "policy-mappings" => &[
+            "invalid or inconsistent certificate policy extension",
+            "IssuerDomainPolicy is anyPolicy",
+            "SubjectDomainPolicy is anyPolicy",
+        ],
+        "certificate-policies" | "policy-constraints" | "inhibit-any-policy" => {
+            &["invalid or inconsistent certificate policy extension"]
+        }
         "spki" => &[
             "Unable to parse public key",
             "failed to recover public key",
@@ -2761,6 +2768,56 @@ mod tests {
             model.explain_verdict(&violated, Some(&reject)),
             Explanation::Unexplained
         );
+    }
+
+    /// BC refuses a CA whose policyMappings maps anyPolicy (RFC 5280 6.1.4
+    /// (a)) even when the request asks for no policy processing, for which
+    /// the case's path stays reachable: the violation explains that reject
+    /// on a certificate BC's search enters.
+    #[test]
+    fn a_mapping_of_any_policy_explains_bcs_refusal_of_the_ca() {
+        let any_policy = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == "pki.policy-mappings.any-policy")
+            .map(crate::pki::CertViolation::Entry)
+            .expect("an entry");
+        let model = bcprov();
+        let case = find(4, 0, 0, |c| {
+            reachable(c)
+                && model.predicts_accept(c) == Some(true)
+                && c.context.policy.is_none()
+                && c.graph.edges.len() > 2
+        });
+        let used = model.used_edges(&case);
+        let ca = used
+            .iter()
+            .copied()
+            .find(|&e| e != case.graph.leaf && !case.graph.is_anchor(e))
+            .expect("an intermediate");
+        let mut mapped = case.clone();
+        mapped.graph.edges[ca].violations = vec![any_policy];
+        for text in [
+            "SubjectDomainPolicy is anyPolicy",
+            "IssuerDomainPolicy is anyPolicy",
+        ] {
+            let reject = rejected(
+                RejectClass::Path,
+                &format!(
+                    "java.security.cert.CertPathBuilderException: Certification path could not \
+                     be validated.; caused by java.security.cert.CertPathValidatorException: {text}"
+                ),
+            );
+            assert_eq!(
+                model.explain_verdict(&mapped, Some(&reject)),
+                expected(&[PathClass::ModelUndetermined(
+                    Undetermined::CertificateViolation
+                )])
+            );
+            assert_eq!(
+                model.explain_verdict(&case, Some(&reject)),
+                Explanation::Unexplained
+            );
+        }
     }
 
     /// A trailing element in the AlgorithmIdentifier of the TBSCertificate
