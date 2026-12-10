@@ -74,37 +74,38 @@ A target that declares the signatures and the context items a case needs gets it
 accepted chain that is not a valid path of the case's graph, every one classified by a model of the target's path
 builder (`diff::path_model`: greedy issuer choice, an AKI that names a decoy, keyUsage ignored, webpki's depth cap and
 budgets, OpenSSL's X509_STRICT, anchor checks, BoringSSL's and BC's policy constraints, webpki's refusal of a critical
-policy extension, each library's name constraints (BoringSSL's refusal of an iPAddress subtree and of a CN-only leaf,
-webpki's refusal of directoryName, URI and email subtrees and of a self-issued certificate's names, the anchor's
-constraints, which every library but BC applies; generated chains put validity, CA-ness and name-constraint defects on
-an anchor's certificate, which RFC 5280 6.1.1 does not validate, and reach the anchor classes), OpenSSL's reading of
-policyMappings only with certificatePolicies, a leaf that is an anchor (an extra of generated chains: BoringSSL trusts
-it at once and BC trusts it only as its own issuer, so their models answer; AWS-LC and OpenSSL build above it, which the
-model leaves undetermined), BC's signatures over the DER re-encoding of each TBS, its count against a MaxDepth, its
-reading of the extKeyUsage of the leaf only, its exclusion of nothing by an empty directoryName subtree and bc-fips's
-missing ML-DSA key factory, the OpenSSL family's reading of a self-issued certificate without an AKI (or without a
-subjectKeyIdentifier) as self-signed, a self-signed version 1 anchor as a CA (not under X509_STRICT), webpki's leaving
-out a certificate that is not version 3, and the self-issued certificates of a key rollover that the OpenSSL family
-counts against a depth limit and webpki against a depth limit and a pathLenConstraint, where RFC 5280 6.1.4 (l) does
-not). The unexplained divergences come first, then the flagged ones: a target without a model (models are known by
-handshake name, whatever the target's builder) is explained from its features alone (feature-only), and a model that
-cannot tell says why (model-undetermined: several matching anchors, a leaf that is an anchor, webpki's name-constraint
-comparisons, which the model bounds rather than counts, may run out, a BC search past the 262144 calls the model walks,
-a stale signature (or, for bc-fips, one as received) over a TBS whose deviation BC's re-encoding may or may not undo, or
-a reject by a library that may enforce a certificate violation: one on a certificate the model's builder uses (the
-chains a greedy builder builds, every certificate webpki's or BC's search enters), of a class that violation could
-cause, or that the model gives without that certificate (or, for a certificate a library cannot take as an issuer, that
-a violation on the one it builds through instead could cause) or with it refused). The webpki model follows webpki's
-search in its order and counts its signature checks and path-building calls exactly; the BC model (`path_model::bc`)
-follows BC's depth-first search over every name match, which ends a branch at the first anchor that verifies it. A
-reject is explained only for a reason its model gives (the class, and the library's text where the model knows it). The
-model-mismatch section lists the verdicts that agree with the expectation but not with the target's model: the other
-verdict, or a reject for a reason the model does not give; each is a finding about the model. `--stats` adds each
-target's accept, reject and gated counts and its findings by kind and class; `--der-out DIR` writes for each example a
-replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`: the leaf, the intermediates, the
-anchors, the context, the expectation, each certificate's labels and each target's answer); `--replay FILE` replays a
-chain from its configuration and choices and a BetterTLS case from its configuration alone. The test
-`adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles (`CERTFUZZ_PATH_CASES`
-sets the number) and the BetterTLS cases through webpki, the C libraries and the BouncyCastle flavours and fails on any
-unexplained divergence and on any model mismatch; `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop
-at and just short of webpki's signature and path-building budgets.
+policy extension, each library's name constraints (BoringSSL's refusal of an iPAddress subtree and, with AWS-LC FIPS
+3.6, of a CN-only leaf, webpki's refusal of directoryName, URI and email subtrees and of a self-issued certificate's
+names, the anchor's constraints, which every library but BC applies; generated chains put validity, CA-ness and
+name-constraint defects on an anchor's certificate, which RFC 5280 6.1.1 does not validate, and reach the anchor
+classes), OpenSSL's reading of policyMappings only with certificatePolicies, a leaf that is an anchor (an extra of
+generated chains: BoringSSL trusts it at once and BC trusts it only as its own issuer, so their models answer; AWS-LC
+and OpenSSL build above it, which the model leaves undetermined), BC's signatures over the DER re-encoding of each TBS,
+its count against a MaxDepth, its reading of the extKeyUsage of the leaf only, its exclusion of nothing by an empty
+directoryName subtree and bc-fips's missing ML-DSA key factory, the OpenSSL family's reading of a self-issued
+certificate without an AKI (or without a subjectKeyIdentifier) as self-signed, a self-signed version 1 anchor as a CA
+(not under X509_STRICT), webpki's leaving out a certificate that is not version 3, and the self-issued certificates of a
+key rollover that the OpenSSL family counts against a depth limit and webpki against a depth limit and a
+pathLenConstraint, where RFC 5280 6.1.4 (l) does not). The unexplained divergences come first, then the flagged ones: a
+target without a model (models are known by handshake name, whatever the target's builder) is explained from its
+features alone (feature-only), and a model that cannot tell says why (model-undetermined: several matching anchors, a
+leaf that is an anchor, webpki's name-constraint comparisons, which the model bounds rather than counts, may run out, a
+BC search past the 262144 calls the model walks, a stale signature (or, for bc-fips, one as received) over a TBS whose
+deviation BC's re-encoding may or may not undo, or a reject by a library that may enforce a certificate violation: one
+on a certificate the model's builder uses (the chains a greedy builder builds, every certificate webpki's or BC's search
+enters), of a class that violation could cause, or that the model gives without that certificate (or, for a certificate
+a library cannot take as an issuer, that a violation on the one it builds through instead could cause) or with it
+refused). The webpki model follows webpki's search in its order and counts its signature checks and path-building calls
+exactly; the BC model (`path_model::bc`) follows BC's depth-first search over every name match, which ends a branch at
+the first anchor that verifies it. A reject is explained only for a reason its model gives (the class, and the library's
+text where the model knows it). The model-mismatch section lists the verdicts that agree with the expectation but not
+with the target's model: the other verdict, or a reject for a reason the model does not give; each is a finding about
+the model. `--stats` adds each target's accept, reject and gated counts and its findings by kind and class; `--der-out
+DIR` writes for each example a replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`:
+the leaf, the intermediates, the anchors, the context, the expectation, each certificate's labels and each target's
+answer); `--replay FILE` replays a chain from its configuration and choices and a BetterTLS case from its configuration
+alone. The test `adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles
+(`CERTFUZZ_PATH_CASES` sets the number) and the BetterTLS cases through webpki, the C libraries and the BouncyCastle
+flavours and fails on any unexplained divergence and on any model mismatch;
+`adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's signature and
+path-building budgets.

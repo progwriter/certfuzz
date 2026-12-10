@@ -147,10 +147,10 @@ pub enum PathClass {
     /// The target applies the nameConstraints of the trust anchor's
     /// certificate, which RFC 5280 6.1.1 takes from its input.
     NameConstraintsAnchor,
-    /// BoringSSL refuses a leaf without a subjectAltName whose commonName
-    /// looks like a host name when any constraints were met, since a
-    /// constraint cannot be applied to the identity a verifier would take
-    /// from it.
+    /// BoringSSL and AWS-LC FIPS 3.6 refuse a leaf without a
+    /// subjectAltName whose commonName looks like a host name when any
+    /// constraints were met, since a constraint cannot be applied to the
+    /// identity a verifier would take from it.
     NameConstraintsWithoutSan,
     /// The OpenSSL family marks a certificate self-signed (`EXFLAG_SS`)
     /// when its subject and issuer names are equal and its
@@ -615,7 +615,7 @@ impl TargetModel {
             },
             self_signed_by_names: selection.is_some(),
             trusts_leaf_anchor: name == "boringssl",
-            names: NameRules::of(name, family, caps),
+            names: NameRules::of(handshake.name.as_str(), family, caps),
             modelled: name == WEBPKI || selection.is_some() || bc.is_some(),
         }
     }
@@ -2972,14 +2972,16 @@ mod tests {
         for model in [webpki(), aws_lc(), openssl(), boringssl()] {
             assert!(model.is_modelled());
         }
-        // A pinned AWS-LC version has the model of aws-lc; a name that only
+        // A pinned AWS-LC version has the model of aws-lc, but for FIPS 3.6's
+        // refusal of a leaf without a subjectAltName; a name that only
         // begins like it does not.
-        for name in ["aws-lc-5.12", "aws-lc-fips-3.6"] {
-            assert_eq!(
-                TargetModel::of(&handshake(name, "PARTIAL_CHAIN", &with_ip(OSSL))),
-                aws_lc()
-            );
-        }
+        let pinned =
+            |name: &str| TargetModel::of(&handshake(name, "PARTIAL_CHAIN", &with_ip(OSSL)));
+        assert_eq!(pinned("aws-lc-5.12"), aws_lc());
+        let mut fips = pinned("aws-lc-fips-3.6");
+        assert_ne!(fips, aws_lc());
+        fips.names = aws_lc().names;
+        assert_eq!(fips, aws_lc());
         assert!(!TargetModel::of(&handshake("aws-lcx", "PARTIAL_CHAIN", OSSL)).is_modelled());
         assert_eq!(other.predicts_accept(&case), None);
         assert_eq!(

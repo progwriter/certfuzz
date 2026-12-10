@@ -23,6 +23,8 @@
 //!   with any constraints met and a leaf with no subjectAltName,
 //!   answers `X509_V_ERR_NAME_CONSTRAINTS_WITHOUT_SANS` for a leaf whose
 //!   commonName looks like a host name ([`PathClass::NameConstraintsWithoutSan`]).
+//!   AWS-LC FIPS 3.6.0 (`x509_vfy.c` `reject_dns_name_in_common_name`)
+//!   still has that refusal; AWS-LC 5.12.0 and 5.15.0 do not.
 //! - OpenSSL 3.5.9 and AWS-LC 5.15.0, `crypto/x509/v3_ncons.c` and
 //!   `x509_vfy.c`: every kind is matched, a self-issued certificate is left
 //!   out but the leaf, the anchor's constraints apply, and the commonName
@@ -97,8 +99,9 @@ const BORING_WITHOUT_SAN: &[&str] = &["Issuer has name constraints but leaf has 
 const WEBPKI_CLOSED: &[&str] = &["NameConstraintViolation"];
 
 impl NameRules {
-    /// The rules of the target `name` (its handshake name, aws-lc versions
-    /// as one) that declares `caps`; RFC 5280's where nothing is known.
+    /// The rules of the target `name` (its handshake name: AWS-LC FIPS 3.6
+    /// differs from the other aws-lc versions) that declares `caps`; RFC
+    /// 5280's where nothing is known.
     pub(super) fn of(name: &str, family: Family, caps: &certfuzz_adapter::Capabilities) -> Self {
         let webpki = family == Family::Webpki;
         Self {
@@ -112,7 +115,7 @@ impl NameRules {
             dn_always_presented: webpki,
             self_issued_exempt: !webpki,
             anchor_constraints: family != Family::Bc,
-            cn_needs_san: name == "boringssl",
+            cn_needs_san: matches!(name, "boringssl" | "aws-lc-fips-3.6"),
             family,
         }
     }
@@ -429,6 +432,11 @@ mod tests {
         };
         assert!(!boringssl().judge(&none, 2).refused);
         assert!(!openssl().judge(&with_cn, 2).refused);
+        // AWS-LC FIPS 3.6 kept the refusal, which later AWS-LC dropped.
+        let aws_lc = |name: &str| NameRules::of(name, Family::Ossl, &caps(&ALL));
+        assert!(aws_lc("aws-lc-fips-3.6").judge(&with_cn, 2).refused);
+        assert!(!aws_lc("aws-lc-5.12").judge(&with_cn, 2).refused);
+        assert!(!aws_lc("aws-lc").judge(&with_cn, 2).refused);
     }
 
     #[test]
