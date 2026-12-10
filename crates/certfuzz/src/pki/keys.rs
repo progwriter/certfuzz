@@ -134,6 +134,19 @@ impl KeyKind {
     /// The name of the kind in a [`Case`](super::Case)'s profile
     /// configuration: [`KeyKind::from_config_name`] reads it back, for
     /// every kind including sizes that have no key in the pool.
+    #[cfg_attr(
+        all(
+            feature = "rsa",
+            not(any(
+                feature = "ed25519",
+                feature = "ec",
+                feature = "weak-crypto",
+                feature = "ml-dsa",
+                feature = "dsa"
+            ))
+        ),
+        expect(irrefutable_let_patterns, reason = "RSA is the only family")
+    )]
     pub fn config_name(self) -> String {
         #[cfg(feature = "rsa")]
         if let Self::Rsa(bits) = self {

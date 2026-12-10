@@ -205,7 +205,7 @@ fn swap_subject_key(
 
 /// The issuer's key becomes the key of `kind` that the case picks, and
 /// signs, unless the profile is a root, whose key is its subject's.
-#[cfg(any(feature = "ed25519", feature = "rsa"))]
+#[cfg(feature = "ed25519")]
 fn swap_issuer_key(
     b: &mut BrParts,
     tc: &mut TestCase,

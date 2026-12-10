@@ -130,6 +130,15 @@ impl KeySigner {
     pub fn rsa(&self) -> Option<&super::rsa::RsaSigner> {
         match self {
             Self::Rsa(key) => Some(key),
+            #[cfg_attr(
+                not(any(
+                    feature = "ed25519",
+                    feature = "ec",
+                    feature = "ml-dsa",
+                    feature = "dsa"
+                )),
+                expect(unreachable_patterns, reason = "RSA is the only family")
+            )]
             _ => None,
         }
     }
@@ -171,6 +180,15 @@ impl KeySigner {
     pub fn ecdsa(&self) -> Option<&super::ecdsa::EcdsaSigner> {
         match self {
             Self::Ecdsa(key) => Some(key),
+            #[cfg_attr(
+                not(any(
+                    feature = "ed25519",
+                    feature = "rsa",
+                    feature = "ml-dsa",
+                    feature = "dsa"
+                )),
+                expect(unreachable_patterns, reason = "ECDSA is the only family")
+            )]
             _ => None,
         }
     }
