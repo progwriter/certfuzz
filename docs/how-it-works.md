@@ -136,9 +136,15 @@ split between two parsers on every certificate with `asn1.length.indefinite` lan
 A BR chain (`profile=br`) with `violations-max` also takes the entries of `pki::br_catalog()` that leave what path
 validation reads as it was.
 
-To list them: `pki::catalog()` and `pki::br_catalog()` return the violation entries with their labels, and
-`pki::deviations()` the encoding deviations; or, for every id in the source,
-`grep -rhoE 'id: "[a-z0-9.-]+"' crates/certfuzz/src | sort -u`.
+To list them: `pki::violations()` has a row for every label id but the six `asn1.reader.*` facts, with the level of the
+rule (`RuleLevel`; `Stimulus` marks a condition the generator set up on purpose, not a broken rule), whom it binds
+(`Party`), what a conforming target answers to parse, verify and path (`Expect`), and how a case gets the label
+(`Trigger`: a catalog or BR entry, an encoding deviation, a chain defect or extra, or nothing of its own).
+`pki::catalog()` and `pki::br_catalog()` return the violation entries with their labels, and `pki::deviations()` the
+encoding deviations. A `Case` records what it applied in `violation`, and `PathCase::applied()` what each certificate of
+a chain got (a deviation by its id, an entry, a defect or an extra by the id of its row). The expectations are what the
+specification asks for (a rule that binds only the issuer is left to the target); `diff` compares them with what targets
+did.
 
 ## Targets that do not process policies
 
@@ -206,6 +212,8 @@ What `cargo xtask duvet` (part of `cargo xtask ci --full`) checks, and what that
   cannot be redistributed).
 - **Every label is tested against its rule.** Each clause in a `Label`'s `clause` list must be quoted by a `type=test`
   annotation somewhere under `crates/`. A label cannot claim to break a rule that no test demonstrates.
+- **Every label has a row.** The violation table (`pki::violations()`) must have one row for each label id, so a new
+  label cannot be added without saying whom its rule binds and what a conforming target does.
 - **Coverage is reviewable.** The committed snapshot lists every cited requirement with whether it is implemented,
   tested or both (`TEXT[implementation,test]`). Adding, removing or changing a citation changes the snapshot, so it
   shows up in review. It currently covers 9 specifications and about 80 sections, plus the ITU-T citations listed in

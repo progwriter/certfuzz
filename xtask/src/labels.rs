@@ -22,11 +22,18 @@
 //! The annotation may be anywhere under `crates/`; by convention it sits on
 //! the code that produces the label.
 //!
+//! The violation table has one row per label (`pki::violations`). A row is
+//! written as `Violation::new("id", …)` or as a `Violation { id: "…", … }`
+//! literal, and the scan reads it the same way: the ids of the rows and of
+//! the labels must be the same set, except that the `asn1.reader.*` facts
+//! have no row. A row whose id is not a plain string literal is an error, as
+//! is a second row for an id, a row for no label and a label without a row.
+//!
 //! This guards against accidental omissions, not deliberate evasion. Known
-//! gaps, which review has to catch: a label built by a macro or a `const fn`,
-//! or named through a type alias, `use … as` or `Self { … }`; a `Label {`
-//! preceded by `->`, `impl`, `for` or `struct` is taken for a signature, not
-//! a literal.
+//! gaps, which review has to catch: a label or a row built by a macro or a
+//! `const fn` other than `Violation::new`, or named through a type alias,
+//! `use … as` or `Self { … }`; a `Label {` or `Violation {` preceded by
+//! `->`, `impl`, `for` or `struct` is taken for a signature, not a literal.
 
 use std::fs;
 use std::path::Path;
@@ -44,6 +51,22 @@ pub struct LabelDef {
     pub clause: Vec<String>,
     /// The variant named by `kind: LabelKind::<variant>`.
     pub kind: String,
+}
+
+/// A row of the violation table found in the source.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RowDef {
+    pub file: String,
+    pub line: usize,
+    pub id: String,
+}
+
+/// The labels that have no row: facts the reader reports about the bytes it
+/// was given, which nothing generates.
+const NO_ROW_PREFIX: &str = "asn1.reader.";
+
+fn is_ident(tt: Option<&TokenTree>, name: &str) -> bool {
+    matches!(tt, Some(TokenTree::Ident(id)) if id == name)
 }
 
 fn is_punct(tt: Option<&TokenTree>, c: char) -> bool {
@@ -146,14 +169,17 @@ fn cfg_test_item_len(toks: &[TokenTree], at: usize) -> Option<usize> {
     Some(j + end + 1 - at)
 }
 
-/// Whether the brace group at `toks[i]` is a `Label { … }` literal and not a
+/// Whether the brace group at `toks[i]` is a `name { … }` literal and not a
 /// signature or definition (`-> Label {`, `impl Label {`, `struct Label {`).
-fn is_label_literal(toks: &[TokenTree], i: usize) -> bool {
-    if i == 0 || !matches!(&toks[i - 1], TokenTree::Ident(id) if id == "Label") {
+fn is_literal_of(toks: &[TokenTree], i: usize, name: &str) -> bool {
+    if i == 0 || !matches!(&toks[i - 1], TokenTree::Ident(id) if id == name) {
         return false;
     }
     match i.checked_sub(2).map(|k| &toks[k]) {
-        Some(TokenTree::Ident(kw)) => !matches!(kw.to_string().as_str(), "struct" | "impl" | "for"),
+        Some(TokenTree::Ident(kw)) => !matches!(
+            kw.to_string().as_str(),
+            "struct" | "enum" | "union" | "trait" | "impl" | "for"
+        ),
         // Only `->` ends a signature; the `>` of a match arm (`0 => Label {`)
         // is not preceded by a joint `-`.
         Some(TokenTree::Punct(p)) => {
@@ -218,10 +244,90 @@ fn read_literal(
     }
 }
 
-fn walk(file: &str, stream: TokenStream, out: &mut Vec<LabelDef>, problems: &mut Vec<String>) {
+/// Whether the parenthesis group at `toks[i]` holds the arguments of
+/// `Violation::new`.
+fn is_row_call(toks: &[TokenTree], i: usize) -> bool {
+    i >= 4
+        && is_ident(toks.get(i - 4), "Violation")
+        && is_punct(toks.get(i - 3), ':')
+        && is_punct(toks.get(i - 2), ':')
+        && is_ident(toks.get(i - 1), "new")
+}
+
+/// Reads the row of the call `Violation::new(…)` or of the literal
+/// `Violation { … }` whose body is `g`; the problem is pushed.
+fn read_row(
+    file: &str,
+    g: &proc_macro2::Group,
+    call: bool,
+    rows: &mut Vec<RowDef>,
+    problems: &mut Vec<String>,
+) {
+    let body: Vec<TokenTree> = g.stream().into_iter().collect();
+    let line = g.span().start().line;
+    let id = if call {
+        body.first()
+            .filter(|_| is_punct(body.get(1), ','))
+            .and_then(plain_string)
+    } else {
+        match field(&body, "id") {
+            Some([lit]) if !has_base(&body) => plain_string(lit),
+            _ => None,
+        }
+    };
+    match id {
+        Some(id) => rows.push(RowDef {
+            file: file.to_owned(),
+            line,
+            id,
+        }),
+        None => problems.push(format!(
+            "{file}:{line}: violation row without a plain string id as its first argument or `id:` \
+             field, or with `..base`; raw strings, consts, shorthand, macros and `$var` are not read, \
+             so write the id out"
+        )),
+    }
+}
+
+/// What a scan of a source text found.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub labels: Vec<LabelDef>,
+    pub rows: Vec<RowDef>,
+    pub problems: Vec<String>,
+}
+
+/// Whether the attributes that start at `toks[at]` (`#[…]`, one or more) are
+/// followed by a violation row, `Violation::new(…)` or `Violation { … }`.
+fn is_attributed_row(toks: &[TokenTree], at: usize) -> bool {
+    let mut j = at;
+    while is_punct(toks.get(j), '#') && matches!(toks.get(j + 1), Some(TokenTree::Group(_))) {
+        j += 2;
+    }
+    j > at
+        && is_ident(toks.get(j), "Violation")
+        && (matches!(toks.get(j + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
+            || (is_punct(toks.get(j + 1), ':')
+                && is_punct(toks.get(j + 2), ':')
+                && is_ident(toks.get(j + 3), "new")))
+}
+
+fn walk(file: &str, stream: TokenStream, out: &mut Scan) {
     let toks: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0;
     while i < toks.len() {
+        if is_punct(toks.get(i), '#')
+            && !(i >= 2
+                && is_punct(toks.get(i - 2), '#')
+                && matches!(toks[i - 1], TokenTree::Group(_)))
+            && is_attributed_row(&toks, i)
+        {
+            out.problems.push(format!(
+                "{file}:{}: an attribute on a violation row: the row would be counted without being \
+                 compiled in; gate the whole table, not one row",
+                toks[i].span().start().line
+            ));
+        }
         match &toks[i] {
             TokenTree::Punct(p)
                 if p.as_char() == '#' && toks.get(i + 1).is_some_and(is_cfg_test) =>
@@ -230,10 +336,15 @@ fn walk(file: &str, stream: TokenStream, out: &mut Vec<LabelDef>, problems: &mut
                 continue;
             }
             TokenTree::Group(g) => {
-                if g.delimiter() == Delimiter::Brace && is_label_literal(&toks, i) {
-                    read_literal(file, g, out, problems);
+                let brace = g.delimiter() == Delimiter::Brace;
+                if brace && is_literal_of(&toks, i, "Label") {
+                    read_literal(file, g, &mut out.labels, &mut out.problems);
+                } else if brace && is_literal_of(&toks, i, "Violation") {
+                    read_row(file, g, false, &mut out.rows, &mut out.problems);
+                } else if g.delimiter() == Delimiter::Parenthesis && is_row_call(&toks, i) {
+                    read_row(file, g, true, &mut out.rows, &mut out.problems);
                 }
-                walk(file, g.stream(), out, problems);
+                walk(file, g.stream(), out);
             }
             _ => {}
         }
@@ -241,18 +352,18 @@ fn walk(file: &str, stream: TokenStream, out: &mut Vec<LabelDef>, problems: &mut
     }
 }
 
-/// The labels written as literals in `text`, and what could not be read.
-pub fn scan_labels(file: &str, text: &str) -> (Vec<LabelDef>, Vec<String>) {
-    let mut out = Vec::new();
-    let mut problems = Vec::new();
+/// The labels and the violation rows written as literals in `text`, and
+/// what could not be read.
+pub fn scan(file: &str, text: &str) -> Scan {
+    let mut out = Scan::default();
     match text.parse::<TokenStream>() {
-        Ok(stream) => walk(file, stream, &mut out, &mut problems),
-        Err(e) => problems.push(format!(
+        Ok(stream) => walk(file, stream, &mut out),
+        Err(e) => out.problems.push(format!(
             "{file}:{}: failed to tokenize: {e}",
             e.span().start().line
         )),
     }
-    (out, problems)
+    out
 }
 
 /// Problems of `labels` against `annotations`: a duplicate id, a clause no
@@ -288,12 +399,47 @@ pub fn verify(labels: &[LabelDef], annotations: &[Annotation]) -> Vec<String> {
     problems
 }
 
-/// Checks every label under `root/crates` against `annotations`.
+/// Problems of the rows of the violation table against the labels: a row
+/// for no label or for a reader fact, a second row for an id, and a label
+/// that is not a reader fact and has no row.
+pub fn verify_rows(labels: &[LabelDef], rows: &[RowDef]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(first) = rows[..i].iter().find(|r| r.id == row.id) {
+            problems.push(format!(
+                "{}:{}: row id {} is already used at {}:{}",
+                row.file, row.line, row.id, first.file, first.line
+            ));
+        }
+        if row.id.starts_with(NO_ROW_PREFIX) {
+            problems.push(format!(
+                "{}:{}: row {} is for a reader fact, which nothing generates and has no row",
+                row.file, row.line, row.id
+            ));
+        } else if !labels.iter().any(|l| l.id == row.id) {
+            problems.push(format!(
+                "{}:{}: row {} has no label",
+                row.file, row.line, row.id
+            ));
+        }
+    }
+    for label in labels {
+        if !label.id.starts_with(NO_ROW_PREFIX) && !rows.iter().any(|r| r.id == label.id) {
+            problems.push(format!(
+                "{}:{}: label {} has no row in the violation table (`pki::violations`)",
+                label.file, label.line, label.id
+            ));
+        }
+    }
+    problems
+}
+
+/// Checks every label under `root/crates` against `annotations`, and the
+/// rows of the violation table against the labels.
 pub fn check(root: &Path, annotations: &[Annotation]) -> Result<usize, String> {
     let mut files = Vec::new();
     annotations::rust_files(&root.join("crates"), &mut files)?;
-    let mut labels = Vec::new();
-    let mut problems = Vec::new();
+    let mut all = Scan::default();
     for path in files {
         let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let rel = path
@@ -301,13 +447,16 @@ pub fn check(root: &Path, annotations: &[Annotation]) -> Result<usize, String> {
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        let (l, p) = scan_labels(&rel, &text);
-        labels.extend(l);
-        problems.extend(p);
+        let scanned = scan(&rel, &text);
+        all.labels.extend(scanned.labels);
+        all.rows.extend(scanned.rows);
+        all.problems.extend(scanned.problems);
     }
-    problems.extend(verify(&labels, annotations));
+    let mut problems = all.problems;
+    problems.extend(verify(&all.labels, annotations));
+    problems.extend(verify_rows(&all.labels, &all.rows));
     if problems.is_empty() {
-        Ok(labels.len())
+        Ok(all.labels.len())
     } else {
         Err(problems.join("\n"))
     }
@@ -321,6 +470,11 @@ mod tests {
 
     const T: &str = ".duvet/specifications/itu/x690.md#8-3-2";
     const U: &str = ".duvet/specifications/itu/x690.md#10-1";
+
+    fn scan_labels(file: &str, text: &str) -> (Vec<LabelDef>, Vec<String>) {
+        let scanned = super::scan(file, text);
+        (scanned.labels, scanned.problems)
+    }
 
     fn label(id: &str, clause: &str, kind: &str) -> String {
         format!(
@@ -565,6 +719,187 @@ mod tests {
         assert!(p[0].contains("not `Unrepresentable`"), "{p:?}");
     }
 
+    fn row(id: &str) -> String {
+        format!(
+            "const R: Violation = Violation::new(\n    \"{id}\",\n    RuleLevel::Encoding,\n    Party::Issuer,\n    Expect::EITHER,\n    &[],\n);\n"
+        )
+    }
+
+    fn rows(text: &str) -> Vec<(String, usize)> {
+        let scanned = super::scan("a.rs", text);
+        assert!(scanned.problems.is_empty(), "{:?}", scanned.problems);
+        scanned.rows.into_iter().map(|r| (r.id, r.line)).collect()
+    }
+
+    #[test]
+    fn reads_the_id_of_a_row_written_as_a_call_or_as_a_literal() {
+        assert_eq!(rows(&row("asn1.x")), [("asn1.x".to_owned(), 1)]);
+        let literal = "const R: Violation = Violation { id: \"pki.y\", level: L, party: P, expect: E, triggers: &[] };";
+        assert_eq!(rows(literal), [("pki.y".to_owned(), 1)]);
+        let nested = format!(
+            "mod m {{\n{}}}\nfn f() {{ let _ = {}; }}",
+            row("a"),
+            "Violation::new(\"b\", L, P, E, &[])"
+        );
+        assert_eq!(rows(&nested).len(), 2);
+    }
+
+    #[test]
+    fn ignores_what_is_not_a_row() {
+        let text = "pub struct Violation {\n    pub id: &'static str,\n}\n\
+                    pub enum Violation {\n    A,\n}\n\
+                    impl Violation {\n    const fn new(id: &'static str) -> Self { Self { id } }\n}\n\
+                    fn f() -> Violation {\n    Violation::other(\"asn1.x\")\n}\n\
+                    fn g(v: &Violation) -> Outcome { Outcome::Violation(v.clone()) }\n\
+                    fn h() { let _ = Violation::WrongVerdictCount { got: 1 }; let _ = Violation::UnsupportedButDeclared; }\n\
+                    #[cfg(test)]\nfn t() { let _ = Violation::new(\"asn1.t\", L, P, E, &[]); }\n\
+                    #[cfg(test)]\nmod tests { fn u() { let _ = Violation { id: \"asn1.u\" }; } }\n\
+                    // Violation::new(\"asn1.c\", L, P, E, &[])\n\
+                    const S: &str = \"Violation::new(\\\"asn1.s\\\", L)\";\n";
+        assert!(rows(text).is_empty());
+    }
+
+    #[test]
+    fn an_attribute_on_a_row_is_an_error() {
+        for attributed in [
+            "#[cfg(test)] Violation::new(\"asn1.x\", L, P, E, &[]),",
+            "#[cfg(test)] #[expect(dead_code)] Violation::new(\"asn1.x\", L, P, E, &[]),",
+            "#[cfg(not(test))] Violation { id: \"asn1.x\", level: L },",
+            "#[cfg(all(test, feature = \"x\"))]\nViolation::new(\"asn1.x\", L, P, E, &[]),",
+        ] {
+            let scanned = super::scan(
+                "a.rs",
+                &format!("const R: &[Violation] = &[\n{attributed}\n];\n"),
+            );
+            assert_eq!(
+                scanned.problems.len(),
+                1,
+                "{attributed}: {:?}",
+                scanned.problems
+            );
+            assert!(
+                scanned.problems[0].starts_with("a.rs:2: an attribute on a violation row"),
+                "{:?}",
+                scanned.problems
+            );
+        }
+        let fine = "const R: &[Violation] = &[Violation::new(\"asn1.x\", L, P, E, &[])];\n\
+                    #[cfg(test)]\nconst T: Violation = Violation::new(\"asn1.t\", L, P, E, &[]);\n\
+                    fn f(v: Outcome) { match v { #[cfg(test)] Violation::Other => {} _ => {} } }\n";
+        assert!(super::scan("a.rs", fine).problems.is_empty());
+    }
+
+    #[test]
+    fn a_row_whose_id_is_not_a_plain_literal_is_an_error_not_skipped() {
+        for call in [
+            "Violation::new(ID, L, P, E, &[])",
+            "Violation::new(r\"asn1.x\", L, P, E, &[])",
+            "Violation::new(concat!(\"asn1.\", \"x\"), L, P, E, &[])",
+            "Violation::new(\"asn1.\" \"x\", L, P, E, &[])",
+            "Violation::new(\"asn1.x\")",
+            "Violation::new()",
+            "Violation { id: ID, level: L }",
+            "Violation { id, level: L }",
+            "Violation { id: r\"asn1.x\", level: L }",
+            "Violation { id: \"asn1.x\", ..BASE }",
+            "Violation { level: L }",
+        ] {
+            let scanned = super::scan("a.rs", &format!("fn f() {{ let _ = {call}; }}\n"));
+            assert!(scanned.rows.is_empty(), "{call}");
+            assert_eq!(scanned.problems.len(), 1, "{call}: {:?}", scanned.problems);
+            assert!(
+                scanned.problems[0].starts_with("a.rs:1: violation row"),
+                "{:?}",
+                scanned.problems
+            );
+        }
+        let in_macro = "macro_rules! r { ($id:expr) => { Violation::new($id, L, P, E, &[]) } }\n";
+        assert_eq!(super::scan("a.rs", in_macro).problems.len(), 1);
+    }
+
+    #[test]
+    fn a_row_made_by_a_macro_call_is_not_seen_so_its_label_has_no_row() {
+        let labels = scan(&label("asn1.x", "&[]", "Unrepresentable"));
+        let scanned = super::scan("b.rs", "const R: Violation = row!(\"asn1.x\");\n");
+        assert!(scanned.rows.is_empty() && scanned.problems.is_empty());
+        let p = verify_rows(&labels, &scanned.rows);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("label asn1.x has no row"), "{p:?}");
+    }
+
+    fn defs(text: &str) -> (Vec<LabelDef>, Vec<RowDef>) {
+        let scanned = super::scan("a.rs", text);
+        assert!(scanned.problems.is_empty(), "{:?}", scanned.problems);
+        (scanned.labels, scanned.rows)
+    }
+
+    #[test]
+    fn a_label_with_a_row_is_fine() {
+        let (labels, rows) = defs(&format!(
+            "{}{}",
+            label("asn1.x", "&[]", "Unrepresentable"),
+            row("asn1.x")
+        ));
+        assert!(verify_rows(&labels, &rows).is_empty());
+    }
+
+    #[test]
+    fn a_row_with_no_label_is_reported_with_its_place() {
+        let (labels, rows) = defs(&format!(
+            "{}{}",
+            label("asn1.x", "&[]", "Unrepresentable"),
+            row("asn1.y")
+        ));
+        let p = verify_rows(&labels, &rows);
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(
+            p.iter()
+                .any(|m| m.starts_with("a.rs:") && m.contains("row asn1.y has no label"))
+        );
+        assert!(p.iter().any(|m| m.contains("label asn1.x has no row")));
+    }
+
+    #[test]
+    fn a_label_with_no_row_is_reported_with_its_place() {
+        let (labels, rows) = defs(&label("asn1.x", "&[]", "Unrepresentable"));
+        let p = verify_rows(&labels, &rows);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].starts_with("a.rs:1: label asn1.x has no row in the violation table"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_row_for_an_id_is_reported_with_both_places() {
+        let (labels, rows) = defs(&format!(
+            "{}{}{}",
+            label("asn1.x", "&[]", "Unrepresentable"),
+            row("asn1.x"),
+            row("asn1.x")
+        ));
+        let p = verify_rows(&labels, &rows);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].contains("row id asn1.x is already used at a.rs:"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn a_reader_fact_has_no_row_and_may_not_have_one() {
+        let reader = label("asn1.reader.x", "&[]", "Unrepresentable");
+        let (labels, rows) = defs(&reader);
+        assert!(verify_rows(&labels, &rows).is_empty());
+        let (labels, rows) = defs(&format!("{reader}{}", row("asn1.reader.x")));
+        let p = verify_rows(&labels, &rows);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("is for a reader fact"), "{p:?}");
+        // The prefix is `asn1.reader.`, not `asn1.reader`.
+        let (labels, rows) = defs(&label("asn1.readers", "&[]", "Unrepresentable"));
+        assert_eq!(verify_rows(&labels, &rows).len(), 1);
+    }
+
     #[test]
     fn check_reads_the_tree_and_names_the_file_and_line() {
         let dir = scratch("labels-tree");
@@ -574,9 +909,19 @@ mod tests {
             label("asn1.x", &format!("&[\"{T}\"]"), "InvalidBer")
         );
         fs::write(dir.join("crates/c/src/a.rs"), &source).unwrap();
+        fs::write(dir.join("crates/c/src/rows.rs"), row("asn1.x")).unwrap();
         let (found, problems) = annotations::scan_tree(&dir).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(check(&dir, &found).unwrap(), 1);
+
+        fs::write(dir.join("crates/c/src/rows.rs"), row("asn1.y")).unwrap();
+        let e = check(&dir, &found).unwrap_err();
+        assert!(
+            e.contains("crates/c/src/a.rs:2: label asn1.x has no row")
+                && e.contains("crates/c/src/rows.rs:1: row asn1.y has no label"),
+            "{e}"
+        );
+        fs::write(dir.join("crates/c/src/rows.rs"), row("asn1.x")).unwrap();
 
         fs::write(
             dir.join("crates/c/src/a.rs"),

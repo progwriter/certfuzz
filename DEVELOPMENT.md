@@ -39,7 +39,8 @@ cargo xtask ci --full     # branch tips and GitHub Actions: every check, every t
 cargo xtask adapters      # fmt, clippy, tests and deny for adapters/rust
 cargo xtask check-layers  # module and crate dependency rules
 cargo xtask release-check # SPDX headers; forbidden patterns from a local .release-check-patterns file
-cargo xtask duvet         # Duvet annotations against the pinned texts and the snapshot (--update rewrites it)
+cargo xtask duvet         # Duvet annotations against the pinned texts and the snapshot (--update rewrites it);
+                          # every label has a clause test and a row of the violation table
 cargo xtask fetch-specs   # download the ITU-T X.680 and X.690 texts, which cannot be redistributed
 cargo xtask               # list every subcommand
 ```

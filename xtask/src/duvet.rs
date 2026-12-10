@@ -556,8 +556,22 @@ mod tests {
         }
         let after = fs::read_to_string(dir.join(".duvet/itu-citations.txt")).unwrap();
         assert_eq!(before, after);
-        fs::write(dir.join(SOURCE), format!("{ITU_CITE_TEST}{label}")).unwrap();
+        let row = "const R: Violation = Violation::new(\"asn1.x\", L, P, E, &[]);\n";
+        fs::write(dir.join(SOURCE), format!("{ITU_CITE_TEST}{label}{row}")).unwrap();
         run(&dir, true).unwrap();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run_fails_on_a_label_without_a_row_of_the_violation_table() {
+        let _exec = crate::exec_lock();
+        let label = "const L: Label = Label {\n    id: \"asn1.x\",\n    clause: &[\".duvet/specifications/itu/x.md#8-3-2\"],\n    kind: LabelKind::InvalidBer,\n};\n";
+        let dir = full_project("duvet-run-row", "");
+        fs::write(dir.join(SOURCE), format!("{ITU_CITE_TEST}{label}")).unwrap();
+        for update in [false, true] {
+            let e = run(&dir, update).err().expect("must fail");
+            assert!(e.contains("label asn1.x has no row"), "{e}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
