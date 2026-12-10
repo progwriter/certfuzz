@@ -380,7 +380,8 @@ fn tallies(cases: u64) -> BTreeMap<&'static str, Tally> {
 /// refusal of a CA without keyUsage (RFC 5280 4.2.1.3 says a CA's
 /// certificate MUST have it; 6.1.4 (n) does not ask for it) and BoringSSL's
 /// refusal of a chain whose requireExplicitPolicy takes effect, which it
-/// applies without being asked for a policy check; it accepts no
+/// applies without being asked for a policy check, and the name-constraint
+/// refusals of BoringSSL and AWS-LC FIPS 3.6; it accepts no
 /// chain the generator expects unreachable, and where the path is unique it
 /// reports the generator's path. Greedy issuer choices are counted, not
 /// asserted (`BacktrackingPathBuilder` is not declared). Run with
@@ -407,12 +408,13 @@ fn generated_chains_agree_with_the_expectation_but_for_greedy_choices() {
                     || (lib == "boringssl"
                         && kind.contains("no explicit policy")
                         && kind.contains("pki.chain.policy-requires-explicit"))
-                    // BoringSSL has no iPAddress matching, and refuses a
-                    // leaf with only a commonName under any constraints.
-                    || (lib == "boringssl"
+                    // BoringSSL and AWS-LC FIPS 3.6 have no iPAddress
+                    // matching, and refuse a leaf with only a commonName
+                    // under any constraints.
+                    || (no_ip_matching(lib)
                         && kind.contains("unsupported name constraint type")
                         && kind.contains("pki.chain.name-constraints-permits-leaf"))
-                    || (lib == "boringssl"
+                    || (no_ip_matching(lib)
                         && kind.contains("leaf has no SANs")
                         && (kind.contains("pki.chain.name-constraints-common-name")
                             || kind.contains("pki.chain.name-constraints-permits-leaf"))),
@@ -421,6 +423,13 @@ fn generated_chains_agree_with_the_expectation_but_for_greedy_choices() {
         }
         assert!(t.plain > 300, "{lib}: {}", t.plain);
     }
+}
+
+/// Whether `lib` refuses an iPAddress name constraint
+/// (`nc_match_single` has no iPAddress case) and a CN-only leaf under met
+/// constraints.
+fn no_ip_matching(lib: &str) -> bool {
+    matches!(lib, "boringssl" | "aws-lc-fips-3.6")
 }
 
 /// The class each defect is rejected with, as the libraries' error codes
