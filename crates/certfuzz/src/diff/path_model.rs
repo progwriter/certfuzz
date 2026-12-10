@@ -1712,6 +1712,9 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
             "Unable to parse public key",
             "failed to recover public key",
             "Invalid point",
+            // bc-fips reading a DSA key, an INTEGER, as the structure of
+            // the key of the algorithm the identifier names.
+            "unknown object in getInstance",
         ],
         _ => &[],
     };
@@ -3022,6 +3025,8 @@ mod tests {
             "caused by java.lang.IllegalArgumentException: Unable to parse public key: x",
             "caused by java.lang.IllegalStateException: failed to recover public key: x",
             "caused by java.lang.IllegalArgumentException: Invalid point coordinates",
+            "caused by java.lang.IllegalArgumentException: unknown object in getInstance: \
+             org.bouncycastle.asn1.ASN1Integer",
         ] {
             let unread = rejected(RejectClass::Path, text);
             assert!(
