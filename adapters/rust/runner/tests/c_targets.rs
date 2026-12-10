@@ -692,8 +692,9 @@ fn parse_reports_the_readers_view_of_every_key_kind() {
                 let subject = view.subject.as_ref().expect("subject");
                 assert_eq!(issuer.der, want.issuer, "{at}");
                 assert_eq!(subject.der, want.subject, "{at}");
-                assert_eq!(issuer.provenance, Provenance::Original, "{at}");
-                assert_eq!(subject.provenance, Provenance::Original, "{at}");
+                let provenance = name_provenance(lib);
+                assert_eq!(issuer.provenance, provenance, "{at}");
+                assert_eq!(subject.provenance, provenance, "{at}");
                 let validity = view.validity.as_ref().expect("validity");
                 assert_eq!(validity.not_before.unix, want.not_before.0, "{at}");
                 assert_eq!(validity.not_after.unix, want.not_after.0, "{at}");
@@ -726,6 +727,55 @@ fn parse_reports_the_readers_view_of_every_key_kind() {
                 );
             }
         }
+    });
+}
+
+/// How `lib` reports a name: BoringSSL encodes it again from what it
+/// parsed, which is the bytes received only for a name in DER.
+fn name_provenance(lib: &str) -> Provenance {
+    if lib == "boringssl" {
+        Provenance::Reencoded
+    } else {
+        Provenance::Original
+    }
+}
+
+#[test]
+fn a_name_is_reported_with_the_provenance_of_its_bytes() {
+    let universal =
+        |constructed, number, body| Node::new(tag(Class::Universal, constructed, number), body);
+    let attribute = |type_last: u8| {
+        universal(
+            true,
+            16,
+            Body::Constructed(vec![
+                universal(false, 6, Body::Primitive(vec![0x55, 0x04, type_last])),
+                universal(false, 12, Body::Primitive(b"a".to_vec())),
+            ]),
+        )
+    };
+    // organizationName before commonName, which DER sorts first.
+    let rdn = universal(
+        true,
+        17,
+        Body::Constructed(vec![attribute(0x0a), attribute(0x03)]),
+    );
+    let name = universal(true, 16, Body::Constructed(vec![rdn]));
+    let given = encode(&name, &EncodeLimits::default()).expect("encodes");
+    let der = edited(|c| *at(c, &[0, 5]) = name.clone());
+    assert!(
+        der.windows(given.len()).any(|w| w == given.as_slice()),
+        "the SET OF is kept unsorted"
+    );
+    each_lib(|lib, driver| {
+        let view = view_of(driver, &der).unwrap_or_else(|| panic!("{lib}: not accepted"));
+        let subject = view.subject.expect("subject");
+        assert_eq!(subject.provenance, name_provenance(lib), "{lib}");
+        assert_eq!(
+            subject.der == given,
+            subject.provenance == Provenance::Original,
+            "{lib}"
+        );
     });
 }
 

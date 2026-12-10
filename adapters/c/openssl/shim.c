@@ -112,4 +112,6 @@ const cf_ossl_lib CF_OSSL_LIB = {
 	/* The RFC 5280 profile checks of check_extensions(), as the x509-limbo
 	 * harness runs OpenSSL. */
 	.path_flags = X509_V_FLAG_X509_STRICT,
+	/* X509_NAME_get0_der returns the bytes the name was parsed from. */
+	.name_provenance = CF_PROV_ORIGINAL,
 };

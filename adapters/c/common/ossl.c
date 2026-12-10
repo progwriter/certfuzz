@@ -523,7 +523,7 @@ static int report_name(cf_sink *sink, cf_field field, X509_NAME *name, const cha
 		reject_with(sink, CF_REJECT_OTHER, what);
 		return 0;
 	}
-	cf_bytes_field(sink, field, CF_PROV_ORIGINAL, der, len);
+	cf_bytes_field(sink, field, CF_OSSL_LIB.name_provenance, der, len);
 	return 1;
 }
 

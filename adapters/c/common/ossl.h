@@ -28,6 +28,9 @@ typedef struct cf_ossl_lib {
 	int (*set_time)(X509_VERIFY_PARAM *param, int64_t t);
 	/* The X509_V_FLAG_* a path sets besides CF_OSSL_PATH_FLAGS. */
 	unsigned long path_flags;
+	/* What X509_NAME_get0_der returns: the bytes received or the library's
+	 * re-encoding of the name. */
+	cf_provenance name_provenance;
 } cf_ossl_lib;
 
 /*

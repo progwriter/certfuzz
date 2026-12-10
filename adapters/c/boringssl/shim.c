@@ -90,4 +90,7 @@ const cf_ossl_lib CF_OSSL_LIB = {
 	.set_time = set_time,
 	/* X509_V_FLAG_X509_STRICT is defined as 0 (its checks are said to be on). */
 	.path_flags = 0,
+	/* X509_NAME_get0_der encodes the parsed entries again, sorting each RDN
+	 * (x509_marshal_name_entries in crypto/x509/x_name.cc). */
+	.name_provenance = CF_PROV_REENCODED,
 };

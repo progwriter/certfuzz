@@ -18,17 +18,18 @@ algorithms and RSA sizes it verifies, the fields it reports) and the few calls t
 entry; the shim chooses what differs between the versions (ML-DSA, DSA, iPAddress name constraints, the checks of the
 anchor) by the API version of their headers and does not build for one it has not been checked against. `ossl.c` is
 `d2i_X509` with the trailing bytes rejected, the field view read from the `X509` and from the input (the octets of the
-SPKI and of the times are found in the input, since the libraries re-encode them), `X509_verify` against `d2i_PUBKEY` of
-the issuer SPKI, and the path operation on `X509_verify_cert`: the anchors in an `X509_STORE` (no default paths, no
-configuration), the intermediates as the untrusted stack, `PARTIAL_CHAIN` and `TRUSTED_FIRST`, the time always set,
-`NEVER_CHECK_SUBJECT`, the purpose, peer name, depth and policy inputs only when the request has them, and `X509_STRICT`
-for OpenSSL (these knobs are in the handshake's build string). The chain of `X509_STORE_CTX_get0_chain` is mapped back
-to the pool by the objects the shim decoded and cut at its first anchor. Each shim declares the path features its
-library's source shows (cited in the shim), and `PolicyExtensions` (cited in `common/ossl.h`: `X509_supported_extension`
-names the four policy extensions, so none is refused for being critical; checked for AWS-LC 5.15.0, OpenSSL and
-BoringSSL, whose sources `fetch-c-libs` puts in `target/c/src`; aws-lc-5.12 and fips-3.6 declare it unchecked). The
-typed extensions are not declared: the libraries decode them on use, so a certificate whose extension does not decode is
-still parsed, and there is nothing exact to report.
+SPKI and of the times are found in the input, since the libraries re-encode them; the names are what
+`X509_NAME_get0_der` returns: the bytes received in AWS-LC and OpenSSL, a re-encoding (declared as one) in BoringSSL),
+`X509_verify` against `d2i_PUBKEY` of the issuer SPKI, and the path operation on `X509_verify_cert`: the anchors in an
+`X509_STORE` (no default paths, no configuration), the intermediates as the untrusted stack, `PARTIAL_CHAIN` and
+`TRUSTED_FIRST`, the time always set, `NEVER_CHECK_SUBJECT`, the purpose, peer name, depth and policy inputs only when
+the request has them, and `X509_STRICT` for OpenSSL (these knobs are in the handshake's build string). The chain of
+`X509_STORE_CTX_get0_chain` is mapped back to the pool by the objects the shim decoded and cut at its first anchor. Each
+shim declares the path features its library's source shows (cited in the shim), and `PolicyExtensions` (cited in
+`common/ossl.h`: `X509_supported_extension` names the four policy extensions, so none is refused for being critical;
+checked for AWS-LC 5.15.0, OpenSSL and BoringSSL, whose sources `fetch-c-libs` puts in `target/c/src`; aws-lc-5.12 and
+fips-3.6 declare it unchecked). The typed extensions are not declared: the libraries decode them on use, so a
+certificate whose extension does not decode is still parsed, and there is nothing exact to report.
 
 `cargo xtask fetch-c-libs` downloads the C libraries pinned in `adapters/c/fetch.toml` (three AWS-LC versions, OpenSSL,
 BoringSSL: name, version, url, sha256, licence) into `target/c/src/<lib>-<version>.tar.gz`, refuses a tarball whose
