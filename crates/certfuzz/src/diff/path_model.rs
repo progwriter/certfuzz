@@ -1678,8 +1678,9 @@ fn algorithm_identifiers_differ(der: &[u8]) -> bool {
 /// [`violation_classes`], Path only with a text of a refusal
 /// ([`REFUSAL_TEXTS`]) or of the violation's own family (BoringSSL's
 /// "invalid or inconsistent certificate policy extension", BC's for a
-/// public key it cannot read), not for a rule of the path (a pathLen, a
-/// name constraint) that the certificate's violation does not break.
+/// public key or a name constraints extension it cannot read), not for a
+/// rule of the path (a pathLen, a name constraint) that the certificate's
+/// violation does not break.
 fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
     let family = match violation {
         CertViolation::Encoding => "",
@@ -1702,6 +1703,9 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
         "certificate-policies" | "policy-constraints" | "inhibit-any-policy" => {
             &["invalid or inconsistent certificate policy extension"]
         }
+        // bcprov reads GeneralSubtrees as SIZE (1..MAX) and refuses a CA
+        // whose permittedSubtrees or excludedSubtrees is empty.
+        "name-constraints" => &["Name constraints extension could not be decoded"],
         "spki" => &[
             "Unable to parse public key",
             "failed to recover public key",
@@ -2818,6 +2822,44 @@ mod tests {
                 Explanation::Unexplained
             );
         }
+    }
+
+    #[test]
+    fn empty_name_constraint_subtrees_explain_bcs_refusal_of_the_ca() {
+        let empty = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == "pki.name-constraints.empty-subtrees")
+            .map(crate::pki::CertViolation::Entry)
+            .expect("an entry");
+        let model = bcprov();
+        let case = find(4, 0, 0, |c| {
+            reachable(c) && model.predicts_accept(c) == Some(true) && c.graph.edges.len() > 2
+        });
+        let ca = model
+            .used_edges(&case)
+            .iter()
+            .copied()
+            .find(|&e| e != case.graph.leaf && !case.graph.is_anchor(e))
+            .expect("an intermediate");
+        let mut constrained = case.clone();
+        constrained.graph.edges[ca].violations = vec![empty];
+        let reject = rejected(
+            RejectClass::Path,
+            "java.security.cert.CertPathBuilderException: Certification path could not be \
+             validated.; caused by java.security.cert.CertPathValidatorException: Name \
+             constraints extension could not be decoded.; caused by \
+             java.lang.IllegalArgumentException: sequence may not be empty",
+        );
+        assert_eq!(
+            model.explain_verdict(&constrained, Some(&reject)),
+            expected(&[PathClass::ModelUndetermined(
+                Undetermined::CertificateViolation
+            )])
+        );
+        assert_eq!(
+            model.explain_verdict(&case, Some(&reject)),
+            Explanation::Unexplained
+        );
     }
 
     /// A trailing element in the AlgorithmIdentifier of the TBSCertificate
