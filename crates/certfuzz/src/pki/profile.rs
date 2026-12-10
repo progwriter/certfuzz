@@ -69,6 +69,13 @@ pub struct Case {
     /// Every label of the certificate's tree, with where it sits.
     /// Empty for a conforming certificate.
     pub labels: Vec<(Path, Label)>,
+    /// What the profile applied: the id of a catalog entry (the id of its
+    /// [`Violation`](super::Violation) row) or of an encoding deviation (the
+    /// id of a [`Trigger::Deviation`](super::Trigger::Deviation)); `None`
+    /// for a conforming certificate. The labels say what the certificate
+    /// breaks, this what was done to it: one entry can leave several labels,
+    /// and one label can come from several entries or deviations.
+    pub violation: Option<&'static str>,
 }
 
 /// A rule set that generates certificates and checks them.
@@ -125,6 +132,7 @@ pub(super) fn make_case(
         choices: tc.choices().to_vec(),
         der,
         labels,
+        violation: built.violation,
     })
 }
 

@@ -670,10 +670,12 @@ fn build_with(
     let signer = signer.as_ref();
     let after_signing = booleans().draw(tc)?;
     let mut trailing = Vec::new();
+    let violation;
     let certificate = if after_signing {
         let (mut certificate, signature_index) = sign_parts_node(tc, pool, issuer_kind, parts)?;
         let (path, which) = pick(tc, &certificate, true, only, except)?;
         let deviation = DEVIATIONS.get(which).ok_or_else(|| tc.reject())?;
+        violation = deviation.id;
         if path.0.is_empty() {
             trailing = apply(deviation, &mut certificate, tc, except).map_err(|e| stop(tc, e))?;
         } else {
@@ -689,6 +691,7 @@ fn build_with(
         let mut tbs = parts.tbs_node();
         let (path, which) = pick(tc, &tbs, false, only, except)?;
         let deviation = DEVIATIONS.get(which).ok_or_else(|| tc.reject())?;
+        violation = deviation.id;
         let target = node_at_mut(&mut tbs, &path).ok_or_else(|| tc.reject())?;
         apply(deviation, target, tc, except).map_err(|e| stop(tc, e))?;
         assemble(tbs, parts.tbs.signature_index(), signer).map_err(|_| tc.reject())?
@@ -704,6 +707,7 @@ fn build_with(
         trailing,
         issuer_spki: issuer_spki_override(signer, parts),
         labels,
+        violation: Some(violation),
     })
 }
 

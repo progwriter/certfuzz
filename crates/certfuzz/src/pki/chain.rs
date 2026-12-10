@@ -152,6 +152,9 @@ pub struct Edge {
     /// The labels a Baseline Requirements violation claims that the tree
     /// does not show.
     pub claims: Vec<Label>,
+    /// The id of the encoding deviation that a [`CertViolation::Encoding`]
+    /// of the certificate applied; `None` until signed, and without one.
+    pub deviation: Option<&'static str>,
     /// The labels of the signed certificate's tree; empty until signed.
     pub labels: Vec<Label>,
 }
@@ -331,6 +334,37 @@ pub struct PathCase {
     /// purpose the leaf lacks, a peer name it does not hold), for those the
     /// context of the case makes stop a path; sorted by id, no repeats.
     pub context_labels: Vec<Label>,
+}
+
+impl PathCase {
+    /// What was applied to each certificate of [`PathCase::certs`], by the
+    /// id of the [`Violation`](super::Violation) row it belongs to: the
+    /// single-certificate violations of the edge (an encoding deviation by
+    /// the id of the deviation, a catalog or BR entry by the id of its
+    /// label), its defects, then the extras that added or changed it. The
+    /// labels on the certificates say what they break, this what the
+    /// generator did to them.
+    ///
+    /// A derived view of [`ChainGraph::edges`], in the order of
+    /// [`ChainGraph::pool`].
+    pub fn applied(&self) -> Vec<Vec<&'static str>> {
+        self.graph
+            .pool
+            .iter()
+            .filter_map(|&at| self.graph.edges.get(at))
+            .map(|edge| {
+                edge.violations
+                    .iter()
+                    .filter_map(|v| match v {
+                        CertViolation::Encoding => edge.deviation,
+                        _ => v.id(),
+                    })
+                    .chain(edge.defects.iter().map(|d| d.label().id))
+                    .chain(edge.extras.iter().map(|e| e.label().id))
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// What the certificates of a chain are made of.
@@ -1059,6 +1093,7 @@ pub(super) fn build_graph(
             extras: link.extras.clone(),
             violations,
             claims,
+            deviation: None,
             labels: Vec::new(),
         });
     }
@@ -1179,6 +1214,9 @@ pub(super) fn sign_graph(
             }
             Some(violation) => {
                 let (built, bad) = sign_with(violation, tc, pool, issuer_kind, &edge.parts)?;
+                if violation == CertViolation::Encoding {
+                    edge.deviation = built.violation;
+                }
                 if bad && !edge.defects.contains(&EdgeDefect::BadSignature) {
                     edge.defects.push(EdgeDefect::BadSignature);
                 }

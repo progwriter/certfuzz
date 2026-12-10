@@ -215,12 +215,10 @@ pub fn violations() -> &'static [Violation] {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use super::*;
-    use crate::pki::{
-        BR_LABELS, BR_NOT_CHECKED, CHECKED, EXCLUDED, br_catalog, br_level, catalog, deviations,
-    };
+    use crate::pki::{BR_LABELS, BR_NOT_CHECKED, CHECKED, br_level};
 
     /// The ids of the labels written as `id: "…"` in the source of the
     /// crate; `cargo xtask duvet` checks the literals properly.
@@ -257,10 +255,6 @@ mod tests {
 
     fn has(row: &Violation, trigger: Trigger) -> bool {
         row.triggers.contains(&trigger)
-    }
-
-    fn has_kind(row: &Violation, kind: fn(&Trigger) -> bool) -> bool {
-        row.triggers.iter().any(kind)
     }
 
     #[test]
@@ -309,8 +303,11 @@ mod tests {
         feature = "weak-crypto"
     ))]
     mod with_every_family {
+        use std::collections::BTreeMap;
+
+        use super::ed25519::has_kind;
         use super::*;
-        use crate::pki::{EdgeDefect, ExtraKind};
+        use crate::pki::{EXCLUDED, EdgeDefect, ExtraKind, br_catalog, catalog, deviations};
 
         #[test]
         fn every_trigger_is_live_and_every_generator_has_a_row() {
@@ -506,6 +503,326 @@ mod tests {
                     ),
                 "{}",
                 row.id
+            );
+        }
+    }
+
+    #[cfg(feature = "ed25519")]
+    mod ed25519 {
+        use super::*;
+        use crate::pki::{catalog, deviations};
+
+        pub(super) fn has_kind(row: &Violation, kind: fn(&Trigger) -> bool) -> bool {
+            row.triggers.iter().any(kind)
+        }
+
+        pub(super) fn row_of(id: &str) -> Option<&'static Violation> {
+            violations().iter().find(|v| v.id == id)
+        }
+
+        /// Whether `what`, the id of something that a case applied, is the
+        /// id of a row that an entry, a chain defect or an extra triggers,
+        /// or the id of a deviation that a row triggers by.
+        pub(super) fn is_applied_id(what: &str) -> bool {
+            row_of(what).is_some_and(|v| {
+                has_kind(v, |t| {
+                    matches!(
+                        t,
+                        Trigger::Entry | Trigger::BrEntry | Trigger::Edge(_) | Trigger::Extra(_)
+                    )
+                })
+            }) || violations()
+                .iter()
+                .any(|v| v.triggers.contains(&Trigger::Deviation(deviation_id(what))))
+        }
+
+        /// The `'static` id of the deviation named `what`, or an id no
+        /// deviation has.
+        fn deviation_id(what: &str) -> &'static str {
+            deviations()
+                .iter()
+                .map(|d| d.id)
+                .find(|id| *id == what)
+                .unwrap_or("")
+        }
+
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::{
+            Case, ChainProfile, Expectation, KeyKind, KeyPool, PathCase, Profile, Rfc5280,
+            Violations,
+        };
+
+        const SEEDS: u64 = 3;
+
+        /// Whether the row of `id` says why a case that applied `applied`
+        /// carries the label: it is the label of what was applied, a
+        /// deviation the row triggers by, or it comes with something else
+        /// ([`Trigger::Implied`]).
+        pub(super) fn explained(id: &str, applied: &[&str]) -> bool {
+            row_of(id).is_some_and(|row| {
+                row.triggers.iter().any(|t| match t {
+                    Trigger::Implied => true,
+                    Trigger::Deviation(d) => applied.contains(d),
+                    Trigger::Entry | Trigger::BrEntry | Trigger::Edge(_) | Trigger::Extra(_) => {
+                        applied.contains(&row.id)
+                    }
+                })
+            })
+        }
+
+        pub(super) fn case_labels_have_rows(case: &Case) {
+            let applied: Vec<&str> = case.violation.into_iter().collect();
+            for (_, label) in &case.labels {
+                if label.id.starts_with("asn1.reader.") {
+                    continue;
+                }
+                assert!(row_of(label.id).is_some(), "{} has no row", label.id);
+                assert!(
+                    explained(label.id, &applied),
+                    "{} is on a case that applied {applied:?}, and its row neither triggers by it nor is implied",
+                    label.id
+                );
+            }
+        }
+
+        fn path_case_labels_have_rows(case: &PathCase) {
+            let labels = case.labels.iter().flatten().chain(&case.context_labels);
+            for label in labels {
+                assert!(row_of(label.id).is_some(), "{} has no row", label.id);
+            }
+            let applied = case.applied();
+            assert_eq!(applied.len(), case.certs.len());
+            for id in applied.iter().flatten() {
+                assert!(is_applied_id(id), "{id} is applied and no row names it");
+            }
+            for (at, ids) in case.graph.pool.iter().zip(&applied) {
+                let edge = &case.graph.edges[*at];
+                assert_eq!(
+                    ids.len(),
+                    edge.violations.len() + edge.defects.len() + edge.extras.len(),
+                    "a violation, a defect or an extra of edge {at} is not attributable"
+                );
+            }
+            for (labels, applied) in case.labels.iter().zip(&applied) {
+                for label in labels {
+                    if label.id.starts_with("asn1.reader.") {
+                        continue;
+                    }
+                    assert!(
+                        explained(label.id, applied),
+                        "{} is on a certificate that applied {applied:?}, and its row neither triggers by it nor is implied",
+                        label.id
+                    );
+                }
+            }
+            // The row of a label that a validator must refuse cannot be on
+            // a certificate of the path the case expects to be found: the
+            // chain generator decides what reachability does with it.
+            if let Expectation::Reachable(path) = &case.expected {
+                for &at in path {
+                    for label in &case.labels[at as usize] {
+                        assert!(
+                            row_of(label.id).is_none_or(|v| v.expect.path != Expected::Reject),
+                            "{} is on certificate {at} of a reachable path, and its row says the path is rejected",
+                            label.id
+                        );
+                    }
+                }
+            }
+        }
+
+        pub(super) fn chains(kinds: Vec<KeyKind>, br: bool, seeds: u64) {
+            let profile = if br {
+                ChainProfile::br(kinds)
+            } else {
+                ChainProfile::new(kinds)
+            }
+            .expect("kinds");
+            let pool = KeyPool::new(3);
+            for violations_max in [0, 3] {
+                let profile = profile.clone().with_violations_max(violations_max);
+                for seed in 0..seeds {
+                    if let Ok(case) =
+                        profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    {
+                        path_case_labels_have_rows(&case);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_case_records_what_was_applied_and_every_label_on_it_has_a_row() {
+            let pool = KeyPool::new(1);
+            let kind = KeyKind::Ed25519;
+            for seed in 0..SEEDS {
+                let never = Rfc5280::new(kind).with_violations(Violations::Never);
+                let case = never
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .expect("generates");
+                assert_eq!(case.violation, None);
+            }
+            let entries = catalog().len();
+            for index in 0..entries + deviations().len() {
+                let profile = Rfc5280::new(kind).with_violations(Violations::Entry(index));
+                for seed in 0..SEEDS {
+                    let Ok(case) =
+                        profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    else {
+                        continue;
+                    };
+                    case_labels_have_rows(&case);
+                    let applied = case.violation.expect("a violation was asked for");
+                    if index < entries {
+                        assert_eq!(applied, catalog()[index].label.id);
+                    } else {
+                        assert!(is_applied_id(applied), "{applied}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_random_case_records_an_entry_or_a_deviation_or_nothing() {
+            let pool = KeyPool::new(1);
+            let profile = Rfc5280::new(KeyKind::Ed25519);
+            let mut seen = BTreeSet::new();
+            for seed in 0..200 {
+                let Ok(case) =
+                    profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                else {
+                    continue;
+                };
+                case_labels_have_rows(&case);
+                seen.insert(case.violation.is_some());
+                if let Some(applied) = case.violation {
+                    assert!(is_applied_id(applied), "{applied}");
+                }
+            }
+            assert_eq!(seen.len(), 2, "both conforming and violating cases come up");
+        }
+
+        #[test]
+        fn the_labels_of_chains_have_rows_and_their_applied_ids_too() {
+            chains(vec![KeyKind::Ed25519], false, 120);
+        }
+
+        #[test]
+        #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+        fn many_chains_hold_no_label_whose_row_is_not_explained() {
+            chains(vec![KeyKind::Ed25519], false, 3000);
+        }
+    }
+
+    /// Every profile of every key family: the slow sweep.
+    #[cfg(all(
+        feature = "ed25519",
+        feature = "ec",
+        feature = "rsa",
+        feature = "ml-dsa",
+        feature = "dsa",
+        feature = "weak-crypto"
+    ))]
+    mod every_family_sweep {
+        use super::ed25519::is_applied_id;
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::{
+            BrIntermediate, BrLeaf, BrRoot, Curve, KeyKind, KeyPool, Level, Profile, Rfc5280,
+            Violations,
+        };
+        use crate::pki::{br_catalog, catalog, deviations};
+
+        fn kinds() -> Vec<KeyKind> {
+            vec![
+                KeyKind::Ed25519,
+                KeyKind::Ecdsa(Curve::P256),
+                KeyKind::Rsa(2048),
+                KeyKind::MlDsa(Level::L44),
+                KeyKind::Dsa,
+            ]
+        }
+
+        fn check(case: &crate::pki::Case, asked: Option<&'static str>) {
+            super::ed25519::case_labels_have_rows(case);
+            if let Some(applied) = case.violation {
+                assert!(is_applied_id(applied), "{applied}");
+                if let Some(asked) = asked {
+                    assert_eq!(applied, asked);
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+        fn no_profile_of_any_family_makes_a_label_without_a_row() {
+            let pool = KeyPool::new(1);
+            let entries = catalog().len();
+            for kind in kinds() {
+                for issuer in kinds() {
+                    let base = Rfc5280::new(kind).with_issuer(issuer);
+                    for index in 0..entries + deviations().len() {
+                        let asked = catalog().get(index).map(|e| e.label.id);
+                        let profile = base.with_violations(Violations::Entry(index));
+                        for seed in 0..2 {
+                            let mut tc = TestCase::random(seed, Budget::default());
+                            if let Ok(case) = profile.generate(&mut tc, &pool) {
+                                check(&case, asked);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fn br_profile(role: u8, kind: KeyKind, violations: Violations) -> Box<dyn Profile> {
+            match role {
+                0 => Box::new(
+                    BrRoot::new(kind)
+                        .expect("a BR key")
+                        .with_violations(violations),
+                ),
+                1 => Box::new(
+                    BrIntermediate::new(kind)
+                        .expect("a BR key")
+                        .with_violations(violations),
+                ),
+                _ => Box::new(
+                    BrLeaf::new(kind)
+                        .expect("a BR key")
+                        .with_violations(violations),
+                ),
+            }
+        }
+
+        #[test]
+        #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+        fn no_br_profile_makes_a_label_without_a_row() {
+            let pool = KeyPool::new(1);
+            let entries = br_catalog().len();
+            for kind in [KeyKind::Rsa(2048), KeyKind::Ecdsa(Curve::P256)] {
+                for role in 0..3 {
+                    for index in 0..entries + deviations().len() {
+                        let asked = br_catalog().get(index).map(|e| e.label.id);
+                        let profile = br_profile(role, kind, Violations::Entry(index));
+                        for seed in 0..2 {
+                            let mut tc = TestCase::random(seed, Budget::default());
+                            if let Ok(case) = profile.generate(&mut tc, &pool) {
+                                check(&case, asked);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+        fn no_chain_profile_makes_a_label_without_a_row() {
+            super::ed25519::chains(kinds(), false, 150);
+            super::ed25519::chains(
+                vec![KeyKind::Rsa(2048), KeyKind::Ecdsa(Curve::P256)],
+                true,
+                60,
             );
         }
     }

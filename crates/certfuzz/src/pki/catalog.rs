@@ -239,6 +239,9 @@ pub struct Built {
     /// Labels of what the tree does not show (the trailing octets), which
     /// the case records at the root.
     pub labels: Vec<Label>,
+    /// The id of the catalog entry or of the encoding deviation that made
+    /// the certificate; `None` for a conforming one.
+    pub violation: Option<&'static str>,
 }
 
 impl Built {
@@ -251,6 +254,7 @@ impl Built {
             trailing: Vec::new(),
             issuer_spki: None,
             labels: Vec::new(),
+            violation: None,
         }
     }
 }
@@ -339,6 +343,7 @@ impl CatalogEntry {
                 let (certificate, _) = sign_parts_node(tc, pool, issuer_kind, &parts)?;
                 Ok(Built {
                     issuer_spki: issuer_spki_override(&signer, &parts),
+                    violation: Some(self.label.id),
                     ..Built::plain(certificate, &signer)
                 })
             }
@@ -357,6 +362,7 @@ impl CatalogEntry {
                 Ok(Built {
                     signed_with: signing.signed_with,
                     issuer_spki: issuer_spki_override(&signer, &parts),
+                    violation: Some(self.label.id),
                     ..Built::plain(certificate, &signer)
                 })
             }
@@ -1924,54 +1930,7 @@ fn subtree(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
-
-    /// The ids of the labels defined in the source of this directory.
-    fn defined_ids() -> BTreeSet<String> {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/pki");
-        let mut ids = BTreeSet::new();
-        for entry in std::fs::read_dir(dir).expect("the source directory") {
-            let path = entry.expect("an entry").path();
-            if path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("a source file");
-            for line in text.lines() {
-                if let Some(rest) = line.trim().strip_prefix("id: \"pki.")
-                    && let Some(id) = rest.split('"').next()
-                {
-                    assert!(ids.insert(format!("pki.{id}")), "{id} is defined twice");
-                }
-            }
-        }
-        ids
-    }
-
-    #[test]
-    fn every_pki_label_is_in_the_catalog_or_excluded_with_a_reason() {
-        let defined = defined_ids();
-        assert!(defined.len() > 50, "found only {}", defined.len());
-        let cataloged: Vec<&str> = catalog()
-            .iter()
-            .map(|e| e.label.id)
-            .chain(crate::pki::encoding::LABELS.iter().map(|l| l.id))
-            .collect();
-        let unique: BTreeSet<&str> = cataloged.iter().copied().collect();
-        assert_eq!(unique.len(), cataloged.len(), "a label has two entries");
-        let excluded: BTreeSet<&str> = EXCLUDED.iter().map(|(id, _)| *id).collect();
-        assert!(EXCLUDED.iter().all(|(_, reason)| !reason.is_empty()));
-        for id in &defined {
-            assert!(
-                unique.contains(id.as_str()) != excluded.contains(id.as_str()),
-                "{id} must be in the catalog or on the exclusion list, not both or neither"
-            );
-        }
-        for id in unique.iter().chain(&excluded) {
-            assert!(defined.contains(*id), "{id} is not a label");
-        }
-    }
 
     #[test]
     fn entries_have_the_scope_their_label_says() {
@@ -2164,6 +2123,8 @@ mod tests {
     /// with `Violations::Entry`, each on the simplest key family.
     #[cfg(feature = "ed25519")]
     mod single {
+        use std::collections::BTreeSet;
+
         use super::*;
         use crate::asn1::{Limits, parse};
         use crate::engine::{Budget, Tail};

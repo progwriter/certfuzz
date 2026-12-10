@@ -604,6 +604,17 @@ pub(super) fn kinds(br: bool) -> Vec<CertViolation> {
 }
 
 impl CertViolation {
+    /// The id of the catalog entry it applies, which is the id of its
+    /// [`Violation`](super::Violation) row. An encoding deviation has none:
+    /// the choice of deviation is not kept, only the labels it leaves.
+    pub(super) fn id(self) -> Option<&'static str> {
+        match self {
+            Self::Entry(index) => catalog().get(index).map(|e| e.label.id),
+            Self::Br(index) => br_catalog().get(index).map(|e| e.label.id),
+            Self::Encoding => None,
+        }
+    }
+
     /// Whether it is applied to the signed certificate, so that a
     /// certificate takes at most one.
     pub(super) fn after_parts(self) -> bool {
@@ -975,6 +986,79 @@ pub(super) fn validity_seconds(validity: &Node) -> Option<(i64, i64)> {
 mod tests {
     use super::*;
     use crate::pki::catalog::EXCLUDED;
+
+    /// Whether an effect stops a path on its own: a bad signature, or a
+    /// defect that breaks a rule of section 6 (a stimulus stops nothing
+    /// alone).
+    fn stops(effect: Effect) -> bool {
+        match effect {
+            Effect::BadSignature => true,
+            Effect::Implies(defect) => !defect.is_stimulus(),
+            Effect::Labelled => false,
+        }
+    }
+
+    #[test]
+    fn the_row_of_every_entry_of_the_table_agrees_with_its_effect() {
+        use crate::pki::{Expected, violations};
+
+        for chain_use in USES {
+            let row = violations()
+                .iter()
+                .find(|v| v.id == chain_use.id)
+                .unwrap_or_else(|| panic!("{} has no row", chain_use.id));
+            let mut effects: Vec<Effect> = [chain_use.ca, chain_use.leaf]
+                .into_iter()
+                .flatten()
+                .collect();
+            // An anchor is not path-checked, so the version 1 entry that may
+            // go on one has no effect there.
+            let index = catalog()
+                .iter()
+                .position(|e| e.label.id == chain_use.id)
+                .expect("an entry of the catalog");
+            if CertViolation::Entry(index).is_v1() {
+                effects.push(Effect::Labelled);
+            }
+            // Where the entry can go in both places and the effect differs,
+            // the row cannot say which, and reachability decides.
+            // The certificate check also finds this label in bytes an
+            // encoding deviation changed, where nothing breaks the signature.
+            let found_elsewhere = chain_use.id == "pki.signature.algorithm-not-signer";
+            let expected = if effects.iter().all(|e| stops(*e)) && !found_elsewhere {
+                Expected::Reject
+            } else {
+                Expected::Either(None)
+            };
+            assert_eq!(row.expect.path, expected, "{}", chain_use.id);
+        }
+    }
+
+    #[test]
+    fn a_row_of_a_deviation_a_chain_draws_leaves_the_path_to_the_case() {
+        use crate::pki::{Expected, Trigger, violations};
+
+        for row in violations() {
+            let drawn = row
+                .triggers
+                .iter()
+                .any(|t| matches!(t, Trigger::Deviation(d) if !CHANGE_VALUES.contains(d)));
+            if drawn {
+                assert_ne!(row.expect.path, Expected::Reject, "{}", row.id);
+            }
+        }
+    }
+
+    #[test]
+    fn every_chain_defect_row_leaves_the_path_to_the_case() {
+        use crate::pki::{Expected, Trigger, violations};
+
+        for row in violations() {
+            if row.triggers.iter().any(|t| matches!(t, Trigger::Edge(_))) {
+                assert_eq!(row.expect.path, Expected::Either(None), "{}", row.id);
+            }
+        }
+    }
 
     #[test]
     fn every_entry_of_the_table_is_in_the_catalog_once() {

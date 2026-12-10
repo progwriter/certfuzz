@@ -850,11 +850,18 @@ impl BrProfile {
             .filter(|(_, e)| e.roles.contains(&self.role))
             .map(|(i, _)| i)
             .collect();
-        let (mut certificate, signed_with, claims, keys, extras) =
+        let (mut certificate, signed_with, claims, keys, extras, violation) =
             match pick_violation(tc, self.violations, &applicable, entries.len())? {
                 Picked::Nothing => {
                     let signed_with = b.signed_with(pool).map_err(|_| tc.reject())?;
-                    (b.sign(tc, pool)?, signed_with, Vec::new(), b.keys(), None)
+                    (
+                        b.sign(tc, pool)?,
+                        signed_with,
+                        Vec::new(),
+                        b.keys(),
+                        None,
+                        None,
+                    )
                 }
                 Picked::Entry(index) => {
                     let entry = entries.get(index).ok_or_else(|| tc.reject())?;
@@ -862,18 +869,27 @@ impl BrProfile {
                         return Err(tc.reject());
                     }
                     let (certificate, claims, keys, signed_with) = entry.build(tc, pool, b)?;
-                    (certificate, signed_with, claims, keys, None)
+                    (
+                        certificate,
+                        signed_with,
+                        claims,
+                        keys,
+                        None,
+                        Some(entry.label.id),
+                    )
                 }
                 Picked::Encoding(only) => {
                     let keys = b.keys();
                     let built = build_encoded(tc, pool, b.issuer_kind, &b.parts, only)?;
                     let certificate = built.certificate.clone();
+                    let violation = built.violation;
                     (
                         certificate,
                         built.signed_with,
                         Vec::new(),
                         keys,
                         Some(built),
+                        violation,
                     )
                 }
             };
@@ -887,6 +903,7 @@ impl BrProfile {
                 let signer = pool.signer(keys.1.0, keys.1.1).map_err(|_| tc.reject())?;
                 Built {
                     signed_with,
+                    violation,
                     ..Built::plain(certificate, signer)
                 }
             }
