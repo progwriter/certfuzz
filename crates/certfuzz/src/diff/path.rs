@@ -50,16 +50,20 @@ pub fn path_context(context: &ChainContext) -> certfuzz_adapter::PathContext {
 /// What a path request for `case` needs from a target: the features of its
 /// context and the signature of every certificate of the pool except the
 /// trust anchors, whose self-signatures a target does not check (see
-/// [`PathRequirements::edges`]). An ECDSA signature with a hash that is not
-/// the curve's own needs the algorithm of that hash too, as for a
-/// verification.
+/// [`PathRequirements::edges`]). A leaf that is a trust anchor is not
+/// self-signed, and a library that builds above it (AWS-LC, OpenSSL,
+/// webpki) checks its signature, so its signature is needed. An ECDSA
+/// signature with a hash that is not the curve's own needs the algorithm
+/// of that hash too, as for a verification.
 #[must_use]
 pub fn path_requirements(case: &PathCase) -> PathRequirements {
     let edges = case
         .requirements
         .iter()
         .enumerate()
-        .filter(|(at, _)| u32::try_from(*at).map_or(true, |at| !case.anchors.contains(&at)))
+        .filter(|(at, _)| {
+            u32::try_from(*at).map_or(true, |at| at == case.leaf || !case.anchors.contains(&at))
+        })
         .flat_map(|(_, with)| {
             let (alg, bits) = signing(with);
             std::iter::once((alg, bits)).chain(extra_hash(with).map(|extra| (extra, 0)))
@@ -219,7 +223,8 @@ mod tests {
             let needs = path_requirements(&case);
             assert_eq!(
                 needs.edges.len(),
-                case.certs.len() - case.anchors.len(),
+                case.certs.len() - case.anchors.len()
+                    + usize::from(case.anchors.contains(&case.leaf)),
                 "seed {seed}"
             );
             assert!(
@@ -233,6 +238,43 @@ mod tests {
                 PathRequirements::new(&path_context(&case.context), []).features
             );
         }
+    }
+
+    /// The signature of a leaf that is also a trust anchor is needed, so a
+    /// target that does not declare its algorithm does not get the case:
+    /// the leaf here is the only certificate that needs it.
+    #[cfg(feature = "ec")]
+    #[test]
+    fn the_signature_of_a_leaf_that_is_an_anchor_is_needed() {
+        let pool = KeyPool::new(4);
+        let profile = ChainProfile::new(vec![
+            KeyKind::Ed25519,
+            KeyKind::Ecdsa(crate::pki::Curve::P256),
+        ])
+        .expect("kinds");
+        let leaf_signing = |case: &PathCase| {
+            let at = usize::try_from(case.leaf).expect("an index");
+            signing(&case.requirements[at])
+        };
+        let case = (0..20_000)
+            .filter_map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .ok()
+            })
+            .find(|case| {
+                let leaf = leaf_signing(case);
+                case.anchors.contains(&case.leaf)
+                    && case.requirements.iter().enumerate().all(|(at, with)| {
+                        u32::try_from(at)
+                            .map_or(true, |at| at == case.leaf || case.anchors.contains(&at))
+                            || signing(with) != leaf
+                    })
+            })
+            .expect("a leaf that is an anchor, alone of its algorithm");
+        let needs = path_requirements(&case);
+        assert!(needs.edges.contains(&leaf_signing(&case)));
+        assert_eq!(needs.edges.len(), case.certs.len() - case.anchors.len() + 1);
     }
 
     #[test]

@@ -312,8 +312,8 @@ pub struct PathRequirements {
     /// The signature algorithm and the issuer key size in bits of every
     /// certificate of the pool except the self-signatures of the trust
     /// anchors, as [`Capabilities::supports`] takes them. A target does not
-    /// check the signature of an anchor, so a self-signed anchor of an
-    /// algorithm it does not declare does not keep the request from it.
+    /// check the signature of a self-signed anchor, so one of an algorithm
+    /// it does not declare does not keep the request from it.
     pub edges: Vec<(SigAlg, u32)>,
 }
 
