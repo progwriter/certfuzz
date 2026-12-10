@@ -231,23 +231,81 @@ pub enum Extra {
     LeafAnchor,
 }
 
+/// The kind of an [`Extra`], without the entities and edges it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtraKind {
+    /// [`Extra::ExtraRoot`].
+    ExtraRoot,
+    /// [`Extra::CaAsAnchor`].
+    CaAsAnchor,
+    /// [`Extra::CrossSign`].
+    CrossSign,
+    /// [`Extra::Decoy`].
+    Decoy,
+    /// [`Extra::AlternateRoot`].
+    AlternateRoot,
+    /// [`Extra::Loop`].
+    Loop,
+    /// [`Extra::Bridge`].
+    Bridge,
+    /// [`Extra::SelfIssued`].
+    SelfIssued,
+    /// [`Extra::LeafAnchor`].
+    LeafAnchor,
+}
+
+impl ExtraKind {
+    /// Every kind.
+    pub const ALL: [ExtraKind; 9] = [
+        Self::ExtraRoot,
+        Self::CaAsAnchor,
+        Self::CrossSign,
+        Self::Decoy,
+        Self::AlternateRoot,
+        Self::Loop,
+        Self::Bridge,
+        Self::SelfIssued,
+        Self::LeafAnchor,
+    ];
+
+    /// The label of the certificates an extra of this kind adds or changes.
+    pub fn label(self) -> Label {
+        match self {
+            Self::ExtraRoot => EXTRA_ROOT,
+            Self::CaAsAnchor => CA_AS_ANCHOR,
+            Self::CrossSign => CROSS_SIGNED,
+            Self::Decoy => DECOY_CA,
+            Self::AlternateRoot => ALTERNATE_ROOT,
+            Self::Loop => LOOP,
+            Self::Bridge => BRIDGE,
+            Self::SelfIssued => SELF_ISSUED,
+            Self::LeafAnchor => LEAF_AS_ANCHOR,
+        }
+    }
+}
+
 impl Extra {
     /// The number of kinds of extra, the range of the kind a draw picks.
     pub(super) const KINDS: u64 = 9;
 
+    /// The kind of the extra.
+    pub fn kind(self) -> ExtraKind {
+        match self {
+            Self::ExtraRoot { .. } => ExtraKind::ExtraRoot,
+            Self::CaAsAnchor { .. } => ExtraKind::CaAsAnchor,
+            Self::CrossSign { .. } => ExtraKind::CrossSign,
+            Self::Decoy { .. } => ExtraKind::Decoy,
+            Self::AlternateRoot { .. } => ExtraKind::AlternateRoot,
+            Self::Loop { .. } => ExtraKind::Loop,
+            Self::Bridge { .. } => ExtraKind::Bridge,
+            Self::SelfIssued { .. } => ExtraKind::SelfIssued,
+            Self::LeafAnchor => ExtraKind::LeafAnchor,
+        }
+    }
+
     /// The label of the certificates the extra adds or changes.
     pub fn label(self) -> Label {
-        match self {
-            Self::ExtraRoot { .. } => EXTRA_ROOT,
-            Self::CaAsAnchor { .. } => CA_AS_ANCHOR,
-            Self::CrossSign { .. } => CROSS_SIGNED,
-            Self::Decoy { .. } => DECOY_CA,
-            Self::AlternateRoot { .. } => ALTERNATE_ROOT,
-            Self::Loop { .. } => LOOP,
-            Self::Bridge { .. } => BRIDGE,
-            Self::SelfIssued { .. } => SELF_ISSUED,
-            Self::LeafAnchor => LEAF_AS_ANCHOR,
-        }
+        self.kind().label()
     }
 }
 

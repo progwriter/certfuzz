@@ -139,6 +139,11 @@
 //!   test cases of the BetterTLS path-building suite (Netflix) on its
 //!   LINEAR, TWO_ROOTS and FIGURE_SEVEN [`TrustGraph`]s as chain cases.
 //!
+//! - the violation table ([`violations`]): one [`Violation`] row for every
+//!   label (but the reader facts of `asn1.reader.*`) with the level of its
+//!   rule, whom it binds, what a conforming target answers in each
+//!   operation and how a case gets the label ([`Trigger`]).
+//!
 //! Must not contain stacks under test or I/O. May use `asn1` and
 //! `engine`.
 
@@ -198,6 +203,7 @@ mod tbs_view;
 #[cfg(all(test, feature = "ed25519"))]
 mod testing;
 mod time;
+mod violation;
 
 #[cfg(feature = "ed25519")]
 pub use agreement::{AgreementCurve, AgreementKey};
@@ -234,7 +240,7 @@ pub use chain::{
 };
 pub use chain_context::{ChainContext, PeerName, PolicyInput, Purpose};
 pub use chain_defect::EdgeDefect;
-pub use chain_extra::{DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra};
+pub use chain_extra::{DEFAULT_EXTRAS_MAX, EXTRAS_LIMIT, Extra, ExtraKind};
 pub use chain_fixture::{
     BETTERTLS, BETTERTLS_CASES, BetterTlsCase, InvalidReason, TrustGraph, bettertls_case,
     bettertls_case_from_config, bettertls_cases,
@@ -293,6 +299,9 @@ pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
 pub use signer::{KeySigner, SigScheme, SignError, SignedWith, Signer};
 pub use tbs_view::has_critical_policy_extension;
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
+pub use violation::{
+    Expect, Expected, Party, RuleLevel, TargetFeature, Trigger, Violation, violations,
+};
 
 // The path differential matches these labels by id; naming the constants
 // rather than copying their ids keeps a renamed label from silently
