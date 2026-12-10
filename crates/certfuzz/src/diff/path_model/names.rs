@@ -158,6 +158,21 @@ impl NameRules {
             )
     }
 
+    /// Whether a CA's subtrees and a certificate's names meet in a kind the
+    /// target matches.
+    fn open_met(&self, holder: NameKinds, below: NameKinds) -> bool {
+        let met = |fail: bool, holder: bool, below: bool| !fail && holder && below;
+        met(self.fail_closed.dns, holder.dns, below.dns)
+            || met(self.fail_closed.email, holder.email, below.email)
+            || met(self.fail_closed.uri, holder.uri, below.uri)
+            || met(self.fail_closed.ip, holder.ip, below.ip)
+            || met(
+                self.fail_closed.dn,
+                holder.dn,
+                below.dn || self.dn_always_presented,
+            )
+    }
+
     /// What the target says of the path whose facts are `scan` (its
     /// trust anchor is at `anchor`).
     pub(super) fn judge(&self, scan: &NameScan, anchor: usize) -> NameVerdict {
@@ -182,13 +197,16 @@ impl NameRules {
             verdict.refused = true;
             // BoringSSL checks the subject DN and then the subjectAltName
             // and gives the text of the first refusal, so a CA with both an
-            // unmatched kind and a blocking subtree could be refused with
-            // either. A defect writes one kind of subtree, but for
-            // permits-leaf, whose subtrees cover every name of the leaf, so
-            // no rule blocks on that CA; the reasons of CAs are a union.
+            // unmatched kind and a blocking subtree (the subtrees of every
+            // kind that a nameConstraints violation writes) is refused with
+            // either; the reasons of a CA, and of the CAs, are a union.
             if closed {
                 verdict.texts.push(self.closed_text());
-            } else {
+            }
+            // A subtree of a kind the target does not match is never
+            // evaluated, so a blocking rule is a reason only where the CA
+            // and the names below it meet in a kind the target matches.
+            if !closed || self.open_met(pair.holder_kinds, pair.below_kinds) {
                 verdict.rules.extend(pair.blocks.iter().map(|l| l.id));
             }
             if !rfc {
@@ -319,9 +337,29 @@ mod tests {
             (broken.refused, broken.rules, broken.causes),
             (true, vec![NAME_CONSTRAINTS_EXCLUDE.id], Vec::new())
         );
-        // A refusal RFC 5280 gives too has no cause, and the target's text.
-        let both = boringssl().judge(&scan(vec![pair(ip, ip, true)]), 2);
-        assert!(both.refused && both.causes.is_empty() && both.rules.is_empty());
+        // A refusal RFC 5280 gives too has no cause. With subtrees of the
+        // unmatched kind only, the rule is never evaluated: the text is the
+        // target's.
+        let closed_only = boringssl().judge(&scan(vec![pair(ip, ip, true)]), 2);
+        assert_eq!(
+            (closed_only.refused, closed_only.causes, closed_only.rules),
+            (true, Vec::new(), Vec::new())
+        );
+        // BoringSSL checks the subject DN before the subjectAltName, so a
+        // CA with subtrees of a kind it matches and of one it does not (a
+        // nameConstraints that a violation writes) is refused with either
+        // reason.
+        let dns_ip = only(true, false, false, true, false);
+        let both = boringssl().judge(&scan(vec![pair(dns_ip, dns_ip, true)]), 2);
+        assert_eq!(
+            (both.refused, both.causes, both.rules, both.texts),
+            (
+                true,
+                Vec::new(),
+                vec![NAME_CONSTRAINTS_EXCLUDE.id],
+                vec![BORING_CLOSED]
+            )
+        );
     }
 
     #[test]
