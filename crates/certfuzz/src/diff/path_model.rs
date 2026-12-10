@@ -1680,14 +1680,16 @@ fn algorithm_identifiers_differ(der: &[u8]) -> bool {
 /// "invalid or inconsistent certificate policy extension", BC's for a
 /// public key or a name constraints extension it cannot read), not for a
 /// rule of the path (a pathLen, a name constraint) that the certificate's
-/// violation does not break.
+/// violation does not break; and for a malformed dNSName webpki's Name
+/// reject of it (MalformedDnsIdentifier), not any name error.
 fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
+    let id = match violation {
+        CertViolation::Entry(index) => catalog().get(index).map_or("", |e| e.label.id),
+        CertViolation::Encoding | CertViolation::Br(_) => "",
+    };
     let family = match violation {
         CertViolation::Encoding => "",
-        CertViolation::Entry(index) => catalog()
-            .get(index)
-            .and_then(|e| e.label.id.split('.').nth(1))
-            .unwrap_or(""),
+        CertViolation::Entry(_) => id.split('.').nth(1).unwrap_or(""),
         // A Baseline Requirements entry is of the family of its rule.
         CertViolation::Br(_) => "",
     };
@@ -1713,6 +1715,10 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
         ],
         _ => &[],
     };
+    // webpki reads the dNSNames of every certificate of a path to check
+    // them against the name constraints above it.
+    let malformed_dns = matches!(id, "pki.san.dns-not-ia5" | "pki.san.dns-space");
+    let name = malformed_dns.then(|| Reason::texts(RejectClass::Name, &["MalformedDnsIdentifier"]));
     violation_classes(violation, labels)
         .into_iter()
         .flat_map(|class| {
@@ -1728,6 +1734,7 @@ fn violation_reasons(violation: CertViolation, labels: &[&str]) -> Vec<Reason> {
                 vec![Reason::class(class)]
             }
         })
+        .chain(name)
         .collect()
 }
 
@@ -2858,6 +2865,56 @@ mod tests {
         );
         assert_eq!(
             model.explain_verdict(&case, Some(&reject)),
+            Explanation::Unexplained
+        );
+    }
+
+    #[test]
+    fn a_malformed_san_explains_webpkis_name_error_on_a_ca() {
+        let not_ia5 = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == "pki.san.dns-not-ia5")
+            .map(crate::pki::CertViolation::Entry)
+            .expect("an entry");
+        let model = webpki();
+        let case = find(4, 0, 0, |c| {
+            reachable(c) && model.predicts_accept(c) == Some(true) && c.graph.edges.len() > 2
+        });
+        let ca = model
+            .used_edges(&case)
+            .iter()
+            .copied()
+            .find(|&e| e != case.graph.leaf && !case.graph.is_anchor(e))
+            .expect("an intermediate");
+        let with = |violation| {
+            let mut violated = case.clone();
+            violated.graph.edges[ca].violations = vec![violation];
+            violated
+        };
+        let reject = rejected(RejectClass::Name, "MalformedDnsIdentifier");
+        assert_eq!(
+            model.explain_verdict(&with(not_ia5), Some(&reject)),
+            expected(&[PathClass::ModelUndetermined(
+                Undetermined::CertificateViolation
+            )])
+        );
+        assert_eq!(
+            model.explain_verdict(&case, Some(&reject)),
+            Explanation::Unexplained
+        );
+        // Neither another name error nor another subjectAltName entry.
+        let empty = crate::pki::catalog()
+            .iter()
+            .position(|e| e.label.id == "pki.san.empty")
+            .map(crate::pki::CertViolation::Entry)
+            .expect("an entry");
+        let mismatch = rejected(RejectClass::Name, "CertNotValidForName");
+        assert_eq!(
+            model.explain_verdict(&with(not_ia5), Some(&mismatch)),
+            Explanation::Unexplained
+        );
+        assert_eq!(
+            model.explain_verdict(&with(empty), Some(&reject)),
             Explanation::Unexplained
         );
     }
