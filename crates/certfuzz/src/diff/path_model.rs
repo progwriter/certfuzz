@@ -754,7 +754,10 @@ impl TargetModel {
     /// ([`Reason::allows_as`]): for a rule left, that rule's text, for no
     /// issuer left, a refusal's. An accept: one the model gives for the
     /// case with those certificates left out, as a library that refuses
-    /// them builds another path.
+    /// them builds another path. For a certificate the library cannot take
+    /// as an issuer at all ([`refused_as_issuer`]), also one that a
+    /// violation on a certificate its builder uses in the case left without
+    /// it could cause, as it builds through that one instead.
     fn violation_explains(&self, case: &PathCase, reject: Option<&Reject>) -> bool {
         let used = self.used_edges(case);
         let violated: Vec<u32> = used
@@ -810,6 +813,36 @@ impl TargetModel {
             })
         };
         if withouts.iter().any(gives) {
+            return true;
+        }
+        // A library that cannot take a violated certificate as an issuer
+        // builds through another, whose own violation may be what it
+        // reports. Any violation may refuse a certificate in validation,
+        // which the arms above cover, but only these leave it out of the
+        // search: a library that builds through it reports what that
+        // certificate breaks, so another's violation would be a finding.
+        let unusable: Vec<u32> = violated
+            .iter()
+            .copied()
+            .filter(|&at| {
+                usize::try_from(at)
+                    .ok()
+                    .and_then(|at| case.graph.pool.get(at))
+                    .and_then(|&e| case.graph.edges.get(e))
+                    .is_some_and(|edge| edge.violations.iter().any(|&v| refused_as_issuer(v)))
+            })
+            .collect();
+        let mut taken_instead: Vec<PathCase> = Vec::new();
+        if !unusable.is_empty() {
+            taken_instead.push(left_out(&unusable));
+        }
+        if unusable.len() > 1 {
+            taken_instead.extend(unusable.iter().map(|&at| left_out(&[at])));
+        }
+        if taken_instead
+            .iter()
+            .any(|without| violation_on(without, &self.used_edges(without), Some(reject)))
+        {
             return true;
         }
         // A library that refuses a certificate for its violation while it
@@ -1558,6 +1591,32 @@ fn violation_on(case: &PathCase, used: &BTreeSet<usize>, reject: Option<&Reject>
             })
         })
     })
+}
+
+/// The catalog entries that make OpenSSL's `ossl_x509v3_cache_extensions`
+/// mark a certificate it parses invalid (EXFLAG_INVALID), so that
+/// `X509_check_issued` takes it as no one's issuer. Found by checking a CA
+/// certificate of every entry the chains draw with the openssl 3.5.8 CLI
+/// (`verify` reports "ossl_x509v3_cache_extensions:invalid certificate");
+/// AWS-LC and BoringSSL, whose `x509v3_cache_extensions` derives from the
+/// same code, were not checked.
+const CACHE_INVALIDATING: &[&str] = &[
+    "pki.crl-dp.empty-point",
+    "pki.extension.duplicate",
+    "pki.key-usage.empty",
+];
+
+/// Whether `violation` may keep a library from taking the certificate as
+/// an issuer: an encoding deviation (OpenSSL 3.5.8 cannot parse a CA of
+/// any of those the chains draw) or an entry of [`CACHE_INVALIDATING`].
+fn refused_as_issuer(violation: CertViolation) -> bool {
+    match violation {
+        CertViolation::Encoding => true,
+        CertViolation::Entry(index) => catalog()
+            .get(index)
+            .is_some_and(|e| CACHE_INVALIDATING.contains(&e.label.id)),
+        CertViolation::Br(_) => false,
+    }
 }
 
 /// The texts of a Path reject by a library that refused a certificate: it
@@ -2608,6 +2667,98 @@ mod tests {
         );
         assert_eq!(
             model.explain_verdict(&case, Some(&signature)),
+            Explanation::Unexplained
+        );
+    }
+
+    /// OpenSSL takes no certificate whose extensions it cannot cache as an
+    /// issuer (an empty DistributionPoint makes it invalid), so it builds
+    /// through the other namesake and reports that one's violation: the
+    /// path left without the refused certificate explains the reject.
+    #[test]
+    fn a_violation_on_the_issuer_taken_instead_of_a_violated_one_is_undetermined() {
+        for id in CACHE_INVALIDATING {
+            assert!(
+                crate::pki::catalog().iter().any(|e| e.label.id == *id),
+                "{id} is not a catalog entry"
+            );
+        }
+        let entry = |id: &str| {
+            crate::pki::catalog()
+                .iter()
+                .position(|e| e.label.id == id)
+                .map(crate::pki::CertViolation::Entry)
+                .expect("an entry")
+        };
+        let (empty_point, not_critical) = (
+            entry("pki.crl-dp.empty-point"),
+            entry("pki.basic-constraints.ca-not-critical"),
+        );
+        let model = openssl();
+        let left_out = |case: &PathCase, edge: usize| {
+            let at = case.graph.pool.iter().position(|&e| e == edge);
+            let mut without = case.clone();
+            without
+                .intermediates
+                .retain(|&i| usize::try_from(i).ok() != at);
+            without
+        };
+        // A case the model accepts where leaving out an intermediate of
+        // its chain makes it build through one it did not use.
+        let (case, refused, taken) = (0..4000)
+            .find_map(|seed| {
+                let case = find_seeded(seed, 4, 0, 2)?;
+                if model.predicts_accept(&case) != Some(true) {
+                    return None;
+                }
+                let used = model.used_edges(&case);
+                used.iter().copied().find_map(|e| {
+                    if e == case.graph.leaf
+                        || case.anchors.iter().any(|&a| {
+                            usize::try_from(a).ok().and_then(|a| case.graph.pool.get(a)) == Some(&e)
+                        })
+                    {
+                        return None;
+                    }
+                    let other = model
+                        .used_edges(&left_out(&case, e))
+                        .into_iter()
+                        .find(|o| !used.contains(o))?;
+                    Some((case.clone(), e, other))
+                })
+            })
+            .expect("a case");
+        let reject = rejected(
+            RejectClass::Policy,
+            "Basic Constraints of CA cert not marked critical",
+        );
+        let mut violated = case.clone();
+        violated.graph.edges[refused].violations = vec![empty_point];
+        violated.graph.edges[taken].violations = vec![not_critical];
+        assert_eq!(
+            model.explain_verdict(&violated, Some(&reject)),
+            expected(&[PathClass::ModelUndetermined(
+                Undetermined::CertificateViolation
+            )])
+        );
+        // A violation that does not keep OpenSSL from taking the first
+        // issuer explains no reject that names the other one.
+        let other_purpose = crate::pki::br_catalog()
+            .iter()
+            .position(|e| e.label.id == "br.eku.other-purpose")
+            .map(crate::pki::CertViolation::Br)
+            .expect("an entry");
+        let mut usable = violated.clone();
+        usable.graph.edges[refused].violations = vec![other_purpose];
+        assert_eq!(
+            model.explain_verdict(&usable, Some(&reject)),
+            Explanation::Unexplained
+        );
+        // Without the violation on the certificate taken instead, nothing
+        // explains it.
+        violated.graph.edges[taken].violations.clear();
+        assert_eq!(
+            model.explain_verdict(&violated, Some(&reject)),
             Explanation::Unexplained
         );
     }
