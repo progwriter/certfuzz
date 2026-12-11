@@ -40,6 +40,8 @@ mod chain;
 
 /// How strongly the specification asks for the rule a row names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum RuleLevel {
     /// MUST, MUST NOT or SHALL, or a rule that the ASN.1 of the profile
     /// states without a keyword.
@@ -57,6 +59,8 @@ pub enum RuleLevel {
 
 /// Whom the rule binds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum Party {
     /// The CA that issues the certificate.
     Issuer,

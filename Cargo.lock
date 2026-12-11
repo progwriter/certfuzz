@@ -98,6 +98,8 @@ dependencies = [
  "rand_core",
  "rsa",
  "rustix",
+ "serde",
+ "serde_json",
  "sha1",
  "sha2",
  "thiserror",

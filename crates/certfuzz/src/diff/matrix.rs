@@ -1,0 +1,1231 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The parse and verify results matrix.
+//!
+//! Owns counting what every target did with every case per violation: the
+//! rows (one per [`Violation`](crate::pki::Violation) id and a `conforming`
+//! row), the columns (target and operation), the cells and their flags.
+//! Must not contain target calls, transports or a presentation: the types
+//! derive `serde::Serialize` with the `serde` feature and a tool outside
+//! certfuzz renders them.
+//!
+//! A case counts in the row of every label it carries and of the violation
+//! it applied; a case without labels counts in `conforming`. An accept is
+//! judged against the row alone: it is wrong if the row expects a reject,
+//! whatever else the case carries. A reject is judged only on the cases
+//! where every other label of the case expects an accept of the target for
+//! the operation (`alone`), since otherwise another label may be the cause.
+//! A reject of a case whose bytes mark a policy extension critical, by a
+//! target that does not declare [`Feature::PolicyExtensions`], is excused as
+//! in the differential (RFC 5280 4.2 has such a target refuse the extension):
+//! it is counted as `excused` instead of as a reject, so it is never
+//! `rejects-benign` and takes no part in a `split`. Accepts are judged by
+//! the rows as usual.
+//!
+//! The expectations are those of the rows ([`Expect`]) resolved for the
+//! features a target declares. The path operation is not counted yet.
+//!
+//! Left for later: the `quote` of a row (it waits for the rows to have
+//! quotes) and the count, per cell, of the report groups whose key contains
+//! the row id (with the path matrix). The number that names a case, and so
+//! the `example_case` of a flagged cell, is the offset of the case's seed
+//! from the seed of the run; the same seed and a case count above that
+//! number make the case again.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::differential::{CaseResult, Observed};
+use crate::pki::{
+    Case, Expect, Expected, Party, RuleLevel, TargetFeature, has_critical_policy_extension,
+    violations,
+};
+use certfuzz_adapter::{Feature, Handshake, Op, Outcome, RejectClass, Verdict};
+
+/// The version of the JSON layout; raised on any incompatible change.
+pub const FORMAT: u32 = 1;
+
+/// The id of the row of the cases that carry no label.
+pub const CONFORMING: &str = "conforming";
+
+/// An operation of the matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum MatrixOp {
+    /// Decode the certificate.
+    Parse,
+    /// Check its signature.
+    Verify,
+    /// Validate a chain; declared by targets, not counted yet.
+    Path,
+}
+
+impl MatrixOp {
+    fn of(op: Op) -> Self {
+        match op {
+            Op::Parse => Self::Parse,
+            Op::Verify => Self::Verify,
+            Op::Path => Self::Path,
+        }
+    }
+}
+
+/// What a row's expectation resolves to for one target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum Resolved {
+    /// The target should accept.
+    Accept,
+    /// The target should reject.
+    Reject,
+    /// The specification leaves it to the target.
+    Either,
+}
+
+/// What a flag of a cell says. Advisory: none changes the exit status of a
+/// run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
+pub enum Flag {
+    /// The target accepted a case of a row that expects a reject.
+    AcceptsMustReject,
+    /// The target rejected, alone, a case of a row that expects an accept,
+    /// or any case of `conforming`.
+    RejectsBenign,
+    /// Among the targets, some accepted and some rejected the cases of an
+    /// `Either` row that carry no other label that could be the cause.
+    Split,
+}
+
+/// The expectation of a row in one operation, as the table says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ExpectedView {
+    /// `accept`, `reject` or `either`.
+    pub verdict: &'static str,
+    /// The feature that decides it, if one does.
+    pub feature: Option<&'static str>,
+}
+
+/// The expectation of a row per operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ExpectView {
+    /// Decode.
+    pub parse: ExpectedView,
+    /// Check the signature.
+    pub verify: ExpectedView,
+    /// Validate a chain.
+    pub path: ExpectedView,
+}
+
+/// Outcome counts of the cases of a cell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Counts {
+    /// Accepted.
+    pub accept: u64,
+    /// Rejected, per class (`encoding`, `structure`, `policy`, `signature`,
+    /// `algorithm`, `time`, `usage`, `name`, `path`, `other`).
+    pub reject: BTreeMap<&'static str, u64>,
+    /// Rejected by a target that does not process policy extensions a case
+    /// that marks one critical, which the differential excuses; counted
+    /// instead of `reject`.
+    pub excused: u64,
+    /// Not asked: the target did not declare what the case needs.
+    pub gated: u64,
+    /// Answered `Unsupported` to a request it had not declared.
+    pub unsupported: u64,
+    /// The target crashed.
+    pub crash: u64,
+    /// The target did not answer in time.
+    pub timeout: u64,
+    /// The target ran out of a resource the driver limits.
+    pub resource: u64,
+    /// The target broke the contract.
+    pub violation: u64,
+    /// The driver did not run the request.
+    pub not_run: u64,
+}
+
+/// What one target did with one case in one operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    Accept,
+    Reject(&'static str),
+    Excused,
+    Gated,
+    Unsupported,
+    Crash,
+    Timeout,
+    Resource,
+    Violation,
+    NotRun,
+}
+
+impl Counts {
+    fn add(&mut self, seen: Seen) {
+        match seen {
+            Seen::Accept => self.accept += 1,
+            Seen::Reject(class) => *self.reject.entry(class).or_default() += 1,
+            Seen::Excused => self.excused += 1,
+            Seen::Gated => self.gated += 1,
+            Seen::Unsupported => self.unsupported += 1,
+            Seen::Crash => self.crash += 1,
+            Seen::Timeout => self.timeout += 1,
+            Seen::Resource => self.resource += 1,
+            Seen::Violation => self.violation += 1,
+            Seen::NotRun => self.not_run += 1,
+        }
+    }
+}
+
+/// One target and one operation of one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Cell {
+    /// The target's handshake name.
+    pub target: String,
+    /// The operation.
+    pub op: MatrixOp,
+    /// What the row expects of this target, features resolved.
+    pub expected: Resolved,
+    /// Every case of the row.
+    pub counts: Counts,
+    /// The cases of the row whose other labels all expect an accept.
+    pub alone: Counts,
+    /// What the cell says is wrong or interesting.
+    pub flags: BTreeSet<Flag>,
+    /// The lowest number of a case that raised a flag.
+    pub example_case: Option<u64>,
+}
+
+/// A row: one violation, or `conforming`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct MatrixRow {
+    /// The id of the [`Violation`](crate::pki::Violation), or `conforming`.
+    pub id: &'static str,
+    /// How strongly the specification asks for the rule; none for
+    /// `conforming`.
+    pub level: Option<RuleLevel>,
+    /// Whom the rule binds; none for `conforming`.
+    pub party: Option<Party>,
+    /// The clause targets of the label, as the first case that carried it
+    /// said; empty until one did.
+    pub clause: Vec<&'static str>,
+    /// What the row expects.
+    pub expect: ExpectView,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    verdicts: Expect,
+    /// How many cases counted in the row.
+    pub cases: u64,
+    /// The cells, by target and operation.
+    #[cfg_attr(feature = "serde", serde(serialize_with = "values"))]
+    pub cells: BTreeMap<(String, MatrixOp), Cell>,
+}
+
+/// A target of the run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct MatrixTarget {
+    /// The handshake name.
+    pub name: String,
+    /// The operations it declares.
+    pub ops: Vec<MatrixOp>,
+    /// The features it declares.
+    pub features: Vec<&'static str>,
+}
+
+/// The results of a run, per violation and target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Matrix {
+    /// [`FORMAT`].
+    pub format: u32,
+    /// The certfuzz version that made it.
+    pub certfuzz_version: &'static str,
+    /// The profile configuration.
+    pub profile: String,
+    /// The seed of the first case.
+    pub seed: u64,
+    /// How many cases were added.
+    pub cases: u64,
+    /// The targets, sorted by name.
+    pub targets: Vec<MatrixTarget>,
+    /// The rows, sorted by id.
+    #[cfg_attr(feature = "serde", serde(serialize_with = "values"))]
+    pub rows: BTreeMap<&'static str, MatrixRow>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    features: BTreeMap<String, BTreeSet<Feature>>,
+}
+
+#[cfg(feature = "serde")]
+fn values<K, V: serde::Serialize, S: serde::Serializer>(
+    map: &BTreeMap<K, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(map.values())
+}
+
+/// The feature of the contract that a [`TargetFeature`] stands for.
+fn feature_of(feature: TargetFeature) -> Feature {
+    match feature {
+        TargetFeature::RejectsTrailingData => Feature::RejectsTrailingData,
+    }
+}
+
+/// The name of `feature` in the JSON.
+fn feature_name(feature: Feature) -> &'static str {
+    match feature {
+        Feature::RejectsTrailingData => "rejects-trailing-data",
+        Feature::PeerNameDns => "peer-name-dns",
+        Feature::PeerNameIp => "peer-name-ip",
+        Feature::PeerNameEmail => "peer-name-email",
+        Feature::PurposeCheck => "purpose-check",
+        Feature::PurposeOid => "purpose-oid",
+        Feature::KeyUsageCheck => "key-usage-check",
+        Feature::MaxDepth => "max-depth",
+        Feature::PolicyCheck => "policy-check",
+        Feature::NameConstraintsDns => "name-constraints-dns",
+        Feature::NameConstraintsIp => "name-constraints-ip",
+        Feature::NameConstraintsEmail => "name-constraints-email",
+        Feature::NameConstraintsDn => "name-constraints-dn",
+        Feature::NameConstraintsUri => "name-constraints-uri",
+        Feature::ChecksAnchorValidity => "checks-anchor-validity",
+        Feature::ChecksAnchorBasicConstraints => "checks-anchor-basic-constraints",
+        Feature::AnchorOfferedAsIntermediate => "anchor-offered-as-intermediate",
+        Feature::CaCertAsAnchor => "ca-cert-as-anchor",
+        Feature::BacktrackingPathBuilder => "backtracking-path-builder",
+        Feature::ReportsChain => "reports-chain",
+        Feature::AkidIssuerMatching => "akid-issuer-matching",
+        Feature::PolicyExtensions => "policy-extensions",
+    }
+}
+
+fn reject_class(class: RejectClass) -> &'static str {
+    match class {
+        RejectClass::Encoding => "encoding",
+        RejectClass::Structure => "structure",
+        RejectClass::Policy => "policy",
+        RejectClass::Signature => "signature",
+        RejectClass::Algorithm => "algorithm",
+        RejectClass::Time => "time",
+        RejectClass::Usage => "usage",
+        RejectClass::Name => "name",
+        RejectClass::Path => "path",
+        RejectClass::Other => "other",
+    }
+}
+
+/// What `expected` comes to for a target that declares `features`.
+fn resolve(expected: Expected, features: &BTreeSet<Feature>) -> Resolved {
+    let declares = |f: TargetFeature| features.contains(&feature_of(f));
+    match expected {
+        Expected::Reject => Resolved::Reject,
+        Expected::Accept => Resolved::Accept,
+        Expected::Either(Some(f)) if declares(f) => Resolved::Reject,
+        Expected::Either(_) => Resolved::Either,
+    }
+}
+
+fn view(expected: Expected) -> ExpectedView {
+    match expected {
+        Expected::Reject => ExpectedView {
+            verdict: "reject",
+            feature: None,
+        },
+        Expected::Accept => ExpectedView {
+            verdict: "accept",
+            feature: None,
+        },
+        Expected::Either(feature) => ExpectedView {
+            verdict: "either",
+            feature: feature.map(|f| feature_name(feature_of(f))),
+        },
+    }
+}
+
+const ACCEPT: Expect = Expect {
+    parse: Expected::Accept,
+    verify: Expected::Accept,
+    path: Expected::Accept,
+};
+
+fn view_of(expect: Expect) -> ExpectView {
+    ExpectView {
+        parse: view(expect.parse),
+        verify: view(expect.verify),
+        path: view(expect.path),
+    }
+}
+
+fn expected_in(expect: Expect, op: MatrixOp) -> Expected {
+    match op {
+        MatrixOp::Parse => expect.parse,
+        MatrixOp::Verify => expect.verify,
+        MatrixOp::Path => expect.path,
+    }
+}
+
+/// What `observed` counts as for a target that declares `features`, in a case
+/// that has a critical policy extension or not.
+fn judged(observed: &Observed, critical: bool, features: &BTreeSet<Feature>) -> Seen {
+    match seen(observed) {
+        Seen::Reject(_) if critical && !features.contains(&Feature::PolicyExtensions) => {
+            Seen::Excused
+        }
+        other => other,
+    }
+}
+
+fn seen(observed: &Observed) -> Seen {
+    match observed {
+        Observed::Skipped(_) => Seen::Gated,
+        Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => Seen::Accept,
+        Observed::Ran(Outcome::Returned(Verdict::Reject(reject))) => {
+            Seen::Reject(reject_class(reject.class))
+        }
+        Observed::Ran(Outcome::Returned(Verdict::Unsupported(_))) => Seen::Unsupported,
+        Observed::Ran(Outcome::Crash { .. }) => Seen::Crash,
+        Observed::Ran(Outcome::Timeout { .. }) => Seen::Timeout,
+        Observed::Ran(Outcome::Resource { .. }) => Seen::Resource,
+        Observed::Ran(Outcome::Violation(_)) => Seen::Violation,
+        Observed::Ran(Outcome::NotRun { .. }) => Seen::NotRun,
+    }
+}
+
+impl Matrix {
+    /// An empty matrix of the run of `profile` from `seed` over the targets
+    /// with these `handshakes`, with a row for every violation and for the
+    /// conforming cases.
+    #[must_use]
+    pub fn new(profile: &str, seed: u64, handshakes: &[Handshake]) -> Self {
+        let mut targets: Vec<MatrixTarget> = handshakes
+            .iter()
+            .map(|h| MatrixTarget {
+                name: h.name.clone(),
+                ops: h
+                    .capabilities
+                    .ops
+                    .iter()
+                    .copied()
+                    .map(MatrixOp::of)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                features: h
+                    .capabilities
+                    .features
+                    .iter()
+                    .map(|f| feature_name(*f))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            })
+            .collect();
+        targets.sort_by(|a, b| a.name.cmp(&b.name));
+        let features = handshakes
+            .iter()
+            .map(|h| (h.name.clone(), h.capabilities.features.clone()))
+            .collect();
+        let mut rows: BTreeMap<&'static str, MatrixRow> = violations()
+            .iter()
+            .map(|v| {
+                (
+                    v.id,
+                    MatrixRow {
+                        id: v.id,
+                        level: Some(v.level),
+                        party: Some(v.party),
+                        clause: Vec::new(),
+                        expect: view_of(v.expect),
+                        verdicts: v.expect,
+                        cases: 0,
+                        cells: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect();
+        rows.insert(
+            CONFORMING,
+            MatrixRow {
+                id: CONFORMING,
+                level: None,
+                party: None,
+                clause: Vec::new(),
+                expect: view_of(ACCEPT),
+                verdicts: ACCEPT,
+                cases: 0,
+                cells: BTreeMap::new(),
+            },
+        );
+        Self {
+            format: FORMAT,
+            certfuzz_version: env!("CARGO_PKG_VERSION"),
+            profile: profile.to_owned(),
+            seed,
+            cases: 0,
+            targets,
+            rows,
+            features,
+        }
+    }
+
+    /// Counts `case`, which targets answered as `result` says, as number
+    /// `number`, which names it in the example of a flagged cell (the offset
+    /// of its seed from the seed of the run, for a run that skips seeds the
+    /// profile makes no case for).
+    pub fn add(&mut self, number: u64, case: &Case, result: &CaseResult) {
+        self.cases += 1;
+        let ids = self.rows_of(case);
+        let critical = has_critical_policy_extension(&case.der);
+        for target in &result.targets {
+            let Some(features) = self.features.get(&target.target).cloned() else {
+                continue;
+            };
+            let declared: BTreeSet<MatrixOp> = self
+                .targets
+                .iter()
+                .find(|t| t.name == target.target)
+                .map(|t| t.ops.iter().copied().collect())
+                .unwrap_or_default();
+            let verify = target.verify.as_ref();
+            for (op, observed) in [
+                (MatrixOp::Parse, Some(&target.parse)),
+                (MatrixOp::Verify, verify),
+            ] {
+                if let Some(observed) = observed
+                    && declared.contains(&op)
+                {
+                    let seen = judged(observed, critical, &features);
+                    self.count(number, &ids, &target.target, op, &features, seen);
+                }
+            }
+        }
+        for row in &ids {
+            if let Some(row) = self.rows.get_mut(row) {
+                row.cases += 1;
+            }
+        }
+        for (_, label) in &case.labels {
+            if let Some(row) = self.rows.get_mut(label.id)
+                && row.clause.is_empty()
+            {
+                row.clause = label.clause.to_vec();
+            }
+        }
+        self.mark_splits(number, &ids, result, critical);
+    }
+
+    /// The ids of the rows `case` counts in.
+    fn rows_of(&self, case: &Case) -> BTreeSet<&'static str> {
+        let mut ids = BTreeSet::new();
+        if case.labels.is_empty() {
+            ids.insert(CONFORMING);
+        }
+        let labelled = case.labels.iter().map(|(_, label)| label.id);
+        for id in labelled.chain(case.violation) {
+            if let Some((id, _)) = self.rows.get_key_value(id) {
+                ids.insert(*id);
+            }
+        }
+        ids
+    }
+
+    /// What row `id` expects of a target that declares `features` for `op`.
+    fn expectation(&self, id: &str, op: MatrixOp, features: &BTreeSet<Feature>) -> Resolved {
+        self.rows.get(id).map_or(Resolved::Either, |row| {
+            resolve(expected_in(row.verdicts, op), features)
+        })
+    }
+
+    fn count(
+        &mut self,
+        number: u64,
+        ids: &BTreeSet<&'static str>,
+        target: &str,
+        op: MatrixOp,
+        features: &BTreeSet<Feature>,
+        seen: Seen,
+    ) {
+        for &id in ids {
+            let alone = ids
+                .iter()
+                .filter(|other| **other != id)
+                .all(|other| self.expectation(other, op, features) == Resolved::Accept);
+            let own = self.expectation(id, op, features);
+            let row_verdict = own;
+            let Some(row) = self.rows.get_mut(id) else {
+                continue;
+            };
+            let cell = row
+                .cells
+                .entry((target.to_owned(), op))
+                .or_insert_with(|| Cell {
+                    target: target.to_owned(),
+                    op,
+                    expected: row_verdict,
+                    counts: Counts::default(),
+                    alone: Counts::default(),
+                    flags: BTreeSet::new(),
+                    example_case: None,
+                });
+            cell.counts.add(seen);
+            if alone {
+                cell.alone.add(seen);
+            }
+            let flag = match seen {
+                Seen::Accept if own == Resolved::Reject => Some(Flag::AcceptsMustReject),
+                Seen::Reject(_) if alone && own == Resolved::Accept => Some(Flag::RejectsBenign),
+                _ => None,
+            };
+            if let Some(flag) = flag {
+                raise(cell, flag, number);
+            }
+        }
+    }
+
+    /// Flags the cells of the targets that split on an `Either` row: some
+    /// accepted and some rejected a case whose other labels do not expect
+    /// an accept less.
+    fn mark_splits(
+        &mut self,
+        number: u64,
+        ids: &BTreeSet<&'static str>,
+        result: &CaseResult,
+        critical: bool,
+    ) {
+        for op in [MatrixOp::Parse, MatrixOp::Verify] {
+            for &id in ids {
+                let mut accepting = Vec::new();
+                let mut rejecting = Vec::new();
+                for target in &result.targets {
+                    let Some(features) = self.features.get(&target.target) else {
+                        continue;
+                    };
+                    let observed = match op {
+                        MatrixOp::Parse => Some(&target.parse),
+                        _ => target.verify.as_ref(),
+                    };
+                    let Some(observed) = observed else { continue };
+                    let alone = ids
+                        .iter()
+                        .filter(|other| **other != id)
+                        .all(|other| self.expectation(other, op, features) == Resolved::Accept);
+                    let either = self.expectation(id, op, features) == Resolved::Either;
+                    if !(alone && either) {
+                        continue;
+                    }
+                    match judged(observed, critical, features) {
+                        Seen::Accept => accepting.push(target.target.clone()),
+                        Seen::Reject(_) => rejecting.push(target.target.clone()),
+                        _ => {}
+                    }
+                }
+                if accepting.is_empty() || rejecting.is_empty() {
+                    continue;
+                }
+                if let Some(row) = self.rows.get_mut(id) {
+                    for name in accepting.into_iter().chain(rejecting) {
+                        if let Some(cell) = row.cells.get_mut(&(name, op)) {
+                            raise(cell, Flag::Split, number);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn raise(cell: &mut Cell, flag: Flag, number: u64) {
+    cell.flags.insert(flag);
+    cell.example_case = Some(cell.example_case.map_or(number, |n| n.min(number)));
+}
+
+#[cfg(all(test, feature = "ed25519"))]
+mod tests {
+    use super::*;
+    use crate::asn1::{Label, Path};
+    use crate::diff::TargetResult;
+    use crate::engine::{Budget, TestCase};
+    use crate::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations, catalog};
+    use certfuzz_adapter::{
+        CONTRACT_VERSION, Capabilities, Capability, Reject, Response, Violation as Breach,
+    };
+    use std::time::Duration;
+
+    const REJECTED: &str = "asn1.string.wrong-segment-type";
+    const EITHER: &str = "asn1.bit-string.constructed";
+    const ACCEPTED: &str = "pki.chain.expired";
+    const TRAILING: &str = "pki.certificate.trailing-data";
+
+    /// A label of another id and a clause of its own, made from one that exists
+    /// (a literal would be read as a definition by `cargo xtask duvet`).
+    fn label(id: &'static str) -> Label {
+        let mut label = catalog()[0].label;
+        label.id = id;
+        label.clause = &["https://example.test/spec#1"];
+        label
+    }
+
+    /// A case of the profile without a violation, relabelled; its bytes
+    /// have a critical policy extension or not as asked.
+    fn case(labels: &[&'static str], critical_policy: bool) -> Case {
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Never);
+        let mut case = (0..400)
+            .filter_map(|seed| {
+                profile
+                    .generate(&mut TestCase::random(seed, Budget::default()), &pool)
+                    .ok()
+            })
+            .find(|case| has_critical_policy_extension(&case.der) == critical_policy)
+            .expect("a case of that kind");
+        case.labels = labels.iter().map(|id| (Path(vec![0]), label(id))).collect();
+        case
+    }
+
+    fn handshake(name: &str, ops: &[Op], features: &[Feature]) -> Handshake {
+        let mut capabilities = Capabilities::default();
+        capabilities.ops.extend(ops.iter().copied());
+        capabilities.features.extend(features.iter().copied());
+        Handshake {
+            contract_version: CONTRACT_VERSION,
+            name: name.to_owned(),
+            version: "0".to_owned(),
+            build: String::new(),
+            capabilities,
+        }
+    }
+
+    fn both(name: &str, features: &[Feature]) -> Handshake {
+        handshake(name, &[Op::Parse, Op::Verify], features)
+    }
+
+    fn ran(verdict: Verdict) -> Observed {
+        Observed::Ran(Outcome::Returned(verdict))
+    }
+
+    fn parsed() -> Observed {
+        ran(Verdict::Accept(Response::Parsed(Box::default())))
+    }
+
+    fn verified() -> Observed {
+        ran(Verdict::Accept(Response::Verified))
+    }
+
+    fn rejected(class: RejectClass) -> Observed {
+        ran(Verdict::Reject(Reject {
+            class,
+            detail: String::new(),
+        }))
+    }
+
+    fn answer(target: &str, parse: Observed, verify: Option<Observed>) -> TargetResult {
+        TargetResult {
+            target: target.to_owned(),
+            parse,
+            verify,
+            parse_excused: false,
+            verify_excused: false,
+        }
+    }
+
+    fn result(targets: Vec<TargetResult>) -> CaseResult {
+        CaseResult {
+            targets,
+            findings: Vec::new(),
+        }
+    }
+
+    fn cell<'a>(matrix: &'a Matrix, row: &str, target: &str, op: MatrixOp) -> &'a Cell {
+        matrix.rows[row]
+            .cells
+            .get(&(target.to_owned(), op))
+            .unwrap_or_else(|| panic!("no cell {row} {target} {op:?}"))
+    }
+
+    fn flags(matrix: &Matrix, row: &str, target: &str, op: MatrixOp) -> Vec<Flag> {
+        cell(matrix, row, target, op)
+            .flags
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn there_is_a_row_for_every_violation_and_for_the_conforming_cases() {
+        let matrix = Matrix::new("rfc5280", 3, &[both("a", &[])]);
+        assert_eq!(matrix.rows.len(), violations().len() + 1);
+        assert!(matrix.rows.contains_key(CONFORMING));
+        assert!(violations().iter().all(|v| matrix.rows.contains_key(v.id)));
+        assert_eq!((matrix.format, matrix.seed, matrix.cases), (FORMAT, 3, 0));
+    }
+
+    #[test]
+    fn a_case_counts_in_the_row_of_every_label_and_of_its_applied_violation() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        let mut c = case(&[REJECTED, EITHER, EITHER], false);
+        c.violation = Some("pki.serial.zero");
+        matrix.add(0, &c, &result(vec![answer("a", parsed(), None)]));
+        for id in [REJECTED, EITHER, "pki.serial.zero"] {
+            assert_eq!(matrix.rows[id].cases, 1, "{id}");
+            assert_eq!(cell(&matrix, id, "a", MatrixOp::Parse).counts.accept, 1);
+        }
+        assert_eq!(matrix.rows[CONFORMING].cases, 0);
+        // A deviation id is no row, and a case with only labels no row has
+        // counts nowhere.
+        let mut c = case(&["asn1.reader.indefinite-length"], false);
+        c.violation = Some("integer.empty");
+        let before = matrix.rows.values().map(|r| r.cases).sum::<u64>();
+        matrix.add(0, &c, &result(vec![answer("a", parsed(), None)]));
+        assert_eq!(matrix.rows.values().map(|r| r.cases).sum::<u64>(), before);
+        assert_eq!(matrix.cases, 2);
+    }
+
+    #[test]
+    fn an_accept_where_the_row_expects_a_reject_is_flagged_even_when_every_target_accepts() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[])]);
+        let every = result(vec![
+            answer("a", parsed(), Some(verified())),
+            answer("b", parsed(), Some(verified())),
+        ]);
+        matrix.add(7, &case(&[REJECTED], false), &every);
+        matrix.add(5, &case(&[REJECTED], false), &every);
+        for target in ["a", "b"] {
+            let parse = cell(&matrix, REJECTED, target, MatrixOp::Parse);
+            assert_eq!(parse.flags, BTreeSet::from([Flag::AcceptsMustReject]));
+            assert_eq!(parse.example_case, Some(5));
+            assert_eq!((parse.counts.accept, parse.alone.accept), (2, 2));
+            // verify is left to the library for this row
+            assert!(
+                cell(&matrix, REJECTED, target, MatrixOp::Verify)
+                    .flags
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn an_accept_beside_a_label_that_expects_a_reject_is_judged_without_attribution() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        let c = case(&[REJECTED, ACCEPTED], false);
+        matrix.add(0, &c, &result(vec![answer("a", parsed(), None)]));
+        assert_eq!(
+            flags(&matrix, REJECTED, "a", MatrixOp::Parse),
+            [Flag::AcceptsMustReject]
+        );
+        assert!(flags(&matrix, ACCEPTED, "a", MatrixOp::Parse).is_empty());
+    }
+
+    #[test]
+    fn a_reject_is_benign_only_when_the_case_has_no_other_label_that_could_cause_it() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        let reject = result(vec![answer("a", rejected(RejectClass::Time), None)]);
+        matrix.add(1, &case(&[ACCEPTED, REJECTED], false), &reject);
+        assert!(flags(&matrix, ACCEPTED, "a", MatrixOp::Parse).is_empty());
+        let c = cell(&matrix, ACCEPTED, "a", MatrixOp::Parse);
+        assert_eq!((c.counts.reject["time"], c.alone.reject.len()), (1, 0));
+        matrix.add(2, &case(&[ACCEPTED], false), &reject);
+        let c = cell(&matrix, ACCEPTED, "a", MatrixOp::Parse);
+        assert_eq!(c.flags, BTreeSet::from([Flag::RejectsBenign]));
+        assert_eq!(
+            (
+                c.example_case,
+                c.counts.reject["time"],
+                c.alone.reject["time"]
+            ),
+            (Some(2), 2, 1)
+        );
+    }
+
+    #[test]
+    fn any_reject_of_a_conforming_case_is_benign() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[Feature::PolicyExtensions])]);
+        matrix.add(
+            0,
+            &case(&[], false),
+            &result(vec![answer("a", rejected(RejectClass::Other), None)]),
+        );
+        assert_eq!(
+            flags(&matrix, CONFORMING, "a", MatrixOp::Parse),
+            [Flag::RejectsBenign]
+        );
+    }
+
+    #[test]
+    fn a_reject_of_a_critical_policy_extension_by_a_target_that_does_not_process_it_is_excused() {
+        let processes = both("processes", &[Feature::PolicyExtensions]);
+        let not = both("not", &[]);
+        let mut matrix = Matrix::new("p", 0, &[processes, not]);
+        let reject = |t: &str| answer(t, rejected(RejectClass::Policy), None);
+        let accept = |t: &str| answer(t, parsed(), None);
+        let critical = case(&[], true);
+        matrix.add(
+            1,
+            &critical,
+            &result(vec![reject("processes"), reject("not")]),
+        );
+        assert_eq!(
+            flags(&matrix, CONFORMING, "processes", MatrixOp::Parse),
+            [Flag::RejectsBenign]
+        );
+        let excused = cell(&matrix, CONFORMING, "not", MatrixOp::Parse);
+        assert!(excused.flags.is_empty());
+        assert_eq!((excused.counts.excused, excused.alone.excused), (1, 1));
+        assert!(excused.counts.reject.is_empty());
+        // An accept is judged by the row as usual, and a case without the
+        // extension is not excused.
+        matrix.add(
+            2,
+            &critical,
+            &result(vec![accept("processes"), accept("not")]),
+        );
+        assert_eq!(
+            cell(&matrix, CONFORMING, "not", MatrixOp::Parse)
+                .counts
+                .accept,
+            1
+        );
+        assert!(flags(&matrix, CONFORMING, "not", MatrixOp::Parse).is_empty());
+        matrix.add(
+            3,
+            &case(&[], false),
+            &result(vec![reject("processes"), reject("not")]),
+        );
+        let plain = cell(&matrix, CONFORMING, "not", MatrixOp::Parse);
+        assert_eq!(
+            (plain.counts.excused, plain.counts.reject["policy"]),
+            (1, 1)
+        );
+        assert_eq!(plain.flags, BTreeSet::from([Flag::RejectsBenign]));
+        assert_eq!(plain.example_case, Some(3));
+    }
+
+    #[test]
+    fn an_excused_reject_is_not_a_split_and_an_accept_is_counted_once_per_row() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[])]);
+        let critical = case(&[ACCEPTED, EITHER], true);
+        // Excused: not a reject, so a and b do not split.
+        matrix.add(
+            1,
+            &critical,
+            &result(vec![
+                answer("a", parsed(), None),
+                answer("b", rejected(RejectClass::Policy), None),
+            ]),
+        );
+        for id in [ACCEPTED, EITHER] {
+            for target in ["a", "b"] {
+                let c = cell(&matrix, id, target, MatrixOp::Parse);
+                assert!(c.flags.is_empty(), "{id} {target}");
+                assert_eq!(c.counts.accept + c.counts.excused, 1);
+            }
+        }
+        // The same accept, then the reject by a target that processes
+        // them: counted as a reject, in both rows.
+        let processes = both("p", &[Feature::PolicyExtensions]);
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), processes]);
+        matrix.add(
+            1,
+            &critical,
+            &result(vec![
+                answer("a", parsed(), None),
+                answer("p", rejected(RejectClass::Policy), None),
+            ]),
+        );
+        for id in [ACCEPTED, EITHER] {
+            assert_eq!(
+                cell(&matrix, id, "p", MatrixOp::Parse).counts.reject["policy"],
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn an_either_row_splits_when_targets_disagree_and_no_other_label_could_be_the_cause() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[]), both("c", &[])]);
+        let disagree = result(vec![
+            answer("a", parsed(), None),
+            answer("b", rejected(RejectClass::Encoding), None),
+            answer("c", parsed(), None),
+        ]);
+        matrix.add(4, &case(&[EITHER], false), &disagree);
+        for target in ["a", "b", "c"] {
+            assert_eq!(
+                flags(&matrix, EITHER, target, MatrixOp::Parse),
+                [Flag::Split]
+            );
+            assert_eq!(
+                cell(&matrix, EITHER, target, MatrixOp::Parse).example_case,
+                Some(4)
+            );
+        }
+        // Another label that expects an accept does not hide it; one that
+        // expects a reject does.
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[])]);
+        let two = result(vec![
+            answer("a", parsed(), None),
+            answer("b", rejected(RejectClass::Encoding), None),
+        ]);
+        matrix.add(0, &case(&[EITHER, ACCEPTED], false), &two);
+        assert_eq!(flags(&matrix, EITHER, "a", MatrixOp::Parse), [Flag::Split]);
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[])]);
+        matrix.add(0, &case(&[EITHER, REJECTED], false), &two);
+        assert!(flags(&matrix, EITHER, "a", MatrixOp::Parse).is_empty());
+        // Unanimous answers are no split, and a row that expects a reject
+        // is flagged for its accept instead.
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[])]);
+        let same = result(vec![
+            answer("a", parsed(), None),
+            answer("b", parsed(), None),
+        ]);
+        matrix.add(0, &case(&[EITHER], false), &same);
+        matrix.add(0, &case(&[REJECTED], false), &two);
+        assert!(flags(&matrix, EITHER, "a", MatrixOp::Parse).is_empty());
+        assert_eq!(
+            flags(&matrix, REJECTED, "a", MatrixOp::Parse),
+            [Flag::AcceptsMustReject]
+        );
+    }
+
+    #[test]
+    fn what_a_target_did_not_answer_is_counted_apart_from_accepts_and_rejects() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        let skipped = Observed::Skipped(Capability {
+            op: Op::Verify,
+            sig_alg: None,
+            key_bits: None,
+            feature: None,
+        });
+        let outcomes = [
+            Observed::Ran(Outcome::Crash {
+                detail: String::new(),
+            }),
+            Observed::Ran(Outcome::Timeout {
+                deadline: Duration::from_secs(1),
+            }),
+            Observed::Ran(Outcome::Resource {
+                detail: String::new(),
+            }),
+            Observed::Ran(Outcome::Violation(Breach::WrongResponseKind)),
+            Observed::Ran(Outcome::NotRun {
+                reason: String::new(),
+            }),
+            ran(Verdict::Unsupported(Capability {
+                op: Op::Parse,
+                sig_alg: None,
+                key_bits: None,
+                feature: None,
+            })),
+            skipped.clone(),
+            skipped,
+        ];
+        for observed in outcomes {
+            matrix.add(
+                0,
+                &case(&[EITHER], false),
+                &result(vec![answer("a", observed, None)]),
+            );
+        }
+        let counts = &cell(&matrix, EITHER, "a", MatrixOp::Parse).counts;
+        let expected = Counts {
+            gated: 2,
+            unsupported: 1,
+            crash: 1,
+            timeout: 1,
+            resource: 1,
+            violation: 1,
+            not_run: 1,
+            ..Counts::default()
+        };
+        assert_eq!(counts, &expected);
+        assert!(cell(&matrix, EITHER, "a", MatrixOp::Parse).flags.is_empty());
+        // No issuer key, no verify cell.
+        assert!(
+            !matrix.rows[EITHER]
+                .cells
+                .contains_key(&("a".to_owned(), MatrixOp::Verify))
+        );
+    }
+
+    #[test]
+    fn an_either_with_a_feature_is_resolved_for_the_target_that_declares_it() {
+        let declares = both("declares", &[Feature::RejectsTrailingData]);
+        let mut matrix = Matrix::new("p", 0, &[declares, both("not", &[])]);
+        matrix.add(
+            0,
+            &case(&[TRAILING], false),
+            &result(vec![
+                answer("declares", parsed(), None),
+                answer("not", parsed(), None),
+            ]),
+        );
+        let resolved = |t: &str| cell(&matrix, TRAILING, t, MatrixOp::Parse).expected;
+        assert_eq!(
+            (resolved("declares"), resolved("not")),
+            (Resolved::Reject, Resolved::Either)
+        );
+        assert_eq!(
+            flags(&matrix, TRAILING, "declares", MatrixOp::Parse),
+            [Flag::AcceptsMustReject]
+        );
+        assert!(flags(&matrix, TRAILING, "not", MatrixOp::Parse).is_empty());
+        assert_eq!(
+            matrix.rows[TRAILING].expect.parse,
+            ExpectedView {
+                verdict: "either",
+                feature: Some("rejects-trailing-data")
+            }
+        );
+    }
+
+    #[test]
+    fn a_received_tbs_sibling_is_a_column_of_its_own_for_verify_only() {
+        let sibling = handshake("bc+received-tbs", &[Op::Verify], &[]);
+        let mut matrix = Matrix::new("p", 0, &[sibling, both("bc", &[]), both("a", &[])]);
+        let names: Vec<_> = matrix.targets.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "bc", "bc+received-tbs"]);
+        let gated = Observed::Skipped(Capability {
+            op: Op::Parse,
+            sig_alg: None,
+            key_bits: None,
+            feature: None,
+        });
+        matrix.add(
+            0,
+            &case(&[ACCEPTED], false),
+            &result(vec![
+                answer("bc", parsed(), Some(verified())),
+                answer(
+                    "bc+received-tbs",
+                    gated,
+                    Some(rejected(RejectClass::Signature)),
+                ),
+                answer("a", parsed(), Some(verified())),
+            ]),
+        );
+        let row = &matrix.rows[ACCEPTED];
+        let keys: Vec<_> = row.cells.keys().map(|(t, op)| (t.as_str(), *op)).collect();
+        assert_eq!(
+            keys,
+            [
+                ("a", MatrixOp::Parse),
+                ("a", MatrixOp::Verify),
+                ("bc", MatrixOp::Parse),
+                ("bc", MatrixOp::Verify),
+                ("bc+received-tbs", MatrixOp::Verify)
+            ]
+        );
+        assert_eq!(
+            flags(&matrix, ACCEPTED, "bc+received-tbs", MatrixOp::Verify),
+            [Flag::RejectsBenign]
+        );
+        assert!(flags(&matrix, ACCEPTED, "bc", MatrixOp::Verify).is_empty());
+    }
+
+    #[cfg(feature = "serde")]
+    mod json {
+        use super::*;
+
+        fn run() -> Matrix {
+            let mut matrix = Matrix::new(
+                "rfc5280;x",
+                9,
+                &[
+                    both("z", &[Feature::PolicyExtensions]),
+                    handshake("a+received-tbs", &[Op::Verify], &[]),
+                ],
+            );
+            let disagree = result(vec![
+                answer("z", parsed(), Some(verified())),
+                answer(
+                    "a+received-tbs",
+                    parsed(),
+                    Some(rejected(RejectClass::Signature)),
+                ),
+            ]);
+            matrix.add(2, &case(&[EITHER, REJECTED], false), &disagree);
+            matrix.add(3, &case(&[], false), &disagree);
+            matrix
+        }
+
+        #[test]
+        fn the_json_has_the_documented_schema() {
+            let text = serde_json::to_string(&run()).expect("serializes");
+            let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+            assert_eq!(json["format"], 1);
+            assert_eq!(json["certfuzz_version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(json["profile"], "rfc5280;x");
+            assert_eq!(
+                (json["seed"].as_u64(), json["cases"].as_u64()),
+                (Some(9), Some(2))
+            );
+            let targets = json["targets"].as_array().expect("targets");
+            assert_eq!(targets[0]["name"], "a+received-tbs");
+            assert_eq!(targets[0]["ops"], serde_json::json!(["verify"]));
+            assert_eq!(
+                targets[1]["features"],
+                serde_json::json!(["policy-extensions"])
+            );
+            let rows = json["rows"].as_array().expect("rows");
+            assert_eq!(rows.len(), violations().len() + 1);
+            let ids: Vec<_> = rows.iter().map(|r| r["id"].as_str().expect("id")).collect();
+            assert!(ids.windows(2).all(|w| w[0] < w[1]));
+            let row = rows.iter().find(|r| r["id"] == REJECTED).expect("row");
+            assert_eq!(row["level"], "encoding");
+            assert_eq!(row["party"], "both");
+            assert_eq!(
+                row["clause"],
+                serde_json::json!(["https://example.test/spec#1"])
+            );
+            assert_eq!(row["expect"]["parse"]["verdict"], "reject");
+            assert_eq!(row["expect"]["parse"]["feature"], serde_json::Value::Null);
+            assert_eq!(row["cases"], 1);
+            let cells = row["cells"].as_array().expect("cells");
+            let keys: Vec<_> = cells
+                .iter()
+                .map(|c| {
+                    (
+                        c["target"].as_str().expect("t"),
+                        c["op"].as_str().expect("op"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    ("a+received-tbs", "verify"),
+                    ("z", "parse"),
+                    ("z", "verify")
+                ]
+            );
+            let parse = &cells[1];
+            assert_eq!(parse["expected"], "reject");
+            assert_eq!(parse["counts"]["accept"], 1);
+            assert_eq!(parse["counts"]["not_run"], 0);
+            assert_eq!(parse["counts"]["reject"], serde_json::json!({}));
+            assert_eq!(parse["alone"]["accept"], 0);
+            assert_eq!(parse["flags"], serde_json::json!(["accepts-must-reject"]));
+            assert_eq!(parse["example_case"], 2);
+            let conforming = rows.iter().find(|r| r["id"] == CONFORMING).expect("row");
+            assert_eq!(conforming["level"], serde_json::Value::Null);
+            assert_eq!(conforming["expect"]["verify"]["verdict"], "accept");
+            let verify = &conforming["cells"][0];
+            assert_eq!(
+                verify["counts"]["reject"],
+                serde_json::json!({"signature": 1})
+            );
+            assert_eq!(verify["flags"], serde_json::json!(["rejects-benign"]));
+        }
+
+        #[test]
+        fn two_runs_write_the_same_bytes() {
+            let a = serde_json::to_string_pretty(&run()).expect("a");
+            let b = serde_json::to_string_pretty(&run()).expect("b");
+            assert_eq!(a, b);
+        }
+    }
+}

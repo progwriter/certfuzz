@@ -34,6 +34,11 @@
 //! library ([`TargetReport::adapter_reject`]).
 //! A real grouping (M9) is needed before the counts mean one cause each.
 //!
+//! The parse and verify results matrix ([`Matrix`]) counts what every target
+//! did with every case per violation, with the flags that say where a
+//! target accepted what a row expects to be rejected or rejected what it
+//! expects to be accepted; with the `serde` feature it serializes to JSON.
+//!
 //! The path differential ([`Differential::run_path_cases`],
 //! [`Differential::run_chain_profile`]) runs chain cases (`pki::PathCase`)
 //! through every target that declares the path operation and what the case
@@ -73,6 +78,7 @@
 //! `pki`, `asn1` and `io`.
 
 mod differential;
+mod matrix;
 mod normalize;
 mod path;
 mod path_diff;
@@ -82,6 +88,10 @@ mod report;
 mod signing;
 
 pub use differential::{CaseResult, Differential, Driver, Observed, Requirement, TargetResult};
+pub use matrix::{
+    CONFORMING, Cell, Counts, ExpectView, ExpectedView, FORMAT, Flag, Matrix, MatrixOp, MatrixRow,
+    MatrixTarget, Resolved,
+};
 pub use path::{exercised_features, path_context, path_requirements};
 pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};
 pub use path_report::{

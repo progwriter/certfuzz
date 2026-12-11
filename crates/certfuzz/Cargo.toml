@@ -60,6 +60,10 @@ ml-dsa = ["dep:ml-dsa"]
 # 2.2.2 and 2.3.2, RFC 5758 3.1) with SHA-256 and RFC 6979, on the RustCrypto
 # dsa crate. Off by default.
 dsa = ["dep:dsa"]
+# `serde::Serialize` for the results matrix of `diff`, which a tool outside
+# certfuzz reads as JSON. Off by default: the library has no other use of
+# serde.
+serde = ["dep:serde"]
 
 [[bin]]
 name = "certfuzz"
@@ -114,6 +118,7 @@ dsa = { version = "0.7", default-features = false, features = ["hazmat"], option
 # pull in, so the default build gains no crate.
 sha2 = { version = "0.11", default-features = false }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
+serde = { version = "1", default-features = false, features = ["derive", "std"], optional = true }
 
 # `process` is the only memory limit there is; elsewhere
 # `MemoryLimit::AddressSpace` is refused. Only the "process" feature (prlimit) and std are enabled.
@@ -121,6 +126,9 @@ primeorder = { version = "0.14", default-features = false, features = ["std"], o
 rustix = { version = "1", default-features = false, features = ["std", "process"], optional = true }
 
 [dev-dependencies]
+# Reads the JSON of the matrix back in its tests; the same crate and version
+# as xtask's.
+serde_json = "1"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]
