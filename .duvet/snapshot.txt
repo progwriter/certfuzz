@@ -46,20 +46,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:         tbsCertificate       TBSCertificate,
     TEXT[test]:         signatureAlgorithm   AlgorithmIdentifier,
     TEXT[test]:         signatureValue       BIT STRING  }
-    TEXT[test]:    TBSCertificate  ::=  SEQUENCE  {
-    TEXT[test]:         version         [0]  EXPLICIT Version DEFAULT v1,
-    TEXT[test]:         serialNumber         CertificateSerialNumber,
-    TEXT[test]:         signature            AlgorithmIdentifier,
-    TEXT[test]:         issuer               Name,
-    TEXT[test]:         validity             Validity,
-    TEXT[test]:         subject              Name,
-    TEXT[test]:         subjectPublicKeyInfo SubjectPublicKeyInfo,
     TEXT[test]:         issuerUniqueID  [1]  IMPLICIT UniqueIdentifier OPTIONAL,
     TEXT[test]:                              -- If present, version MUST be v2 or v3
     TEXT[test]:         subjectUniqueID [2]  IMPLICIT UniqueIdentifier OPTIONAL,
     TEXT[test]:                              -- If present, version MUST be v2 or v3
-    TEXT[test]:         extensions      [3]  EXPLICIT Extensions OPTIONAL
-    TEXT[test]:                              -- If present, version MUST be v3
     TEXT[test]:    Extensions  ::=  SEQUENCE SIZE (1..MAX) OF Extension
 
   SECTION: [signatureAlgorithm](#section-4.1.1.2)
@@ -76,12 +66,19 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]: When
     TEXT[test]:    extensions are used, as expected in this profile, version MUST be 3
     TEXT[test]:    (value is 2).
+    TEXT[implementation]:    At a minimum, conforming implementations MUST recognize version 3
+    TEXT[implementation]:    certificates.
 
   SECTION: [Serial Number](#section-4.1.2.2)
     TEXT[implementation,test]:    The serial number MUST be a positive integer assigned by the CA to
     TEXT[implementation,test]:    each certificate.
+    TEXT[todo]: It MUST be unique for each certificate issued by a
+    TEXT[todo]:    given CA (i.e., the issuer name and serial number identify a unique
+    TEXT[todo]:    certificate).
     TEXT[test]: CAs MUST force the serialNumber to be a non-negative
     TEXT[test]:    integer.
+    TEXT[implementation]: Certificate users MUST be able to
+    TEXT[implementation]:    handle serialNumber values up to 20 octets.
     TEXT[implementation,test]: Conforming CAs MUST NOT
     TEXT[implementation,test]:    use serialNumber values longer than 20 octets.
 
@@ -101,6 +98,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:    attributes encoded using TeletexString, BMPString, or
     TEXT[implementation]:    UniversalString, then the CA MAY continue to use these encodings of
     TEXT[implementation]:    the DirectoryString to preserve backward compatibility.
+    TEXT[todo]: However, conforming implementations MUST be
+    TEXT[todo]:    prepared to receive certificates with issuer names containing the set
+    TEXT[todo]:    of attribute types defined below.
+    TEXT[todo]: Implementations of this specification MUST
+    TEXT[todo]:    be prepared to receive the following standard attribute types in
+    TEXT[todo]:    issuer and subject (Section 4.1.2.6) names:
     TEXT[implementation]:    In addition, implementations of this specification MUST be prepared
     TEXT[implementation]:    to receive the domainComponent attribute, as defined in [RFC4519].
     TEXT[test]:    Certificate users MUST be prepared to process the issuer
@@ -120,6 +123,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation]:    To indicate that a certificate has no well-defined expiration date,
     TEXT[implementation]:    the notAfter SHOULD be assigned the GeneralizedTime value of
     TEXT[implementation]:    99991231235959Z.
+    TEXT[exception]:    When the issuer will not be able to maintain status information until
+    TEXT[exception]:    the notAfter date (including when the notAfter date is
+    TEXT[exception]:    99991231235959Z), the issuer MUST ensure that no valid certification
+    TEXT[exception]:    path exists for the certificate after maintenance of status
 
   SECTION: [UTCTime](#section-4.1.2.5.1)
     TEXT[implementation]:    For the purposes of this profile, UTCTime values MUST be expressed in
@@ -142,14 +149,37 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    TRUE), then the subject field MUST be populated with a non-empty
     TEXT[test]:    distinguished name matching the contents of the issuer field (Section
     TEXT[test]:    4.1.2.4) in all certificates issued by the subject CA.
+    TEXT[exception]:    then the subject field MUST be populated with a non-empty
+    TEXT[exception]:    distinguished name matching the contents of the issuer field (Section
+    TEXT[exception]:    5.1.2.3) in all CRLs issued by the subject CRL issuer.
     TEXT[test]: If subject
     TEXT[test]:    naming information is present only in the subjectAltName extension
     TEXT[test]:    (e.g., a key bound only to an email address or URI), then the subject
     TEXT[test]:    name MUST be an empty sequence and the subjectAltName extension MUST
     TEXT[test]:    be critical.
+    TEXT[exception]:    Where it is non-empty, the subject field MUST contain an X.500
+    TEXT[exception]:    distinguished name (DN).
+    TEXT[test]: The DN MUST be unique for each subject
+    TEXT[test]:    entity certified by the one CA as defined by the issuer field.
+    TEXT[todo]: Implementations of this specification MUST be
+    TEXT[todo]:    prepared to receive subject names containing the attribute types
+    TEXT[todo]:    required for the issuer field.
     TEXT[test]:    When encoding attribute values of type DirectoryString, conforming
     TEXT[test]:    CAs MUST use PrintableString or UTF8String encoding, with the
     TEXT[test]:    following exceptions:
+    TEXT[todo]:       (a)  When the subject of the certificate is a CA, the subject
+    TEXT[todo]:            field MUST be encoded in the same way as it is encoded in the
+    TEXT[todo]:            issuer field (Section 4.1.2.4) in all certificates issued by
+    TEXT[todo]:            the subject CA.
+    TEXT[todo]: Thus, if the subject CA encodes attributes
+    TEXT[todo]:            in the issuer fields of certificates that it issues using the
+    TEXT[todo]:            TeletexString, BMPString, or UniversalString encodings, then
+    TEXT[todo]:            the subject field of certificates issued to that CA MUST use
+    TEXT[todo]:            the same encoding.
+    TEXT[exception]:       (b)  When the subject of the certificate is a CRL issuer, the
+    TEXT[exception]:            subject field MUST be encoded in the same way as it is
+    TEXT[exception]:            encoded in the issuer field (Section 5.1.2.3) in all CRLs
+    TEXT[exception]:            issued by the subject CRL issuer.
     TEXT[test]:    Conforming implementations generating new certificates with
     TEXT[test]:    electronic mail addresses MUST use the rfc822Name in the subject
     TEXT[test]:    alternative name extension (Section 4.2.1.6) to describe such
@@ -169,11 +199,31 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    This field MUST only appear if the version is 3 (Section 4.1.2.1).
 
   SECTION: [Certificate Extensions](#section-4.2)
+    TEXT[test]:    certificate-using system MUST reject the certificate if it encounters
+    TEXT[test]:    a critical extension it does not recognize or a critical extension
+    TEXT[test]:    that contains information that it cannot process.
+    TEXT[implementation]: A non-critical
+    TEXT[implementation]:    extension MAY be ignored if it is not recognized, but MUST be
+    TEXT[implementation]:    processed if it is recognized.
     TEXT[implementation]: the OID appears as the field
     TEXT[implementation]:    extnID and the corresponding ASN.1 DER encoded structure is the value
     TEXT[implementation]:    of the octet string extnValue.
     TEXT[test]: A certificate MUST NOT include more
     TEXT[test]:    than one instance of a particular extension.
+    TEXT[exception]:    Conforming CAs MUST support key identifiers (Sections 4.2.1.1 and
+    TEXT[exception]:    4.2.1.2), basic constraints (Section 4.2.1.9), key usage (Section
+    TEXT[exception]:    4.2.1.3), and certificate policies (Section 4.2.1.4) extensions.
+    TEXT[exception]: If
+    TEXT[exception]:    the CA issues certificates with an empty sequence for the subject
+    TEXT[exception]:    field, the CA MUST support the subject alternative name extension
+    TEXT[exception]:    (Section 4.2.1.6).
+    TEXT[implementation]:    At a minimum, applications conforming to this profile MUST recognize
+    TEXT[implementation]:    the following extensions: key usage (Section 4.2.1.3), certificate
+    TEXT[implementation]:    policies (Section 4.2.1.4), subject alternative name (Section
+    TEXT[implementation]:    4.2.1.6), basic constraints (Section 4.2.1.9), name constraints
+    TEXT[implementation]:    (Section 4.2.1.10), policy constraints (Section 4.2.1.11), extended
+    TEXT[implementation]:    key usage (Section 4.2.1.12), and inhibit anyPolicy (Section
+    TEXT[implementation]:    4.2.1.14).
 
   SECTION: [Authority Key Identifier](#section-4.2.1.1)
     TEXT[test]:    The authority key identifier extension provides a means of
@@ -221,8 +271,17 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
   SECTION: [Certificate Policies](#section-4.2.1.4)
     TEXT[implementation,test]: A certificate policy OID MUST NOT appear more than once in a
     TEXT[implementation,test]:    certificate policies extension.
+    TEXT[test]: If this extension is
+    TEXT[test]:    critical, the path validation software MUST be able to interpret this
+    TEXT[test]:    extension (including the optional qualifier), or MUST reject the
+    TEXT[test]:    certificate.
+    TEXT[todo]: When
+    TEXT[todo]:    qualifiers are used with the special policy anyPolicy, they MUST be
+    TEXT[todo]:    limited to the qualifiers identified in this section.
     TEXT[implementation,test]: The explicitText field is a string with a
     TEXT[implementation,test]:       maximum size of 200 characters.
+    TEXT[exception]:       Conforming CAs MUST NOT encode explicitText as VisibleString or
+    TEXT[exception]:       BMPString.
     TEXT[implementation,test]:    certificatePolicies ::= SEQUENCE SIZE (1..MAX) OF PolicyInformation
     TEXT[implementation,test]:         ia5String        IA5String      (SIZE (1..200)),
     TEXT[implementation,test]:         visibleString    VisibleString  (SIZE (1..200)),
@@ -248,9 +307,21 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    name) extension MUST be used; however, a DNS name MAY also be
     TEXT[test]:    represented in the subject field using the domainComponent attribute
     TEXT[test]:    as described in Section 4.1.2.4.
+    TEXT[exception]:    Because the subject alternative name is considered to be definitively
+    TEXT[exception]:    bound to the public key, all parts of the subject alternative name
+    TEXT[exception]:    MUST be verified by the CA.
+    TEXT[test]:    Further, if the only subject identity included in the certificate is
+    TEXT[test]:    an alternative name form (e.g., an electronic mail address), then the
+    TEXT[test]:    subject distinguished name MUST be empty (an empty sequence), and the
+    TEXT[test]:    subjectAltName extension MUST be present.
     TEXT[implementation,test]: If the subject field
     TEXT[implementation,test]:    contains an empty sequence, then the issuing CA MUST include a
     TEXT[implementation,test]:    subjectAltName extension that is marked as critical.
+    TEXT[todo]:    When the subjectAltName extension contains an Internet mail address,
+    TEXT[todo]:    the address MUST be stored in the rfc822Name.
+    TEXT[exception]:    When the subjectAltName extension contains an iPAddress, the address
+    TEXT[exception]:    MUST be stored in the octet string in "network byte order", as
+    TEXT[exception]:    specified in [RFC791].
     TEXT[implementation,test]:    exactly four octets.  For IP version 6, as specified in
     TEXT[implementation,test]:    [RFC2460], the octet string MUST contain exactly sixteen octets.
     TEXT[implementation,test]:    When the subjectAltName extension contains a domain name system
@@ -260,6 +331,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    [RFC1123].
     TEXT[test]:    addition, while the string " " is a legal domain name, subjectAltName
     TEXT[test]:    extensions with a dNSName of " " MUST NOT be used.
+    TEXT[todo]: Finally, the use
+    TEXT[todo]:    of the DNS representation for Internet mail addresses
+    TEXT[todo]:    (subscriber.example.com instead of subscriber@example.com) MUST NOT
+    TEXT[todo]:    be used; such identities are to be encoded as rfc822Name.
     TEXT[test]:    When the subjectAltName extension contains a URI, the name MUST be
     TEXT[test]:    stored in the uniformResourceIdentifier (an IA5String).
     TEXT[test]: The name
@@ -267,6 +342,11 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    encoding rules specified in [RFC3986].
     TEXT[test]: The name MUST include both a
     TEXT[test]:    scheme (e.g., "http" or "ftp") and a scheme-specific-part.
+    TEXT[todo]: URIs that
+    TEXT[todo]:    include an authority ([RFC3986], Section 3.2) MUST include a fully
+    TEXT[todo]:    qualified domain name or IP address as the host.
+    TEXT[test]: The DN MUST be unique for each subject
+    TEXT[test]:    entity certified by the one CA as defined by the issuer field.
     TEXT[test]:    If the subjectAltName extension is present, the sequence MUST contain
     TEXT[test]:    at least one entry.
     TEXT[test]: Unlike the subject field, conforming CAs MUST
@@ -343,10 +423,35 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    maximum for a name form that appears in a subsequent certificate, the
     TEXT[test]:    application MUST either process these fields or reject the
     TEXT[test]:    certificate.
+    TEXT[todo]: The
+    TEXT[todo]:    constraint MUST be specified as a fully qualified domain name and MAY
+    TEXT[todo]:    specify a host or a domain.
+    TEXT[todo]: If a constraint is applied to the
+    TEXT[todo]:    uniformResourceIdentifier name form and a subsequent certificate
+    TEXT[todo]:    includes a subjectAltName extension with a uniformResourceIdentifier
+    TEXT[todo]:    that does not include an authority component with a host name
+    TEXT[todo]:    specified as a fully qualified domain name (e.g., if the URI either
+    TEXT[todo]:    does not include an authority component or includes an authority
+    TEXT[todo]:    component in which the host name is specified as an IP address), then
+    TEXT[todo]:    the application MUST reject the certificate.
+    TEXT[todo]:    rfc822Name name form, but the certificate does not include a subject
+    TEXT[todo]:    alternative name, the rfc822Name constraint MUST be applied to the
+    TEXT[todo]:    attribute of type emailAddress in the subject distinguished name.
     TEXT[test]:    Restrictions of the form directoryName MUST be applied to the subject
     TEXT[test]:    field in the certificate (when the certificate includes a non-empty
     TEXT[test]:    subject field) and to any names of type directoryName in the
     TEXT[test]:    subjectAltName extension.
+    TEXT[exception]: Restrictions of the form x400Address MUST
+    TEXT[exception]:    be applied to any names of type x400Address in the subjectAltName
+    TEXT[exception]:    extension.
+    TEXT[todo]:    When applying restrictions of the form directoryName, an
+    TEXT[todo]:    implementation MUST compare DN attributes.
+    TEXT[todo]: At a minimum,
+    TEXT[todo]:    implementations MUST perform the DN comparison rules specified in
+    TEXT[todo]:    Section 7.1.
+    TEXT[todo]: This implies name restrictions MUST be
+    TEXT[todo]:    stated identically to the encoding used in the subject field or
+    TEXT[todo]:    subjectAltName extension.
     TEXT[test]:    The syntax of iPAddress MUST be as described in Section 4.2.1.6 with
     TEXT[test]:    the following additions specifically for name constraints.
     TEXT[implementation,test]: For IPv4
@@ -364,6 +469,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    Conforming applications MUST be able to process the
     TEXT[test]:    requireExplicitPolicy field and SHOULD be able to process the
     TEXT[test]:    inhibitPolicyMapping field.
+    TEXT[exception]: Applications that support the
+    TEXT[exception]:    inhibitPolicyMapping field MUST also implement support for the
+    TEXT[exception]:    policyMappings extension.
+    TEXT[exception]: If the policyConstraints extension is
+    TEXT[exception]:    marked as critical and the inhibitPolicyMapping field is present,
+    TEXT[exception]:    applications that do not implement support for the
+    TEXT[exception]:    inhibitPolicyMapping field MUST reject the certificate.
     TEXT[implementation,test]:    Conforming CAs MUST NOT issue certificates where policy constraints
     TEXT[implementation,test]:    is an empty sequence.
     TEXT[implementation,test]: That is, either the inhibitPolicyMapping field
@@ -375,6 +487,9 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
 
   SECTION: [Extended Key Usage](#section-4.2.1.12)
     TEXT[implementation,test]:    ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId
+    TEXT[exception]: Object
+    TEXT[exception]:    identifiers used to identify key purposes MUST be assigned in
+    TEXT[exception]:    accordance with IANA or ITU-T Recommendation X.660 [X.660].
     TEXT[implementation,test]:    This extension MAY, at the option of the certificate issuer, be
     TEXT[implementation,test]:    either critical or non-critical.
     TEXT[test]:    If the extension is present, then the certificate MUST only be used
@@ -382,6 +497,13 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]: Conforming CAs
     TEXT[implementation,test]:    SHOULD NOT mark this extension as critical if the anyExtendedKeyUsage
     TEXT[implementation,test]:    KeyPurposeId is present.
+    TEXT[todo]:    If a certificate contains both a key usage extension and an extended
+    TEXT[todo]:    key usage extension, then both extensions MUST be processed
+    TEXT[todo]:    independently and the certificate MUST only be used for a purpose
+    TEXT[todo]:    consistent with both extensions.
+    TEXT[todo]: If there is no purpose consistent
+    TEXT[todo]:    with both extensions, then the certificate MUST NOT be used for any
+    TEXT[todo]:    purpose.
 
   SECTION: [CRL Distribution Points](#section-4.2.1.13)
     TEXT[implementation,test]: The extension SHOULD be non-critical, but this profile
@@ -389,16 +511,35 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    While each of these fields is optional, a DistributionPoint MUST NOT
     TEXT[implementation,test]:    consist of only the reasons field; either distributionPoint or
     TEXT[implementation,test]:    cRLIssuer MUST be present.
+    TEXT[exception]: If the certificate issuer is not the CRL
+    TEXT[exception]:    issuer, then the cRLIssuer field MUST be present and contain the Name
+    TEXT[exception]:    of the CRL issuer.
     TEXT[implementation,test]: If the certificate issuer is also the CRL issuer,
     TEXT[implementation,test]:    then conforming CAs MUST omit the cRLIssuer field and MUST include
     TEXT[implementation,test]:    the distributionPoint field.
     TEXT[implementation,test]:    When the distributionPoint field is present, it contains either a
     TEXT[implementation,test]:    SEQUENCE of general names or a single value, nameRelativeToCRLIssuer.
+    TEXT[exception]:    If the DistributionPointName contains a general name of type URI, the
+    TEXT[exception]:    following semantics MUST be assumed: the URI is a pointer to the
+    TEXT[exception]:    current CRL for the associated reasons and will be issued by the
+    TEXT[exception]:    associated cRLIssuer.
+    TEXT[exception]: When the HTTP or FTP URI scheme is used, the
+    TEXT[exception]:    URI MUST point to a single DER encoded CRL as specified in
+    TEXT[exception]:    [RFC2585].
+    TEXT[exception]: When the LDAP URI scheme [RFC4516] is
+    TEXT[exception]:    used, the URI MUST include a <dn> field containing the distinguished
+    TEXT[exception]:    name of the entry holding the CRL, MUST include a single <attrdesc>
+    TEXT[exception]:    that contains an appropriate attribute description for the attribute
+    TEXT[exception]:    that holds the CRL [RFC4523], and SHOULD include a <host>
+    TEXT[exception]:    (e.g., <ldap://ldap.example.com/cn=example%20CA,dc=example,dc=com?
+    TEXT[exception]:    certificateRevocationList;binary>).
     TEXT[implementation,test]: Conforming CAs SHOULD NOT use
     TEXT[implementation,test]:    nameRelativeToCRLIssuer to specify distribution point names.
     TEXT[implementation,test]: The
     TEXT[implementation,test]:    DistributionPointName MUST NOT use the nameRelativeToCRLIssuer
     TEXT[implementation,test]:    alternative when cRLIssuer contains more than one distinguished name.
+    TEXT[exception]:    If the DistributionPoint omits the reasons field, the CRL MUST
+    TEXT[exception]:    include revocation information for all reasons.
     TEXT[implementation,test]: This profile
     TEXT[implementation,test]:    RECOMMENDS against segmenting CRLs by reason code.
     TEXT[implementation,test]: When a conforming
@@ -408,6 +549,8 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    If present, the cRLIssuer MUST only contain the distinguished name
     TEXT[implementation,test]:    (DN) from the issuer field of the CRL to which the DistributionPoint
     TEXT[implementation,test]:    is pointing.
+    TEXT[exception]: The encoding of the name in the cRLIssuer field MUST be
+    TEXT[exception]:    exactly the same as the encoding in issuer field of the CRL.
     TEXT[implementation,test]: If the
     TEXT[implementation,test]:    cRLIssuer field is included and the DN in that field does not
     TEXT[implementation,test]:    correspond to an X.500 or LDAP directory entry where CRL is located,
@@ -431,6 +574,21 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    extension as non-critical.
     TEXT[implementation,test]:    AuthorityInfoAccessSyntax  ::=
     TEXT[implementation,test]:            SEQUENCE SIZE (1..MAX) OF AccessDescription
+    TEXT[exception]: The LDAP URI [RFC4516] MUST
+    TEXT[exception]:    include a <dn> field containing the distinguished name of the entry
+    TEXT[exception]:    holding the certificates, MUST include an <attributes> field that
+    TEXT[exception]:    lists appropriate attribute descriptions for the attributes that hold
+    TEXT[exception]:    the DER encoded certificates or cross-certificate pairs [RFC4523],
+    TEXT[exception]:    and SHOULD include a <host> (e.g., <ldap://ldap.example.com/cn=CA,
+    TEXT[exception]:    dc=example,dc=com?cACertificate;binary,crossCertificatePair;binary>).
+    TEXT[todo]:    Where the information is available via HTTP or FTP, accessLocation
+    TEXT[todo]:    MUST be a uniformResourceIdentifier and the URI MUST point to either
+    TEXT[todo]:    a single DER encoded certificate as specified in [RFC2585] or a
+    TEXT[todo]:    collection of certificates in a BER or DER encoded "certs-only" CMS
+    TEXT[todo]:    message as specified in [RFC2797].
+    TEXT[exception]:    Conforming applications that support HTTP or FTP for accessing
+    TEXT[exception]:    certificates MUST be able to accept individual DER encoded
+    TEXT[exception]:    certificates and SHOULD be able to accept "certs-only" CMS messages.
 
   SECTION: [Subject Information Access](#section-4.2.2.2)
     TEXT[implementation,test]: Conforming CAs MUST mark
@@ -440,6 +598,26 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]:    This profile defines one access method to be used when the subject is
     TEXT[implementation,test]:    a CA and one access method to be used when the subject is an end
     TEXT[implementation,test]:    entity.
+    TEXT[exception]: The LDAP URI [RFC4516] MUST
+    TEXT[exception]:    include a <dn> field containing the distinguished name of the entry
+    TEXT[exception]:    holding the certificates, MUST include an <attributes> field that
+    TEXT[exception]:    lists appropriate attribute descriptions for the attributes that hold
+    TEXT[exception]:    the DER encoded certificates or cross-certificate pairs [RFC4523],
+    TEXT[exception]:    and SHOULD include a <host> (e.g., <ldap://ldap.example.com/cn=CA,
+    TEXT[exception]:    dc=example,dc=com?cACertificate;binary,crossCertificatePair;binary>).
+    TEXT[todo]:    Where the information is available via HTTP or FTP, accessLocation
+    TEXT[todo]:    MUST be a uniformResourceIdentifier and the URI MUST point to either
+    TEXT[todo]:    a single DER encoded certificate as specified in [RFC2585] or a
+    TEXT[todo]:    collection of certificates in a BER or DER encoded "certs-only" CMS
+    TEXT[todo]:    message as specified in [RFC2797].
+    TEXT[exception]:    Conforming applications that support HTTP or FTP for accessing
+    TEXT[exception]:    certificates MUST be able to accept individual DER encoded
+    TEXT[exception]:    certificates and SHOULD be able to accept "certs-only" CMS messages.
+    TEXT[todo]: Where the timestamping services are available via HTTP or
+    TEXT[todo]:    FTP, accessLocation MUST be a uniformResourceIdentifier.
+    TEXT[todo]: Where the
+    TEXT[todo]:    timestamping services are available via electronic mail,
+    TEXT[todo]:    accessLocation MUST be an rfc822Name.
 
   SECTION: [Certification Path Validation](#section-6)
     TEXT[test]: In addition, different applications may rely on different
@@ -447,6 +625,12 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:    trust anchors.
 
   SECTION: [Basic Path Validation](#section-6.1)
+    TEXT[implication]:    conforming implementation MUST include an X.509 path processing
+    TEXT[implication]:    procedure that is functionally equivalent to the external behavior of
+    TEXT[implication]:    this algorithm.
+    TEXT[test]: Note that
+    TEXT[test]:    clients MUST reject the certificate if it contains an unsupported
+    TEXT[test]:    critical extension.
     TEXT[test]: The procedure performed to obtain this
     TEXT[test]:    sequence of certificates is outside the scope of this specification.
     TEXT[test]: for all x in {1, ..., n-1}, the subject of certificate x is
@@ -457,13 +641,58 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
   SECTION: [Inputs](#section-6.1.1)
     TEXT[test]:       The trust anchor information may be provided to the path
     TEXT[test]:       processing procedure in the form of a self-signed certificate.
+    TEXT[exception]:       (h)  initial-permitted-subtrees, which indicates for each name
+    TEXT[exception]:            type (e.g., X.500 distinguished names, email addresses, or IP
+    TEXT[exception]:            addresses) a set of subtrees within which all subject names
+    TEXT[exception]:            in every certificate in the certification path MUST fall.
 
   SECTION: [Initialization](#section-6.1.2)
+    TEXT[test]:       The initial value of the valid_policy_tree is a single node with
+    TEXT[test]:       valid_policy anyPolicy, an empty qualifier_set, and an
+    TEXT[test]:       expected_policy_set with the single value anyPolicy.
     TEXT[test]:       (b)  permitted_subtrees:  a set of root names for each name type
     TEXT[test]:            (e.g., X.500 distinguished names, email addresses, or IP
     TEXT[test]:            addresses) defining a set of subtrees within which all
     TEXT[test]:            subject names in subsequent certificates in the certification
     TEXT[test]:            path MUST fall.
+    TEXT[exception]: excluded_subtrees:  a set of root names for each name type
+    TEXT[exception]:            (e.g., X.500 distinguished names, email addresses, or IP
+    TEXT[exception]:            addresses) defining a set of subtrees within which no subject
+    TEXT[exception]:            name in subsequent certificates in the certification path may
+    TEXT[exception]:            fall.  This variable includes a set for each name type, and
+    TEXT[exception]:            the initial value is initial-excluded-subtrees.
+    TEXT[test]: If initial-explicit-policy is set, then the
+    TEXT[test]:            initial value is 0, otherwise the initial value is n+1.
+    TEXT[test]: If initial-any-policy-
+    TEXT[test]:            inhibit is set, then the initial value is 0, otherwise the
+    TEXT[test]:            initial value is n+1.
+    TEXT[test]: If initial-policy-
+    TEXT[test]:            mapping-inhibit is set, then the initial value is 0,
+    TEXT[test]:            otherwise the initial value is n+1.
+    TEXT[implication]: working_public_key_algorithm:  the digital signature
+    TEXT[implication]:            algorithm used to verify the signature of a certificate.  The
+    TEXT[implication]:            working_public_key_algorithm is initialized from the trusted
+    TEXT[implication]:            public key algorithm provided in the trust anchor
+    TEXT[implication]:            information.
+    TEXT[implication]: working_public_key:  the public key used to verify the
+    TEXT[implication]:            signature of a certificate.  The working_public_key is
+    TEXT[implication]:            initialized from the trusted public key provided in the trust
+    TEXT[implication]:            anchor information.
+    TEXT[implication]: working_public_key_parameters:  parameters associated with
+    TEXT[implication]:            the current public key that may be required to verify a
+    TEXT[implication]:            signature (depending upon the algorithm).  The
+    TEXT[implication]:            working_public_key_parameters variable is initialized from
+    TEXT[implication]:            the trusted public key parameters provided in the trust
+    TEXT[implication]:            anchor information.
+    TEXT[implication]: working_issuer_name:  the issuer distinguished name expected
+    TEXT[implication]:            in the next certificate in the chain.  The
+    TEXT[implication]:            working_issuer_name is initialized to the trusted issuer name
+    TEXT[implication]:            provided in the trust anchor information.
+    TEXT[implication]: max_path_length:  this integer is initialized to n, is
+    TEXT[implication]:            decremented for each non-self-issued certificate in the path,
+    TEXT[implication]:            and may be reduced to the value in the path length constraint
+    TEXT[implication]:            field within the basic constraints extension of a CA
+    TEXT[implication]:            certificate.
 
   SECTION: [Basic Certificate Processing](#section-6.1.3)
     TEXT[implication]: The certificate
@@ -472,6 +701,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:               working_public_key_algorithm, the working_public_key, and
     TEXT[test]:               the working_public_key_parameters.
     TEXT[test]: The certificate validity period includes the current time.
+    TEXT[exception]: At the current time, the certificate is not revoked.  This
+    TEXT[exception]:               may be determined by obtaining the appropriate CRL
+    TEXT[exception]:               (Section 6.3), by status information, or by out-of-band
+    TEXT[exception]:               mechanisms.
     TEXT[test]: The certificate issuer name is the working_issuer_name.
     TEXT[test]:            Otherwise, verify that the subject name is within one of the
     TEXT[test]:            permitted_subtrees for X.500 distinguished names, and verify
@@ -483,6 +716,10 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:            verify that each of the alternative names in the
     TEXT[test]:            subjectAltName extension (critical or non-critical) is not
     TEXT[test]:            within any of the excluded_subtrees for that name type.
+    TEXT[test]: If the certificate policies extension is present in the
+    TEXT[test]:            certificate and the valid_policy_tree is not NULL, process
+    TEXT[test]:            the policy information by performing the following steps in
+    TEXT[test]:            order:
     TEXT[implementation,test]: If the certificate policies extension is not present, set the
     TEXT[implementation,test]:            valid_policy_tree to NULL.
     TEXT[implementation,test]: Verify that either explicit_policy is greater than 0 or the
@@ -492,9 +729,31 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[implementation,test]: If a policy mappings extension is present, verify that the
     TEXT[implementation,test]:            special value anyPolicy does not appear as an
     TEXT[implementation,test]:            issuerDomainPolicy or a subjectDomainPolicy.
+    TEXT[test]: If a policy mappings extension is present, then for each
+    TEXT[test]:            issuerDomainPolicy ID-P in the policy mappings extension:
+    TEXT[implication]: Assign the certificate subject name to working_issuer_name.
+    TEXT[implication]: Assign the certificate subjectPublicKey to
+    TEXT[implication]:            working_public_key.
+    TEXT[implication]: If the subjectPublicKeyInfo field of the certificate contains
+    TEXT[implication]:            an algorithm field with non-null parameters, assign the
+    TEXT[implication]:            parameters to the working_public_key_parameters variable.
+    TEXT[implication]:            If the subjectPublicKeyInfo field of the certificate contains
+    TEXT[implication]:            an algorithm field with null parameters or parameters are
+    TEXT[implication]:            omitted, compare the certificate subjectPublicKey algorithm
+    TEXT[implication]:            to the working_public_key_algorithm.  If the certificate
+    TEXT[implication]:            subjectPublicKey algorithm and the
+    TEXT[implication]:            working_public_key_algorithm are different, set the
+    TEXT[implication]:            working_public_key_parameters to null.
+    TEXT[implication]: Assign the certificate subjectPublicKey algorithm to the
+    TEXT[implication]:            working_public_key_algorithm variable.
     TEXT[test]: If a name constraints extension is included in the
     TEXT[test]:            certificate, modify the permitted_subtrees and
     TEXT[test]:            excluded_subtrees state variables as follows:
+    TEXT[test]: If explicit_policy is not 0, decrement explicit_policy by
+    TEXT[test]:               1.
+    TEXT[test]: If policy_mapping is not 0, decrement policy_mapping by 1.
+    TEXT[test]: If inhibit_anyPolicy is not 0, decrement inhibit_anyPolicy
+    TEXT[test]:               by 1.
     TEXT[test]: If requireExplicitPolicy is present and is less than
     TEXT[test]:               explicit_policy, set explicit_policy to the value of
     TEXT[test]:               requireExplicitPolicy.
@@ -519,8 +778,36 @@ SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280
     TEXT[test]:            of pathLenConstraint.
     TEXT[test]: If a key usage extension is present, verify that the
     TEXT[test]:            keyCertSign bit is set.
+    TEXT[test]: Recognize and process any other critical extension present in
+    TEXT[test]:            the certificate.  Process any other recognized non-critical
+    TEXT[test]:            extension present in the certificate that is relevant to path
+    TEXT[test]:            processing.
 
   SECTION: [Wrap-Up Procedure](#section-6.1.5)
+    TEXT[test]: If explicit_policy is not 0, decrement explicit_policy by 1.
+    TEXT[test]: If a policy constraints extension is included in the
+    TEXT[test]:            certificate and requireExplicitPolicy is present and has a
+    TEXT[test]:            value of 0, set the explicit_policy state variable to 0.
+    TEXT[implication]: Assign the certificate subjectPublicKey to
+    TEXT[implication]:            working_public_key.
+    TEXT[implication]: If the subjectPublicKeyInfo field of the certificate contains
+    TEXT[implication]:            an algorithm field with non-null parameters, assign the
+    TEXT[implication]:            parameters to the working_public_key_parameters variable.
+    TEXT[implication]:            If the subjectPublicKeyInfo field of the certificate contains
+    TEXT[implication]:            an algorithm field with null parameters or parameters are
+    TEXT[implication]:            omitted, compare the certificate subjectPublicKey algorithm
+    TEXT[implication]:            to the working_public_key_algorithm.  If the certificate
+    TEXT[implication]:            subjectPublicKey algorithm and the
+    TEXT[implication]:            working_public_key_algorithm are different, set the
+    TEXT[implication]:            working_public_key_parameters to null.
+    TEXT[implication]: Assign the certificate subjectPublicKey algorithm to the
+    TEXT[implication]:            working_public_key_algorithm variable.
+    TEXT[test]: Recognize and process any other critical extension present in
+    TEXT[test]:            the certificate n.  Process any other recognized non-critical
+    TEXT[test]:            extension present in certificate n that is relevant to path
+    TEXT[test]:            processing.
+    TEXT[test]: Calculate the intersection of the valid_policy_tree and the
+    TEXT[test]:            user-initial-policy-set, as follows:
     TEXT[implementation]: If the valid_policy_tree is not NULL and the user-
     TEXT[implementation]:                 initial-policy-set is any-policy, the intersection is
     TEXT[implementation]:                 the entire valid_policy_tree.

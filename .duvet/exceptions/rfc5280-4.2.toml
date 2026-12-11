@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# RFC 5280 4.2: MUSTs that certfuzz will not generate; see the coverage gate in DEVELOPMENT.md.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2"
+quote = '''
+Conforming CAs MUST support key identifiers (Sections 4.2.1.1 and
+4.2.1.2), basic constraints (Section 4.2.1.9), key usage (Section
+4.2.1.3), and certificate policies (Section 4.2.1.4) extensions.
+'''
+reason = "A capability of the CA's issuing software, not an encoding; no certificate shows which extensions the CA could have supported."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2"
+quote = '''
+If
+the CA issues certificates with an empty sequence for the subject
+field, the CA MUST support the subject alternative name extension
+(Section 4.2.1.6).
+'''
+reason = "A capability of the CA's issuing software for empty subjects; the encodable violations are the pki.san labels of 4.2.1.6."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.1"
+quote = '''
+The LDAP URI [RFC4516] MUST
+include a <dn> field containing the distinguished name of the entry
+holding the certificates, MUST include an <attributes> field that
+lists appropriate attribute descriptions for the attributes that hold
+the DER encoded certificates or cross-certificate pairs [RFC4523],
+and SHOULD include a <host> (e.g., <ldap://ldap.example.com/cn=CA,
+dc=example,dc=com?cACertificate;binary,crossCertificatePair;binary>).
+'''
+reason = "Concerns LDAP URI syntax in an access location; certfuzz writes only http URIs in accessLocation."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.1"
+quote = '''
+Conforming applications that support HTTP or FTP for accessing
+certificates MUST be able to accept individual DER encoded
+certificates and SHOULD be able to accept "certs-only" CMS messages.
+'''
+reason = "A duty of applications that fetch certificates over HTTP or FTP; certfuzz generates no fetching targets."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2"
+quote = '''
+The LDAP URI [RFC4516] MUST
+include a <dn> field containing the distinguished name of the entry
+holding the certificates, MUST include an <attributes> field that
+lists appropriate attribute descriptions for the attributes that hold
+the DER encoded certificates or cross-certificate pairs [RFC4523],
+and SHOULD include a <host> (e.g., <ldap://ldap.example.com/cn=CA,
+dc=example,dc=com?cACertificate;binary,crossCertificatePair;binary>).
+'''
+reason = "Concerns LDAP URI syntax in an access location of a subjectInfoAccess; certfuzz writes only http URIs in accessLocation."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2"
+quote = '''
+Conforming applications that support HTTP or FTP for accessing
+certificates MUST be able to accept individual DER encoded
+certificates and SHOULD be able to accept "certs-only" CMS messages.
+'''
+reason = "A duty of applications that fetch certificates over HTTP or FTP; certfuzz generates no fetching targets."

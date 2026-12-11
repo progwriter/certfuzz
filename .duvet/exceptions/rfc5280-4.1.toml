@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# RFC 5280 4.1: MUSTs that certfuzz will not generate; see the coverage gate in DEVELOPMENT.md.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"
+quote = '''
+When the issuer will not be able to maintain status information until
+the notAfter date (including when the notAfter date is
+99991231235959Z), the issuer MUST ensure that no valid certification
+path exists for the certificate after maintenance of status
+'''
+reason = "A CA duty about keeping revocation status until notAfter; no field of a certificate records it."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"
+quote = '''
+then the subject field MUST be populated with a non-empty
+distinguished name matching the contents of the issuer field (Section
+5.1.2.3) in all CRLs issued by the subject CRL issuer.
+'''
+reason = "Concerns the subject field of CRLs a CRL issuer produces; certfuzz does not generate CRLs."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"
+quote = '''
+Where it is non-empty, the subject field MUST contain an X.500
+distinguished name (DN).
+'''
+reason = "The Name type has the RDNSequence alternative only, so a non-empty subject that is not an X.500 DN has no encoding to generate."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"
+quote = '''
+(b)  When the subject of the certificate is a CRL issuer, the
+subject field MUST be encoded in the same way as it is
+encoded in the issuer field (Section 5.1.2.3) in all CRLs
+issued by the subject CRL issuer.
+'''
+reason = "Concerns the subject field of a CRL issuer's certificate against the CRLs it issues; certfuzz does not generate CRLs."

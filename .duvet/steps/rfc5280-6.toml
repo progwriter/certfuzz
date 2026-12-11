@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The steps of the basic path validation of RFC 5280 6.1.2 to 6.1.5 that carry
+# no BCP 14 keyword. 6.1 requires an implementation to be functionally
+# equivalent to the algorithm, so each step path validation performs is a MUST
+# of the coverage gate (coverage.toml, the only config that loads this file).
+# Every step has a test, an implication of one, an exception or a todo. Not
+# listed: the examples and figures, the sub-steps of 6.1.3 (d), 6.1.4 (b),
+# (g) and 6.1.5 (g), which their headings cover, and the outputs of 6.1.6.
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+excluded_subtrees:  a set of root names for each name type (e.g., X.500 distinguished names, email addresses, or IP addresses) defining a set of subtrees within which no subject name in subsequent certificates in the certification path may fall.  This variable includes a set for each name type, and the initial value is initial-excluded-subtrees.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+The initial value of the valid_policy_tree is a single node with valid_policy anyPolicy, an empty qualifier_set, and an expected_policy_set with the single value anyPolicy.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+If initial-explicit-policy is set, then the initial value is 0, otherwise the initial value is n+1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+If initial-any-policy- inhibit is set, then the initial value is 0, otherwise the initial value is n+1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+If initial-policy- mapping-inhibit is set, then the initial value is 0, otherwise the initial value is n+1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+working_public_key_algorithm:  the digital signature algorithm used to verify the signature of a certificate.  The working_public_key_algorithm is initialized from the trusted public key algorithm provided in the trust anchor information.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+working_public_key:  the public key used to verify the signature of a certificate.  The working_public_key is initialized from the trusted public key provided in the trust anchor information.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+working_public_key_parameters:  parameters associated with the current public key that may be required to verify a signature (depending upon the algorithm).  The working_public_key_parameters variable is initialized from the trusted public key parameters provided in the trust anchor information.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+working_issuer_name:  the issuer distinguished name expected in the next certificate in the chain.  The working_issuer_name is initialized to the trusted issuer name provided in the trust anchor information.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2"
+level = "MUST"
+quote = '''
+max_path_length:  this integer is initialized to n, is decremented for each non-self-issued certificate in the path, and may be reduced to the value in the path length constraint field within the basic constraints extension of a CA certificate.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+The signature on the certificate can be verified using
+working_public_key_algorithm, the working_public_key, and
+the working_public_key_parameters.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+The certificate validity period includes the current time.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+The certificate issuer name is the working_issuer_name.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+Otherwise, verify that the subject name is within one of
+the permitted_subtrees for X.500 distinguished names, and verify
+that each of the alternative names in the subjectAltName
+extension (critical or non-critical) is within one of the
+permitted_subtrees for that name type.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+Otherwise, verify that the subject name is not within any of
+the excluded_subtrees for X.500 distinguished names, and
+verify that each of the alternative names in the
+subjectAltName extension (critical or non-critical) is not
+within any of the excluded_subtrees for that name type.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+If the certificate policies extension is not present, set the
+valid_policy_tree to NULL.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+Verify that either explicit_policy is greater than 0 or the
+valid_policy_tree is not equal to NULL;
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+At the current time, the certificate is not revoked.  This may be determined by obtaining the appropriate CRL (Section 6.3), by status information, or by out-of-band mechanisms.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"
+level = "MUST"
+quote = '''
+If the certificate policies extension is present in the certificate and the valid_policy_tree is not NULL, process the policy information by performing the following steps in order:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If a policy mappings extension is present, verify that the
+special value anyPolicy does not appear as an
+issuerDomainPolicy or a subjectDomainPolicy.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If a name constraints extension is included in the
+certificate, modify the permitted_subtrees and
+excluded_subtrees state variables as follows:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If requireExplicitPolicy is present and is less than
+explicit_policy, set explicit_policy to the value of
+requireExplicitPolicy.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If inhibitPolicyMapping is present and is less than
+policy_mapping, set policy_mapping to the value of
+inhibitPolicyMapping.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If the inhibitAnyPolicy extension is included in the
+certificate and is less than inhibit_anyPolicy, set
+inhibit_anyPolicy to the value of inhibitAnyPolicy.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If certificate i is a version 3 certificate, verify that the
+basicConstraints extension is present and that cA is set to
+TRUE.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If the certificate was not self-issued, verify that
+max_path_length is greater than zero and decrement
+max_path_length by 1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If pathLenConstraint is present in the certificate and is
+less than max_path_length, set max_path_length to the value
+of pathLenConstraint.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If a key usage extension is present, verify that the
+keyCertSign bit is set.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If a policy mappings extension is present, then for each issuerDomainPolicy ID-P in the policy mappings extension:
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+Assign the certificate subject name to working_issuer_name.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+Assign the certificate subjectPublicKey to working_public_key.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If the subjectPublicKeyInfo field of the certificate contains an algorithm field with non-null parameters, assign the parameters to the working_public_key_parameters variable. If the subjectPublicKeyInfo field of the certificate contains an algorithm field with null parameters or parameters are omitted, compare the certificate subjectPublicKey algorithm to the working_public_key_algorithm.  If the certificate subjectPublicKey algorithm and the working_public_key_algorithm are different, set the working_public_key_parameters to null.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+Assign the certificate subjectPublicKey algorithm to the working_public_key_algorithm variable.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If explicit_policy is not 0, decrement explicit_policy by 1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If policy_mapping is not 0, decrement policy_mapping by 1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+If inhibit_anyPolicy is not 0, decrement inhibit_anyPolicy by 1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"
+level = "MUST"
+quote = '''
+Recognize and process any other critical extension present in the certificate.  Process any other recognized non-critical extension present in the certificate that is relevant to path processing.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+If either (1) the value of explicit_policy variable is greater than
+zero or (2) the valid_policy_tree is not NULL, then path processing
+has succeeded.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+If explicit_policy is not 0, decrement explicit_policy by 1.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+If a policy constraints extension is included in the certificate and requireExplicitPolicy is present and has a value of 0, set the explicit_policy state variable to 0.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+Assign the certificate subjectPublicKey to working_public_key.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+If the subjectPublicKeyInfo field of the certificate contains an algorithm field with non-null parameters, assign the parameters to the working_public_key_parameters variable. If the subjectPublicKeyInfo field of the certificate contains an algorithm field with null parameters or parameters are omitted, compare the certificate subjectPublicKey algorithm to the working_public_key_algorithm.  If the certificate subjectPublicKey algorithm and the working_public_key_algorithm are different, set the working_public_key_parameters to null.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+Assign the certificate subjectPublicKey algorithm to the working_public_key_algorithm variable.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+Recognize and process any other critical extension present in the certificate n.  Process any other recognized non-critical extension present in certificate n that is relevant to path processing.
+'''
+
+[[spec]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5"
+level = "MUST"
+quote = '''
+Calculate the intersection of the valid_policy_tree and the user-initial-policy-set, as follows:
+'''

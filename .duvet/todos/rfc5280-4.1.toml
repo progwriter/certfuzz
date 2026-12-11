@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# RFC 5280 4.1: MUSTs that certfuzz plans to generate; see the coverage gate in DEVELOPMENT.md.
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"
+quote = '''
+It MUST be unique for each certificate issued by a
+given CA (i.e., the issuer name and serial number identify a unique
+certificate).
+'''
+reason = "No case gives two certificates of one issuer the same serial number; a decoy or cross-sign edge that repeats the serial of another certificate of its issuer generates this."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"
+quote = '''
+However, conforming implementations MUST be
+prepared to receive certificates with issuer names containing the set
+of attribute types defined below.
+'''
+reason = "Names are drawn from ATTRIBUTES (generate.rs), which lacks dnQualifier, surname, givenName, initials, generationQualifier and title; drawing them into issuer names generates this."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"
+quote = '''
+Implementations of this specification MUST
+be prepared to receive the following standard attribute types in
+issuer and subject (Section 4.1.2.6) names:
+'''
+reason = "The attribute draw covers country, organization, organizationalUnit, state, common name and serialNumber of the MUST list but not dnQualifier; adding it to ATTRIBUTES in generate.rs generates this."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"
+quote = '''
+Implementations of this specification MUST be
+prepared to receive subject names containing the attribute types
+required for the issuer field.
+'''
+reason = "Subject names are drawn from the same ATTRIBUTES as issuer names, which lack dnQualifier; adding it generates this, together with the issuer name draw."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"
+quote = '''
+(a)  When the subject of the certificate is a CA, the subject
+field MUST be encoded in the same way as it is encoded in the
+issuer field (Section 4.1.2.4) in all certificates issued by
+the subject CA.
+'''
+reason = "A chain edge whose CA subject is encoded with another string type than the issuer field of the certificates it issues (PrintableString against UTF8String) is not generated; validators that compare names bytewise and by RFC 5280 7.1 would differ."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"
+quote = '''
+Thus, if the subject CA encodes attributes
+in the issuer fields of certificates that it issues using the
+TeletexString, BMPString, or UniversalString encodings, then
+the subject field of certificates issued to that CA MUST use
+the same encoding.
+'''
+reason = "A chain edge whose CA subject uses another string type than the TeletexString, BMPString or UniversalString of its issuer field is not generated; it needs the same name re-encoding as 4.1.2.6 (a)."

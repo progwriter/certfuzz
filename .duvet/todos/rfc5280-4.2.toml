@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# RFC 5280 4.2: MUSTs that certfuzz plans to generate; see the coverage gate in DEVELOPMENT.md.
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.1"
+quote = '''
+Where the information is available via HTTP or FTP, accessLocation
+MUST be a uniformResourceIdentifier and the URI MUST point to either
+a single DER encoded certificate as specified in [RFC2585] or a
+collection of certificates in a BER or DER encoded "certs-only" CMS
+message as specified in [RFC2797].
+'''
+reason = "The access locations certfuzz writes are URIs, so the first half (accessLocation a uniformResourceIdentifier for an HTTP or FTP service) is never broken; an HTTP access method with another GeneralName type as location generates it. Nothing is served at the URIs."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2"
+quote = '''
+Where the information is available via HTTP or FTP, accessLocation
+MUST be a uniformResourceIdentifier and the URI MUST point to either
+a single DER encoded certificate as specified in [RFC2585] or a
+collection of certificates in a BER or DER encoded "certs-only" CMS
+message as specified in [RFC2797].
+'''
+reason = "The access locations certfuzz writes are URIs, so the first half (accessLocation a uniformResourceIdentifier for an HTTP or FTP service) is never broken; an HTTP access method with another GeneralName type as location generates it. Nothing is served at the URIs."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2"
+quote = '''
+Where the timestamping services are available via HTTP or
+FTP, accessLocation MUST be a uniformResourceIdentifier.
+'''
+reason = "aia.rs builds id-ad-timeStamping descriptions with a URI location only; one with another GeneralName type for an HTTP or FTP service generates this."
+
+[[todo]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2"
+quote = '''
+Where the
+timestamping services are available via electronic mail,
+accessLocation MUST be an rfc822Name.
+'''
+reason = "aia.rs builds id-ad-timeStamping descriptions with a URI location only; one with an email service and a location that is not an rfc822Name generates this."

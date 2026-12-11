@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# RFC 5280 4.2.1: MUSTs that certfuzz will not generate; see the coverage gate in DEVELOPMENT.md.
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"
+quote = '''
+Conforming CAs MUST NOT encode explicitText as VisibleString or
+BMPString.
+'''
+reason = "Replaced by RFC 6818 section 3, which makes IA5String the type CAs must not use and accepts VisibleString and BMPString; certfuzz follows 6818 (pki.certificate-policies.explicit-text-type) and generates both."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"
+quote = '''
+Because the subject alternative name is considered to be definitively
+bound to the public key, all parts of the subject alternative name
+MUST be verified by the CA.
+'''
+reason = "A CA vetting duty (verifying every part of the subjectAltName); no certificate shows what the CA checked."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"
+quote = '''
+When the subjectAltName extension contains an iPAddress, the address
+MUST be stored in the octet string in "network byte order", as
+specified in [RFC791].
+'''
+reason = "A byte-reversed address has a valid length and is another address; no encoding marks it as wrong. The wrong lengths are pki.san.ip-bad-length."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"
+quote = '''
+Restrictions of the form x400Address MUST
+be applied to any names of type x400Address in the subjectAltName
+extension.
+'''
+reason = "certfuzz generates no x400Address name constraints; the same section says CAs should not impose them, and the name form is obsolete."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11"
+quote = '''
+Applications that support the
+inhibitPolicyMapping field MUST also implement support for the
+policyMappings extension.
+'''
+reason = "A coupling of the verifier's features, not a property of a certificate; certfuzz sees it only as the answer to the pki.chain.policy-mapping-inhibited case, which tests 4.2.1.11."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11"
+quote = '''
+If the policyConstraints extension is
+marked as critical and the inhibitPolicyMapping field is present,
+applications that do not implement support for the
+inhibitPolicyMapping field MUST reject the certificate.
+'''
+reason = "Concerns a verifier that lacks inhibitPolicyMapping support; the cases with that field are the tests of 4.2.1.11 and show how each verifier answers."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"
+quote = '''
+Object
+identifiers used to identify key purposes MUST be assigned in
+accordance with IANA or ITU-T Recommendation X.660 [X.660].
+'''
+reason = "A rule for the registries that assign OIDs (IANA, X.660); a certificate cannot show that an OID was assigned properly."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"
+quote = '''
+If the certificate issuer is not the CRL
+issuer, then the cRLIssuer field MUST be present and contain the Name
+of the CRL issuer.
+'''
+reason = "Needs the identity of a CRL issuer that is not the certificate issuer, and CRLs; certfuzz generates neither."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"
+quote = '''
+If the DistributionPointName contains a general name of type URI, the
+following semantics MUST be assumed: the URI is a pointer to the
+current CRL for the associated reasons and will be issued by the
+associated cRLIssuer.
+'''
+reason = "Semantics of a distribution point URI for the CRL it points to; certfuzz generates no CRLs."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"
+quote = '''
+When the HTTP or FTP URI scheme is used, the
+URI MUST point to a single DER encoded CRL as specified in
+[RFC2585].
+'''
+reason = "Concerns the content behind the URI, a DER CRL; certfuzz serves nothing at the URIs it writes."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"
+quote = '''
+When the LDAP URI scheme [RFC4516] is
+used, the URI MUST include a <dn> field containing the distinguished
+name of the entry holding the CRL, MUST include a single <attrdesc>
+that contains an appropriate attribute description for the attribute
+that holds the CRL [RFC4523], and SHOULD include a <host>
+(e.g., <ldap://ldap.example.com/cn=example%20CA,dc=example,dc=com?
+certificateRevocationList;binary>).
+'''
+reason = "Concerns LDAP URI syntax and the directory entry it points to; certfuzz writes no LDAP URIs."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"
+quote = '''
+If the DistributionPoint omits the reasons field, the CRL MUST
+include revocation information for all reasons.
+'''
+reason = "Concerns the content of the CRL a distribution point without reasons points to; certfuzz generates no CRLs."
+
+[[exception]]
+target = "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"
+quote = '''
+The encoding of the name in the cRLIssuer field MUST be
+exactly the same as the encoding in issuer field of the CRL.
+'''
+reason = "Compares the cRLIssuer encoding with the issuer field of a CRL; certfuzz generates no CRLs."
