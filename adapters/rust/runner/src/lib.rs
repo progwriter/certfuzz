@@ -17,7 +17,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use certfuzz::diff::{Differential, Driver, Group, GroupKey, Kind, Report, Requirement};
+use certfuzz::diff::{Differential, Driver, Group, GroupKey, Kind, Matrix, Report, Requirement};
 use certfuzz::driver::InProcess;
 use certfuzz::driver::{MemoryLimit, Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
@@ -580,18 +580,22 @@ pub struct Options {
     /// Report the batches and the time per request of every target on
     /// stderr.
     pub stats: bool,
+    /// Write the results matrix of the parse and verify run as JSON to this
+    /// file ([`write_matrix`]).
+    pub matrix: Option<PathBuf>,
 }
 
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
-[--request-timeout SECS] [--memory-mib MIB] [--stats]
+[--request-timeout SECS] [--memory-mib MIB] [--stats] [--matrix FILE]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
 <lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
 flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
-limit of a C worker and the -Xmx of a JVM worker, 0 for none.
+limit of a C worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of a parse and
+verify run (a count per violation, target and operation, with flags) as JSON.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 rfc5280;policy-critical=off draws no critical certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy
 in conforming certificates (a CA then has no policy controls), so that a target without policy processing (webpki) still
@@ -620,6 +624,7 @@ impl Default for Options {
             request_timeout_secs: 5,
             memory_mib: 1024,
             stats: false,
+            matrix: None,
         }
     }
 }
@@ -657,6 +662,7 @@ impl Options {
                 "--list-targets" => options.list_targets = true,
                 "--replay" => options.replay = Some(PathBuf::from(value("--replay")?)),
                 "--der-out" => options.der_out = Some(PathBuf::from(value("--der-out")?)),
+                "--matrix" => options.matrix = Some(PathBuf::from(value("--matrix")?)),
                 "--targets" => {
                     let list = value("--targets")?;
                     options.targets = list.split(',').map(str::to_owned).collect();
@@ -779,17 +785,79 @@ pub fn run(options: &Options) -> Result<(Vec<String>, Report, Unreproduced), Str
 pub fn run_measured(
     options: &Options,
 ) -> Result<(Vec<String>, Report, Unreproduced, Stats), String> {
+    let run = run_with_matrix(options)?;
+    Ok((run.names, run.report, run.unreproduced, run.stats))
+}
+
+/// What [`run_with_matrix`] returns.
+pub struct MatrixRun {
+    /// The target names.
+    pub names: Vec<String>,
+    /// The report.
+    pub report: Report,
+    /// The panics that no replay reproduced (see [`render_unreproduced`]).
+    pub unreproduced: Unreproduced,
+    /// The batches and times of the targets.
+    pub stats: Stats,
+    /// The results matrix, if [`Options::matrix`] asked for one.
+    pub matrix: Option<Matrix>,
+}
+
+/// Like [`run_measured`], and returns the results [`Matrix`] of the run if
+/// [`Options::matrix`] asks for one.
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_with_matrix(options: &Options) -> Result<MatrixRun, String> {
     let unreproduced = Unreproduced::default();
     let stats = Stats::default();
     if let Some(path) = &options.replay {
-        let (names, report) = replay(path, options, &unreproduced, &stats)?;
-        return Ok((names, report, unreproduced, stats));
+        let (names, report, matrix) = replay(path, options, &unreproduced, &stats)?;
+        return Ok(MatrixRun {
+            names,
+            report,
+            unreproduced,
+            stats,
+            matrix,
+        });
     }
     let profile = options.profile()?;
     let mut differential = differential_for(options, &unreproduced, &stats)?;
     let pool = KeyPool::new(options.seed);
-    let report = differential.run_profile(profile.as_ref(), &pool, options.seed, options.cases);
-    Ok((differential.names(), report, unreproduced, stats))
+    let mut matrix = options
+        .matrix
+        .is_some()
+        .then(|| Matrix::new(&profile.config(), options.seed, &differential.handshakes()));
+    let report = differential.run_profile_observed(
+        profile.as_ref(),
+        &pool,
+        options.seed,
+        options.cases,
+        |number, case, result| {
+            if let Some(matrix) = &mut matrix {
+                matrix.add(number, case, result);
+            }
+        },
+    );
+    Ok(MatrixRun {
+        names: differential.names(),
+        report,
+        unreproduced,
+        stats,
+        matrix,
+    })
+}
+
+/// Writes `matrix` as JSON to `path`.
+///
+/// # Errors
+///
+/// The message of the failed serialization or file operation.
+pub fn write_matrix(path: &Path, matrix: &Matrix) -> Result<(), String> {
+    let mut text = serde_json::to_string_pretty(matrix).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The case of the replay file `path`, as [`export`] writes it, through the
@@ -799,7 +867,7 @@ fn replay(
     options: &Options,
     unreproduced: &Unreproduced,
     stats: &Stats,
-) -> Result<(Vec<String>, Report), String> {
+) -> Result<(Vec<String>, Report, Option<Matrix>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (profile, pool_seed, choices) = read_replay(&text)?;
     let profile = profile_from_config(&profile).map_err(|e| e.to_string())?;
@@ -810,8 +878,14 @@ fn replay(
         .map_err(|stop| format!("the replay does not generate a case: {stop:?}"))?;
     let mut differential = differential_for(options, unreproduced, stats)?;
     let mut report = Report::new(&differential.names());
-    report.add(&differential.run_case(&pool, &case));
-    Ok((differential.names(), report))
+    let result = differential.run_case(&pool, &case);
+    report.add(&result);
+    let matrix = options.matrix.is_some().then(|| {
+        let mut matrix = Matrix::new(&case.profile, pool_seed, &differential.handshakes());
+        matrix.add(0, &case, &result);
+        matrix
+    });
+    Ok((differential.names(), report, matrix))
 }
 
 /// The profile configuration, the pool seed and the choices of a replay

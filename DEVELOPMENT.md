@@ -104,6 +104,8 @@ $R --replay OUT/007.replay                                                     #
 - `--targets`: `rust` (default), `c`, `java`, `all`, or target names.
 - `--seed N --cases N`: case `i` uses seed `N + i`, so keep the seeds of separate runs at least `--cases` apart.
 - `--der-out DIR` writes the DER and a replay file for each group's example.
+- `--matrix FILE` writes the parse and verify results matrix as JSON (needs the `serde` feature of `certfuzz`, which the
+  runner enables).
 
 [adapters/rust/README.md](adapters/rust/README.md) lists every option and describes the path classifier. The wire
 protocol is [spec/adapter-protocol.md](spec/adapter-protocol.md), and [docs/traceability.md](docs/traceability.md)

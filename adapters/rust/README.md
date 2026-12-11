@@ -47,6 +47,15 @@ Options:
   target on stderr, and for a JVM worker how many of its rejects an unchecked exception made.
 - `--der-out DIR` writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each
   example; `--replay FILE` runs one. An unknown flag prints the usage.
+- `--matrix FILE` writes the results matrix of a parse and verify run (not the path profiles) as JSON: for every
+  violation row of `certfuzz::pki::violations()` and a `conforming` row, per target and operation (a `+received-tbs`
+  sibling is a column of its own), the count of accepts, rejects per class, excused rejects (a target that does not
+  process policy extensions refusing a critical one), gated, unsupported, crashes, timeouts, resource kills,
+  violations and not-run requests, the same for the cases where no other label could be the cause (`alone`), the flags
+  `accepts-must-reject`, `rejects-benign` and `split`, and the lowest case number that raised one. Case number n is the
+  case of seed `--seed` + n: the same `--seed` and a `--cases` above n make it again. The flags are advisory and do not
+  change the exit status; the same verdicts write the same bytes (timeouts and resource kills depend on the host).
+  Presentation is left to a tool that reads the JSON (`docs/how-it-works.md` has the layout).
 
 After the groups it lists the panics that a replay did not reproduce (a batch that panicked while its requests one at
 a time did not, or a factory that panicked during the replay); the report counts those batches as returned. Its

@@ -25,7 +25,13 @@ certfuzz = { path = "../../../crates/certfuzz", default-features = false, featur
     "dsa",
     "weak-crypto",
     "driver-subprocess",
+    "serde",
 ] }
+# Writes the results matrix of `certfuzz::diff` as JSON (`--matrix`). The
+# matrix types serialize with the `serde` feature of certfuzz above; this is
+# the only writer, and a hand-written one would be a JSON encoder to keep
+# right.
+serde_json = "1"
 
 [dev-dependencies]
 # `SeedableRng`, to seed the generator of the odd-sized RSA keys that the

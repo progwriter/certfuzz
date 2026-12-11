@@ -5,9 +5,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use certfuzz_rust::{
-    Options, Stats, USAGE, Unreproduced, describe, differential_for, export, export_path, plan,
-    render, render_path, render_path_stats, render_stats, render_unreproduced, run_measured,
-    run_path, wants_path,
+    MatrixRun, Options, Stats, USAGE, Unreproduced, describe, differential_for, export,
+    export_path, plan, render, render_path, render_path_stats, render_stats, render_unreproduced,
+    run_path, run_with_matrix, wants_path, write_matrix,
 };
 
 fn main() -> ExitCode {
@@ -41,6 +41,12 @@ fn main() -> ExitCode {
     }
     let start = Instant::now();
     match wants_path(&options) {
+        Ok(true) if options.matrix.is_some() => {
+            eprintln!(
+                "certfuzz-rust: --matrix is for the parse and verify profiles, not the path ones"
+            );
+            return ExitCode::FAILURE;
+        }
         Ok(true) => return main_path(&options, start),
         Ok(false) => {}
         Err(message) => {
@@ -48,13 +54,26 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    match run_measured(&options) {
-        Ok((_, report, unreproduced, stats)) => {
+    match run_with_matrix(&options) {
+        Ok(MatrixRun {
+            report,
+            unreproduced,
+            stats,
+            matrix,
+            ..
+        }) => {
             if options.stats {
                 eprint!("{}", render_stats(&stats, start.elapsed(), report.cases));
             }
             print!("{}", render(&options, &report, options.show_choices));
             print!("{}", render_unreproduced(&unreproduced));
+            if let (Some(path), Some(matrix)) = (&options.matrix, &matrix) {
+                if let Err(message) = write_matrix(path, matrix) {
+                    eprintln!("certfuzz-rust: {message}");
+                    return ExitCode::FAILURE;
+                }
+                eprintln!("certfuzz-rust: wrote the matrix to {}", path.display());
+            }
             if let Some(dir) = &options.der_out {
                 let written = match export(dir, &report) {
                     Ok(count) => count,

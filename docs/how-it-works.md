@@ -146,6 +146,33 @@ a chain got (a deviation by its id, an entry, a defect or an extra by the id of 
 specification asks for (a rule that binds only the issuer is left to the target); `diff` compares them with what targets
 did.
 
+## The results matrix
+
+`diff::Matrix` counts, per violation row (`pki::violations()` plus `conforming`, the cases with no label), target and
+operation (parse and verify; a `+received-tbs` sibling is a column of its own), what the targets did: `accept`,
+`reject` per class, `excused`, `gated` (the target did not declare what the case needs, never a verdict),
+`unsupported`, `crash`, `timeout`, `resource`, `violation` and `not_run`. A case counts in the row of each label it
+carries and of the violation it applied. `alone` repeats the counts for the cases whose other labels all expect an
+accept of that target. The expectation of a row is resolved per target: `Either(Some(f))` is a reject for a target that
+declares `f`. A reject of a case whose bytes mark a policy extension critical by a target that does not declare
+`PolicyExtensions` is `excused`, as the differential excuses it (RFC 5280 4.2): it is counted apart from the rejects,
+is never `rejects-benign` and takes no part in a `split`; accepts are judged by the rows as usual.
+
+Flags, advisory: `accepts-must-reject` (an accept where the row expects a reject, even if every target accepts, which
+no group report shows), `rejects-benign` (an alone reject where the row expects an accept, and any reject of a
+`conforming` case) and `split` (accepts and rejects among targets on alone cases of an `Either` row). `example_case`
+is the lowest case number that raised a flag: the offset of the case's seed from the seed of the run, so the same seed
+and a case count above it make the case again.
+
+With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --matrix FILE` writes: `format` (1),
+`certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
+`level`, `party`, `clause`, `expect` per operation as `verdict` and `feature`, `cases`, `cells` sorted by target and
+operation). A cell has `target`, `op`, `expected` (the row's verdict for that target), `counts`, `alone` (`accept`, a
+`reject` object per class, `excused`, `gated`, `unsupported`, `crash`, `timeout`, `resource`, `violation`, `not_run`),
+`flags` and `example_case`. Values are counts and kebab-case strings, with no floats, times or paths, so the same
+verdicts write the same bytes. The `quote` of a row and the count of report groups per cell come with the rows' quotes
+and the path matrix. Tables and pages are made by a tool that reads the file.
+
 ## Targets that do not process policies
 
 RFC 5280 4.2 has a validator refuse a certificate with a critical extension it does not recognise. A target that
