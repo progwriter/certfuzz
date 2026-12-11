@@ -9,6 +9,7 @@ mod annotations;
 mod c_adapters;
 mod c_libs;
 mod ci;
+mod coverage;
 mod duvet;
 mod fetch;
 mod java_adapters;

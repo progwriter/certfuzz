@@ -235,12 +235,14 @@ fn normalise(path: &str) -> Option<String> {
 }
 
 /// Whether `target` (a `//=` target or a snapshot `SPECIFICATION:` value)
-/// names a free specification: an `https://www.rfc-editor.org/` URL or a
-/// file in `pinned`, however the path is spelled.
+/// names a free specification: a file in `pinned`, however the path is
+/// spelled, or an `https://www.rfc-editor.org/` URL of an RFC whose text is
+/// pinned (`www.rfc-editor.org/rfc/rfcN.txt`), since Duvet would download any
+/// other.
 pub fn is_free_target(target: &str, pinned: &[String]) -> bool {
     let path = target.split('#').next().unwrap_or_default();
-    if path.starts_with(FREE_URL) {
-        return true;
+    if let Some(rest) = path.strip_prefix(FREE_URL) {
+        return pinned.contains(&format!("{SPECS_DIR}/www.rfc-editor.org/{rest}.txt"));
     }
     !path.starts_with('/') && normalise(path).is_some_and(|p| pinned.contains(&p))
 }
@@ -377,12 +379,16 @@ mod tests {
 
     const ITU: &str = ".duvet/specifications/itu/x690.md#8-3-2";
     const STD: &str = "https://www.rfc-editor.org/rfc/rfc5280#section-4.1";
+    const RFC_5280_TEXT: &str = ".duvet/specifications/www.rfc-editor.org/rfc/rfc5280.txt";
 
     fn scan(text: &str) -> (Vec<Annotation>, Vec<String>) {
         let (found, mut problems) = scan_text("a.rs", text);
         problems.extend(target_problems(
             &found,
-            &[".duvet/specifications/cabforum/BR.md".to_owned()],
+            &[
+                ".duvet/specifications/cabforum/BR.md".to_owned(),
+                RFC_5280_TEXT.to_owned(),
+            ],
         ));
         (found, problems)
     }
@@ -512,6 +518,29 @@ mod tests {
         ] {
             let p = problems(&format!("//= {target}\n//# quoted\n"));
             assert!(p.is_empty(), "{target}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn an_rfc_url_needs_its_text_pinned() {
+        let only_br = [".duvet/specifications/cabforum/BR.md".to_owned()];
+        let pinned = [RFC_5280_TEXT.to_owned()];
+        for (target, ok) in [
+            (STD, true),
+            ("https://www.rfc-editor.org/rfc/rfc5280", true),
+            (
+                "https://www.rfc-editor.org/rfc/rfc5280.txt#section-4.1",
+                false,
+            ),
+            (
+                "https://www.rfc-editor.org/rfc/rfc3279#section-2.2.2",
+                false,
+            ),
+            ("https://www.rfc-editor.org/rfc/rfc5280/../rfc3279#x", false),
+            ("https://www.rfc-editor.org/info/rfc5280", false),
+        ] {
+            assert_eq!(is_free_target(target, &pinned), ok, "{target}");
+            assert!(!is_free_target(target, &only_br), "{target}");
         }
     }
 

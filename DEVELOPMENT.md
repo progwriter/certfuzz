@@ -40,7 +40,8 @@ cargo xtask adapters      # fmt, clippy, tests and deny for adapters/rust
 cargo xtask check-layers  # module and crate dependency rules
 cargo xtask release-check # SPDX headers; forbidden patterns from a local .release-check-patterns file
 cargo xtask duvet         # Duvet annotations against the pinned texts and the snapshot (--update rewrites it);
-                          # every label has a clause test and a row of the violation table
+                          # every label has a clause test and a row of the violation table; every MUST of
+                          # RFC 5280 4.1, 4.2 and 6.1 is tested, cited, implied, an exception or a todo
 cargo xtask fetch-specs   # download the ITU-T X.680 and X.690 texts, which cannot be redistributed
 cargo xtask               # list every subcommand
 ```
@@ -51,6 +52,23 @@ Warm, `ci` takes under a minute and `ci --full` a few minutes. A unit test that 
 
 After an intended change to generation, re-bless the parity golden file and commit it:
 `cargo test -p certfuzz --all-features --test parity -- --ignored bless`.
+
+## The MUST coverage gate
+
+`cargo xtask duvet` fails when a MUST of RFC 5280 4.1, 4.2 or 6.1 has no test, citation, implication, exception or todo,
+and prints, per section, how many MUSTs are tested, implied, exceptions, todos and uncovered. SHOULDs and BR 7.1 are
+printed after them and never fail it. An exception or todo must quote the whole requirement and must not overlap one
+that a test covers. When your change adds a requirement to this set (a new `Violation`, a new step
+of 6.1), or the gate names an uncovered MUST:
+
+1. If a test exercises it, quote it there with `//= <spec>#<section>`, `//= type=test` and the `//#` lines.
+2. Otherwise add an entry to `.duvet/exceptions/` if certfuzz will not generate it, or to `.duvet/todos/` if it could,
+   in the file of its section, with the whole requirement as the `quote` and a `reason` specific to it. A todo's reason
+   says what would generate the violation; delete the todo in the change that does.
+3. Run `cargo xtask duvet --update` and commit the snapshot with the change.
+
+[docs/traceability.md](docs/traceability.md) describes the configuration (`.duvet/coverage.toml`, `.duvet/steps/`) and
+the entry format.
 
 ## C and Java targets
 

@@ -14,6 +14,12 @@
 //! text; the same is checked again after the run, so `--update` cannot
 //! commit such text.
 //!
+//! The coverage gate ([`coverage`]) runs Duvet a third time with
+//! `.duvet/coverage.toml`, which lists RFC 5280 and the BR as specifications
+//! so that the JSON report has every requirement, and fails when a MUST of
+//! RFC 5280 4.1, 4.2 or 6.1 has no test, citation, implication, exception or
+//! todo. The exception and todo files are checked without Duvet.
+//!
 //! ITU-T annotations (`//~` and `//%` lines, read only by `.duvet/itu.toml`)
 //! are checked in a second run against the untracked texts that
 //! `cargo xtask fetch-specs` produces; that run has no snapshot, so nothing
@@ -21,7 +27,8 @@
 //!
 //! Duvet reuses whatever it finds in `.duvet/requirements/` for
 //! specifications that are no longer configured, which changes the snapshot,
-//! so that directory is removed before every run.
+//! so that directory is removed before every run, and after the coverage run,
+//! which extracts the requirements of RFC 5280 and the BR into it.
 //!
 //! Duvet itself turns on the same check whenever the `CI` environment
 //! variable is set and a snapshot is configured. This module does not rely
@@ -33,7 +40,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{Outcome, annotations, fetch, labels, specs};
+use crate::{Outcome, annotations, coverage, fetch, labels, specs};
 
 /// The Duvet release this gate is written and tested against. Duvet has no
 /// `--version`; [`installed_version`] finds it through `cargo install`.
@@ -41,6 +48,9 @@ const DUVET_VERSION: &str = "0.4.3";
 
 const CONFIG: &str = ".duvet/config.toml";
 const ITU_CONFIG: &str = ".duvet/itu.toml";
+const COVERAGE_CONFIG: &str = ".duvet/coverage.toml";
+/// Where the coverage run writes its JSON, relative to the workspace root.
+const COVERAGE_JSON: &str = "target/duvet-coverage.json";
 const SUMS: &str = ".duvet/specifications/SHA256SUMS";
 const SNAPSHOT: &str = ".duvet/snapshot.txt";
 const REQUIREMENTS: &str = ".duvet/requirements";
@@ -53,6 +63,14 @@ fn report_args(config: &str, ci: bool) -> Vec<String> {
         config.to_owned(),
         format!("--ci={ci}"),
     ]
+}
+
+/// Arguments of the `duvet report` run of the coverage gate: JSON only (the
+/// config has neither snapshot nor HTML).
+fn coverage_args() -> Vec<String> {
+    let mut args = report_args(COVERAGE_CONFIG, false);
+    args.extend(["--json".to_owned(), COVERAGE_JSON.to_owned()]);
+    args
 }
 
 fn installed() -> bool {
@@ -160,6 +178,40 @@ fn check_snapshot_has_no_itu_text(root: &Path) -> Result<(), String> {
     }
 }
 
+/// Runs the coverage report and fails when a MUST of the gated sections of
+/// RFC 5280 is uncovered; prints the counts.
+fn coverage_gate(dir: &Path) -> Result<(), String> {
+    let json = dir.join(COVERAGE_JSON);
+    if let Some(parent) = json.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    // A stale file would pass the gate when this run fails to write one.
+    match fs::remove_file(&json) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", json.display())),
+    }
+    clear_requirements(dir)?;
+    let out = Command::new("duvet")
+        .args(coverage_args())
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("failed to run duvet {DUVET_VERSION}: {e}"))?;
+    clear_requirements(dir)?;
+    if !out.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&out.stdout));
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        return Err(format!(
+            "duvet {DUVET_VERSION} report ({COVERAGE_CONFIG}) failed ({})",
+            out.status
+        ));
+    }
+    let text = fs::read_to_string(&json).map_err(|e| format!("{}: {e}", json.display()))?;
+    let report = coverage::evaluate(&text, coverage::count_steps(dir)?)?;
+    print!("{}", report.summary());
+    report.check()
+}
+
 /// `update` rewrites the snapshot (and the list of ITU-T citations) instead
 /// of comparing against them.
 pub fn run(root: &Path, update: bool) -> Result<Outcome, String> {
@@ -168,6 +220,7 @@ pub fn run(root: &Path, update: bool) -> Result<Outcome, String> {
     let labels = labels::check(root, &found)?;
     println!("duvet: {labels} labels, each clause annotated");
     annotations::sync_inventory(root, &found, update)?;
+    coverage::check_triage_files(root)?;
     if !update {
         check_snapshot_has_no_itu_text(root)?;
     }
@@ -181,6 +234,7 @@ pub fn run(root: &Path, update: bool) -> Result<Outcome, String> {
     check_version();
     report(root, CONFIG, !update)?;
     check_snapshot_has_no_itu_text(root)?;
+    coverage_gate(root)?;
     let mut outcome = Outcome::Ran;
     if fetch::converted_present(root) {
         report(root, ITU_CONFIG, false)?;
@@ -254,6 +308,18 @@ mod tests {
     const ITU_CITE_TEST: &str = "//~ .duvet/specifications/itu/x.md#8-3-2\n//~ type=test\n//% The contents octets shall be minimal.\n";
     const CITE: &str = "//= .duvet/specifications/s.md#1-rules\n//# The widget MUST be red.\n";
     const SOURCE: &str = "crates/x/a.rs";
+    const RFC_SOURCE: &str = "crates/x/rfc.rs";
+    const RFC_PATH: &str = ".duvet/specifications/www.rfc-editor.org/rfc/rfc5280.txt";
+    const RFC_TEXT: &str = "RFC 5280\n\n4.1.  Basic Certificate Fields\n\n   The widget MUST be red.\n\n   The widget MUST be round.\n\n4.2.  Certificate Extensions\n\n   The gadget MUST be blue.\n\n6.1.  Basic Path Validation\n\n   The gizmo MUST be flat.\n";
+    const RFC_RED: &str = "//= https://www.rfc-editor.org/rfc/rfc5280#section-4.1\n//= type=test\n//# The widget MUST be red.\n";
+    const RFC_OTHERS: &str = "//= https://www.rfc-editor.org/rfc/rfc5280#section-4.2\n//= type=test\n//# The gadget MUST be blue.\n\
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1\n//= type=test\n//# The gizmo MUST be flat.\n";
+    const RFC_ROUND: &str = "//= https://www.rfc-editor.org/rfc/rfc5280#section-4.1\n//= type=implementation\n//# The widget MUST be round.\n";
+    const COVERAGE_TOML: &str = "'$schema' = \"https://awslabs.github.io/duvet/config/v0.4.0.json\"\n\
+        [[source]]\npattern = \"crates/**/*.rs\"\n\
+        [[specification]]\nsource = \"https://www.rfc-editor.org/rfc/rfc5280\"\n\
+        [report.html]\nenabled = false\n\
+        [report.snapshot]\nenabled = false\n";
 
     fn project(name: &str) -> PathBuf {
         let dir = scratch(name);
@@ -267,8 +333,21 @@ mod tests {
     /// A project that `run` accepts: the specs are pinned and the citations listed.
     fn full_project(name: &str, source: &str) -> PathBuf {
         let dir = project(name);
+        fs::create_dir_all(dir.join(RFC_PATH).parent().unwrap()).unwrap();
+        fs::write(dir.join(RFC_PATH), RFC_TEXT).unwrap();
+        fs::write(dir.join(COVERAGE_CONFIG), COVERAGE_TOML).unwrap();
+        fs::write(
+            dir.join(RFC_SOURCE),
+            format!("{RFC_RED}{RFC_ROUND}{RFC_OTHERS}"),
+        )
+        .unwrap();
         let hash = specs::sha256_file(&dir.join(".duvet/specifications/s.md")).unwrap();
-        fs::write(dir.join(SUMS), format!("{hash}  s.md\n")).unwrap();
+        let rfc = specs::sha256_file(&dir.join(RFC_PATH)).unwrap();
+        fs::write(
+            dir.join(SUMS),
+            format!("{hash}  s.md\n{rfc}  www.rfc-editor.org/rfc/rfc5280.txt\n"),
+        )
+        .unwrap();
         fs::write(dir.join(SOURCE), source).unwrap();
         annotations::check(&dir, true).unwrap();
         dir
@@ -459,7 +538,12 @@ mod tests {
     fn snapshot_check_accepts_free_specs_and_a_missing_snapshot() {
         let dir = scratch("duvet-snapcheck");
         check_snapshot_has_no_itu_text(&dir).unwrap();
-        fs::create_dir_all(dir.join(".duvet")).unwrap();
+        fs::create_dir_all(dir.join(".duvet/specifications")).unwrap();
+        fs::write(
+            dir.join(SUMS),
+            format!("{}  www.rfc-editor.org/rfc/rfc5280.txt\n", "a".repeat(64)),
+        )
+        .unwrap();
         fs::write(
             dir.join(SNAPSHOT),
             "SPECIFICATION: https://www.rfc-editor.org/rfc/rfc5280\n",
@@ -595,5 +679,109 @@ mod tests {
             assert!(matches!(run(&dir, false).unwrap(), Outcome::Ran));
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn coverage_gate_accepts_covered_musts() {
+        let Some(_exec) = have_duvet() else {
+            return;
+        };
+        let dir = full_project("duvet-cov-ok", CITE);
+        coverage_gate(&dir).unwrap();
+        run(&dir, true).unwrap();
+        run(&dir, false).unwrap();
+        // The extracted requirements do not stay behind for the snapshot run.
+        assert!(!dir.join(REQUIREMENTS).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn coverage_gate_rejects_an_uncovered_must_until_it_is_triaged() {
+        let Some(_exec) = have_duvet() else {
+            return;
+        };
+        let dir = full_project("duvet-cov-gap", CITE);
+        fs::write(dir.join(RFC_SOURCE), format!("{RFC_RED}{RFC_OTHERS}")).unwrap();
+        let e = coverage_gate(&dir).unwrap_err();
+        assert!(
+            e.contains("1 MUSTs") && e.contains("The widget MUST be round."),
+            "{e}"
+        );
+        assert!(run(&dir, true).is_err());
+        assert!(!dir.join(REQUIREMENTS).exists());
+        let entry = |kind: &str, reason: &str| {
+            format!(
+                "[[{kind}]]\ntarget = \"https://www.rfc-editor.org/rfc/rfc5280#section-4.1\"\n\
+                 quote = \"The widget MUST be round.\"\n{reason}\n"
+            )
+        };
+        for (kind, dir_name, reason) in [
+            ("exception", "exceptions", "reason = \"no\""),
+            ("todo", "todos", "reason = \"later\""),
+        ] {
+            let file = dir.join(format!(".duvet/{dir_name}/a.toml"));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, entry(kind, reason)).unwrap();
+            coverage_gate(&dir).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            fs::remove_file(&file).unwrap();
+            assert!(coverage_gate(&dir).is_err(), "{kind} removed");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn coverage_gate_fails_when_the_steps_are_not_read() {
+        let Some(_exec) = have_duvet() else {
+            return;
+        };
+        let dir = full_project("duvet-cov-steps", CITE);
+        let step = "target = \"https://www.rfc-editor.org/rfc/rfc5280#section-4.1\"\n\
+                    [[spec]]\nlevel = \"MUST\"\nquote = \"The widget MUST be round.\"\n";
+        fs::create_dir_all(dir.join(".duvet/steps")).unwrap();
+        fs::write(dir.join(".duvet/steps/a.toml"), step).unwrap();
+        // The config of the project has no `[[requirement]]` for them.
+        let e = coverage_gate(&dir).unwrap_err();
+        assert!(e.contains("0 requirements from .duvet/steps/"), "{e}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn coverage_gate_fails_when_duvet_writes_no_report() {
+        let Some(_exec) = have_duvet() else {
+            return;
+        };
+        let dir = full_project("duvet-cov-none", CITE);
+        // A stale report of an earlier run must not pass for this one.
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join(COVERAGE_JSON), "{\"annotations\": []}").unwrap();
+        fs::remove_file(dir.join(COVERAGE_CONFIG)).unwrap();
+        assert!(coverage_gate(&dir).is_err());
+        assert!(!dir.join(COVERAGE_JSON).exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run_rejects_a_todo_without_a_reason_before_running_duvet() {
+        let _exec = crate::exec_lock();
+        let dir = full_project("duvet-run-todo", CITE);
+        fs::create_dir_all(dir.join(".duvet/todos")).unwrap();
+        fs::write(
+            dir.join(".duvet/todos/a.toml"),
+            "[[todo]]\ntarget = \"https://www.rfc-editor.org/rfc/rfc5280#section-4.1\"\nquote = \"q\"\n",
+        )
+        .unwrap();
+        for update in [false, true] {
+            let e = run(&dir, update).err().expect("must fail");
+            assert!(e.contains("no reason"), "{e}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn coverage_run_asks_for_json_only() {
+        let args = coverage_args();
+        assert!(args.contains(&"--ci=false".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["--json", COVERAGE_JSON]));
+        assert!(args.contains(&COVERAGE_CONFIG.to_owned()));
     }
 }

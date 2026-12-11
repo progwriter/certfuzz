@@ -216,8 +216,12 @@ What `cargo xtask duvet` (part of `cargo xtask ci --full`) checks, and what that
   label cannot be added without saying whom its rule binds and what a conforming target does.
 - **Coverage is reviewable.** The committed snapshot lists every cited requirement with whether it is implemented,
   tested or both (`TEXT[implementation,test]`). Adding, removing or changing a citation changes the snapshot, so it
-  shows up in review. It currently covers 9 specifications and about 80 sections, plus the ITU-T citations listed in
+  shows up in review. It currently covers 9 specifications and about 100 sections, plus the ITU-T citations listed in
   `.duvet/itu-citations.txt`.
+- **The MUSTs of RFC 5280 4.1, 4.2 and 6.1 are accounted for.** Each is quoted by a test or a citation, or has an
+  entry in `.duvet/exceptions/` (certfuzz will not generate it) or `.duvet/todos/` (it could, and the reason says
+  what is missing), so the gaps are a reviewed list and a new MUST in a spec update fails the gate. BR 7.1 and the
+  SHOULDs are only counted.
 - **Reports say which rule was broken.** Because labels carry their clauses, a finding about a target can be traced from
   the label to the exact sentence of the RFC or X.690.
 
