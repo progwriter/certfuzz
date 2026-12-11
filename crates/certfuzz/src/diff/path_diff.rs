@@ -41,14 +41,31 @@ impl<D: Driver> Differential<D> {
         first_seed: u64,
         count: u64,
     ) -> PathReport {
+        self.run_chain_profile_observed(profile, pool, first_seed, count, |_, _, _| {})
+    }
+
+    /// Like [`Differential::run_chain_profile`], and passes every case with
+    /// its result to `observe` as it is counted, with its number: the
+    /// offset of its seed from `first_seed`, which a seed the profile made
+    /// no case for leaves a gap in.
+    pub fn run_chain_profile_observed(
+        &mut self,
+        profile: &ChainProfile,
+        pool: &KeyPool,
+        first_seed: u64,
+        count: u64,
+        mut observe: impl FnMut(u64, &PathCase, &PathCaseResult),
+    ) -> PathReport {
         let mut report = PathReport::new(&self.names());
         let ungenerated = in_batches(
             first_seed,
             count,
             |tc| profile.generate(tc, pool).ok(),
-            |_, cases| {
-                for result in self.run_path_cases(cases) {
+            |numbers, cases| {
+                let results = self.run_path_cases(cases);
+                for ((case, number), result) in cases.iter().zip(numbers).zip(results) {
                     report.add(&result);
+                    observe(*number, case, &result);
                 }
             },
         );
@@ -790,5 +807,28 @@ mod tests {
                 .keys()
                 .all(|k| k.labels.windows(2).all(|w| w[0] < w[1]))
         );
+    }
+
+    #[test]
+    fn an_observer_sees_every_case_with_its_seed_offset() {
+        let pool = KeyPool::new(41);
+        let profile = ChainProfile::new(vec![KeyKind::Ed25519]).expect("kinds");
+        let mut differential = Differential::new(vec![mock("a", &[], |_| reject())]);
+        let mut seen = Vec::new();
+        let report = differential.run_chain_profile_observed(
+            &profile,
+            &pool,
+            10,
+            30,
+            |number, case, result| {
+                assert_eq!(result.targets.len(), 1);
+                seen.push((number, case.pool_seed));
+            },
+        );
+        assert_eq!(u64::try_from(seen.len()).expect("fits"), report.cases);
+        assert!(seen.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(seen.iter().all(|&(number, _)| number < 30));
+        let plain = differential.run_chain_profile(&profile, &pool, 10, 30);
+        assert_eq!(plain.cases, report.cases);
     }
 }
