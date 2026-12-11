@@ -166,12 +166,13 @@ and a case count above it make the case again.
 
 With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --matrix FILE` writes: `format` (1),
 `certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
-`level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`, `cases`, `cells` sorted by target and
-operation). A cell has `target`, `op`, `expected` (the row's verdict for that target), `counts`, `alone` (`accept`, a
-`reject` object per class, `excused`, `gated`, `unsupported`, `crash`, `timeout`, `resource`, `violation`, `not_run`),
-`flags` and `example_case`. Values are counts and kebab-case strings, with no floats, times or paths, so the same
-verdicts write the same bytes. The `quote` of a row and the count of report groups per cell come with the rows' quotes
-and the path matrix. Tables and pages are made by a tool that reads the file.
+`level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`,
+`cases`, `cells` sorted by target and operation). A cell has `target`, `op`, `expected` (the row's verdict for that
+target), `counts`, `alone` (`accept`, a `reject` object per class, `excused`, `gated`, `unsupported`, `crash`,
+`timeout`, `resource`, `violation`, `not_run`), `groups` (how many report groups whose key contains the row id have a
+finding about the target in that operation, once per group), `flags` and `example_case`. Values are counts and
+kebab-case strings, with no floats, times or paths, so the same verdicts write the same bytes. The `quote` of a row
+comes with the rows' quotes. Tables and pages are made by a tool that reads the file.
 
 ## Targets that do not process policies
 

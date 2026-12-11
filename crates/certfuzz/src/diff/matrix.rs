@@ -24,9 +24,13 @@
 //! The expectations are those of the rows ([`Expect`]) resolved for the
 //! features a target declares. The path operation is not counted yet.
 //!
+//! A cell also counts the report groups whose key contains the row id and
+//! that have a finding about the target, once per group ([`Cell::groups`]),
+//! so that a reader can tell a row with a few groups of many cases from
+//! one with many groups.
+//!
 //! Left for later: the `quote` of a row (it waits for the rows to have
-//! quotes) and the count, per cell, of the report groups whose key contains
-//! the row id (with the path matrix). The number that names a case, and so
+//! quotes). The number that names a case, and so
 //! the `example_case` of a flagged cell, is the offset of the case's seed
 //! from the seed of the run; the same seed and a case count above that
 //! number make the case again.
@@ -34,6 +38,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::differential::{CaseResult, Observed};
+use super::report::{GroupKey, Kind};
 use crate::pki::{
     Case, Expect, Expected, Party, RuleLevel, TargetFeature, has_critical_policy_extension,
     violations,
@@ -195,6 +200,11 @@ pub struct Cell {
     pub counts: Counts,
     /// The cases of the row whose other labels all expect an accept.
     pub alone: Counts,
+    /// How many report groups ([`GroupKey`]) whose key contains the row id
+    /// the target is in a finding of, in this operation: the divergences
+    /// the group reports list, counted once per group however many cases
+    /// make it. A group of a case without labels counts in `conforming`.
+    pub groups: u64,
     /// What the cell says is wrong or interesting.
     pub flags: BTreeSet<Flag>,
     /// The lowest number of a case that raised a flag.
@@ -259,6 +269,9 @@ pub struct Matrix {
     pub rows: BTreeMap<&'static str, MatrixRow>,
     #[cfg_attr(feature = "serde", serde(skip))]
     features: BTreeMap<String, BTreeSet<Feature>>,
+    /// The cells each report group has been counted in.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    grouped: BTreeMap<GroupKey, BTreeSet<(&'static str, String, MatrixOp)>>,
 }
 
 #[cfg(feature = "serde")]
@@ -470,6 +483,7 @@ impl Matrix {
             targets,
             rows,
             features,
+            grouped: BTreeMap::new(),
         }
     }
 
@@ -510,6 +524,19 @@ impl Matrix {
             }
         }
         self.mark_splits(number, &ids, result, critical);
+        for finding in &result.findings {
+            let op = match &finding.kind {
+                Kind::Split(op)
+                | Kind::Crash(op)
+                | Kind::Timeout(op)
+                | Kind::Resource(op)
+                | Kind::Violation(op, _) => MatrixOp::of(*op),
+                Kind::Field(_) => MatrixOp::Parse,
+            };
+            let targets: Vec<&str> = finding.targets.iter().map(|t| t.target.as_str()).collect();
+            let seen = self.grouped.entry(finding.key()).or_default();
+            count_group(&mut self.rows, seen, &finding.labels, &targets, op);
+        }
     }
 
     /// The ids of the rows `case` counts in.
@@ -562,6 +589,7 @@ impl Matrix {
                     expected: row_verdict,
                     counts: Counts::default(),
                     alone: Counts::default(),
+                    groups: 0,
                     flags: BTreeSet::new(),
                     example_case: None,
                 });
@@ -627,6 +655,36 @@ impl Matrix {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Counts a report group, whose key has `labels`, in the cell of every row
+/// it names and every target of a finding of it that exists and has not
+/// counted it yet.
+fn count_group(
+    rows: &mut BTreeMap<&'static str, MatrixRow>,
+    seen: &mut BTreeSet<(&'static str, String, MatrixOp)>,
+    labels: &[&'static str],
+    targets: &[&str],
+    op: MatrixOp,
+) {
+    let ids: Vec<&'static str> = if labels.is_empty() {
+        vec![CONFORMING]
+    } else {
+        labels.to_vec()
+    };
+    for id in ids {
+        let Some(row) = rows.get_mut(id) else {
+            continue;
+        };
+        for &target in targets {
+            let Some(cell) = row.cells.get_mut(&(target.to_owned(), op)) else {
+                continue;
+            };
+            if seen.insert((row.id, target.to_owned(), op)) {
+                cell.groups += 1;
             }
         }
     }
@@ -1119,6 +1177,65 @@ mod tests {
         assert!(flags(&matrix, ACCEPTED, "bc", MatrixOp::Verify).is_empty());
     }
 
+    fn finding(case: &Case, kind: Kind, targets: &[&str]) -> crate::diff::Finding {
+        let targets = targets
+            .iter()
+            .map(|name| crate::diff::TargetReport {
+                target: (*name).to_owned(),
+                observed: parsed(),
+                value: None,
+                rejected_parse: false,
+                adapter_reject: false,
+            })
+            .collect::<Vec<_>>();
+        let classes = vec![0; targets.len()];
+        crate::diff::Finding::new(case, kind, targets, classes)
+    }
+
+    #[test]
+    fn a_cell_counts_the_groups_whose_key_has_the_row_once_each() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[]), both("c", &[])]);
+        let every = |findings| CaseResult {
+            targets: vec![
+                answer("a", parsed(), Some(verified())),
+                answer("b", parsed(), Some(verified())),
+                answer("c", parsed(), Some(verified())),
+            ],
+            findings,
+        };
+        let split = Kind::Split(Op::Parse);
+        // Two cases of one group: one count. A second group, with a label
+        // more, counts in both rows.
+        for number in [0, 1] {
+            let c = case(&[EITHER], false);
+            let f = finding(&c, split.clone(), &["a", "b"]);
+            matrix.add(number, &c, &every(vec![f]));
+        }
+        let c = case(&[EITHER, ACCEPTED], false);
+        let f = finding(&c, split.clone(), &["a"]);
+        matrix.add(2, &c, &every(vec![f]));
+        // The same labels, another kind: another group; and a verify
+        // finding counts in the verify cells only.
+        let c = case(&[EITHER], false);
+        let f = finding(&c, Kind::Crash(Op::Parse), &["a"]);
+        let g = finding(&c, Kind::Split(Op::Verify), &["b"]);
+        matrix.add(3, &c, &every(vec![f, g]));
+        let groups = |row, target, op| cell(&matrix, row, target, op).groups;
+        assert_eq!(groups(EITHER, "a", MatrixOp::Parse), 3);
+        assert_eq!(groups(EITHER, "b", MatrixOp::Parse), 1);
+        assert_eq!(groups(EITHER, "c", MatrixOp::Parse), 0);
+        assert_eq!(groups(EITHER, "b", MatrixOp::Verify), 1);
+        assert_eq!(groups(EITHER, "a", MatrixOp::Verify), 0);
+        assert_eq!(groups(ACCEPTED, "a", MatrixOp::Parse), 1);
+        assert_eq!(groups(ACCEPTED, "b", MatrixOp::Parse), 0);
+        // A group of a case without labels is `conforming`'s.
+        let c = case(&[], false);
+        let f = finding(&c, split, &["c"]);
+        matrix.add(4, &c, &every(vec![f]));
+        assert_eq!(cell(&matrix, CONFORMING, "c", MatrixOp::Parse).groups, 1);
+        assert_eq!(cell(&matrix, CONFORMING, "a", MatrixOp::Parse).groups, 0);
+    }
+
     #[cfg(feature = "serde")]
     mod json {
         use super::*;
@@ -1204,6 +1321,7 @@ mod tests {
             assert_eq!(parse["counts"]["not_run"], 0);
             assert_eq!(parse["counts"]["reject"], serde_json::json!({}));
             assert_eq!(parse["alone"]["accept"], 0);
+            assert_eq!(parse["groups"], 0);
             assert_eq!(parse["flags"], serde_json::json!(["accepts-must-reject"]));
             assert_eq!(parse["example_case"], 2);
             let conforming = rows.iter().find(|r| r["id"] == CONFORMING).expect("row");
