@@ -8,6 +8,7 @@ use super::{Expect, Expected, Party, RuleLevel, TargetFeature, Trigger, Violatio
 pub(super) const ROWS: &[Violation] = &[
     Violation::new(
         "pki.aia.critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -15,6 +16,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.aia.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -22,6 +24,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.san.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -29,6 +32,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.san.not-critical-with-empty-subject",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -36,6 +40,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.san.missing-with-empty-subject",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -43,6 +48,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.san.empty-general-name",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -50,6 +56,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.san.dns-space",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -57,6 +64,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.san.uri-relative",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -64,6 +72,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.san.ip-bad-length",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -72,6 +81,7 @@ pub(super) const ROWS: &[Violation] = &[
     // reachability does not read the field, so a chain that draws it still has the path the chain generator expects.
     Violation::new(
         "pki.san.dns-not-ia5",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Both,
         Expect {
@@ -83,6 +93,7 @@ pub(super) const ROWS: &[Violation] = &[
     // reachability does not read the field, so a chain that draws it still has the path the chain generator expects.
     Violation::new(
         "pki.san.rfc822-not-ia5",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Both,
         Expect {
@@ -94,6 +105,7 @@ pub(super) const ROWS: &[Violation] = &[
     // reachability does not read the field, so a chain that draws it still has the path the chain generator expects.
     Violation::new(
         "pki.san.uri-not-ia5",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Both,
         Expect {
@@ -104,6 +116,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.version.not-v3-with-extensions",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -111,6 +124,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.version.unknown",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -120,6 +134,7 @@ pub(super) const ROWS: &[Violation] = &[
     // (6.1.1 (d) takes only its name and key), so no path verdict follows from it.
     Violation::new(
         "pki.version.v1-explicit",
+        &[".duvet/specifications/itu/x690.md#11-5"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -127,6 +142,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.extension.duplicate",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -134,6 +150,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.extension.critical-false-explicit",
+        &[".duvet/specifications/itu/x690.md#11-5"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -143,6 +160,10 @@ pub(super) const ROWS: &[Violation] = &[
     // read the signature field of the TBSCertificate or the outer one, not compare them.
     Violation::new(
         "pki.algorithm.mismatch",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.3",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -153,6 +174,7 @@ pub(super) const ROWS: &[Violation] = &[
     // certificate check), which leaves the path to the case.
     Violation::new(
         "pki.signature.algorithm-not-signer",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.2"],
         RuleLevel::Must,
         Party::Both,
         Expect {
@@ -164,6 +186,7 @@ pub(super) const ROWS: &[Violation] = &[
     // the signature covers other bytes: no verifier accepts it, and a parser does not look at it; a chain that draws it is rejected: its effect implies a defect.
     Violation::new(
         "pki.signature.stale",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3"],
         RuleLevel::Must,
         Party::Both,
         Expect {
@@ -174,6 +197,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.algorithm-key-mismatch",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.7"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -182,6 +206,7 @@ pub(super) const ROWS: &[Violation] = &[
     // a signature that does not verify binds the relying party (6.1.3 (a)(1)); a chain that draws it is rejected: its effect implies a defect.
     Violation::new(
         "pki.algorithm.pss-params-mismatch",
+        &["https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3"],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -189,6 +214,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.signature.ecdsa-hash-mismatch",
+        &["https://www.rfc-editor.org/rfc/rfc5480#section-4"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -196,6 +222,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.algorithm.rsa-null-absent",
+        &["https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -203,6 +230,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.algorithm.ecdsa-params-present",
+        &["https://www.rfc-editor.org/rfc/rfc5758#section-3.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -210,6 +238,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.algorithm.eddsa-params-present",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc8410#section-3",
+            "https://www.rfc-editor.org/rfc/rfc8410#section-6",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -217,6 +249,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.algorithm.ml-dsa-params-present",
+        &["https://www.rfc-editor.org/rfc/rfc9881#section-2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -224,6 +257,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.algorithm.pss-default-explicit",
+        &[
+            ".duvet/specifications/itu/x690.md#11-5",
+            "https://www.rfc-editor.org/rfc/rfc8017#appendix-A.2.3",
+        ],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -231,6 +268,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.unique-id.present",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.8"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -239,6 +277,7 @@ pub(super) const ROWS: &[Violation] = &[
     // a chain that draws it is rejected: its effect implies a defect.
     Violation::new(
         "pki.unique-id.v1",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.8"],
         RuleLevel::Must,
         Party::Issuer,
         Expect {
@@ -249,6 +288,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.crl-dp.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -256,6 +296,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.crl-dp.empty-general-names",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -263,6 +304,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.crl-dp.relative-name-with-multiple-issuers",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -270,6 +312,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.crl-dp.empty-point",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -277,6 +320,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.crl-dp.relative-name",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -284,6 +328,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.crl-dp.reasons-present",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -293,6 +338,7 @@ pub(super) const ROWS: &[Violation] = &[
     // the path is left to the case (see Expect::UNDECODABLE_IN_CHAIN).
     Violation::new(
         "pki.sequence.trailing-element",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1"],
         RuleLevel::Must,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -300,6 +346,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.extensions.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -308,6 +355,7 @@ pub(super) const ROWS: &[Violation] = &[
     // bytes after the certificate are the target's or its adapter's to refuse, which `RejectsTrailingData` declares.
     Violation::new(
         "pki.certificate.trailing-data",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1"],
         RuleLevel::Must,
         Party::Both,
         Expect {
@@ -318,6 +366,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.basic-constraints.ca-not-critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -325,6 +374,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.basic-constraints.pathlen-without-key-cert-sign",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -332,6 +382,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.basic-constraints.pathlen-negative",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -339,6 +390,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.basic-constraints.pathlen-without-ca",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -346,6 +398,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.basic-constraints.ca-false-explicit",
+        &[".duvet/specifications/itu/x690.md#11-5"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -353,6 +406,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.key-usage.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -360,6 +414,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.key-usage.trailing-zero-bits",
+        &[".duvet/specifications/itu/x690.md#11-2-2"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -367,6 +422,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.key-usage.cert-sign-without-ca",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -374,6 +433,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.ext-key-usage.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -381,6 +441,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.freshest-crl.critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.15"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -388,6 +449,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.subject-directory-attributes.critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.8"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -395,6 +457,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.subject-info-access.critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -402,6 +465,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.ext-key-usage.critical-with-any",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -409,6 +473,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.inhibit-any-policy.not-critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.14"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -416,6 +481,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.aki.critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -423,6 +489,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.aki.missing",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -430,6 +497,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.aki.no-key-identifier",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -437,6 +505,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.ski.missing-in-ca",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -444,6 +513,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.ski.critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -451,6 +521,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name.empty-issuer",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -458,6 +529,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name.empty-subject-ca",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -465,6 +537,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name.country-syntax",
+        &["https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -472,6 +545,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name.printable-outside-alphabet",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6",
+            ".duvet/specifications/itu/x680.md#41-4",
+        ],
         RuleLevel::Must,
         Party::Both,
         Expect::UNDECODABLE,
@@ -479,6 +556,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name.email-without-rfc822-name",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -486,6 +564,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name.empty-rdn",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -493,6 +572,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.not-critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -500,6 +580,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -507,6 +588,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.empty-subtrees",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -514,6 +596,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.ip-mask-non-contiguous",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -521,6 +604,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.ip-host-bits-set",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -528,6 +612,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.minimum-zero-explicit",
+        &[".duvet/specifications/itu/x690.md#11-5"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -535,6 +620,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.minimum-non-zero",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -542,6 +628,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.maximum-present",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -549,6 +636,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.ip-bad-length",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -556,6 +644,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.name-constraints.in-end-entity",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -563,6 +652,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.certificate-policies.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -570,6 +660,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.certificate-policies.duplicate-policy",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -577,6 +668,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.certificate-policies.explicit-text-too-long",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -584,6 +676,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.certificate-policies.display-text-empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -591,6 +684,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.certificate-policies.organization-too-long",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -598,6 +692,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.certificate-policies.explicit-text-type",
+        &["https://www.rfc-editor.org/rfc/rfc6818#section-3"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -605,6 +700,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.policy-constraints.empty",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -612,6 +708,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.policy-constraints.not-critical",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -621,6 +718,7 @@ pub(super) const ROWS: &[Violation] = &[
     // the rule only under policy input, so the path is left to the case.
     Violation::new(
         "pki.policy-mappings.any-policy",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5"],
         RuleLevel::Must,
         Party::Both,
         Expect::EITHER,
@@ -628,6 +726,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.serial.too-long",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -635,6 +734,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.serial.sign-octet-at-limit",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -642,6 +742,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.serial.non-positive",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -649,6 +750,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.serial.zero",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -657,6 +759,10 @@ pub(super) const ROWS: &[Violation] = &[
     // a malformed signature value must not verify.
     Violation::new(
         "pki.signature.ecdsa-non-minimal",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc3279#section-2.2.3",
+            ".duvet/specifications/itu/x690.md#8-3-2",
+        ],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -665,6 +771,7 @@ pub(super) const ROWS: &[Violation] = &[
     // a malformed signature value must not verify.
     Violation::new(
         "pki.signature.ecdsa-negative",
+        &["https://www.rfc-editor.org/rfc/rfc3279#section-2.2.3"],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -673,6 +780,7 @@ pub(super) const ROWS: &[Violation] = &[
     // a malformed signature value must not verify.
     Violation::new(
         "pki.signature.ecdsa-zero",
+        &["https://www.rfc-editor.org/rfc/rfc3279#section-2.2.3"],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -681,6 +789,7 @@ pub(super) const ROWS: &[Violation] = &[
     // a malformed signature value must not verify.
     Violation::new(
         "pki.signature.ecdsa-out-of-range",
+        &["https://www.rfc-editor.org/rfc/rfc3279#section-2.2.3"],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -689,6 +798,10 @@ pub(super) const ROWS: &[Violation] = &[
     // a malformed signature value must not verify.
     Violation::new(
         "pki.signature.ecdsa-ber",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc3279#section-2.2.3",
+            ".duvet/specifications/itu/x690.md#10-1",
+        ],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -697,6 +810,7 @@ pub(super) const ROWS: &[Violation] = &[
     // a malformed signature value must not verify.
     Violation::new(
         "pki.signature.ecdsa-trailing",
+        &["https://www.rfc-editor.org/rfc/rfc3279#section-2.2.3"],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -705,6 +819,10 @@ pub(super) const ROWS: &[Violation] = &[
     // a malformed signature value must not verify.
     Violation::new(
         "pki.signature.rsa-length",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc8017#section-8.2.2",
+            "https://www.rfc-editor.org/rfc/rfc8017#section-8.1.2",
+        ],
         RuleLevel::Must,
         Party::Both,
         Expect::SIGNATURE_REJECTED,
@@ -712,6 +830,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ec-hybrid",
+        &["https://www.rfc-editor.org/rfc/rfc5480#section-2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -719,6 +838,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ec-off-curve",
+        &["https://www.rfc-editor.org/rfc/rfc5480#section-4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -726,6 +846,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ec-infinity",
+        &["https://www.rfc-editor.org/rfc/rfc5480#section-2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -733,6 +854,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ec-bad-length",
+        &["https://www.rfc-editor.org/rfc/rfc5480#section-2.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -740,6 +862,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ec-specified-curve",
+        &["https://www.rfc-editor.org/rfc/rfc5480#section-2.1.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -747,6 +870,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ec-implicit-curve",
+        &["https://www.rfc-editor.org/rfc/rfc5480#section-2.1.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -754,6 +878,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.rsa-negative-modulus",
+        &["https://www.rfc-editor.org/rfc/rfc8017#section-3.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -761,6 +886,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.rsa-padded-modulus",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc8017#appendix-A.1.1",
+            ".duvet/specifications/itu/x690.md#8-3-2",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -768,6 +897,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.rsa-even-exponent",
+        &["https://www.rfc-editor.org/rfc/rfc8017#section-3.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -775,6 +905,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.rsa-exponent-one",
+        &["https://www.rfc-editor.org/rfc/rfc8017#section-3.1"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -782,6 +913,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ed25519-bad-length",
+        &["https://www.rfc-editor.org/rfc/rfc8410#section-4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -789,6 +921,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.spki.ml-dsa-bad-length",
+        &["https://www.rfc-editor.org/rfc/rfc9881#section-4"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -796,6 +929,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.time.utc-after-2049",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -803,6 +937,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.time.generalized-before-2050",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -811,6 +946,7 @@ pub(super) const ROWS: &[Violation] = &[
     // no time lies in a period that ends before it starts, so 6.1.3 (a)(2) fails the path.
     Violation::new(
         "pki.validity.reversed",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5"],
         RuleLevel::Must,
         Party::Issuer,
         Expect {
@@ -821,6 +957,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.time.fractional-seconds",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.2"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,

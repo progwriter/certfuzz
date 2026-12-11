@@ -29,6 +29,9 @@
 //! the labels must be the same set, except that the `asn1.reader.*` facts
 //! have no row. A row whose id is not a plain string literal is an error, as
 //! is a second row for an id, a row for no label and a label without a row.
+//! A row repeats the `clause` of its label, as the second argument or the
+//! `clause:` field, and it is an error when the two differ or the row's is
+//! not a list of plain string literals.
 //!
 //! This guards against accidental omissions, not deliberate evasion. Known
 //! gaps, which review has to catch: a label or a row built by a macro or a
@@ -60,6 +63,9 @@ pub struct RowDef {
     pub file: String,
     pub line: usize,
     pub id: String,
+    /// The row's `clause`; none when it is not a list of plain string
+    /// literals (the problem is reported by the scan).
+    pub clause: Option<Vec<String>>,
 }
 
 /// The labels that have no row: facts the reader reports about the bytes it
@@ -299,12 +305,42 @@ fn read_row(
             _ => None,
         }
     };
+    let clause = if call {
+        body.get(2..)
+            .map(|rest| {
+                let end = rest
+                    .iter()
+                    .position(|tt| is_punct(Some(tt), ','))
+                    .unwrap_or(rest.len());
+                rest[..end].to_vec()
+            })
+            .filter(|c| !c.is_empty())
+    } else {
+        field(&body, "clause").map(<[TokenTree]>::to_vec)
+    };
     match id {
-        Some(id) => rows.push(RowDef {
-            file: file.to_owned(),
-            line,
-            id,
-        }),
+        Some(id) => {
+            let clause = match clause.as_deref().map(clause_targets) {
+                Some(Ok(targets)) => Some(targets),
+                Some(Err(e)) => {
+                    problems.push(format!("{file}:{line}: row {id}: {e}"));
+                    None
+                }
+                None => {
+                    problems.push(format!(
+                        "{file}:{line}: row {id} has no `clause` (the second argument of \
+                         `Violation::new`)"
+                    ));
+                    None
+                }
+            };
+            rows.push(RowDef {
+                file: file.to_owned(),
+                line,
+                id,
+                clause,
+            });
+        }
         None => problems.push(format!(
             "{file}:{line}: violation row without a plain string id as its first argument or `id:` \
              field, or with `..base`; raw strings, consts, shorthand, macros and `$var` are not read, \
@@ -440,7 +476,14 @@ pub fn verify_rows(labels: &[LabelDef], rows: &[RowDef]) -> Vec<String> {
                 "{}:{}: row {} is for a reader fact, which nothing generates and has no row",
                 row.file, row.line, row.id
             ));
-        } else if !labels.iter().any(|l| l.id == row.id) {
+        } else if let Some(label) = labels.iter().find(|l| l.id == row.id) {
+            if let Some(clause) = row.clause.as_ref().filter(|c| **c != label.clause) {
+                problems.push(format!(
+                    "{}:{}: row {} has clause {clause:?}, but its label at {}:{} has {:?}",
+                    row.file, row.line, row.id, label.file, label.line, label.clause
+                ));
+            }
+        } else {
             problems.push(format!(
                 "{}:{}: row {} has no label",
                 row.file, row.line, row.id
@@ -744,8 +787,12 @@ mod tests {
     }
 
     fn row(id: &str) -> String {
+        row_with(id, "&[]")
+    }
+
+    fn row_with(id: &str, clause: &str) -> String {
         format!(
-            "const R: Violation = Violation::new(\n    \"{id}\",\n    RuleLevel::Encoding,\n    Party::Issuer,\n    Expect::EITHER,\n    &[],\n);\n"
+            "const R: Violation = Violation::new(\n    \"{id}\",\n    {clause},\n    RuleLevel::Encoding,\n    Party::Issuer,\n    Expect::EITHER,\n    &[],\n);\n"
         )
     }
 
@@ -758,12 +805,12 @@ mod tests {
     #[test]
     fn reads_the_id_of_a_row_written_as_a_call_or_as_a_literal() {
         assert_eq!(rows(&row("asn1.x")), [("asn1.x".to_owned(), 1)]);
-        let literal = "const R: Violation = Violation { id: \"pki.y\", level: L, party: P, expect: E, triggers: &[] };";
+        let literal = "const R: Violation = Violation { id: \"pki.y\", clause: &[], level: L, party: P, expect: E, triggers: &[] };";
         assert_eq!(rows(literal), [("pki.y".to_owned(), 1)]);
         let nested = format!(
             "mod m {{\n{}}}\nfn f() {{ let _ = {}; }}",
             row("a"),
-            "Violation::new(\"b\", L, P, E, &[])"
+            "Violation::new(\"b\", &[], L, P, E, &[])"
         );
         assert_eq!(rows(&nested).len(), 2);
     }
@@ -776,9 +823,9 @@ mod tests {
                     fn f() -> Violation {\n    Violation::other(\"asn1.x\")\n}\n\
                     fn g(v: &Violation) -> Outcome { Outcome::Violation(v.clone()) }\n\
                     fn h() { let _ = Violation::WrongVerdictCount { got: 1 }; let _ = Violation::UnsupportedButDeclared; }\n\
-                    #[cfg(test)]\nfn t() { let _ = Violation::new(\"asn1.t\", L, P, E, &[]); }\n\
+                    #[cfg(test)]\nfn t() { let _ = Violation::new(\"asn1.t\", &[], L, P, E, &[]); }\n\
                     #[cfg(test)]\nmod tests { fn u() { let _ = Violation { id: \"asn1.u\" }; } }\n\
-                    // Violation::new(\"asn1.c\", L, P, E, &[])\n\
+                    // Violation::new(\"asn1.c\", &[], L, P, E, &[])\n\
                     const S: &str = \"Violation::new(\\\"asn1.s\\\", L)\";\n";
         assert!(rows(text).is_empty());
     }
@@ -815,10 +862,10 @@ mod tests {
     #[test]
     fn an_attribute_on_a_row_is_an_error() {
         for attributed in [
-            "#[cfg(test)] Violation::new(\"asn1.x\", L, P, E, &[]),",
-            "#[cfg(test)] #[expect(dead_code)] Violation::new(\"asn1.x\", L, P, E, &[]),",
-            "#[cfg(not(test))] Violation { id: \"asn1.x\", level: L },",
-            "#[cfg(all(test, feature = \"x\"))]\nViolation::new(\"asn1.x\", L, P, E, &[]),",
+            "#[cfg(test)] Violation::new(\"asn1.x\", &[], L, P, E, &[]),",
+            "#[cfg(test)] #[expect(dead_code)] Violation::new(\"asn1.x\", &[], L, P, E, &[]),",
+            "#[cfg(not(test))] Violation { id: \"asn1.x\", clause: &[], level: L },",
+            "#[cfg(all(test, feature = \"x\"))]\nViolation::new(\"asn1.x\", &[], L, P, E, &[]),",
         ] {
             let scanned = super::scan(
                 "a.rs",
@@ -836,8 +883,8 @@ mod tests {
                 scanned.problems
             );
         }
-        let fine = "const R: &[Violation] = &[Violation::new(\"asn1.x\", L, P, E, &[])];\n\
-                    #[cfg(test)]\nconst T: Violation = Violation::new(\"asn1.t\", L, P, E, &[]);\n\
+        let fine = "const R: &[Violation] = &[Violation::new(\"asn1.x\", &[], L, P, E, &[])];\n\
+                    #[cfg(test)]\nconst T: Violation = Violation::new(\"asn1.t\", &[], L, P, E, &[]);\n\
                     fn f(v: Outcome) { match v { #[cfg(test)] Violation::Other => {} _ => {} } }\n";
         assert!(super::scan("a.rs", fine).problems.is_empty());
     }
@@ -851,9 +898,9 @@ mod tests {
             "Violation::new(\"asn1.\" \"x\", L, P, E, &[])",
             "Violation::new(\"asn1.x\")",
             "Violation::new()",
-            "Violation { id: ID, level: L }",
+            "Violation { id: ID, clause: &[], level: L }",
             "Violation { id, level: L }",
-            "Violation { id: r\"asn1.x\", level: L }",
+            "Violation { id: r\"asn1.x\", clause: &[], level: L }",
             "Violation { id: \"asn1.x\", ..BASE }",
             "Violation { level: L }",
         ] {
@@ -884,6 +931,68 @@ mod tests {
         let scanned = super::scan("a.rs", text);
         assert!(scanned.problems.is_empty(), "{:?}", scanned.problems);
         (scanned.labels, scanned.rows)
+    }
+
+    #[test]
+    fn a_row_must_repeat_the_clause_of_its_label() {
+        let lab = label("asn1.x", "&[\"a#1\", \"b#2\"]", "InvalidBer");
+        let same = |row: String| defs(&format!("{lab}{row}"));
+        let (labels, rows) = same(row_with("asn1.x", "&[\"a#1\", \"b#2\"]"));
+        assert!(verify_rows(&labels, &rows).is_empty());
+        let literal = "const R: Violation = Violation { id: \"asn1.x\", level: L, party: P, \
+                       clause: &[\"a#1\", \"b#2\"], expect: E, triggers: &[] };";
+        let (labels, rows) = same(literal.to_owned());
+        assert!(verify_rows(&labels, &rows).is_empty());
+        for wrong in [
+            "&[]",
+            "&[\"a#1\"]",
+            "&[\"b#2\", \"a#1\"]",
+            "&[\"a#1\", \"b#2\", \"c#3\"]",
+        ] {
+            let (labels, rows) = same(row_with("asn1.x", wrong));
+            let p = verify_rows(&labels, &rows);
+            assert_eq!(p.len(), 1, "{wrong}: {p:?}");
+            assert!(p[0].contains("has clause"), "{p:?}");
+        }
+        let swapped = literal.replace("&[\"a#1\", \"b#2\"]", "&[\"a#1\"]");
+        let (labels, rows) = same(swapped);
+        assert_eq!(verify_rows(&labels, &rows).len(), 1);
+    }
+
+    #[test]
+    fn a_row_clause_that_is_not_a_list_of_literals_is_reported() {
+        for clause in [
+            "CLAUSE",
+            "&CLAUSE",
+            "&[A]",
+            "&[r\"a#1\"]",
+            "&[\"a#1\" \"b\"]",
+            "&[concat!(\"a\", \"#1\")]",
+            "[\"a#1\"]",
+            "&[\"a#1\"].as_slice()",
+        ] {
+            let scanned = super::scan("a.rs", &row_with("asn1.x", clause));
+            assert_eq!(
+                scanned.problems.len(),
+                1,
+                "{clause}: {:?}",
+                scanned.problems
+            );
+            assert!(scanned.problems[0].contains("row asn1.x"), "{clause}");
+        }
+        let literal = "const R: Violation = Violation { id: \"asn1.x\", level: L, expect: E };";
+        let scanned = super::scan("a.rs", literal);
+        assert!(
+            scanned.problems[0].contains("has no `clause`"),
+            "{:?}",
+            scanned.problems
+        );
+        let scanned = super::scan("a.rs", "const R: Violation = Violation::new(\"asn1.x\",);");
+        assert!(
+            scanned.problems[0].contains("has no `clause`"),
+            "{:?}",
+            scanned.problems
+        );
     }
 
     #[test]
@@ -962,7 +1071,11 @@ mod tests {
             label("asn1.x", &format!("&[\"{T}\"]"), "InvalidBer")
         );
         fs::write(dir.join("crates/c/src/a.rs"), &source).unwrap();
-        fs::write(dir.join("crates/c/src/rows.rs"), row("asn1.x")).unwrap();
+        fs::write(
+            dir.join("crates/c/src/rows.rs"),
+            row_with("asn1.x", &format!("&[\"{T}\"]")),
+        )
+        .unwrap();
         let (found, problems) = annotations::scan_tree(&dir).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(check(&dir, &found).unwrap(), 1);
@@ -974,7 +1087,11 @@ mod tests {
                 && e.contains("crates/c/src/rows.rs:1: row asn1.y has no label"),
             "{e}"
         );
-        fs::write(dir.join("crates/c/src/rows.rs"), row("asn1.x")).unwrap();
+        fs::write(
+            dir.join("crates/c/src/rows.rs"),
+            row_with("asn1.x", &format!("&[\"{T}\"]")),
+        )
+        .unwrap();
 
         fs::write(
             dir.join("crates/c/src/a.rs"),

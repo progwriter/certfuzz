@@ -8,6 +8,10 @@ pub(super) const ROWS: &[Violation] = &[
     // only a checker finds it: the certificates have no SET that is not a SET OF.
     Violation::new(
         "asn1.order.set-unsorted",
+        &[
+            ".duvet/specifications/itu/x690.md#10-3",
+            ".duvet/specifications/itu/x680.md#8-6",
+        ],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -15,6 +19,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.order.set-of-unsorted",
+        &[".duvet/specifications/itu/x690.md#11-6"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -23,6 +28,7 @@ pub(super) const ROWS: &[Violation] = &[
     // only a checker finds it: no certificate field of the profiles has a DEFAULT that a deviation re-encodes.
     Violation::new(
         "asn1.default-value-present",
+        &[".duvet/specifications/itu/x690.md#11-5"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -30,6 +36,11 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.wrong-segment-type",
+        &[
+            ".duvet/specifications/itu/x690.md#8-6-4-1",
+            ".duvet/specifications/itu/x690.md#8-7-3-2",
+            ".duvet/specifications/itu/x690.md#8-23-3",
+        ],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -40,6 +51,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.malformed",
+        &[
+            ".duvet/specifications/itu/x680.md#46-3",
+            ".duvet/specifications/itu/x680.md#47-3",
+        ],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -47,6 +62,26 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.form.wrong-for-type",
+        &[
+            ".duvet/specifications/itu/x690.md#8-2-1",
+            ".duvet/specifications/itu/x690.md#8-3-1",
+            ".duvet/specifications/itu/x690.md#8-4",
+            ".duvet/specifications/itu/x690.md#8-5-1",
+            ".duvet/specifications/itu/x690.md#8-8-1",
+            ".duvet/specifications/itu/x690.md#8-9-1",
+            ".duvet/specifications/itu/x690.md#8-10-1",
+            ".duvet/specifications/itu/x690.md#8-11-1",
+            ".duvet/specifications/itu/x690.md#8-12-1",
+            ".duvet/specifications/itu/x690.md#8-19-1",
+            ".duvet/specifications/itu/x690.md#8-20-1",
+            ".duvet/specifications/itu/x690.md#8-21-1",
+            ".duvet/specifications/itu/x690.md#8-22-1",
+            ".duvet/specifications/itu/x690.md#8-26-1-1",
+            ".duvet/specifications/itu/x690.md#8-26-2-1",
+            ".duvet/specifications/itu/x690.md#8-26-3-1",
+            ".duvet/specifications/itu/x690.md#8-26-4-1",
+            ".duvet/specifications/itu/x690.md#8-26-5-1",
+        ],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -57,6 +92,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.tag.high-form-low-number",
+        &[".duvet/specifications/itu/x690.md#8-1-2-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -67,6 +103,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.tag.leading-0x80",
+        &[".duvet/specifications/itu/x690.md#8-1-2-4-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -77,6 +114,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.constructed-bit.mismatch",
+        &[".duvet/specifications/itu/x690.md#8-1-2-5"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -87,6 +125,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.length.long-form-short",
+        &[".duvet/specifications/itu/x690.md#10-1"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -98,6 +137,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.length.non-minimal",
+        &[".duvet/specifications/itu/x690.md#10-1"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -109,6 +149,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.length.reserved-0xff",
+        &[".duvet/specifications/itu/x690.md#8-1-3-5"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -119,6 +160,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.length.indefinite",
+        &[".duvet/specifications/itu/x690.md#10-1"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -130,6 +172,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.length.indefinite-primitive",
+        &[".duvet/specifications/itu/x690.md#8-1-3-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -140,6 +183,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.length.missing-eoc",
+        &[".duvet/specifications/itu/x690.md#8-1-3-6-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -150,6 +194,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.length.declared-mismatch",
+        &[".duvet/specifications/itu/x690.md#8-1-3-3"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -160,6 +205,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.order.as-given",
+        &[
+            ".duvet/specifications/itu/x690.md#10-3",
+            ".duvet/specifications/itu/x690.md#11-6",
+        ],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -167,6 +216,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.boolean.non-ff-true",
+        &[".duvet/specifications/itu/x690.md#11-1"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -177,6 +227,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.boolean.wrong-length",
+        &[".duvet/specifications/itu/x690.md#8-2-1"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -187,6 +238,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.integer.redundant-leading-octet",
+        &[".duvet/specifications/itu/x690.md#8-3-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -194,6 +246,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.integer.empty",
+        &[".duvet/specifications/itu/x690.md#8-3-1"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -201,6 +254,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.null.non-empty",
+        &[".duvet/specifications/itu/x690.md#8-8-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -208,6 +262,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.oid.leading-0x80",
+        &[".duvet/specifications/itu/x690.md#8-19-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -218,6 +273,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.oid.unterminated-last",
+        &[".duvet/specifications/itu/x690.md#8-19-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -225,6 +281,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.oid.empty",
+        &[".duvet/specifications/itu/x690.md#8-19-3"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -232,6 +289,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.bit-string.unused-over-7",
+        &[".duvet/specifications/itu/x690.md#8-6-2-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -242,6 +300,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.bit-string.non-zero-padding",
+        &[".duvet/specifications/itu/x690.md#11-2-1"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -253,6 +312,7 @@ pub(super) const ROWS: &[Violation] = &[
     // only a checker or a hand-built tree has it: no deviation of `pki::deviations` makes it.
     Violation::new(
         "asn1.bit-string.unused-on-empty",
+        &[".duvet/specifications/itu/x690.md#8-6-2-3"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -260,6 +320,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.bit-string.missing-initial-octet",
+        &[".duvet/specifications/itu/x690.md#8-6-2"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -270,6 +331,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.bit-string.unused-in-non-final-segment",
+        &[".duvet/specifications/itu/x690.md#8-6-4"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -277,6 +339,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.bit-string.constructed",
+        &[".duvet/specifications/itu/x690.md#10-2"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -284,6 +347,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.constructed",
+        &[".duvet/specifications/itu/x690.md#10-2"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -294,6 +358,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.utf8-overlong",
+        &[".duvet/specifications/itu/x690.md#8-23-10"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -304,6 +369,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.utf8-surrogate",
+        &[".duvet/specifications/itu/x690.md#8-23-10"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -311,6 +377,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.utf8-invalid",
+        &[".duvet/specifications/itu/x690.md#8-23-10"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -318,6 +385,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.bmp-odd-length",
+        &[".duvet/specifications/itu/x690.md#8-23-8"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -325,6 +393,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.universal-bad-length",
+        &[".duvet/specifications/itu/x690.md#8-23-7"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -332,6 +401,12 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.outside-alphabet",
+        &[
+            ".duvet/specifications/itu/x690.md#8-23-1",
+            ".duvet/specifications/itu/x680.md#41",
+            ".duvet/specifications/itu/x680.md#41-2",
+            ".duvet/specifications/itu/x680.md#41-4",
+        ],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -343,6 +418,12 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.string.embedded-nul",
+        &[
+            ".duvet/specifications/itu/x690.md#8-23-1",
+            ".duvet/specifications/itu/x680.md#41",
+            ".duvet/specifications/itu/x680.md#41-2",
+            ".duvet/specifications/itu/x680.md#41-4",
+        ],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE,
@@ -350,6 +431,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.missing-seconds",
+        &[
+            ".duvet/specifications/itu/x690.md#11-7-2",
+            ".duvet/specifications/itu/x690.md#11-8-2",
+        ],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -357,6 +442,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.offset-instead-of-z",
+        &[
+            ".duvet/specifications/itu/x690.md#11-7-1",
+            ".duvet/specifications/itu/x690.md#11-8-1",
+        ],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -364,6 +453,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.no-zone",
+        &[
+            ".duvet/specifications/itu/x690.md#11-7-1",
+            ".duvet/specifications/itu/x690.md#11-8-1",
+        ],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -371,6 +464,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.utc-no-zone",
+        &[".duvet/specifications/itu/x680.md#47-3"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -378,6 +472,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.lowercase-z",
+        &[
+            ".duvet/specifications/itu/x680.md#46-3",
+            ".duvet/specifications/itu/x680.md#47-3",
+        ],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -385,6 +483,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.utc-fraction",
+        &[".duvet/specifications/itu/x680.md#47-3"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -392,6 +491,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.fraction-trailing-zero",
+        &[".duvet/specifications/itu/x690.md#11-7-3"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -399,6 +499,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.comma-separator",
+        &[".duvet/specifications/itu/x690.md#11-7-4"],
         RuleLevel::Encoding,
         Party::Issuer,
         Expect::EITHER,
@@ -406,6 +507,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.hour-24",
+        &[
+            ".duvet/specifications/itu/x680.md#46-2",
+            ".duvet/specifications/itu/x680.md#47-3",
+        ],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,
@@ -413,6 +518,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "asn1.time.second-60",
+        &[".duvet/specifications/itu/x680.md#47-3"],
         RuleLevel::Encoding,
         Party::Both,
         Expect::UNDECODABLE_IN_CHAIN,

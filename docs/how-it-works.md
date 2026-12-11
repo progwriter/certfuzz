@@ -166,7 +166,7 @@ and a case count above it make the case again.
 
 With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --matrix FILE` writes: `format` (1),
 `certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
-`level`, `party`, `clause`, `expect` per operation as `verdict` and `feature`, `cases`, `cells` sorted by target and
+`level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`, `cases`, `cells` sorted by target and
 operation). A cell has `target`, `op`, `expected` (the row's verdict for that target), `counts`, `alone` (`accept`, a
 `reject` object per class, `excused`, `gated`, `unsupported`, `crash`, `timeout`, `resource`, `violation`, `not_run`),
 `flags` and `example_case`. Values are counts and kebab-case strings, with no floats, times or paths, so the same

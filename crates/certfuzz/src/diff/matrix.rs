@@ -212,8 +212,8 @@ pub struct MatrixRow {
     pub level: Option<RuleLevel>,
     /// Whom the rule binds; none for `conforming`.
     pub party: Option<Party>,
-    /// The clause targets of the label, as the first case that carried it
-    /// said; empty until one did.
+    /// The clause targets of the row's label, from the violation table;
+    /// empty for `conforming`.
     pub clause: Vec<&'static str>,
     /// What the row expects.
     pub expect: ExpectView,
@@ -439,7 +439,7 @@ impl Matrix {
                         id: v.id,
                         level: Some(v.level),
                         party: Some(v.party),
-                        clause: Vec::new(),
+                        clause: v.clause.to_vec(),
                         expect: view_of(v.expect),
                         verdicts: v.expect,
                         cases: 0,
@@ -507,13 +507,6 @@ impl Matrix {
         for row in &ids {
             if let Some(row) = self.rows.get_mut(row) {
                 row.cases += 1;
-            }
-        }
-        for (_, label) in &case.labels {
-            if let Some(row) = self.rows.get_mut(label.id)
-                && row.clause.is_empty()
-            {
-                row.clause = label.clause.to_vec();
             }
         }
         self.mark_splits(number, &ids, result, critical);
@@ -1177,10 +1170,13 @@ mod tests {
             let row = rows.iter().find(|r| r["id"] == REJECTED).expect("row");
             assert_eq!(row["level"], "encoding");
             assert_eq!(row["party"], "both");
-            assert_eq!(
-                row["clause"],
-                serde_json::json!(["https://example.test/spec#1"])
-            );
+            let clause = violations()
+                .iter()
+                .find(|v| v.id == REJECTED)
+                .expect("row")
+                .clause;
+            assert!(!clause.is_empty());
+            assert_eq!(row["clause"], serde_json::json!(clause));
             assert_eq!(row["expect"]["parse"]["verdict"], "reject");
             assert_eq!(row["expect"]["parse"]["feature"], serde_json::Value::Null);
             assert_eq!(row["cases"], 1);

@@ -640,7 +640,7 @@ mod tests {
         }
         let after = fs::read_to_string(dir.join(".duvet/itu-citations.txt")).unwrap();
         assert_eq!(before, after);
-        let row = "const R: Violation = Violation::new(\"asn1.x\", L, P, E, &[]);\n";
+        let row = "const R: Violation = Violation::new(\"asn1.x\", &[\".duvet/specifications/itu/x.md#8-3-2\"], L, P, E, &[]);\n";
         fs::write(dir.join(SOURCE), format!("{ITU_CITE_TEST}{label}{row}")).unwrap();
         run(&dir, true).unwrap();
         let _ = fs::remove_dir_all(dir);

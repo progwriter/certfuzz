@@ -7,6 +7,7 @@ use super::{Expect, Party, RuleLevel, Trigger, Violation};
 pub(super) const ROWS: &[Violation] = &[
     Violation::new(
         "br.version.not-v3",
+        &[".duvet/specifications/cabforum/BR.md#7-1-1-version-number-s"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -14,6 +15,11 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.serial.out-of-range",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-root-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-tls-subordinate-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-subscriber-server-certificate-profile",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -21,6 +27,11 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.serial.low-entropy",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-root-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-tls-subordinate-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-subscriber-server-certificate-profile",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -28,6 +39,11 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.unique-id.present",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-root-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-tls-subordinate-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-subscriber-server-certificate-profile",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -35,6 +51,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.signature.algorithm-not-allowed",
+        &[".duvet/specifications/cabforum/BR.md#7-1-3-2-signature-algorithmidentifier"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -42,6 +59,11 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.signature.algorithm-mismatch",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-root-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-tls-subordinate-ca-certificate-profile",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-subscriber-server-certificate-profile",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -49,6 +71,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.key.algorithm-not-allowed",
+        &[
+            ".duvet/specifications/cabforum/BR.md#6-1-5-key-sizes",
+            ".duvet/specifications/cabforum/BR.md#7-1-3-1-subjectpublickeyinfo",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -56,6 +82,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.key.algorithm-encoding",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-3-1-1-rsa",
+            ".duvet/specifications/cabforum/BR.md#7-1-3-1-2-ecdsa",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -63,6 +93,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.key.rsa-too-small",
+        &[".duvet/specifications/cabforum/BR.md#6-1-5-key-sizes"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -71,6 +102,7 @@ pub(super) const ROWS: &[Violation] = &[
     // the key pool has no RSA key whose modulus size is not a multiple of 8.
     Violation::new(
         "br.key.rsa-modulus-not-multiple-of-8",
+        &[".duvet/specifications/cabforum/BR.md#6-1-5-key-sizes"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -78,6 +110,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.name.multi-valued-rdn",
+        &[".duvet/specifications/cabforum/BR.md#7-1-4-1-name-encoding"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -85,6 +118,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.name.attribute-order",
+        &[".duvet/specifications/cabforum/BR.md#7-1-4-1-name-encoding"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -92,6 +126,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.extension.other",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -99,6 +134,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.aki.contents",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-3-root-ca-authority-key-identifier",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-11-1-authority-key-identifier",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -106,6 +145,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.not-before-out-of-range",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-1-root-ca-validity",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-1-ca-certificate-validity",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -113,6 +156,12 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.basic-constraints-invalid",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-2-root-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-4-root-ca-basic-constraints",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-4-ca-certificate-basic-constraints",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -120,6 +169,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.key-usage-missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-2-root-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -127,6 +180,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.key-usage-not-critical",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-2-root-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -134,6 +191,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.key-usage-bits",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-10-7-ca-certificate-key-usage"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -141,6 +199,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.ski-missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-1-2-root-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -148,6 +210,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.subject-attributes",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-10-2-ca-certificate-naming"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -155,6 +218,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.aki.missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -162,6 +229,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.policies.missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -169,6 +240,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.policy.any-policy",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-9-subscriber-certificate-certificate-policies",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-5-ca-certificate-certificate-policies",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -176,6 +251,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.policy.reserved-count",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-9-subscriber-certificate-certificate-policies",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-5-ca-certificate-certificate-policies",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -183,6 +262,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.policy.qualifier-not-allowed",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-9-subscriber-certificate-certificate-policies",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-5-ca-certificate-certificate-policies",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -190,6 +273,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.policy-not-dv",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-2-domain-validated"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -197,6 +281,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.eku.missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -204,6 +292,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.eku.server-auth-missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-10-subscriber-certificate-extended-key-usage",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-6-ca-certificate-extended-key-usage",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -211,6 +303,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.eku.forbidden-purpose",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-10-subscriber-certificate-extended-key-usage",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-6-ca-certificate-extended-key-usage",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -218,6 +314,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.eku.other-purpose",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-10-subscriber-certificate-extended-key-usage",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-6-ca-certificate-extended-key-usage",
+        ],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -225,6 +325,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.aia.missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-6-1-tls-subordinate-ca-extensions",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions",
+        ],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -232,6 +336,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.aia.method-not-allowed",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-7-subscriber-certificate-authority-information-access",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-10-3-ca-certificate-authority-information-access",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -239,6 +347,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.crl-dp.missing",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-11-2-crl-distribution-points"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -246,6 +355,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.crl-dp.reasons-or-issuer",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-11-2-crl-distribution-points"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -253,6 +363,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.crl-dp.not-http-uri",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-11-2-crl-distribution-points"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -260,6 +371,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.crl-dp.multiple-points",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-11-2-crl-distribution-points"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -267,6 +379,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.root.issuer-not-subject",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-1-root-ca-certificate-profile"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -274,6 +387,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.root.validity-out-of-range",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-1-1-root-ca-validity"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -281,6 +395,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.root.eku-present",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-1-2-root-ca-extensions"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -288,6 +403,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.root.policies-present",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-1-2-root-ca-extensions"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -295,6 +411,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.root.path-len-present",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-1-4-root-ca-basic-constraints"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -302,6 +419,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.root.crl-dp-present",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-11-2-crl-distribution-points"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -309,6 +427,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.not-before-out-of-range",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-subscriber-server-certificate-profile"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -316,6 +435,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.validity-too-long",
+        &[
+            ".duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -323,6 +445,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.validity-not-recommended",
+        &[
+            ".duvet/specifications/cabforum/BR.md#6-3-2-certificate-operational-periods-and-key-pair-usage-periods",
+        ],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -330,6 +455,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.san-missing",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -337,6 +465,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.san-no-dns-or-ip",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -344,6 +475,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.san-other-name-type",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -351,6 +485,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.san-criticality",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -358,6 +495,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.san-dns-name-malformed",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -365,6 +505,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.name-constraints-present",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -372,6 +513,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.key-usage-missing",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -379,6 +521,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.key-usage-not-critical",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -386,6 +529,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.key-usage-bits",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-11-subscriber-certificate-key-usage"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -393,6 +537,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.key-usage-not-recommended",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-11-subscriber-certificate-key-usage"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -400,6 +545,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.basic-constraints-invalid",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-8-subscriber-certificate-basic-constraints",
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -407,6 +556,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.ski-present",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-6-subscriber-certificate-extensions"],
         RuleLevel::Should,
         Party::Issuer,
         Expect::EITHER,
@@ -414,6 +564,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.subject-attribute-not-allowed",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-7-2-domain-validated"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -421,6 +572,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.common-name-not-in-san",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-4-3-subscriber-certificate-common-name-attribute",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -428,6 +582,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.san-dns-name-reserved-ldh",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -435,6 +592,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.san-reserved-ip",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-2-7-12-subscriber-certificate-subject-alternative-name",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -442,6 +602,9 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.leaf.common-name-multiple",
+        &[
+            ".duvet/specifications/cabforum/BR.md#7-1-4-3-subscriber-certificate-common-name-attribute",
+        ],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -449,6 +612,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "br.ca.validity-reversed",
+        &[".duvet/specifications/cabforum/BR.md#7-1-2-10-1-ca-certificate-validity"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,
@@ -457,6 +621,7 @@ pub(super) const ROWS: &[Violation] = &[
     // an ECDSA signer hashes with the hash of its curve, so no signer makes the mismatch.
     Violation::new(
         "br.signature.ecdsa-algorithm-mismatch",
+        &[".duvet/specifications/cabforum/BR.md#7-1-3-2-2-ecdsa"],
         RuleLevel::Must,
         Party::Issuer,
         Expect::EITHER,

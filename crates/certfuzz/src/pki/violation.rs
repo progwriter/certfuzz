@@ -180,6 +180,10 @@ pub enum Trigger {
 pub struct Violation {
     /// The id of the label, as in [`Label::id`](crate::asn1::Label::id).
     pub id: &'static str,
+    /// The clause targets of the label, the same as [`Label::clause`](crate::asn1::Label::clause);
+    /// `cargo xtask check-layers` fails when they differ. The table repeats
+    /// them because no registry of labels exists to look them up in.
+    pub clause: &'static [&'static str],
     /// How strongly the specification asks for the rule.
     pub level: RuleLevel,
     /// Whom the rule binds.
@@ -193,6 +197,7 @@ pub struct Violation {
 impl Violation {
     const fn new(
         id: &'static str,
+        clause: &'static [&'static str],
         level: RuleLevel,
         party: Party,
         expect: Expect,
@@ -200,6 +205,7 @@ impl Violation {
     ) -> Self {
         Self {
             id,
+            clause,
             level,
             party,
             expect,

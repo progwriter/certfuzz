@@ -8,6 +8,7 @@ use super::{EdgeDefect, Expect, Expected, ExtraKind, Party, RuleLevel, Trigger, 
 pub(super) const ROWS: &[Violation] = &[
     Violation::new(
         "pki.chain.expired",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -15,6 +16,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.not-yet-valid",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -22,6 +24,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.issuer-not-ca",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -29,6 +32,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.issuer-no-basic-constraints",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -36,6 +40,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.issuer-no-key-cert-sign",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -43,6 +48,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.path-len-exceeded",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -50,6 +56,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.path-len-tight",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -58,6 +68,7 @@ pub(super) const ROWS: &[Violation] = &[
     // the certificate is signed by another key than its issuer's (6.1.3 (a)(1)).
     Violation::new(
         "pki.chain.bad-signature",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect {
@@ -68,6 +79,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.wrong-issuer-name",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -75,6 +87,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.ca-no-key-usage",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -82,6 +95,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.eku-missing-server-auth",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.12"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -89,6 +103,11 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.name-constraints-exclude",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+        ],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -102,6 +121,11 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.name-constraints-permitted",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+        ],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -115,6 +139,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.name-constraints-permits-leaf",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -122,6 +150,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.name-constraints-common-name",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -129,6 +161,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.leaf-peer-name-mismatch",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -137,6 +170,7 @@ pub(super) const ROWS: &[Violation] = &[
     // the context asks for fewer certificates than the path has.
     Violation::new(
         "pki.chain.max-depth-exceeded",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -145,6 +179,10 @@ pub(super) const ROWS: &[Violation] = &[
     // decided by the policy tree of the reachability search.
     Violation::new(
         "pki.chain.explicit-policy-unmet",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5",
+        ],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -153,6 +191,10 @@ pub(super) const ROWS: &[Violation] = &[
     // decided by the policy tree of the reachability search.
     Violation::new(
         "pki.chain.policy-mapping-any-policy",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5",
+        ],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -160,6 +202,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.policy-asserted",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -171,6 +217,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.policy-mapped",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.5",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -178,6 +228,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.policy-requires-explicit",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -188,6 +242,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.policy-mapping-inhibited",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -195,6 +253,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.any-policy-inhibited",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.14",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -202,6 +264,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.cross-signed",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-3.2"],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -209,6 +272,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.decoy-ca",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
         RuleLevel::Stimulus,
         Party::Issuer,
         Expect::CHAIN,
@@ -216,6 +280,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.extra-root",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6"],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -223,6 +288,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.ca-as-anchor",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.1",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -230,6 +299,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.loop",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1"],
         RuleLevel::Stimulus,
         Party::Issuer,
         Expect::CHAIN,
@@ -237,6 +307,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.alternate-root",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.1"],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -244,6 +315,7 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.bridge",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-3.2"],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -252,6 +324,7 @@ pub(super) const ROWS: &[Violation] = &[
     // two entities of one issuer name, as cross-signs, decoys and rollovers make.
     Violation::new(
         "pki.chain.ambiguous-issuer",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1"],
         RuleLevel::Stimulus,
         Party::Issuer,
         Expect::CHAIN,
@@ -260,6 +333,7 @@ pub(super) const ROWS: &[Violation] = &[
     // an edge whose authorityKeyIdentifier names the key of a decoy.
     Violation::new(
         "pki.chain.aki-names-decoy",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
         RuleLevel::Stimulus,
         Party::Issuer,
         Expect::CHAIN,
@@ -268,6 +342,7 @@ pub(super) const ROWS: &[Violation] = &[
     // an edge whose authorityKeyIdentifier names another key, which a decoy extra sets.
     Violation::new(
         "pki.chain.aki-mismatch",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.1"],
         RuleLevel::Stimulus,
         Party::Issuer,
         Expect::CHAIN,
@@ -275,6 +350,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.self-issued",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-3.2",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1",
+        ],
         RuleLevel::Stimulus,
         Party::Issuer,
         Expect::CHAIN,
@@ -282,6 +361,10 @@ pub(super) const ROWS: &[Violation] = &[
     ),
     Violation::new(
         "pki.chain.leaf-as-anchor",
+        &[
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6",
+            "https://www.rfc-editor.org/rfc/rfc5280#section-6.1.1",
+        ],
         RuleLevel::Stimulus,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -290,6 +373,7 @@ pub(super) const ROWS: &[Violation] = &[
     // the answer of a reachability search that gave up; generated graphs stay far below the limit.
     Violation::new(
         "pki.chain.search-limit",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-6.1"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::CHAIN,
@@ -300,6 +384,7 @@ pub(super) const ROWS: &[Violation] = &[
     // parse, verify and path alike, which is why the targets with received-TBS columns exist.
     Violation::new(
         "pki.chain.tbs-encoding-deviation",
+        &["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3"],
         RuleLevel::Must,
         Party::RelyingParty,
         Expect::EITHER,
