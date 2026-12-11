@@ -46,7 +46,7 @@ impl<D: Driver> Differential<D> {
             first_seed,
             count,
             |tc| profile.generate(tc, pool).ok(),
-            |cases| {
+            |_, cases| {
                 for result in self.run_path_cases(cases) {
                     report.add(&result);
                 }

@@ -105,28 +105,32 @@ struct Verification {
 
 /// Generates `count` cases with `generate`, the first from seed
 /// `first_seed` and the others from the seeds after it, and passes them
-/// to `run` in batches. Returns how many seeds `generate` produced no
-/// case for.
+/// to `run` in batches, each with the offsets of the cases' seeds from
+/// `first_seed`. Returns how many seeds `generate` produced no case for.
 pub(super) fn in_batches<C>(
     first_seed: u64,
     count: u64,
     mut generate: impl FnMut(&mut TestCase) -> Option<C>,
-    mut run: impl FnMut(&[C]),
+    mut run: impl FnMut(&[u64], &[C]),
 ) -> u64 {
     const BATCH: u64 = 32;
     let mut ungenerated = 0;
     let mut next = 0;
     while next < count {
         let upto = (next + BATCH).min(count);
+        let mut numbers = Vec::new();
         let mut cases = Vec::new();
         for i in next..upto {
             let mut tc = TestCase::random(first_seed.wrapping_add(i), Budget::default());
             match generate(&mut tc) {
-                Some(case) => cases.push(case),
+                Some(case) => {
+                    numbers.push(i);
+                    cases.push(case);
+                }
                 None => ungenerated += 1,
             }
         }
-        run(&cases);
+        run(&numbers, &cases);
         next = upto;
     }
     ungenerated
@@ -179,14 +183,31 @@ impl<D: Driver> Differential<D> {
         first_seed: u64,
         count: u64,
     ) -> Report {
+        self.run_profile_observed(profile, pool, first_seed, count, |_, _, _| {})
+    }
+
+    /// Like [`Differential::run_profile`], and passes every case with its
+    /// result to `observe` as it is counted, with its number: the offset of
+    /// its seed from `first_seed`, which a seed the profile made no case for
+    /// leaves a gap in.
+    pub fn run_profile_observed(
+        &mut self,
+        profile: &dyn Profile,
+        pool: &KeyPool,
+        first_seed: u64,
+        count: u64,
+        mut observe: impl FnMut(u64, &Case, &CaseResult),
+    ) -> Report {
         let mut report = Report::new(&self.names());
         let ungenerated = in_batches(
             first_seed,
             count,
             |tc| profile.generate(tc, pool).ok(),
-            |cases| {
-                for result in self.run_cases(pool, cases) {
+            |numbers, cases| {
+                let results = self.run_cases(pool, cases);
+                for ((case, number), result) in cases.iter().zip(numbers).zip(results) {
                     report.add(&result);
+                    observe(*number, case, &result);
                 }
             },
         );
@@ -658,6 +679,31 @@ mod tests {
         let (pool, case) = setup(violations);
         let result = Differential::new(drivers).run_case(&pool, &case);
         (result, case)
+    }
+
+    #[test]
+    fn an_observer_sees_every_case_with_its_seed_offset() {
+        let profile = Rfc5280::new(KeyKind::Ed25519);
+        let pool = KeyPool::new(9);
+        let target = mock("a", caps(None), accept_all);
+        let mut differential = Differential::new(vec![target]);
+        let mut seen = Vec::new();
+        let report =
+            differential.run_profile_observed(&profile, &pool, 40, 70, |n, case, result| {
+                let again = profile
+                    .generate(&mut TestCase::random(40 + n, Budget::default()), &pool)
+                    .expect("the seed makes the case again");
+                assert_eq!(again.der, case.der);
+                assert_eq!(result.targets.len(), 1);
+                seen.push(n);
+            });
+        assert_eq!(
+            u64::try_from(seen.len()).expect("fits") + report.ungenerated,
+            70
+        );
+        assert!(seen.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(report.cases, u64::try_from(seen.len()).expect("fits"));
+        assert!(seen.len() > 1);
     }
 
     #[test]
