@@ -64,6 +64,16 @@ Options:
   it again. The flags are advisory and do not change the exit status; the same verdicts write the same bytes (timeouts
   and resource kills depend on the host). Presentation is left to a tool that reads the JSON (`docs/how-it-works.md`
   has the layout).
+- `--causes-out FILE` writes the causes of the run as JSON (`format`, `certfuzz_version`, `profile`, `kind`, `seed`,
+  `targets`, `causes`: sorted `{target, op, row, flag}`): the flagged cells of the matrix that fail a run, which
+  `docs/how-it-works.md` lists. `--suppress FILE`, repeatable, reads such files from earlier runs and puts a section
+  before the group report: `new (N)` (a line per cause that no file lists, with its cases and an example case number),
+  `gone (N)` (a line per cause the run did not produce that a file of the same profile and `--kind` lists; the files
+  of other runs only suppress) and `suppressed: N causes, M cases` with the split cells and the explained or flagged
+  path findings, which are reported and never gate. The exit status is 1 if a cause is new, else 0, and 2 for a usage
+  error or any other error (as in diff(1)); a file of another `format`, or one that is not a causes file, is refused
+  before the run. Either flag computes the matrix without `--matrix`, for parse and verify and for path profiles. The
+  group report that follows is unchanged.
 
 After the groups it lists the panics that a replay did not reproduce (a batch that panicked while its requests one at
 a time did not, or a factory that panicked during the replay); the report counts those batches as returned. Its

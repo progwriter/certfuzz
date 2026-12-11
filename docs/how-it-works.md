@@ -195,12 +195,38 @@ With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --m
 `level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`,
 `cases`, `cells` sorted by target and operation). A cell has `target`, `op`, `expected` (the row's verdict for that
 target), `counts`, `alone` (`accept`, a `reject` object per class, `excused`, `relaxed`, `gated`, `unsupported`,
-`crash`, `timeout`, `resource`, `violation`, `not_run`), `groups` (how many report groups whose key contains the row id have a
-finding about the target in that operation, once per group), `flags`, `example_case` and, for a path cell, `path`
-(`agree`, `disagree`, `undecided`, `unexplained`, `flagged`, `feature_only`, `undetermined`, `explained`,
+`crash`, `timeout`, `resource`, `violation`, `not_run`), `groups` (how many report groups whose key contains the row id
+have a finding about the target in that operation, once per group), `flags`, `example_case`, `causes` (when not empty:
+per gated flag, `cases` that raised it in the cell and the lowest case number of one, `example`) and, for a path cell,
+`path` (`agree`, `disagree`, `undecided`, `unexplained`, `flagged`, `feature_only`, `undetermined`, `explained`,
 `classes`, `model_mismatch`). Values are counts and
 kebab-case strings, with no floats, times or paths, so the same verdicts write the same bytes. The `quote` of a row
 comes with the rows' quotes. Tables and pages are made by a tool that reads the file.
+
+## Causes
+
+A **cause** is a flagged cell of the matrix, keyed by `(target, op, row, flag)` where `row` is a violation id or
+`conforming`; the label combination of a case is not part of it, so a cause survives other labels on its cases and
+targets added to a run. The gated flags are the ones that say a target or the table is wrong: `accepts-must-reject`,
+`rejects-benign`, `path-expectation-conflict`, `path-unexplained` (a path cell with `unexplained` above 0),
+`model-mismatch` (`model_mismatch` above 0) and `crash`, `timeout`, `resource`, `violation` (counts above 0). A
+`split` (implementation-defined behaviour on an `Either` row) and the path divergences that a model explains or flags
+are counted and never gate (the path findings count once each, however many targets and rows they are in, so the
+number is that of the path report's explained and flagged findings). `Matrix::causes` lists them, sorted, with the
+cases that raised the flag in the cell (an accept of a relaxed row is none; a path expectation conflict is only a case
+that a reachable path accepts through the labelled certificate) and an example: the lowest number of such a case,
+which a shrinker starts from (both are `causes` of the cell).
+
+`certfuzz-rust --causes-out FILE` writes the causes of a run as JSON (`format` 1, `certfuzz_version`, `profile`,
+`kind` (the runner's `--kind`), `seed`, `targets` (the sorted handshake names) and `causes`). Nobody edits the file;
+to accept the current state, rerun with `--causes-out` and keep the new file. With `--suppress FILE` (repeatable, one
+file per run of a set) a cause of the run that no file lists is **new** and makes the exit status 1 (0 when nothing is
+new; 2 for any error, a usage error, an I/O error or a refused suppress file, as in diff(1)). A listed cause that the
+run did not produce is **gone**, which is only reported (a run need not reach every cause, and a fixed bug shows up
+there), but only for the files whose `profile` and `kind` are those of the run: the files of other runs of the set
+still suppress, without being about this one, and only for a target that is in the run's targets and in the file's
+`targets`, so a run of fewer targets than the file's does not report the others as gone. Matching is exact on the four
+fields. A cause can be new only because the suppressing run did not reach it.
 
 ## Targets that do not process policies
 

@@ -28,12 +28,14 @@ use certfuzz_adapter_x509_cert::X509CertAdapter;
 use certfuzz_adapter_x509_parser::X509ParserAdapter;
 
 mod path;
+mod triage;
 
 pub use path::{
     BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, PathSource, explanation_text, export_path,
     is_path_profile, path_source, render_path, render_path_stats, replay_path_case, run_path,
     run_path_with_matrix,
 };
+pub use triage::{Triage, read_causes, render_triage, triage, write_causes};
 
 /// A factory of one adapter, which the driver calls again to rebuild it after
 /// a crash.
@@ -584,19 +586,28 @@ pub struct Options {
     /// Write the results matrix of the run, parse and verify or path, as JSON
     /// to this file ([`write_matrix`]).
     pub matrix: Option<PathBuf>,
+    /// Write the causes of the run as JSON to this file ([`write_causes`]).
+    pub causes_out: Option<PathBuf>,
+    /// The causes files of earlier runs ([`read_causes`]): the causes they
+    /// list are known, any other cause of the run is new and fails the run.
+    pub suppress: Vec<PathBuf>,
 }
 
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
-[--request-timeout SECS] [--memory-mib MIB] [--stats] [--matrix FILE]
+[--request-timeout SECS] [--memory-mib MIB] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]...
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
 <lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
 flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
 limit of a C worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of the run, parse
-and verify or path (a count per violation, target and operation, with flags), as JSON.
+and verify or path (a count per violation, target and operation, with flags), as JSON. --causes-out FILE writes the
+causes of the run (the flagged cells of the matrix that fail a run: target, operation, row, flag) as JSON; each
+--suppress FILE (repeatable) reads such a file of an earlier run, the report then starts with the causes that no file
+lists (new), those a file lists and the run did not produce (gone) and a count of the rest, and the exit status is 1
+if any is new. Either flag makes the run compute the matrix.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 rfc5280;policy-critical=off draws no critical certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy
 in conforming certificates (a CA then has no policy controls), so that a target without policy processing (webpki) still
@@ -604,7 +615,9 @@ judges every other violation; without it about one conforming certificate in ten
 it is expected, not a split (PolicyExtensions).
 chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
 is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits, and
-a trailing ;violations-max=V puts up to V single-certificate violations on the chain's certificates.";
+a trailing ;violations-max=V puts up to V single-certificate violations on the chain's certificates.
+Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
+unreadable or refused file, a target or configuration that does not start).";
 
 impl Default for Options {
     fn default() -> Self {
@@ -626,6 +639,8 @@ impl Default for Options {
             memory_mib: 1024,
             stats: false,
             matrix: None,
+            causes_out: None,
+            suppress: Vec::new(),
         }
     }
 }
@@ -664,6 +679,10 @@ impl Options {
                 "--replay" => options.replay = Some(PathBuf::from(value("--replay")?)),
                 "--der-out" => options.der_out = Some(PathBuf::from(value("--der-out")?)),
                 "--matrix" => options.matrix = Some(PathBuf::from(value("--matrix")?)),
+                "--causes-out" => {
+                    options.causes_out = Some(PathBuf::from(value("--causes-out")?));
+                }
+                "--suppress" => options.suppress.push(PathBuf::from(value("--suppress")?)),
                 "--targets" => {
                     let list = value("--targets")?;
                     options.targets = list.split(',').map(str::to_owned).collect();
@@ -711,6 +730,13 @@ impl Options {
             return Err("--violations is never, random or entry=N".to_owned());
         }
         Ok(options)
+    }
+
+    /// Whether the run computes the results matrix: it is written, or its
+    /// causes are.
+    #[must_use]
+    pub fn wants_matrix(&self) -> bool {
+        self.matrix.is_some() || self.causes_out.is_some() || !self.suppress.is_empty()
     }
 
     /// The profile these options name.
@@ -827,8 +853,7 @@ pub fn run_with_matrix(options: &Options) -> Result<MatrixRun, String> {
     let mut differential = differential_for(options, &unreproduced, &stats)?;
     let pool = KeyPool::new(options.seed);
     let mut matrix = options
-        .matrix
-        .is_some()
+        .wants_matrix()
         .then(|| Matrix::new(&profile.config(), options.seed, &differential.handshakes()));
     let report = differential.run_profile_observed(
         profile.as_ref(),
@@ -881,7 +906,7 @@ fn replay(
     let mut report = Report::new(&differential.names());
     let result = differential.run_case(&pool, &case);
     report.add(&result);
-    let matrix = options.matrix.is_some().then(|| {
+    let matrix = options.wants_matrix().then(|| {
         let mut matrix = Matrix::new(&case.profile, pool_seed, &differential.handshakes());
         matrix.add(0, &case, &result);
         matrix

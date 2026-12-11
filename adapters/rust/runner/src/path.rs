@@ -135,8 +135,7 @@ pub fn run_path_with_matrix(
     let handshakes = differential.handshakes();
     let new_matrix = |profile: &str, seed: u64| {
         options
-            .matrix
-            .is_some()
+            .wants_matrix()
             .then(|| Matrix::new(profile, seed, &handshakes))
     };
     if let Some(path) = &options.replay {

@@ -106,6 +106,9 @@ $R --replay OUT/007.replay                                                     #
 - `--der-out DIR` writes the DER and a replay file for each group's example.
 - `--matrix FILE` writes the results matrix, parse and verify or path, as JSON (needs the `serde` feature of
   `certfuzz`, which the runner enables).
+- `--causes-out FILE` and `--suppress FILE` (repeatable): keep the causes of a run, then fail a later run (exit status
+  1, and 2 for any error) that has a cause no file lists. Accepting a state is rerunning with `--causes-out` and
+  keeping the file; see [how it works](docs/how-it-works.md#causes).
 
 [adapters/rust/README.md](adapters/rust/README.md) lists every option and describes the path classifier. The wire
 protocol is [spec/adapter-protocol.md](spec/adapter-protocol.md), and [docs/traceability.md](docs/traceability.md)

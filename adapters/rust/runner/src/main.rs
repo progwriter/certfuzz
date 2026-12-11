@@ -4,10 +4,12 @@
 use std::process::ExitCode;
 use std::time::Instant;
 
+use certfuzz::diff::{CauseFile, Matrix};
 use certfuzz_rust::{
-    MatrixRun, Options, Stats, USAGE, Unreproduced, describe, differential_for, export,
-    export_path, plan, render, render_path, render_path_stats, render_stats, render_unreproduced,
-    run_path_with_matrix, run_with_matrix, wants_path, write_matrix,
+    MatrixRun, Options, Stats, Triage, USAGE, Unreproduced, describe, differential_for, export,
+    export_path, plan, read_causes, render, render_path, render_path_stats, render_stats,
+    render_triage, render_unreproduced, run_path_with_matrix, run_with_matrix, triage, wants_path,
+    write_causes, write_matrix,
 };
 
 fn main() -> ExitCode {
@@ -26,7 +28,7 @@ fn main() -> ExitCode {
         }
         Err(message) => {
             eprintln!("certfuzz-rust: {message}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     }
     if options.list_targets {
@@ -34,18 +36,30 @@ fn main() -> ExitCode {
             Ok(text) => print!("{text}"),
             Err(message) => {
                 eprintln!("certfuzz-rust: {message}");
-                return ExitCode::FAILURE;
+                return ExitCode::from(2);
             }
         }
         return ExitCode::SUCCESS;
     }
+    let suppress = match options
+        .suppress
+        .iter()
+        .map(|path| read_causes(path))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(files) => files,
+        Err(message) => {
+            eprintln!("certfuzz-rust: {message}");
+            return ExitCode::from(2);
+        }
+    };
     let start = Instant::now();
     match wants_path(&options) {
-        Ok(true) => return main_path(&options, start),
+        Ok(true) => return main_path(&options, &suppress, start),
         Ok(false) => {}
         Err(message) => {
             eprintln!("certfuzz-rust: {message}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     }
     match run_with_matrix(&options) {
@@ -59,21 +73,25 @@ fn main() -> ExitCode {
             if options.stats {
                 eprint!("{}", render_stats(&stats, start.elapsed(), report.cases));
             }
+            let triage = matrix
+                .as_ref()
+                .map(|m| triage(m, &options.kind.config_name(), &suppress));
+            print!(
+                "{}",
+                triage.as_ref().map_or_else(String::new, render_triage)
+            );
             print!("{}", render(&options, &report, options.show_choices));
             print!("{}", render_unreproduced(&unreproduced));
-            if let (Some(path), Some(matrix)) = (&options.matrix, &matrix) {
-                if let Err(message) = write_matrix(path, matrix) {
-                    eprintln!("certfuzz-rust: {message}");
-                    return ExitCode::FAILURE;
-                }
-                eprintln!("certfuzz-rust: wrote the matrix to {}", path.display());
+            if let Err(message) = write_outputs(&options, matrix.as_ref(), triage.as_ref()) {
+                eprintln!("certfuzz-rust: {message}");
+                return ExitCode::from(2);
             }
             if let Some(dir) = &options.der_out {
                 let written = match export(dir, &report) {
                     Ok(count) => count,
                     Err(message) => {
                         eprintln!("certfuzz-rust: {message}");
-                        return ExitCode::FAILURE;
+                        return ExitCode::from(2);
                     }
                 };
                 eprintln!(
@@ -81,39 +99,43 @@ fn main() -> ExitCode {
                     dir.display()
                 );
             }
-            ExitCode::SUCCESS
+            exit_status(triage.as_ref())
         }
         Err(message) => {
             eprintln!("certfuzz-rust: {message}");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }
 
 /// The path differential: like the parse and verify run, with the path
 /// report and export.
-fn main_path(options: &Options, start: Instant) -> ExitCode {
+fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitCode {
     let unreproduced = Unreproduced::default();
     let stats = Stats::default();
     let (report, matrix) = match run_path_with_matrix(options, &unreproduced, &stats) {
         Ok((_, report, matrix)) => (report, matrix),
         Err(message) => {
             eprintln!("certfuzz-rust: {message}");
-            return ExitCode::FAILURE;
+            return ExitCode::from(2);
         }
     };
     if options.stats {
         eprint!("{}", render_stats(&stats, start.elapsed(), report.cases));
         eprint!("{}", render_path_stats(&report));
     }
+    let triage = matrix
+        .as_ref()
+        .map(|m| triage(m, &options.kind.config_name(), suppress));
+    print!(
+        "{}",
+        triage.as_ref().map_or_else(String::new, render_triage)
+    );
     print!("{}", render_path(options, &report, options.show_choices));
     print!("{}", render_unreproduced(&unreproduced));
-    if let (Some(path), Some(matrix)) = (&options.matrix, &matrix) {
-        if let Err(message) = write_matrix(path, matrix) {
-            eprintln!("certfuzz-rust: {message}");
-            return ExitCode::FAILURE;
-        }
-        eprintln!("certfuzz-rust: wrote the matrix to {}", path.display());
+    if let Err(message) = write_outputs(options, matrix.as_ref(), triage.as_ref()) {
+        eprintln!("certfuzz-rust: {message}");
+        return ExitCode::from(2);
     }
     if let Some(dir) = &options.der_out {
         match export_path(dir, &report) {
@@ -123,11 +145,38 @@ fn main_path(options: &Options, start: Instant) -> ExitCode {
             ),
             Err(message) => {
                 eprintln!("certfuzz-rust: {message}");
-                return ExitCode::FAILURE;
+                return ExitCode::from(2);
             }
         }
     }
-    ExitCode::SUCCESS
+    exit_status(triage.as_ref())
+}
+
+/// Writes the matrix and the causes file that the options ask for.
+fn write_outputs(
+    options: &Options,
+    matrix: Option<&Matrix>,
+    triage: Option<&Triage>,
+) -> Result<(), String> {
+    if let (Some(path), Some(matrix)) = (&options.matrix, matrix) {
+        write_matrix(path, matrix)?;
+        eprintln!("certfuzz-rust: wrote the matrix to {}", path.display());
+    }
+    if let (Some(path), Some(triage)) = (&options.causes_out, triage) {
+        write_causes(path, &triage.causes.file())?;
+        eprintln!("certfuzz-rust: wrote the causes to {}", path.display());
+    }
+    Ok(())
+}
+
+/// 1 if `--suppress` was given and the run has a new cause, else 0 (any error
+/// is 2, as a usage error always was).
+fn exit_status(triage: Option<&Triage>) -> ExitCode {
+    if triage.is_some_and(Triage::has_new) {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// The handshakes of the selected targets, one line each.

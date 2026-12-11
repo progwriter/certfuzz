@@ -43,6 +43,10 @@ cargo xtask fetch-java-libs && cargo xtask build-java-adapters
 # Path validation differential over every target that supports it
 cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
     --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
+
+# Keep the causes of a run, then report only what is new in a later one (exit status 1 if anything is, 2 on any error)
+... --causes-out causes.json
+... --suppress causes.json
 ```
 
 [docs/tutorial.md](docs/tutorial.md) shows the library API, [docs/how-it-works.md](docs/how-it-works.md) explains
