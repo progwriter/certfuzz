@@ -206,30 +206,10 @@ fn kind_text(kind: &PathKind) -> String {
     }
 }
 
+/// The text of a class: its name in the library, and for a model that cannot
+/// tell the reason in words.
 fn class_text(class: PathClass) -> &'static str {
     match class {
-        PathClass::GreedyBuilder => "greedy-builder",
-        PathClass::AkidIssuerMatching => "akid-issuer-matching",
-        PathClass::KeyUsageIgnored => "keyusage-ignored",
-        PathClass::DepthCap => "depth-cap",
-        PathClass::Budget => "budget",
-        PathClass::X509Strict => "x509-strict",
-        PathClass::AnchorChecks => "anchor-checks",
-        PathClass::PolicyConstraintsAlways => "policy-constraints-always",
-        PathClass::AnchorAsLeaf => "anchor-as-leaf",
-        PathClass::ReEncodedSignature => "reencoded-signature",
-        PathClass::DepthRule => "depth-rule",
-        PathClass::MissingKeyFactory => "missing-key-factory",
-        PathClass::IntermediateEkuIgnored => "intermediate-eku-ignored",
-        PathClass::EmptyDnExcludesNothing => "empty-dn-excludes-nothing",
-        PathClass::UnsupportedCritical => "unsupported-critical",
-        PathClass::PoliciesGateMappings => "policies-gate-mappings",
-        PathClass::NameConstraintsFailClosed => "name-constraints-fail-closed",
-        PathClass::NameConstraintsSelfIssued => "name-constraints-self-issued",
-        PathClass::NameConstraintsAnchor => "name-constraints-anchor",
-        PathClass::NameConstraintsWithoutSan => "name-constraints-without-san",
-        PathClass::SelfSignedByNames => "self-signed-by-names",
-        PathClass::SearchLimit => "search-limit",
         PathClass::ModelUndetermined(Undetermined::SeveralAnchors) => {
             "model-undetermined (several matching anchors)"
         }
@@ -251,6 +231,7 @@ fn class_text(class: PathClass) -> &'static str {
         PathClass::ModelUndetermined(Undetermined::CertificateViolation) => {
             "model-undetermined (a certificate violation the library may enforce)"
         }
+        other => other.name(),
     }
 }
 
