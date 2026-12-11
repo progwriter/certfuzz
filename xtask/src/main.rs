@@ -45,7 +45,10 @@ pub(crate) fn succeeds(program: &str, args: &[&str]) -> bool {
 const IMPLEMENTED: &[(&str, &str)] = &[
     ("check-layers", "verify module and crate dependency rules"),
     ("release-check", "pre-release gates"),
-    ("duvet", "check the Duvet snapshot (--update rewrites it)"),
+    (
+        "duvet",
+        "check the Duvet snapshot and the RFC 5280 MUST coverage gate (--update rewrites the snapshot)",
+    ),
     (
         "fetch-specs",
         "download and convert the ITU-T X.680/X.690 texts",
