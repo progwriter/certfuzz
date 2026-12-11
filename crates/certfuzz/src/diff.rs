@@ -34,8 +34,8 @@
 //! library ([`TargetReport::adapter_reject`]).
 //! A real grouping (M9) is needed before the counts mean one cause each.
 //!
-//! The parse and verify results matrix ([`Matrix`]) counts what every target
-//! did with every case per violation, with the flags that say where a
+//! The results matrix ([`Matrix`]) counts what every target did with every
+//! parse, verify and path case per violation, with the flags that say where a
 //! target accepted what a row expects to be rejected or rejected what it
 //! expects to be accepted; with the `serde` feature it serializes to JSON.
 //!
@@ -90,7 +90,7 @@ mod signing;
 pub use differential::{CaseResult, Differential, Driver, Observed, Requirement, TargetResult};
 pub use matrix::{
     CONFORMING, Cell, Counts, ExpectView, ExpectedView, FORMAT, Flag, Matrix, MatrixOp, MatrixRow,
-    MatrixTarget, Resolved,
+    MatrixTarget, PathCounts, Resolved,
 };
 pub use path::{exercised_features, path_context, path_requirements};
 pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};

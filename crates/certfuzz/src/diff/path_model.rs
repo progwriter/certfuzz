@@ -204,6 +204,56 @@ pub enum Undetermined {
     CertificateViolation,
 }
 
+impl PathClass {
+    /// The kebab-case name of the class, as the results matrix writes it
+    /// (`model-undetermined` for every reason; [`Undetermined::name`] names
+    /// the reason).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ModelUndetermined(_) => "model-undetermined",
+            Self::GreedyBuilder => "greedy-builder",
+            Self::AkidIssuerMatching => "akid-issuer-matching",
+            Self::KeyUsageIgnored => "keyusage-ignored",
+            Self::DepthCap => "depth-cap",
+            Self::Budget => "budget",
+            Self::X509Strict => "x509-strict",
+            Self::AnchorChecks => "anchor-checks",
+            Self::PolicyConstraintsAlways => "policy-constraints-always",
+            Self::PoliciesGateMappings => "policies-gate-mappings",
+            Self::AnchorAsLeaf => "anchor-as-leaf",
+            Self::ReEncodedSignature => "reencoded-signature",
+            Self::DepthRule => "depth-rule",
+            Self::MissingKeyFactory => "missing-key-factory",
+            Self::IntermediateEkuIgnored => "intermediate-eku-ignored",
+            Self::EmptyDnExcludesNothing => "empty-dn-excludes-nothing",
+            Self::UnsupportedCritical => "unsupported-critical",
+            Self::NameConstraintsFailClosed => "name-constraints-fail-closed",
+            Self::NameConstraintsSelfIssued => "name-constraints-self-issued",
+            Self::NameConstraintsAnchor => "name-constraints-anchor",
+            Self::NameConstraintsWithoutSan => "name-constraints-without-san",
+            Self::SelfSignedByNames => "self-signed-by-names",
+            Self::SearchLimit => "search-limit",
+        }
+    }
+}
+
+impl Undetermined {
+    /// The kebab-case name of the reason, as the results matrix writes it.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SeveralAnchors => "several-anchors",
+            Self::LeafIsAnchor => "leaf-is-anchor",
+            Self::ComparisonBudget => "comparison-budget",
+            Self::SearchBound => "search-bound",
+            Self::ReEncoding => "re-encoding",
+            Self::NameOrKeyUsageForm => "name-or-key-usage-form",
+            Self::CertificateViolation => "certificate-violation",
+        }
+    }
+}
+
 /// Whether a divergence has an expected cause.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Explanation {

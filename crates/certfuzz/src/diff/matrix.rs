@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The parse and verify results matrix.
+//! The parse, verify and path results matrix.
 //!
 //! Owns counting what every target did with every case per violation: the
 //! rows (one per [`Violation`](crate::pki::Violation) id and a `conforming`
@@ -22,7 +22,8 @@
 //! the rows as usual.
 //!
 //! The expectations are those of the rows ([`Expect`]) resolved for the
-//! features a target declares. The path operation is not counted yet.
+//! features a target declares. The path operation is counted by
+//! [`Matrix::add_path`] (see the `path` module).
 //!
 //! A cell also counts the report groups whose key contains the row id and
 //! that have a finding about the target, once per group ([`Cell::groups`]),
@@ -38,12 +39,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::differential::{CaseResult, Observed};
+use super::path_report::PathGroupKey;
 use super::report::{GroupKey, Kind};
 use crate::pki::{
     Case, Expect, Expected, Party, RuleLevel, TargetFeature, has_critical_policy_extension,
     violations,
 };
 use certfuzz_adapter::{Feature, Handshake, Op, Outcome, RejectClass, Verdict};
+
+mod path;
+
+pub use path::PathCounts;
 
 /// The version of the JSON layout; raised on any incompatible change.
 pub const FORMAT: u32 = 1;
@@ -60,7 +66,7 @@ pub enum MatrixOp {
     Parse,
     /// Check its signature.
     Verify,
-    /// Validate a chain; declared by targets, not counted yet.
+    /// Validate a chain; counted by [`Matrix::add_path`].
     Path,
 }
 
@@ -101,6 +107,11 @@ pub enum Flag {
     /// Among the targets, some accepted and some rejected the cases of an
     /// `Either` row that carry no other label that could be the cause.
     Split,
+    /// A path case whose expectation is a valid path has a certificate on
+    /// that path with the row's label, and the row expects a reject in
+    /// paths (`expect.path`): the table and the model disagree about the
+    /// rule. Raised in the cells of the targets that accepted.
+    PathExpectationConflict,
 }
 
 /// The expectation of a row in one operation, as the table says it.
@@ -209,6 +220,26 @@ pub struct Cell {
     pub flags: BTreeSet<Flag>,
     /// The lowest number of a case that raised a flag.
     pub example_case: Option<u64>,
+    /// For a path cell, what the verdicts come to against the expectation of
+    /// each case; none for parse and verify.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub path: Option<PathCounts>,
+}
+
+impl Cell {
+    fn new(target: &str, op: MatrixOp, expected: Resolved) -> Self {
+        Self {
+            target: target.to_owned(),
+            op,
+            expected,
+            counts: Counts::default(),
+            alone: Counts::default(),
+            groups: 0,
+            flags: BTreeSet::new(),
+            example_case: None,
+            path: (op == MatrixOp::Path).then(PathCounts::default),
+        }
+    }
 }
 
 /// A row: one violation, or `conforming`.
@@ -272,6 +303,9 @@ pub struct Matrix {
     /// The cells each report group has been counted in.
     #[cfg_attr(feature = "serde", serde(skip))]
     grouped: BTreeMap<GroupKey, BTreeSet<(&'static str, String, MatrixOp)>>,
+    /// The same for the path groups.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    grouped_paths: BTreeMap<PathGroupKey, BTreeSet<(&'static str, String, MatrixOp)>>,
 }
 
 #[cfg(feature = "serde")]
@@ -484,6 +518,7 @@ impl Matrix {
             rows,
             features,
             grouped: BTreeMap::new(),
+            grouped_paths: BTreeMap::new(),
         }
     }
 
@@ -583,16 +618,7 @@ impl Matrix {
             let cell = row
                 .cells
                 .entry((target.to_owned(), op))
-                .or_insert_with(|| Cell {
-                    target: target.to_owned(),
-                    op,
-                    expected: row_verdict,
-                    counts: Counts::default(),
-                    alone: Counts::default(),
-                    groups: 0,
-                    flags: BTreeSet::new(),
-                    example_case: None,
-                });
+                .or_insert_with(|| Cell::new(target, op, row_verdict));
             cell.counts.add(seen);
             if alone {
                 cell.alone.add(seen);
