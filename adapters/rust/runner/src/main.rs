@@ -7,7 +7,7 @@ use std::time::Instant;
 use certfuzz_rust::{
     MatrixRun, Options, Stats, USAGE, Unreproduced, describe, differential_for, export,
     export_path, plan, render, render_path, render_path_stats, render_stats, render_unreproduced,
-    run_path, run_with_matrix, wants_path, write_matrix,
+    run_path_with_matrix, run_with_matrix, wants_path, write_matrix,
 };
 
 fn main() -> ExitCode {
@@ -41,12 +41,6 @@ fn main() -> ExitCode {
     }
     let start = Instant::now();
     match wants_path(&options) {
-        Ok(true) if options.matrix.is_some() => {
-            eprintln!(
-                "certfuzz-rust: --matrix is for the parse and verify profiles, not the path ones"
-            );
-            return ExitCode::FAILURE;
-        }
         Ok(true) => return main_path(&options, start),
         Ok(false) => {}
         Err(message) => {
@@ -101,8 +95,8 @@ fn main() -> ExitCode {
 fn main_path(options: &Options, start: Instant) -> ExitCode {
     let unreproduced = Unreproduced::default();
     let stats = Stats::default();
-    let report = match run_path(options, &unreproduced, &stats) {
-        Ok((_, report)) => report,
+    let (report, matrix) = match run_path_with_matrix(options, &unreproduced, &stats) {
+        Ok((_, report, matrix)) => (report, matrix),
         Err(message) => {
             eprintln!("certfuzz-rust: {message}");
             return ExitCode::FAILURE;
@@ -114,6 +108,13 @@ fn main_path(options: &Options, start: Instant) -> ExitCode {
     }
     print!("{}", render_path(options, &report, options.show_choices));
     print!("{}", render_unreproduced(&unreproduced));
+    if let (Some(path), Some(matrix)) = (&options.matrix, &matrix) {
+        if let Err(message) = write_matrix(path, matrix) {
+            eprintln!("certfuzz-rust: {message}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("certfuzz-rust: wrote the matrix to {}", path.display());
+    }
     if let Some(dir) = &options.der_out {
         match export_path(dir, &report) {
             Ok(written) => eprintln!(

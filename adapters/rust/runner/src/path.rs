@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use certfuzz::diff::{
-    Explanation, PathClass, PathFinding, PathGroup, PathGroupKey, PathKind, PathReport,
+    Explanation, Matrix, PathClass, PathFinding, PathGroup, PathGroupKey, PathKind, PathReport,
     Undetermined,
 };
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
@@ -109,6 +109,22 @@ pub fn run_path(
     unreproduced: &Unreproduced,
     stats: &Stats,
 ) -> Result<(Vec<String>, PathReport), String> {
+    run_path_with_matrix(options, unreproduced, stats).map(|(names, report, _)| (names, report))
+}
+
+/// Like [`run_path`], and returns the results [`Matrix`] of the run if
+/// [`Options::matrix`] asks for one. A BetterTLS run is named by its
+/// profile and key kind, the number of a case is its place among the
+/// fixtures, and a replay is case 0 of the seed of its pool.
+///
+/// # Errors
+///
+/// As [`run_path`].
+pub fn run_path_with_matrix(
+    options: &Options,
+    unreproduced: &Unreproduced,
+    stats: &Stats,
+) -> Result<(Vec<String>, PathReport, Option<Matrix>), String> {
     let mut differential = differential_for(options, unreproduced, stats)?;
     // x509-parser and x509-cert have no path validation: they would count
     // every case as gated.
@@ -116,18 +132,42 @@ pub fn run_path(
     if differential.names().is_empty() {
         return Err("--targets selects no target that declares the path operation".to_owned());
     }
+    let handshakes = differential.handshakes();
+    let new_matrix = |profile: &str, seed: u64| {
+        options
+            .matrix
+            .is_some()
+            .then(|| Matrix::new(profile, seed, &handshakes))
+    };
     if let Some(path) = &options.replay {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (profile, pool_seed, choices) = read_replay(&text)?;
         let case = replay_path_case(&profile, &KeyPool::new(pool_seed), choices)?;
         let mut report = PathReport::new(&differential.names());
-        report.add(&differential.run_path_case(&case));
-        return Ok((differential.names(), report));
+        let result = differential.run_path_case(&case);
+        report.add(&result);
+        let mut matrix = new_matrix(&case.profile, pool_seed);
+        if let Some(matrix) = &mut matrix {
+            matrix.add_path(0, &case, &result);
+        }
+        return Ok((differential.names(), report, matrix));
     }
     let pool = KeyPool::new(options.seed);
-    let report = match path_source(options)? {
+    let (report, matrix) = match path_source(options)? {
         PathSource::Profile(profile) => {
-            differential.run_chain_profile(&profile, &pool, options.seed, options.cases)
+            let mut matrix = new_matrix(&profile.config(), options.seed);
+            let report = differential.run_chain_profile_observed(
+                &profile,
+                &pool,
+                options.seed,
+                options.cases,
+                |number, case, result| {
+                    if let Some(matrix) = &mut matrix {
+                        matrix.add_path(number, case, result);
+                    }
+                },
+            );
+            (report, matrix)
         }
         PathSource::BetterTls(kind) => {
             let cases: Vec<PathCase> = bettertls_cases(&pool, kind)
@@ -135,14 +175,22 @@ pub fn run_path(
                 .into_iter()
                 .map(|(_, _, case)| case)
                 .collect();
+            let mut matrix = new_matrix(
+                &format!("{BETTERTLS_PROFILE};kind={}", kind.config_name()),
+                options.seed,
+            );
             let mut report = PathReport::new(&differential.names());
-            for result in differential.run_path_cases(&cases) {
+            let results = differential.run_path_cases(&cases);
+            for ((case, result), number) in cases.iter().zip(results).zip(0_u64..) {
                 report.add(&result);
+                if let Some(matrix) = &mut matrix {
+                    matrix.add_path(number, case, &result);
+                }
             }
-            report
+            (report, matrix)
         }
     };
-    Ok((differential.names(), report))
+    Ok((differential.names(), report, matrix))
 }
 
 fn kind_text(kind: &PathKind) -> String {

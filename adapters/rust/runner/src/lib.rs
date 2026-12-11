@@ -32,6 +32,7 @@ mod path;
 pub use path::{
     BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, PathSource, explanation_text, export_path,
     is_path_profile, path_source, render_path, render_path_stats, replay_path_case, run_path,
+    run_path_with_matrix,
 };
 
 /// A factory of one adapter, which the driver calls again to rebuild it after
@@ -580,8 +581,8 @@ pub struct Options {
     /// Report the batches and the time per request of every target on
     /// stderr.
     pub stats: bool,
-    /// Write the results matrix of the parse and verify run as JSON to this
-    /// file ([`write_matrix`]).
+    /// Write the results matrix of the run, parse and verify or path, as JSON
+    /// to this file ([`write_matrix`]).
     pub matrix: Option<PathBuf>,
 }
 
@@ -594,8 +595,8 @@ defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
 <lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
 flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
-limit of a C worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of a parse and
-verify run (a count per violation, target and operation, with flags) as JSON.
+limit of a C worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of the run, parse
+and verify or path (a count per violation, target and operation, with flags), as JSON.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 rfc5280;policy-critical=off draws no critical certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy
 in conforming certificates (a CA then has no policy controls), so that a target without policy processing (webpki) still

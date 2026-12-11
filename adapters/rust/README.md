@@ -47,13 +47,19 @@ Options:
   target on stderr, and for a JVM worker how many of its rejects an unchecked exception made.
 - `--der-out DIR` writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each
   example; `--replay FILE` runs one. An unknown flag prints the usage.
-- `--matrix FILE` writes the results matrix of a parse and verify run (not the path profiles) as JSON: for every
-  violation row of `certfuzz::pki::violations()` and a `conforming` row, per target and operation (a `+received-tbs`
-  sibling is a column of its own), the count of accepts, rejects per class, excused rejects (a target that does not
-  process policy extensions refusing a critical one), gated, unsupported, crashes, timeouts, resource kills,
-  violations and not-run requests, the same for the cases where no other label could be the cause (`alone`), the flags
-  `accepts-must-reject`, `rejects-benign` and `split`, and the lowest case number that raised one. Case number n is the
-  case of seed `--seed` + n: the same `--seed` and a `--cases` above n make it again. The flags are advisory and do not
+- `--matrix FILE` writes the results matrix of the run as JSON: for every violation row of
+  `certfuzz::pki::violations()` and a `conforming` row, per target and operation (a `+received-tbs` sibling is a
+  column of its own), the count of accepts, rejects per class, excused rejects (a target that does not process policy
+  extensions refusing a critical one), gated, unsupported, crashes, timeouts, resource kills, violations and not-run
+  requests, the number of report groups whose key has the row id and that have a finding about the target (`groups`),
+  and the lowest case number that raised a flag. For the parse and verify profiles a cell also counts the cases where
+  no other label could be the cause (`alone`) and carries the flags `accepts-must-reject`, `rejects-benign` and
+  `split`. The path profiles (`chain`, `br-chain`, `bettertls`, a replay of a path case) give path cells, which count
+  against the expectation of each case what the report counts per group: `agree`, `disagree` (`unexplained`, `flagged`
+  with `feature_only` and `undetermined` per reason, `explained` with `classes`), `undecided` and `model_mismatch`,
+  and carry the flag `path-expectation-conflict` (a row the table expects rejected in paths, on a certificate of the
+  path of a reachable case that a target accepted). Case number n is the case of seed `--seed` + n (for `bettertls`,
+  the nth fixture): the same `--seed` and a `--cases` above n make it again. The flags are advisory and do not
   change the exit status; the same verdicts write the same bytes (timeouts and resource kills depend on the host).
   Presentation is left to a tool that reads the JSON (`docs/how-it-works.md` has the layout).
 
