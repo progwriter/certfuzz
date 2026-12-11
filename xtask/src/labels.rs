@@ -15,7 +15,8 @@
 //! not a plain string literal (a raw string, a const, shorthand, `$var`,
 //! `..base`) is an error, not skipped, and so is a duplicate `id`. The scan
 //! works on proc-macro2 tokens, as `layers` does, so strings and comments
-//! never match, and it skips `#[cfg(test)]` items (`mod`, `fn`, `const`,
+//! never match, and it skips the items that only a test build has, `#[cfg(test)]` or
+//! `#[cfg(all(test, …))]` (`mod`, `fn`, `const`,
 //! `impl`, `struct` and the like, never a match arm, a field or a
 //! statement).
 //!
@@ -123,12 +124,35 @@ fn clause_targets(expr: &[TokenTree]) -> Result<Vec<String>, String> {
     Ok(targets)
 }
 
+/// Whether `expr`, the tokens of a cfg predicate, is true only in a test
+/// build: `test`, or `all(…)` with such a predicate as one of its top-level
+/// conjuncts. `not(test)` and `any(test, …)` are compiled into the library.
+fn is_test_only(expr: &[TokenTree]) -> bool {
+    match expr {
+        [TokenTree::Ident(id)] => id == "test",
+        [TokenTree::Ident(id), TokenTree::Group(g)]
+            if id == "all" && g.delimiter() == Delimiter::Parenthesis =>
+        {
+            let args: Vec<TokenTree> = g.stream().into_iter().collect();
+            args.split(|tt| is_punct(Some(tt), ',')).any(is_test_only)
+        }
+        _ => false,
+    }
+}
+
 fn is_cfg_test(attr: &TokenTree) -> bool {
     let TokenTree::Group(g) = attr else {
         return false;
     };
-    let text: String = g.stream().to_string().split_whitespace().collect();
-    g.delimiter() == Delimiter::Bracket && text == "cfg(test)"
+    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+    g.delimiter() == Delimiter::Bracket
+        && matches!(
+            inner.as_slice(),
+            [TokenTree::Ident(cfg), TokenTree::Group(predicate)]
+                if cfg == "cfg"
+                    && predicate.delimiter() == Delimiter::Parenthesis
+                    && is_test_only(&predicate.stream().into_iter().collect::<Vec<_>>())
+        )
 }
 
 /// The number of tokens of the item that follows `#[cfg(test)]` at `toks[at]`
@@ -757,6 +781,35 @@ mod tests {
                     // Violation::new(\"asn1.c\", L, P, E, &[])\n\
                     const S: &str = \"Violation::new(\\\"asn1.s\\\", L)\";\n";
         assert!(rows(text).is_empty());
+    }
+
+    #[test]
+    fn only_a_cfg_that_needs_test_hides_an_item_from_the_scan() {
+        let item = |cfg: &str| {
+            format!(
+                "#[cfg({cfg})]\nconst Z: Label = Label {{ id: \"asn1.z\", clause: &[\"x\"], kind: LabelKind::A }};\n"
+            )
+        };
+        for hidden in [
+            "test",
+            "all(test, feature = \"x\")",
+            "all(feature = \"x\", test)",
+            "all(feature = \"x\", all(test, unix))",
+            "all( test )",
+        ] {
+            assert!(scan(&item(hidden)).is_empty(), "{hidden}");
+        }
+        for scanned in [
+            "not(test)",
+            "any(test, feature = \"x\")",
+            "all(any(test, unix), feature = \"x\")",
+            "all(not(test), unix)",
+            "feature = \"x\"",
+            "all(feature = \"test\")",
+            "all()",
+        ] {
+            assert_eq!(scan(&item(scanned)).len(), 1, "{scanned}");
+        }
     }
 
     #[test]
