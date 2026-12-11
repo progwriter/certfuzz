@@ -3858,6 +3858,33 @@ mod tests {
     #[test]
     #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn the_search_agrees_with_reachability_within_the_budgets() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# Recognize and process any other critical extension present in the
+        //# certificate. Process any other recognized non-critical extension
+        //# present in the certificate that is relevant to path processing.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=test
+        //# Recognize and process any other critical extension present in the
+        //# certificate n. Process any other recognized non-critical extension
+        //# present in certificate n that is relevant to path processing.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2
+        //= type=test
+        //# A
+        //# certificate-using system MUST reject the certificate if it encounters
+        //# a critical extension it does not recognize or a critical extension
+        //# that contains information that it cannot process.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1
+        //= type=test
+        //# Note that
+        //# clients MUST reject the certificate if it contains an unsupported
+        //# critical extension.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.4
+        //= type=test
+        //# If this extension is
+        //# critical, the path validation software MUST be able to interpret this
+        //# extension (including the optional qualifier), or MUST reject the
+        //# certificate.
         let pool = KeyPool::new(41);
         let (mut with_constraints, mut explained_by_names) = (0, 0);
         let (mut critical_leaf, mut critical_other) = (0, 0);

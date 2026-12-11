@@ -308,6 +308,10 @@ impl Tbs {
         spki: Node,
     ) -> Self {
         Self {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1
+            //= type=implementation
+            //# At a minimum, conforming implementations MUST recognize version 3
+            //# certificates.
             version: Version::V3,
             serial,
             signature,
@@ -837,6 +841,14 @@ mod tests {
         //= type=test
         //# These fields MUST only appear if the version is 2 or 3 (Section
         //# 4.1.2.1).  These fields MUST NOT appear if the version is 1.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1
+        //= type=test
+        //# issuerUniqueID  [1]  IMPLICIT UniqueIdentifier OPTIONAL,
+        //# -- If present, version MUST be v2 or v3
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1
+        //= type=test
+        //# subjectUniqueID [2]  IMPLICIT UniqueIdentifier OPTIONAL,
+        //# -- If present, version MUST be v2 or v3
         for (version, v1) in [
             (Version::V1, true),
             (Version::V1Explicit, true),
@@ -889,6 +901,13 @@ mod tests {
         //# When
         //# extensions are used, as expected in this profile, version MUST be 3
         //# (value is 2).
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.9
+        //= type=test
+        //# This field MUST only appear if the version is 3 (Section 4.1.2.1).
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1
+        //= type=test
+        //# subjectUniqueID [2]  IMPLICIT UniqueIdentifier OPTIONAL,
+        //# -- If present, version MUST be v2 or v3
         for version in [Version::V1, Version::V1Explicit, Version::V2] {
             let mut t = tbs();
             t.version = version.clone();

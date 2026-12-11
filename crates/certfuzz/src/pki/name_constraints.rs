@@ -527,6 +527,13 @@ mod tests {
         //~ type=test
         //% The encoding of a set value or sequence value shall not include an encoding for any component value which is equal to its
         //% default value.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+        //= type=test
+        //# However, if an application encounters a critical name
+        //# constraints extension that specifies other values for minimum or
+        //# maximum for a name form that appears in a subsequent certificate, the
+        //# application MUST either process these fields or reject the
+        //# certificate.
         let zero = subtree_with(Some(0), None).value();
         assert_eq!(ids(&zero), ["pki.name-constraints.minimum-zero-explicit"]);
         assert_eq!(collect_labels(&zero)[0].1.kind, LabelKind::BerNotDer);
@@ -585,6 +592,10 @@ mod tests {
         //# octets, encoded in the style of RFC 4632 (CIDR) to represent an
         //# address range [RFC4632].  For IPv6 addresses, the iPAddress field
         //# MUST contain 32 octets similarly encoded.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+        //= type=test
+        //# The syntax of iPAddress MUST be as described in Section 4.2.1.6 with
+        //# the following additions specifically for name constraints.
         for length in [0usize, 4, 7, 9, 16, 31, 33] {
             let node = permitted(GeneralName::Ip(vec![1; length])).value();
             assert_eq!(

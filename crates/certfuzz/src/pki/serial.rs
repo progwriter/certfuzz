@@ -129,6 +129,10 @@ impl SerialViolation {
             //= type=test
             //# The serial number MUST be a positive integer assigned by the CA to
             //# each certificate.
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
+            //= type=test
+            //# CAs MUST force the serialNumber to be a non-negative
+            //# integer.
             SerialViolation::Negative => vec![NON_POSITIVE],
             //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
             //= type=test

@@ -2235,6 +2235,162 @@ mod tests {
     #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn each_defect_produces_its_label_and_the_expected_answer() {
         //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=implication
+        //# The certificate
+        //# MUST satisfy each of the following:
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=test
+        //# (b)  permitted_subtrees:  a set of root names for each name type
+        //# (e.g., X.500 distinguished names, email addresses, or IP
+        //# addresses) defining a set of subtrees within which all
+        //# subject names in subsequent certificates in the certification
+        //# path MUST fall.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4
+        //= type=test
+        //# Certificate users MUST be prepared to process the issuer
+        //# distinguished name and subject distinguished name (Section 4.1.2.6)
+        //# fields to perform name chaining for certification path validation
+        //# (Section 6).
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
+        //= type=test
+        //# If the keyUsage extension is present, then the subject public key
+        //# MUST NOT be used to verify signatures on certificates or CRLs unless
+        //# the corresponding keyCertSign or cRLSign bit is set.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
+        //= type=test
+        //# If the basic constraints extension is not present in a
+        //# version 3 certificate, or the extension is present but the cA boolean
+        //# is not asserted, then the certified public key MUST NOT be used to
+        //# verify certificate signatures.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+        //= type=test
+        //# Applications conforming to this profile MUST be able to process name
+        //# constraints that are imposed on the directoryName name form and
+        //# SHOULD be able to process name constraints that are imposed on the
+        //# rfc822Name, uniformResourceIdentifier, dNSName, and iPAddress name
+        //# forms.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+        //= type=test
+        //# If a name constraints extension that is marked as critical
+        //# imposes constraints on a particular name form, and an instance of
+        //# that name form appears in the subject field or subjectAltName
+        //# extension of a subsequent certificate, then the application MUST
+        //# either process the constraint or reject the certificate.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10
+        //= type=test
+        //# Restrictions of the form directoryName MUST be applied to the subject
+        //# field in the certificate (when the certificate includes a non-empty
+        //# subject field) and to any names of type directoryName in the
+        //# subjectAltName extension.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.11
+        //= type=test
+        //# Conforming applications MUST be able to process the
+        //# requireExplicitPolicy field and SHOULD be able to process the
+        //# inhibitPolicyMapping field.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=test
+        //# Otherwise, verify that the subject name is within one of
+        //# the permitted_subtrees for X.500 distinguished names, and verify
+        //# that each of the alternative names in the subjectAltName
+        //# extension (critical or non-critical) is within one of the
+        //# permitted_subtrees for that name type.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If requireExplicitPolicy is present and is less than
+        //# explicit_policy, set explicit_policy to the value of
+        //# requireExplicitPolicy.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If inhibitPolicyMapping is present and is less than
+        //# policy_mapping, set policy_mapping to the value of
+        //# inhibitPolicyMapping.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If the inhibitAnyPolicy extension is included in the
+        //# certificate and is less than inhibit_anyPolicy, set
+        //# inhibit_anyPolicy to the value of inhibitAnyPolicy.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# (If certificate i is a version 1 or version 2
+        //# certificate, then the application MUST either verify that
+        //# certificate i is a CA certificate through out-of-band means
+        //# or reject the certificate.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=implication
+        //# working_public_key_algorithm: the digital signature algorithm used
+        //# to verify the signature of a certificate. The
+        //# working_public_key_algorithm is initialized from the trusted public
+        //# key algorithm provided in the trust anchor information.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=implication
+        //# working_public_key: the public key used to verify the signature of a
+        //# certificate. The working_public_key is initialized from the trusted
+        //# public key provided in the trust anchor information.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=implication
+        //# working_public_key_parameters: parameters associated with the
+        //# current public key that may be required to verify a signature
+        //# (depending upon the algorithm). The working_public_key_parameters
+        //# variable is initialized from the trusted public key parameters
+        //# provided in the trust anchor information.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=implication
+        //# working_issuer_name: the issuer distinguished name expected in the
+        //# next certificate in the chain. The working_issuer_name is
+        //# initialized to the trusted issuer name provided in the trust anchor
+        //# information.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=implication
+        //# max_path_length: this integer is initialized to n, is decremented
+        //# for each non-self-issued certificate in the path, and may be reduced
+        //# to the value in the path length constraint field within the basic
+        //# constraints extension of a CA certificate.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=implication
+        //# Assign the certificate subject name to working_issuer_name.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=implication
+        //# Assign the certificate subjectPublicKey to working_public_key.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=implication
+        //# If the subjectPublicKeyInfo field of the certificate contains an
+        //# algorithm field with non-null parameters, assign the parameters to
+        //# the working_public_key_parameters variable. If the
+        //# subjectPublicKeyInfo field of the certificate contains an algorithm
+        //# field with null parameters or parameters are omitted, compare the
+        //# certificate subjectPublicKey algorithm to the
+        //# working_public_key_algorithm. If the certificate subjectPublicKey
+        //# algorithm and the working_public_key_algorithm are different, set
+        //# the working_public_key_parameters to null.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=implication
+        //# Assign the certificate subjectPublicKey algorithm to the
+        //# working_public_key_algorithm variable.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=implication
+        //# Assign the certificate subjectPublicKey to working_public_key.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=implication
+        //# If the subjectPublicKeyInfo field of the certificate contains an
+        //# algorithm field with non-null parameters, assign the parameters to
+        //# the working_public_key_parameters variable. If the
+        //# subjectPublicKeyInfo field of the certificate contains an algorithm
+        //# field with null parameters or parameters are omitted, compare the
+        //# certificate subjectPublicKey algorithm to the
+        //# working_public_key_algorithm. If the certificate subjectPublicKey
+        //# algorithm and the working_public_key_algorithm are different, set
+        //# the working_public_key_parameters to null.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=implication
+        //# Assign the certificate subjectPublicKey algorithm to the
+        //# working_public_key_algorithm variable.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1
+        //= type=implication
+        //# A
+        //# conforming implementation MUST include an X.509 path processing
+        //# procedure that is functionally equivalent to the external behavior of
+        //# this algorithm.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
         //= type=test
         //# The certificate validity period includes the current time.
         //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
@@ -2649,6 +2805,11 @@ else:
         //= type=test
         //# If a key usage extension is present, verify that the
         //# keyCertSign bit is set.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.3
+        //= type=test
+        //# Conforming CAs MUST include this extension in certificates that
+        //# contain public keys that are used to validate digital signatures on
+        //# other public key certificates or CRLs.
         let pool = KeyPool::new(17);
         let profile = profile(kinds()).with_defects_max(1);
         let case = shrunk(&profile, &pool, |c| {

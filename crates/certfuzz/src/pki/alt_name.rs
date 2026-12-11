@@ -652,6 +652,12 @@ mod tests {
         //# If the subject field
         //# contains an empty sequence, then the issuing CA MUST include a
         //# subjectAltName extension that is marked as critical.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+        //= type=test
+        //# Further, if the only subject identity included in the certificate is
+        //# an alternative name form (e.g., an electronic mail address), then the
+        //# subject distinguished name MUST be empty (an empty sequence), and the
+        //# subjectAltName extension MUST be present.
         let mut node = Tbs::new(
             sequence(Vec::new()),
             integer_u64(7),
@@ -704,6 +710,13 @@ mod tests {
         //# If the subject field
         //# contains an empty sequence, then the issuing CA MUST include a
         //# subjectAltName extension that is marked as critical.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6
+        //= type=test
+        //# If subject
+        //# naming information is present only in the subjectAltName extension
+        //# (e.g., a key bound only to an email address or URI), then the subject
+        //# name MUST be an empty sequence and the subjectAltName extension MUST
+        //# be critical.
         let mut node = tbs(Name(Vec::new()), false);
         label_noncritical_san(&mut node).expect("applies");
         assert_eq!(ids(&node), ["pki.san.not-critical-with-empty-subject"]);

@@ -90,6 +90,10 @@ const ATTRIBUTES: &[(Arcs, usize)] = &[
     //= type=implementation
     //# ub-serial-number INTEGER ::= 64
     (oid::SERIAL_NUMBER, 64),
+    //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.4
+    //= type=implementation
+    //# In addition, implementations of this specification MUST be prepared
+    //# to receive the domainComponent attribute, as defined in [RFC4519].
     (oid::DOMAIN_COMPONENT, 63),
     //= https://www.rfc-editor.org/rfc/rfc5280#appendix-A.1
     //= type=implementation
@@ -396,6 +400,17 @@ pub(super) fn leap_days() -> impl Generator<Time> {
 pub fn times() -> impl Generator<Time> {
     labeled(TIME, |tc: &mut TestCase| {
         match integers(0..=25).draw(tc)? {
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.1
+            //= type=implementation
+            //# Where YY is less than 50, the year SHALL be interpreted as 20YY.
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.1
+            //= type=implementation
+            //# Conforming
+            //# systems MUST interpret the year field (YY) as follows:
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5
+            //= type=implementation
+            //# Conforming applications MUST be able to process validity dates that
+            //# are encoded in either UTCTime or GeneralizedTime.
             0..=19 => times_of_years(1990..=2100).draw(tc),
             //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5.1
             //= type=implementation
@@ -464,6 +479,10 @@ pub fn rfc5280_serials() -> impl Generator<Serial> {
         //= type=implementation
         //# Conforming CAs MUST NOT
         //# use serialNumber values longer than 20 octets.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2
+        //= type=implementation
+        //# Certificate users MUST be able to
+        //# handle serialNumber values up to 20 octets.
         let (first, rest) = match integers(0..=9).draw(tc)? {
             8 => (integers(1..=0x7f).draw(tc)?, bytes(0..=7).draw(tc)?),
             9 => (integers(0x80..=0xff).draw(tc)?, bytes(18..=18).draw(tc)?),
@@ -1547,6 +1566,20 @@ pub fn tbs_parts_with(
                     .push(PolicyInformation::new(&mapping.issuer_domain_policy));
             }
         }
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2
+        //= type=implementation
+        //# At a minimum, applications conforming to this profile MUST recognize
+        //# the following extensions: key usage (Section 4.2.1.3), certificate
+        //# policies (Section 4.2.1.4), subject alternative name (Section
+        //# 4.2.1.6), basic constraints (Section 4.2.1.9), name constraints
+        //# (Section 4.2.1.10), policy constraints (Section 4.2.1.11), extended
+        //# key usage (Section 4.2.1.12), and inhibit anyPolicy (Section
+        //# 4.2.1.14).
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2
+        //= type=implementation
+        //# A non-critical
+        //# extension MAY be ignored if it is not recognized, but MUST be
+        //# processed if it is recognized.
         let mut extensions = Vec::new();
         //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.9
         //= type=implementation

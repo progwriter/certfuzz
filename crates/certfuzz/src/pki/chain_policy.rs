@@ -499,6 +499,15 @@ mod tests {
 
     #[test]
     fn a_path_without_policies_is_valid_unless_a_policy_is_required() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=test
+        //# The initial value of the valid_policy_tree is a single node with
+        //# valid_policy anyPolicy, an empty qualifier_set, and an
+        //# expected_policy_set with the single value anyPolicy.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=test
+        //# If initial-explicit-policy is set, then the initial value is 0,
+        //# otherwise the initial value is n+1.
         //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
         //= type=test
         //# If the certificate policies extension is not present, set the
@@ -519,6 +528,11 @@ mod tests {
 
     #[test]
     fn a_policy_every_certificate_asserts_meets_a_required_policy_in_the_set() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3
+        //= type=test
+        //# If the certificate policies extension is present in the certificate
+        //# and the valid_policy_tree is not NULL, process the policy
+        //# information by performing the following steps in order:
         let path = vec![asserting(&[A]); 3];
         assert_eq!(process(&path, &input(&[A], true)), Ok(()));
         assert_eq!(process(&path, &input(&[A, B], true)), Ok(()));
@@ -541,6 +555,17 @@ mod tests {
 
     #[test]
     fn require_explicit_policy_takes_effect_when_that_many_certificates_follow() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If explicit_policy is not 0, decrement explicit_policy by 1.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=test
+        //# If explicit_policy is not 0, decrement explicit_policy by 1.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=test
+        //# If a policy constraints extension is included in the certificate and
+        //# requireExplicitPolicy is present and has a value of 0, set the
+        //# explicit_policy state variable to 0.
         // Three certificates, none asserting a policy.
         for (at, skip, fails) in [
             (0, 0, true),
@@ -605,6 +630,17 @@ mod tests {
 
     #[test]
     fn inhibited_policy_mapping_removes_what_was_to_be_mapped() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=test
+        //# If initial-policy- mapping-inhibit is set, then the initial value is
+        //# 0, otherwise the initial value is n+1.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If a policy mappings extension is present, then for each
+        //# issuerDomainPolicy ID-P in the policy mappings extension:
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If policy_mapping is not 0, decrement policy_mapping by 1.
         let path = vec![mapping(A, B), asserting(&[B])];
         let inhibited = PolicyInput {
             inhibit_map: true,
@@ -658,6 +694,13 @@ mod tests {
 
     #[test]
     fn any_policy_stands_for_every_policy_until_it_is_inhibited() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.2
+        //= type=test
+        //# If initial-any-policy- inhibit is set, then the initial value is 0,
+        //# otherwise the initial value is n+1.
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.4
+        //= type=test
+        //# If inhibit_anyPolicy is not 0, decrement inhibit_anyPolicy by 1.
         let any = any_policy();
         let path = vec![asserting(&[&any]), asserting(&[A])];
         assert_eq!(process(&path, &input(&[A], true)), Ok(()));
@@ -741,6 +784,10 @@ mod tests {
 
     #[test]
     fn the_user_policies_replace_the_any_policy_node_of_the_last_certificate() {
+        //= https://www.rfc-editor.org/rfc/rfc5280#section-6.1.5
+        //= type=test
+        //# Calculate the intersection of the valid_policy_tree and the
+        //# user-initial-policy-set, as follows:
         // 6.1.5 (g)(iii): nodes whose parent is anyPolicy and whose policy
         // is not in the set are deleted; where the last certificate has an
         // anyPolicy node, it is replaced by a child of its parent for each

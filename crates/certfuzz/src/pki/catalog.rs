@@ -2539,6 +2539,13 @@ mod tests {
             //# electronic mail addresses MUST use the rfc822Name in the subject
             //# alternative name extension (Section 4.2.1.6) to describe such
             //# identities.
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=test
+            //# Whenever such identities are to be bound into a
+            //# certificate, the subject alternative name (or issuer alternative
+            //# name) extension MUST be used; however, a DNS name MAY also be
+            //# represented in the subject field using the domainComponent attribute
+            //# as described in Section 4.1.2.4.
             let id = "pki.name.email-without-rfc822-name";
             let email = crate::asn1::oid(oid::EMAIL_ADDRESS);
             let Body::Primitive(email) = &email.body else {
@@ -2619,6 +2626,11 @@ mod tests {
             //= type=test
             //# addition, while the string " " is a legal domain name, subjectAltName
             //# extensions with a dNSName of " " MUST NOT be used.
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=test
+            //# The name MUST be in the "preferred name syntax", as specified by
+            //# Section 3.5 of [RFC1034] and as modified by Section 2.1 of
+            //# [RFC1123].
             let id = "pki.san.dns-space";
             let case = find(id, 0, |_| true);
             assert_eq!(claimed(&case), BTreeSet::from([id]));
@@ -2631,6 +2643,10 @@ mod tests {
             //= type=test
             //# The name MUST NOT be a relative URI, and it MUST follow the URI syntax and
             //# encoding rules specified in [RFC3986].
+            //= https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6
+            //= type=test
+            //# The name MUST include both a
+            //# scheme (e.g., "http" or "ftp") and a scheme-specific-part.
             let id = "pki.san.uri-relative";
             // RFC 3986 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
             let has_scheme = |uri: &[u8]| {
