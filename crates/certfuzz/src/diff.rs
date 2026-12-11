@@ -39,6 +39,12 @@
 //! target accepted what a row expects to be rejected or rejected what it
 //! expects to be accepted; with the `serde` feature it serializes to JSON.
 //!
+//! The causes of a run ([`Matrix::causes`]) are its flagged cells that fail a
+//! run (a target accepting what a row expects rejected, a crash, an
+//! unexplained path divergence, ...), keyed by target, operation, row and
+//! flag; a run's causes are classified as new, gone or suppressed against
+//! the causes files of earlier runs ([`Causes::classify`]).
+//!
 //! The path differential ([`Differential::run_path_cases`],
 //! [`Differential::run_chain_profile`]) runs chain cases (`pki::PathCase`)
 //! through every target that declares the path operation and what the case
@@ -77,6 +83,7 @@
 //! Must not contain transports. May use `certfuzz_adapter`, `engine`,
 //! `pki`, `asn1` and `io`.
 
+mod causes;
 mod differential;
 mod matrix;
 mod normalize;
@@ -87,10 +94,11 @@ mod path_report;
 mod report;
 mod signing;
 
+pub use causes::{CAUSES_FORMAT, Cause, CauseCount, CauseFile, CauseFlag, Causes, Classification};
 pub use differential::{CaseResult, Differential, Driver, Observed, Requirement, TargetResult};
 pub use matrix::{
-    CONFORMING, Cell, Counts, ExpectView, ExpectedView, FORMAT, Flag, Matrix, MatrixOp, MatrixRow,
-    MatrixTarget, PathCounts, Resolved,
+    CONFORMING, Cell, CellCause, Counts, ExpectView, ExpectedView, FORMAT, Flag, Matrix, MatrixOp,
+    MatrixRow, MatrixTarget, PathCounts, Resolved,
 };
 pub use path::{exercised_features, path_context, path_requirements};
 pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};

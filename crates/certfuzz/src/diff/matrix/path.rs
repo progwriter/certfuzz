@@ -38,8 +38,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CONFORMING, Cell, Flag, Matrix, MatrixOp, Resolved, Seen, count_group, raise, resolve, seen,
+    CONFORMING, Cell, Flag, Matrix, MatrixOp, Resolved, Seen, count_group, note, note_failure,
+    raise, resolve, seen,
 };
+use crate::diff::CauseFlag;
 use crate::diff::path_diff::expected_reachable;
 use crate::diff::path_model::{Explanation, PathClass};
 use crate::diff::path_report::{PathCaseResult, PathKind, case_labels};
@@ -163,15 +165,28 @@ impl Matrix {
                     .entry((target.target.clone(), MatrixOp::Path))
                     .or_insert_with(|| Cell::new(&target.target, MatrixOp::Path, expected));
                 cell.counts.add(observed);
+                note_failure(cell, observed, number);
+                let mut gated = None;
                 if let (Some(path), Some(standing)) = (cell.path.as_mut(), &standing) {
                     match standing {
                         Standing::Agrees { model_mismatch } => {
                             path.agree += 1;
                             path.model_mismatch += u64::from(*model_mismatch);
+                            if *model_mismatch {
+                                gated = Some(CauseFlag::ModelMismatch);
+                            }
                         }
-                        Standing::Disagrees(explanation) => path.disagrees(explanation),
+                        Standing::Disagrees(explanation) => {
+                            path.disagrees(explanation);
+                            if matches!(explanation, Explanation::Unexplained) {
+                                gated = Some(CauseFlag::PathUnexplained);
+                            }
+                        }
                         Standing::Undecided => path.undecided += 1,
                     }
+                }
+                if let Some(flag) = gated {
+                    note(cell, flag, number);
                 }
                 if matches!(observed, Seen::Accept)
                     && reachable == Some(true)
@@ -179,6 +194,7 @@ impl Matrix {
                     && on_path.contains(id)
                 {
                     raise(cell, Flag::PathExpectationConflict, number);
+                    note(cell, CauseFlag::PathExpectationConflict, number);
                 }
             }
         }
@@ -188,6 +204,13 @@ impl Matrix {
             }
         }
         for finding in &result.findings {
+            if matches!(
+                finding.kind,
+                PathKind::VsExpectation | PathKind::InvalidChain
+            ) && finding.explanation != Explanation::Unexplained
+            {
+                self.explained_path_findings += 1;
+            }
             let targets: Vec<&str> = finding.targets.iter().map(|t| t.target.as_str()).collect();
             let seen = self.grouped_paths.entry(finding.key()).or_default();
             count_group(
@@ -258,6 +281,7 @@ fn standing<'a>(result: &'a PathCaseResult, target: &str, reachable: Option<bool
 mod tests {
     use super::*;
     use crate::asn1::Label;
+    use crate::diff::CellCause;
     use crate::diff::path_model::Undetermined;
     use crate::diff::path_report::{PathFinding, PathTargetReport, PathTargetResult};
     use crate::diff::{Differential, Observed};
@@ -265,7 +289,7 @@ mod tests {
     use crate::pki::{ChainProfile, Expected, KeyKind, KeyPool, SEARCH_LIMIT, catalog, violations};
     use certfuzz_adapter::{
         CONTRACT_VERSION, Capabilities, Capability, Handshake, Op, Outcome, Reject, RejectClass,
-        Response, Verdict,
+        Response, Verdict, Violation as Breach,
     };
     use std::time::Duration;
 
@@ -728,6 +752,125 @@ mod tests {
         assert_eq!(counts(&matrix, A, "b").unexplained, 1);
     }
 
+    #[test]
+    fn an_explained_or_flagged_finding_is_counted_once_however_many_cells_it_is_in() {
+        let mut matrix = Matrix::new("chain", 0, &paths(&["a", "b"]));
+        // At least two rows and two targets, so four cells; one finding of each kind
+        // that counts, none for the unexplained one or the split.
+        let case = case_with(&[A], &[B]);
+        let findings = vec![
+            found(
+                &case,
+                PathKind::VsExpectation,
+                Explanation::Expected(vec![PathClass::DepthCap]),
+                "a",
+            ),
+            found(
+                &case,
+                PathKind::InvalidChain,
+                Explanation::FeatureOnly(vec![PathClass::KeyUsageIgnored]),
+                "b",
+            ),
+            found(
+                &case,
+                PathKind::VsExpectation,
+                Explanation::Unexplained,
+                "a",
+            ),
+            found(
+                &case,
+                PathKind::Split,
+                Explanation::Expected(vec![PathClass::DepthCap]),
+                "a",
+            ),
+        ];
+        matrix.add_path(
+            0,
+            &case,
+            &result(vec![("a", rejected()), ("b", accepted())], findings),
+        );
+        assert_eq!(matrix.causes("k").explained_path_findings, 2);
+        let cells = matrix.rows.values().map(|r| r.cells.len()).sum::<usize>();
+        assert!(cells >= 4, "{cells}");
+    }
+
+    #[test]
+    fn a_path_cell_remembers_the_lowest_case_of_each_gated_count() {
+        let mut matrix = Matrix::new("chain", 0, &paths(&["u", "m", "c", "t", "r", "v"]));
+        let case = case_with(&[A], &[]);
+        let crash = || {
+            Observed::Ran(Outcome::Crash {
+                detail: String::new(),
+            })
+        };
+        let timeout = || {
+            Observed::Ran(Outcome::Timeout {
+                deadline: Duration::from_secs(1),
+            })
+        };
+        let resource = || {
+            Observed::Ran(Outcome::Resource {
+                detail: String::new(),
+            })
+        };
+        let violation = || Observed::Ran(Outcome::Violation(Breach::WrongResponseKind));
+        // Case 2 has nothing to note; 7 and then 5 have all of it.
+        for (number, with) in [(2, false), (7, true), (5, true)] {
+            let findings = if with {
+                vec![
+                    found(
+                        &case,
+                        PathKind::VsExpectation,
+                        Explanation::Unexplained,
+                        "u",
+                    ),
+                    found(
+                        &case,
+                        PathKind::ModelMismatch,
+                        Explanation::Unexplained,
+                        "m",
+                    ),
+                ]
+            } else {
+                Vec::new()
+            };
+            let answers = if with {
+                vec![
+                    ("u", rejected()),
+                    ("m", accepted()),
+                    ("c", crash()),
+                    ("t", timeout()),
+                    ("r", resource()),
+                    ("v", violation()),
+                ]
+            } else {
+                vec![
+                    ("u", rejected()),
+                    ("m", accepted()),
+                    ("c", accepted()),
+                    ("t", accepted()),
+                    ("r", accepted()),
+                    ("v", accepted()),
+                ]
+            };
+            matrix.add_path(number, &case, &result(answers, findings));
+        }
+        let first = |target: &str, flag: CauseFlag| {
+            cell(&matrix, A, target)
+                .causes
+                .get(&flag)
+                .map(|t| (t.cases, t.example))
+        };
+        assert_eq!(first("u", CauseFlag::PathUnexplained), Some((2, 5)));
+        assert_eq!(first("m", CauseFlag::ModelMismatch), Some((2, 5)));
+        assert_eq!(first("c", CauseFlag::Crash), Some((2, 5)));
+        assert_eq!(first("t", CauseFlag::Timeout), Some((2, 5)));
+        assert_eq!(first("r", CauseFlag::Resource), Some((2, 5)));
+        assert_eq!(first("v", CauseFlag::Violation), Some((2, 5)));
+        assert_eq!(first("u", CauseFlag::Crash), None);
+        assert_eq!(first("c", CauseFlag::PathUnexplained), None);
+    }
+
     fn row_expecting(path: fn(Expected) -> bool) -> &'static str {
         violations()
             .iter()
@@ -762,6 +905,13 @@ mod tests {
         let conflict = BTreeSet::from([Flag::PathExpectationConflict]);
         assert_eq!(cell(&matrix, reject_row, "a").flags, conflict);
         assert_eq!(cell(&matrix, reject_row, "a").example_case, Some(3));
+        assert_eq!(
+            cell(&matrix, reject_row, "a").causes[&CauseFlag::PathExpectationConflict],
+            CellCause {
+                cases: 2,
+                example: 3
+            }
+        );
         assert!(cell(&matrix, reject_row, "b").flags.is_empty());
         assert!(cell(&matrix, accept_row, "a").flags.is_empty());
         // An unreachable case has no path to be on.

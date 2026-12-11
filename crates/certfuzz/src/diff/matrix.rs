@@ -46,6 +46,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::causes::CauseFlag;
 use super::differential::{CaseResult, Observed};
 use super::path_report::PathGroupKey;
 use super::report::{GroupKey, Kind};
@@ -67,7 +68,7 @@ pub const CONFORMING: &str = "conforming";
 
 /// An operation of the matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "kebab-case"))]
 pub enum MatrixOp {
     /// Decode the certificate.
@@ -142,6 +143,16 @@ pub struct ExpectView {
     pub verify: ExpectedView,
     /// Validate a chain.
     pub path: ExpectedView,
+}
+
+/// What one gated flag counts in a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct CellCause {
+    /// The cases that raised the flag.
+    pub cases: u64,
+    /// The lowest number of one.
+    pub example: u64,
 }
 
 /// Outcome counts of the cases of a cell.
@@ -234,6 +245,13 @@ pub struct Cell {
     pub flags: BTreeSet<Flag>,
     /// The lowest number of a case that raised a flag.
     pub example_case: Option<u64>,
+    /// Per gated flag of [`CauseFlag`], how many cases raised it in this
+    /// cell and the lowest number of one: the accepts that `accepts-must-reject`
+    /// flagged (a relaxed accept is none), the unexplained divergences of a
+    /// `path-unexplained`, the crashes of a `crash`, and so on. Unlike
+    /// `example_case` it is per flag.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "BTreeMap::is_empty"))]
+    pub causes: BTreeMap<CauseFlag, CellCause>,
     /// For a path cell, what the verdicts come to against the expectation of
     /// each case; none for parse and verify.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -251,6 +269,7 @@ impl Cell {
             groups: 0,
             flags: BTreeSet::new(),
             example_case: None,
+            causes: BTreeMap::new(),
             path: (op == MatrixOp::Path).then(PathCounts::default),
         }
     }
@@ -314,6 +333,10 @@ pub struct Matrix {
     pub rows: BTreeMap<&'static str, MatrixRow>,
     #[cfg_attr(feature = "serde", serde(skip))]
     features: BTreeMap<String, BTreeSet<Feature>>,
+    /// The path findings of the cases that a model explains or flags, once
+    /// each (a finding is in several cells).
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) explained_path_findings: u64,
     /// The cells each report group has been counted in.
     #[cfg_attr(feature = "serde", serde(skip))]
     grouped: BTreeMap<GroupKey, BTreeSet<(&'static str, String, MatrixOp)>>,
@@ -533,6 +556,7 @@ impl Matrix {
             features,
             grouped: BTreeMap::new(),
             grouped_paths: BTreeMap::new(),
+            explained_path_findings: 0,
         }
     }
 
@@ -655,6 +679,7 @@ impl Matrix {
                 .entry((target.to_owned(), op))
                 .or_insert_with(|| Cell::new(target, op, row_verdict));
             cell.counts.add(seen);
+            note_failure(cell, seen, number);
             if alone {
                 cell.alone.add(seen);
             }
@@ -671,6 +696,14 @@ impl Matrix {
             };
             if let Some(flag) = flag {
                 raise(cell, flag, number);
+                note(
+                    cell,
+                    match flag {
+                        Flag::RejectsBenign => CauseFlag::RejectsBenign,
+                        _ => CauseFlag::AcceptsMustReject,
+                    },
+                    number,
+                );
             }
         }
     }
@@ -767,6 +800,29 @@ fn count_group(
             }
         }
     }
+}
+
+/// Notes that case `number` raised `flag` in `cell`.
+fn note(cell: &mut Cell, flag: CauseFlag, number: u64) {
+    let tally = cell.causes.entry(flag).or_insert(CellCause {
+        cases: 0,
+        example: number,
+    });
+    tally.cases += 1;
+    tally.example = tally.example.min(number);
+}
+
+/// Notes `seen` of case `number` in `cell` if it is a crash, a timeout, a
+/// resource kill or a contract violation.
+fn note_failure(cell: &mut Cell, seen: Seen, number: u64) {
+    let flag = match seen {
+        Seen::Crash => CauseFlag::Crash,
+        Seen::Timeout => CauseFlag::Timeout,
+        Seen::Resource => CauseFlag::Resource,
+        Seen::Violation => CauseFlag::Violation,
+        _ => return,
+    };
+    note(cell, flag, number);
 }
 
 fn raise(cell: &mut Cell, flag: Flag, number: u64) {
@@ -1213,6 +1269,106 @@ mod tests {
             flags(&matrix, REJECTED, "a", MatrixOp::Parse),
             [Flag::AcceptsMustReject]
         );
+    }
+
+    #[test]
+    fn a_cell_remembers_the_lowest_case_of_each_gated_count_apart_from_the_other_flags() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[])]);
+        let crash = || {
+            Observed::Ran(Outcome::Crash {
+                detail: String::new(),
+            })
+        };
+        let timeout = || {
+            Observed::Ran(Outcome::Timeout {
+                deadline: Duration::from_secs(1),
+            })
+        };
+        let resource = || {
+            Observed::Ran(Outcome::Resource {
+                detail: String::new(),
+            })
+        };
+        let violation = || Observed::Ran(Outcome::Violation(Breach::WrongResponseKind));
+        // Case 1 splits the either row (the lowest flagged case of the
+        // cell); 8 and then 6 are the accepts of the reject row, 4 and 3
+        // its alone rejects when the other target accepts a benign row.
+        let one = case(&[EITHER], false);
+        matrix.add(
+            1,
+            &one,
+            &result(vec![
+                answer("a", parsed(), None),
+                answer("b", rejected(RejectClass::Structure), None),
+            ]),
+        );
+        for number in [8, 6] {
+            matrix.add(
+                number,
+                &case(&[REJECTED], false),
+                &result(vec![answer("a", parsed(), None)]),
+            );
+        }
+        matrix.add(
+            3,
+            &extn_value_case(0x23),
+            &result(vec![answer("a", parsed(), None)]),
+        );
+        for number in [9, 4, 3] {
+            matrix.add(
+                number,
+                &case(&[ACCEPTED], false),
+                &result(vec![answer("a", rejected(RejectClass::Structure), None)]),
+            );
+        }
+        for (number, observed) in [
+            (7, crash()),
+            (5, timeout()),
+            (4, resource()),
+            (2, violation()),
+        ] {
+            matrix.add(
+                number,
+                &case(&[EITHER], false),
+                &result(vec![answer("b", observed.clone(), None)]),
+            );
+            matrix.add(
+                number + 10,
+                &case(&[EITHER], false),
+                &result(vec![answer("b", observed, None)]),
+            );
+        }
+        let tallies = |row: &str, target: &str| {
+            cell(&matrix, row, target, MatrixOp::Parse)
+                .causes
+                .iter()
+                .map(|(flag, t)| (*flag, (t.cases, t.example)))
+                .collect::<Vec<_>>()
+        };
+        // The accept of the relaxed case 3 is no accepts-must-reject.
+        assert_eq!(
+            tallies(REJECTED, "a"),
+            [(CauseFlag::AcceptsMustReject, (2, 6))]
+        );
+        assert_eq!(
+            cell(&matrix, REJECTED, "a", MatrixOp::Parse).counts.accept,
+            3
+        );
+        assert_eq!(tallies(ACCEPTED, "a"), [(CauseFlag::RejectsBenign, (3, 3))]);
+        assert_eq!(
+            tallies(EITHER, "b"),
+            [
+                (CauseFlag::Crash, (2, 7)),
+                (CauseFlag::Timeout, (2, 5)),
+                (CauseFlag::Resource, (2, 4)),
+                (CauseFlag::Violation, (2, 2)),
+            ]
+        );
+        assert_eq!(
+            cell(&matrix, EITHER, "a", MatrixOp::Parse).example_case,
+            Some(1)
+        );
+        assert!(tallies(EITHER, "a").is_empty());
     }
 
     #[test]
