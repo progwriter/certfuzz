@@ -14,9 +14,11 @@
 
 use super::alt_name::context;
 use super::oid;
+use std::collections::BTreeSet;
+
 use crate::asn1::{
-    Body, Class, EncodeLimits, Limits, Node, StringKind, Tag, UniversalKind, decode_integer,
-    encode, oid as oid_node, parse,
+    Body, Class, EncodeLimits, Label, Limits, Node, Path, StringKind, Tag, UniversalKind,
+    decode_integer, encode, node_at, oid as oid_node, parse,
 };
 
 /// The index of the subject and the `[3]` extensions wrapper among the
@@ -151,6 +153,89 @@ pub fn has_critical_policy_extension(der: &[u8]) -> bool {
             .iter()
             .any(|e| extension_flags(e, arcs).is_some() && marked_critical(e))
     })
+}
+
+/// The extensions whose value RFC 5280 4.2 requires every application to
+/// recognise: keyUsage, certificatePolicies, subjectAltName, basicConstraints,
+/// nameConstraints, policyConstraints, extKeyUsage and inhibitAnyPolicy. A
+/// malformed value of any other extension may never be decoded by a target.
+const REQUIRED_EXTENSIONS: [oid::Arcs; 8] = [
+    oid::KEY_USAGE,
+    oid::CERTIFICATE_POLICIES,
+    oid::SUBJECT_ALT_NAME,
+    oid::BASIC_CONSTRAINTS,
+    oid::NAME_CONSTRAINTS,
+    oid::POLICY_CONSTRAINTS,
+    oid::EXT_KEY_USAGE,
+    oid::INHIBIT_ANY_POLICY,
+];
+
+/// The ids of those of `labels` that sit on the extnValue of an extension
+/// that a target may never decode: not one RFC 5280 4.2 requires to be
+/// recognised and not marked critical, which a target that cannot process it
+/// must refuse (RFC 5280 4.2). The extension is found in the certificate
+/// `der` as the SEQUENCE, beginning with an OBJECT IDENTIFIER, whose last
+/// element is the OCTET STRING the label's path ends at. Read from the
+/// bytes, as a label does not say which extension it is in. A certificate
+/// the reader of [`crate::asn1`] cannot read, and an extension whose
+/// critical flag is not a BOOLEAN, have none, which keeps the rows strict.
+#[must_use]
+pub fn labels_in_optional_extension_values(
+    der: &[u8],
+    labels: &[(Path, Label)],
+) -> BTreeSet<&'static str> {
+    let Some(root) = parse(der, Limits::default())
+        .ok()
+        .and_then(|parsed| parsed.to_node())
+    else {
+        return BTreeSet::new();
+    };
+    let mut ids = BTreeSet::new();
+    for (path, label) in labels {
+        let Some((last, parent)) = path.0.split_last() else {
+            continue;
+        };
+        let Some(extension) = node_at(&root, &Path(parent.to_vec())) else {
+            continue;
+        };
+        let Body::Constructed(parts) = &extension.body else {
+            continue;
+        };
+        let is_value = parts.len().checked_sub(1) == Some(*last)
+            && parts.get(*last).is_some_and(|v| is_primitive(v, 4))
+            && parts.first().is_some_and(|id| is_primitive(id, 6))
+            && not_critical(parts);
+        if is_value
+            && !REQUIRED_EXTENSIONS
+                .iter()
+                .any(|arcs| extension_flags(extension, arcs).is_some())
+        {
+            ids.insert(label.id);
+        }
+    }
+    ids
+}
+
+/// Whether `node` is a primitive universal element of tag `number`.
+fn is_primitive(node: &Node, number: u32) -> bool {
+    node.tag.class == Class::Universal
+        && node.tag.number == number
+        && !node.tag.constructed
+        && matches!(node.body, Body::Primitive(_))
+}
+
+/// Whether the parts of an Extension say that it is not critical: no
+/// critical element, or a BOOLEAN of only zero octets. Anything else, a
+/// critical BOOLEAN or an element that is no BOOLEAN, is not.
+fn not_critical(parts: &[Node]) -> bool {
+    match parts {
+        [_, _] => true,
+        [_, flag, _] => {
+            is_primitive(flag, 1)
+                && matches!(&flag.body, Body::Primitive(v) if !v.is_empty() && v.iter().all(|&b| b == 0))
+        }
+        _ => false,
+    }
 }
 
 /// Whether `extension` is `{extnID, BOOLEAN true, extnValue}`. Unlike
@@ -447,6 +532,104 @@ impl super::Edge {
 mod tests {
     use super::*;
     use crate::pki::{CertificatePolicies, PolicyInformation};
+
+    fn extension_bytes(id: u8) -> Vec<u8> {
+        vec![
+            0x30, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x1d, id, 0x04, 0x03, 0xaa, 0xbb, 0xcc,
+        ]
+    }
+
+    fn label_at(path: &[usize]) -> (Path, Label) {
+        (Path(path.to_vec()), crate::pki::catalog()[0].label)
+    }
+
+    #[test]
+    fn a_label_on_the_value_of_an_extension_is_in_an_optional_one_unless_required() {
+        // The label of a value is on its extnValue, here at [0, 1].
+        let labels = [label_at(&[0, 1])];
+        for (id, required) in [
+            (0x23, false),
+            (0x0e, false),
+            (0x1f, false),
+            (0x0f, true),
+            (0x11, true),
+            (0x13, true),
+            (0x1e, true),
+            (0x20, true),
+            (0x24, true),
+            (0x25, true),
+            (0x36, true),
+        ] {
+            let found = labels_in_optional_extension_values(&extension_bytes(id), &labels);
+            assert_eq!(found.is_empty(), required, "extnID 2.5.29.{id}");
+        }
+    }
+
+    #[test]
+    fn a_label_elsewhere_or_in_bytes_that_cannot_be_read_is_not_in_an_optional_extension() {
+        let der = extension_bytes(0x23);
+        for path in [&[][..], &[0][..], &[0, 0][..], &[1][..], &[0, 1, 0][..]] {
+            let found = labels_in_optional_extension_values(&der, &[label_at(path)]);
+            assert!(found.is_empty(), "{path:?}");
+        }
+        let found = labels_in_optional_extension_values(&der[..5], &[label_at(&[0, 1])]);
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn a_critical_optional_extension_or_an_unreadable_flag_is_not_relaxed() {
+        let tail = [0x04, 0x03, 0xaa, 0xbb, 0xcc];
+        let with = |flag: &[u8]| {
+            let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x23];
+            ext.extend_from_slice(flag);
+            ext.extend_from_slice(&tail);
+            let mut der = vec![0x30, u8::try_from(ext.len() + 2).unwrap(), 0x30];
+            der.push(u8::try_from(ext.len()).unwrap());
+            der.extend(ext);
+            der
+        };
+        let labels = [label_at(&[0, 2])];
+        let found = |flag: &[u8]| labels_in_optional_extension_values(&with(flag), &labels);
+        assert!(found(&[0x01, 0x01, 0xff]).is_empty(), "critical");
+        assert!(found(&[0x01, 0x01, 0x01]).is_empty(), "BER critical");
+        assert!(found(&[0x02, 0x01, 0x00]).is_empty(), "not a BOOLEAN");
+        assert!(found(&[0x01, 0x00]).is_empty(), "empty BOOLEAN");
+        assert!(!found(&[0x01, 0x01, 0x00]).is_empty(), "explicit FALSE");
+    }
+
+    #[test]
+    fn a_path_index_past_the_end_is_not_a_value() {
+        let der = extension_bytes(0x23);
+        let found = labels_in_optional_extension_values(&der, &[label_at(&[0, usize::MAX])]);
+        assert!(found.is_empty());
+        let found = labels_in_optional_extension_values(&der, &[label_at(&[usize::MAX])]);
+        assert!(found.is_empty());
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[test]
+    fn the_labels_of_generated_extn_value_cases_are_found_in_their_extension() {
+        use crate::engine::{Budget, TestCase};
+        use crate::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};
+        let pool = KeyPool::new(1);
+        let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Random);
+        let (mut optional, mut required) = (0, 0);
+        for seed in 0..1500 {
+            let Ok(case) = profile.generate(&mut TestCase::random(seed, Budget::default()), &pool)
+            else {
+                continue;
+            };
+            if case.violation != Some("extn-value") {
+                continue;
+            }
+            if labels_in_optional_extension_values(&case.der, &case.labels).is_empty() {
+                required += 1;
+            } else {
+                optional += 1;
+            }
+        }
+        assert!(optional > 0 && required > 0, "{optional} {required}");
+    }
 
     #[test]
     fn a_primitive_key_usage_under_a_constructed_bit_is_unreadable() {

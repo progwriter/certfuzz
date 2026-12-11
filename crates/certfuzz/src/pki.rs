@@ -297,7 +297,7 @@ pub use rules::{
 };
 pub use serial::{SERIAL_MAX_OCTETS, Serial, SerialError, SerialViolation};
 pub use signer::{KeySigner, SigScheme, SignError, SignedWith, Signer};
-pub use tbs_view::has_critical_policy_extension;
+pub use tbs_view::{has_critical_policy_extension, labels_in_optional_extension_values};
 pub use time::{Time, TimeError, TimeViolation, Validity, validity};
 pub use violation::{
     Expect, Expected, Party, RuleLevel, TargetFeature, Trigger, Violation, violations,

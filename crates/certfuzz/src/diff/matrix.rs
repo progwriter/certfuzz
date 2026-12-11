@@ -21,6 +21,14 @@
 //! `rejects-benign` and takes no part in a `split`. Accepts are judged by
 //! the rows as usual.
 //!
+//! A case whose violation is `extn-value` (BER inside the extnValue of an
+//! extension) counts the rows of the labels inside the value of an extension
+//! that RFC 5280 4.2 does not require targets to recognise and that is not
+//! critical (a target that cannot process a critical extension must refuse
+//! it) with a parse reject relaxed to `Either`, as design 0008 has it: a
+//! target may never decode such a value. The cell keeps the expectation of
+//! the row, and counts the cases judged by the relaxed one in `relaxed`.
+//!
 //! The expectations are those of the rows ([`Expect`]) resolved for the
 //! features a target declares. The path operation is counted by
 //! [`Matrix::add_path`] (see the `path` module).
@@ -43,7 +51,7 @@ use super::path_report::PathGroupKey;
 use super::report::{GroupKey, Kind};
 use crate::pki::{
     Case, Expect, Expected, Party, RuleLevel, TargetFeature, has_critical_policy_extension,
-    violations,
+    labels_in_optional_extension_values, violations,
 };
 use certfuzz_adapter::{Feature, Handshake, Op, Outcome, RejectClass, Verdict};
 
@@ -149,6 +157,12 @@ pub struct Counts {
     /// that marks one critical, which the differential excuses; counted
     /// instead of `reject`.
     pub excused: u64,
+    /// Judged by a relaxed expectation: the row expects a reject of this
+    /// target and the case is an `extn-value` deviation in the value of an
+    /// optional extension, where either is expected. Counted besides
+    /// `accept` and `reject`, so that an accept of a row that expects a
+    /// reject, with no flag, can be told from one the row never expected.
+    pub relaxed: u64,
     /// Not asked: the target did not declare what the case needs.
     pub gated: u64,
     /// Answered `Unsupported` to a request it had not declared.
@@ -529,6 +543,11 @@ impl Matrix {
     pub fn add(&mut self, number: u64, case: &Case, result: &CaseResult) {
         self.cases += 1;
         let ids = self.rows_of(case);
+        let rows = CaseRows {
+            relaxed: relaxed_rows(case),
+            ids,
+        };
+        let ids = &rows.ids;
         let critical = has_critical_policy_extension(&case.der);
         for target in &result.targets {
             let Some(features) = self.features.get(&target.target).cloned() else {
@@ -549,16 +568,16 @@ impl Matrix {
                     && declared.contains(&op)
                 {
                     let seen = judged(observed, critical, &features);
-                    self.count(number, &ids, &target.target, op, &features, seen);
+                    self.count(number, &rows, &target.target, op, &features, seen);
                 }
             }
         }
-        for row in &ids {
+        for row in ids {
             if let Some(row) = self.rows.get_mut(row) {
                 row.cases += 1;
             }
         }
-        self.mark_splits(number, &ids, result, critical);
+        self.mark_splits(number, &rows, result, critical);
         for finding in &result.findings {
             let op = match &finding.kind {
                 Kind::Split(op)
@@ -596,22 +615,38 @@ impl Matrix {
         })
     }
 
+    /// [`Self::expectation`] in a case where the rows `relaxed` expect no
+    /// more than `Either` of a parse.
+    fn expectation_in(
+        &self,
+        id: &str,
+        op: MatrixOp,
+        features: &BTreeSet<Feature>,
+        relaxed: &BTreeSet<&'static str>,
+    ) -> Resolved {
+        match self.expectation(id, op, features) {
+            Resolved::Reject if op == MatrixOp::Parse && relaxed.contains(id) => Resolved::Either,
+            other => other,
+        }
+    }
+
     fn count(
         &mut self,
         number: u64,
-        ids: &BTreeSet<&'static str>,
+        rows: &CaseRows,
         target: &str,
         op: MatrixOp,
         features: &BTreeSet<Feature>,
         seen: Seen,
     ) {
+        let (ids, relaxed) = (&rows.ids, &rows.relaxed);
         for &id in ids {
             let alone = ids
                 .iter()
                 .filter(|other| **other != id)
-                .all(|other| self.expectation(other, op, features) == Resolved::Accept);
-            let own = self.expectation(id, op, features);
-            let row_verdict = own;
+                .all(|other| self.expectation_in(other, op, features, relaxed) == Resolved::Accept);
+            let own = self.expectation_in(id, op, features, relaxed);
+            let row_verdict = self.expectation(id, op, features);
             let Some(row) = self.rows.get_mut(id) else {
                 continue;
             };
@@ -622,6 +657,12 @@ impl Matrix {
             cell.counts.add(seen);
             if alone {
                 cell.alone.add(seen);
+            }
+            if own != row_verdict {
+                cell.counts.relaxed += 1;
+                if alone {
+                    cell.alone.relaxed += 1;
+                }
             }
             let flag = match seen {
                 Seen::Accept if own == Resolved::Reject => Some(Flag::AcceptsMustReject),
@@ -637,13 +678,8 @@ impl Matrix {
     /// Flags the cells of the targets that split on an `Either` row: some
     /// accepted and some rejected a case whose other labels do not expect
     /// an accept less.
-    fn mark_splits(
-        &mut self,
-        number: u64,
-        ids: &BTreeSet<&'static str>,
-        result: &CaseResult,
-        critical: bool,
-    ) {
+    fn mark_splits(&mut self, number: u64, rows: &CaseRows, result: &CaseResult, critical: bool) {
+        let (ids, relaxed) = (&rows.ids, &rows.relaxed);
         for op in [MatrixOp::Parse, MatrixOp::Verify] {
             for &id in ids {
                 let mut accepting = Vec::new();
@@ -657,11 +693,10 @@ impl Matrix {
                         _ => target.verify.as_ref(),
                     };
                     let Some(observed) = observed else { continue };
-                    let alone = ids
-                        .iter()
-                        .filter(|other| **other != id)
-                        .all(|other| self.expectation(other, op, features) == Resolved::Accept);
-                    let either = self.expectation(id, op, features) == Resolved::Either;
+                    let alone = ids.iter().filter(|other| **other != id).all(|other| {
+                        self.expectation_in(other, op, features, relaxed) == Resolved::Accept
+                    });
+                    let either = self.expectation_in(id, op, features, relaxed) == Resolved::Either;
                     if !(alone && either) {
                         continue;
                     }
@@ -683,6 +718,24 @@ impl Matrix {
                 }
             }
         }
+    }
+}
+
+/// The rows a case counts in, and which of them a parse may accept whatever
+/// the row expects.
+struct CaseRows {
+    ids: BTreeSet<&'static str>,
+    relaxed: BTreeSet<&'static str>,
+}
+
+/// The ids of the labels of `case` that a parse may accept though their row
+/// expects a reject: a deviation inside the value of an extension that
+/// RFC 5280 4.2 does not require targets to recognise.
+fn relaxed_rows(case: &Case) -> BTreeSet<&'static str> {
+    if case.violation == Some("extn-value") {
+        labels_in_optional_extension_values(&case.der, &case.labels)
+    } else {
+        BTreeSet::new()
     }
 }
 
@@ -830,6 +883,100 @@ mod tests {
             .iter()
             .copied()
             .collect()
+    }
+
+    /// A case whose bytes hold one extension, with the extnID `id` and a
+    /// value that a label at `[0, 1]` says is malformed, made by the
+    /// `extn-value` deviation.
+    fn extn_value_case(id: u8) -> Case {
+        let mut c = case(&[], false);
+        c.der = vec![
+            0x30, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x1d, id, 0x04, 0x03, 0xaa, 0xbb, 0xcc,
+        ];
+        c.labels = vec![(Path(vec![0, 1]), label(REJECTED))];
+        c.violation = Some("extn-value");
+        c
+    }
+
+    #[test]
+    fn a_parse_accept_of_a_deviation_in_an_unrecognised_extension_value_is_not_flagged() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        // authorityKeyIdentifier (2.5.29.35) is not one RFC 5280 4.2 requires.
+        let c = extn_value_case(0x23);
+        matrix.add(
+            0,
+            &c,
+            &result(vec![answer("a", parsed(), Some(verified()))]),
+        );
+        let parse = cell(&matrix, REJECTED, "a", MatrixOp::Parse);
+        assert_eq!(parse.expected, Resolved::Reject);
+        assert!(parse.flags.is_empty());
+        assert_eq!(parse.counts.accept, 1);
+        assert_eq!((parse.counts.relaxed, parse.alone.relaxed), (1, 1));
+        let verify = cell(&matrix, REJECTED, "a", MatrixOp::Verify);
+        assert_eq!(verify.counts.relaxed, 0);
+    }
+
+    #[test]
+    fn a_parse_accept_in_a_critical_optional_extension_value_is_flagged() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        // authorityKeyIdentifier marked critical: a target that cannot
+        // process it must refuse it (RFC 5280 4.2).
+        let mut c = extn_value_case(0x23);
+        c.der = vec![
+            0x30, 0x0f, 0x30, 0x0d, 0x06, 0x03, 0x55, 0x1d, 0x23, 0x01, 0x01, 0xff, 0x04, 0x03,
+            0xaa, 0xbb, 0xcc,
+        ];
+        c.labels = vec![(Path(vec![0, 2]), label(REJECTED))];
+        matrix.add(0, &c, &result(vec![answer("a", parsed(), None)]));
+        let parse = cell(&matrix, REJECTED, "a", MatrixOp::Parse);
+        assert_eq!(parse.flags, BTreeSet::from([Flag::AcceptsMustReject]));
+        assert_eq!(parse.counts.relaxed, 0);
+    }
+
+    #[test]
+    fn a_parse_accept_of_a_deviation_in_a_required_extension_value_is_flagged() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        // keyUsage (2.5.29.15) is one RFC 5280 4.2 requires.
+        let c = extn_value_case(0x0f);
+        matrix.add(0, &c, &result(vec![answer("a", parsed(), None)]));
+        assert_eq!(
+            flags(&matrix, REJECTED, "a", MatrixOp::Parse),
+            [Flag::AcceptsMustReject]
+        );
+    }
+
+    #[test]
+    fn a_split_on_a_deviation_in_an_unrecognised_extension_value_is_flagged() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[]), both("b", &[])]);
+        let c = extn_value_case(0x23);
+        let rejected = rejected(RejectClass::Structure);
+        matrix.add(
+            0,
+            &c,
+            &result(vec![
+                answer("a", parsed(), None),
+                answer("b", rejected, None),
+            ]),
+        );
+        for target in ["a", "b"] {
+            assert_eq!(
+                flags(&matrix, REJECTED, target, MatrixOp::Parse),
+                [Flag::Split]
+            );
+        }
+    }
+
+    #[test]
+    fn the_relaxation_applies_only_to_the_extn_value_deviation() {
+        let mut matrix = Matrix::new("p", 0, &[both("a", &[])]);
+        let mut c = extn_value_case(0x23);
+        c.violation = Some("pki.serial.zero");
+        matrix.add(0, &c, &result(vec![answer("a", parsed(), None)]));
+        assert_eq!(
+            flags(&matrix, REJECTED, "a", MatrixOp::Parse),
+            [Flag::AcceptsMustReject]
+        );
     }
 
     #[test]

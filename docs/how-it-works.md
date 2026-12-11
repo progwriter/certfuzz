@@ -150,13 +150,22 @@ did.
 
 `diff::Matrix` counts, per violation row (`pki::violations()` plus `conforming`, the cases with no label), target and
 operation (parse and verify; a `+received-tbs` sibling is a column of its own), what the targets did: `accept`,
-`reject` per class, `excused`, `gated` (the target did not declare what the case needs, never a verdict),
-`unsupported`, `crash`, `timeout`, `resource`, `violation` and `not_run`. A case counts in the row of each label it
+`reject` per class, `excused`, `relaxed` (the case was judged by a relaxed expectation, below), `gated` (the target
+did not declare what the case needs, never a verdict), `unsupported`, `crash`, `timeout`, `resource`, `violation` and
+`not_run`. A case counts in the row of each label it
 carries and of the violation it applied. `alone` repeats the counts for the cases whose other labels all expect an
 accept of that target. The expectation of a row is resolved per target: `Either(Some(f))` is a reject for a target that
 declares `f`. A reject of a case whose bytes mark a policy extension critical by a target that does not declare
 `PolicyExtensions` is `excused`, as the differential excuses it (RFC 5280 4.2): it is counted apart from the rejects,
 is never `rejects-benign` and takes no part in a `split`; accepts are judged by the rows as usual.
+A case whose violation is `extn-value` (BER inside the extnValue of an extension) expects no more than `Either` of a
+parse for the labels inside the value of an extension that RFC 5280 4.2 does not require targets to recognise (every
+extension but keyUsage, certificatePolicies, subjectAltName, basicConstraints, nameConstraints, policyConstraints,
+extKeyUsage and inhibitAnyPolicy) and that is not marked critical, since a target may never decode it and a target that
+cannot process a critical extension must refuse it. The extension is read from the bytes, as a label does not name it;
+a critical flag that is not a BOOLEAN counts as critical. The `expected` of the cell stays that of the row; in such a
+case an accept is not `accepts-must-reject`, a split of targets is flagged as on an `Either` row, and `relaxed` counts
+the case. A malformed value of a required or a critical extension keeps the row's verdict.
 
 Flags, advisory: `accepts-must-reject` (an accept where the row expects a reject, even if every target accepts, which
 no group report shows), `rejects-benign` (an alone reject where the row expects an accept, and any reject of a
@@ -185,8 +194,8 @@ With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --m
 `certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
 `level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`,
 `cases`, `cells` sorted by target and operation). A cell has `target`, `op`, `expected` (the row's verdict for that
-target), `counts`, `alone` (`accept`, a `reject` object per class, `excused`, `gated`, `unsupported`, `crash`,
-`timeout`, `resource`, `violation`, `not_run`), `groups` (how many report groups whose key contains the row id have a
+target), `counts`, `alone` (`accept`, a `reject` object per class, `excused`, `relaxed`, `gated`, `unsupported`,
+`crash`, `timeout`, `resource`, `violation`, `not_run`), `groups` (how many report groups whose key contains the row id have a
 finding about the target in that operation, once per group), `flags`, `example_case` and, for a path cell, `path`
 (`agree`, `disagree`, `undecided`, `unexplained`, `flagged`, `feature_only`, `undetermined`, `explained`,
 `classes`, `model_mismatch`). Values are counts and
