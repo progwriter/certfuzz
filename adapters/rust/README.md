@@ -46,7 +46,9 @@ Options:
 - `--show-choices`, `--list-targets`, and `--stats`, which prints the batches, requests and time per request of every
   target on stderr, and for a JVM worker how many of its rejects an unchecked exception made.
 - `--der-out DIR` writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each
-  example; `--replay FILE` runs one. An unknown flag prints the usage.
+  example; `--replay FILE` runs one. A replay file has the lines `certfuzz_version=`, `profile=`, `pool_seed=` and
+  `choices=`; a file without the version line (an older one) is still read, and one written by another version runs with
+  a warning on stderr, since the choices may then draw something else. An unknown flag prints the usage.
 - `--matrix FILE` writes the results matrix of the run as JSON: for every violation row of
   `certfuzz::pki::violations()` and a `conforming` row, per target and operation (a `+received-tbs` sibling is a
   column of its own), the count of accepts, rejects per class, excused rejects (a target that does not process policy

@@ -21,7 +21,10 @@ use certfuzz::pki::{
 };
 use certfuzz_adapter::Op;
 
-use crate::{Options, Stats, Unreproduced, choices_text, cut, differential_for, read_replay};
+use crate::{
+    Options, Stats, Unreproduced, choices_text, cut, differential_for, read_replay, replay_text,
+    warn_version,
+};
 
 /// The profile id of the minimal chains with the default limits.
 pub const CHAIN_PROFILE: &str = CHAIN;
@@ -140,8 +143,14 @@ pub fn run_path_with_matrix(
     };
     if let Some(path) = &options.replay {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (profile, pool_seed, choices) = read_replay(&text)?;
-        let case = replay_path_case(&profile, &KeyPool::new(pool_seed), choices)?;
+        let file = read_replay(&text)?;
+        let pool_seed = file.pool_seed;
+        let case = replay_path_case(&file.profile, &KeyPool::new(pool_seed), file.choices)?;
+        warn_version(
+            path,
+            file.certfuzz_version.as_deref(),
+            &case.certfuzz_version,
+        );
         let mut report = PathReport::new(&differential.names());
         let result = differential.run_path_case(&case);
         report.add(&result);
@@ -525,11 +534,11 @@ pub fn export_path(dir: &Path, report: &PathReport) -> Result<usize, String> {
         for (_, example) in group.partitions.values() {
             let name = format!("{count:03}");
             let replay = &example.replay;
-            let text = format!(
-                "profile={}\npool_seed={}\nchoices={}\n",
-                replay.profile,
+            let text = replay_text(
+                &replay.certfuzz_version,
+                &replay.profile,
                 replay.pool_seed,
-                choices_text(&replay.choices)
+                &replay.choices,
             );
             let mut files = vec![
                 (format!("{name}.replay"), text.into_bytes()),

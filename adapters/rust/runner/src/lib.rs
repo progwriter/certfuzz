@@ -895,13 +895,19 @@ fn replay(
     stats: &Stats,
 ) -> Result<(Vec<String>, Report, Option<Matrix>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let (profile, pool_seed, choices) = read_replay(&text)?;
-    let profile = profile_from_config(&profile).map_err(|e| e.to_string())?;
+    let file = read_replay(&text)?;
+    let pool_seed = file.pool_seed;
+    let profile = profile_from_config(&file.profile).map_err(|e| e.to_string())?;
     let pool = KeyPool::new(pool_seed);
-    let mut tc = TestCase::replay(choices, Tail::Simplest, Budget::default());
+    let mut tc = TestCase::replay(file.choices, Tail::Simplest, Budget::default());
     let case = profile
         .generate(&mut tc, &pool)
         .map_err(|stop| format!("the replay does not generate a case: {stop:?}"))?;
+    warn_version(
+        path,
+        file.certfuzz_version.as_deref(),
+        &case.certfuzz_version,
+    );
     let mut differential = differential_for(options, unreproduced, stats)?;
     let mut report = Report::new(&differential.names());
     let result = differential.run_case(&pool, &case);
@@ -914,22 +920,64 @@ fn replay(
     Ok((differential.names(), report, matrix))
 }
 
-/// The profile configuration, the pool seed and the choices of a replay
-/// file: the lines `profile=`, `pool_seed=` and `choices=`.
-pub(crate) fn read_replay(text: &str) -> Result<(String, u64, Vec<Choice>), String> {
-    let field = |name: &str| {
+/// What a replay file says.
+pub(crate) struct ReplayFile {
+    /// The certfuzz version that wrote it; files from before the line
+    /// existed have none.
+    pub(crate) certfuzz_version: Option<String>,
+    pub(crate) profile: String,
+    pub(crate) pool_seed: u64,
+    pub(crate) choices: Vec<Choice>,
+}
+
+/// Reads a replay file: the lines `certfuzz_version=` (optional),
+/// `profile=`, `pool_seed=` and `choices=`.
+pub(crate) fn read_replay(text: &str) -> Result<ReplayFile, String> {
+    let find = |name: &str| {
         text.lines()
             .find_map(|line| line.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
-            .ok_or_else(|| format!("the replay file has no {name} line"))
     };
+    let field =
+        |name: &str| find(name).ok_or_else(|| format!("the replay file has no {name} line"));
     let pool_seed = field("pool_seed")?
         .parse()
         .map_err(|_| "pool_seed is not an unsigned integer".to_owned())?;
-    Ok((
-        field("profile")?.to_owned(),
+    Ok(ReplayFile {
+        certfuzz_version: find("certfuzz_version").map(str::to_owned),
+        profile: field("profile")?.to_owned(),
         pool_seed,
-        parse_choices(field("choices")?)?,
-    ))
+        choices: parse_choices(field("choices")?)?,
+    })
+}
+
+/// The text of a replay file, which `--replay` reads.
+pub(crate) fn replay_text(
+    certfuzz_version: &str,
+    profile: &str,
+    pool_seed: u64,
+    choices: &[Choice],
+) -> String {
+    format!(
+        "certfuzz_version={certfuzz_version}\nprofile={profile}\npool_seed={pool_seed}\nchoices={}\n",
+        choices_text(choices)
+    )
+}
+
+/// The warning for a replay file that a different certfuzz version wrote:
+/// the choices may then draw something else. A file without a version is
+/// from before the line existed and says nothing.
+pub(crate) fn version_note(file: Option<&str>, running: &str) -> Option<String> {
+    file.filter(|version| *version != running).map(|version| {
+        format!(
+            "the replay was written by certfuzz {version}, this is {running}; the case may differ"
+        )
+    })
+}
+
+pub(crate) fn warn_version(path: &Path, file: Option<&str>, running: &str) {
+    if let Some(note) = version_note(file, running) {
+        eprintln!("certfuzz-rust: {}: {note}", path.display());
+    }
 }
 
 fn parse_choices(text: &str) -> Result<Vec<Choice>, String> {
@@ -973,11 +1021,11 @@ pub fn export(dir: &Path, report: &Report) -> Result<usize, String> {
         for (_, example) in group.partitions.values() {
             let name = format!("{count:03}");
             let replay = &example.replay;
-            let text = format!(
-                "profile={}\npool_seed={}\nchoices={}\n",
-                replay.profile,
+            let text = replay_text(
+                &replay.certfuzz_version,
+                &replay.profile,
                 replay.pool_seed,
-                choices_text(&replay.choices)
+                &replay.choices,
             );
             let issuer = replay
                 .issuer_spki
@@ -1752,6 +1800,70 @@ mod tests {
             .map(|(_, g)| g.partitions.len())
             .sum();
         assert_eq!(spkis, verify_examples);
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn a_replay_file_has_a_version_that_older_files_lack() {
+        let choices = vec![Choice::Boolean(true), Choice::Integer(3)];
+        let text = replay_text("1.2.3", "p;x=y", 7, &choices);
+        assert!(
+            text.starts_with("certfuzz_version=1.2.3\nprofile=p;x=y\n"),
+            "{text}"
+        );
+        let file = read_replay(&text).expect("reads");
+        assert_eq!(file.certfuzz_version.as_deref(), Some("1.2.3"));
+        assert_eq!((file.profile.as_str(), file.pool_seed), ("p;x=y", 7));
+        assert_eq!(file.choices, choices);
+        let old = read_replay("profile=p\npool_seed=7\nchoices=b1,i3\n").expect("reads");
+        assert_eq!(old.certfuzz_version, None);
+        assert_eq!(old.choices, choices);
+    }
+
+    #[test]
+    fn only_a_replay_of_another_version_is_warned_about() {
+        assert_eq!(version_note(None, "1"), None);
+        assert_eq!(version_note(Some("1"), "1"), None);
+        let note = version_note(Some("0.9"), "1").expect("a warning");
+        assert!(note.contains("0.9") && note.contains('1'), "{note}");
+    }
+
+    #[test]
+    fn a_replay_of_another_version_or_none_still_runs_the_case() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-versions-{}", std::process::id()));
+        let options = Options {
+            cases: 200,
+            seed: 1,
+            ..Options::default()
+        };
+        let (_, report, _) = run(&options).expect("runs");
+        export(&dir, &report).expect("writes");
+        let text = std::fs::read_to_string(dir.join("000.replay")).expect("the replay");
+        assert!(text.starts_with("certfuzz_version="), "{text}");
+        let der = |version: Option<&str>| {
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|line| !line.starts_with("certfuzz_version="))
+                .collect();
+            let head = version.map_or(String::new(), |v| format!("certfuzz_version={v}\n"));
+            let file = dir.join("variant.replay");
+            std::fs::write(&file, format!("{head}{}\n", kept.join("\n"))).expect("writes");
+            let (_, report, _) = run(&Options {
+                replay: Some(file),
+                ..Options::default()
+            })
+            .expect("replays");
+            assert_eq!(report.cases, 1);
+            report
+                .groups
+                .values()
+                .flat_map(|g| g.partitions.values())
+                .map(|(_, example)| example.replay.der.clone())
+                .collect::<Vec<_>>()
+        };
+        let without = der(None);
+        assert!(!without.is_empty());
+        assert_eq!(der(Some("0.0.0-other")), without);
         std::fs::remove_dir_all(&dir).expect("cleans up");
     }
 
