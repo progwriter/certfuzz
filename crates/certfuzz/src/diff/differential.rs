@@ -222,22 +222,48 @@ impl<D: Driver> Differential<D> {
             .expect("one result per case")
     }
 
+    /// Runs one case on the target named `target` only, the others are not
+    /// asked. What a target answers does not depend on the others, so its
+    /// result is the one [`Differential::run_case`] has for it; there is
+    /// just no other target to split with.
+    pub fn run_case_on(&mut self, pool: &KeyPool, case: &Case, target: &str) -> CaseResult {
+        self.run_cases_on(pool, std::slice::from_ref(case), Some(target))
+            .pop()
+            .expect("one result per case")
+    }
+
     /// Runs `cases`, one batch per target. A verification is requested only
     /// when the case's issuer key is a key of `pool` (the pool seed of the
     /// case is the pool's); otherwise the issuer's key is not known.
     pub fn run_cases(&mut self, pool: &KeyPool, cases: &[Case]) -> Vec<CaseResult> {
+        self.run_cases_on(pool, cases, None)
+    }
+
+    fn run_cases_on(
+        &mut self,
+        pool: &KeyPool,
+        cases: &[Case],
+        only: Option<&str>,
+    ) -> Vec<CaseResult> {
         let verifications: Vec<Option<Verification>> = cases
             .iter()
             .map(|case| self.verification(pool, case))
             .collect();
         let mut per_target: Vec<Vec<TargetResult>> = Vec::with_capacity(self.drivers.len());
-        for driver in &mut self.drivers {
+        let selected = |d: &D| only.is_none_or(|name| d.handshake().name == name);
+        for driver in self.drivers.iter_mut().filter(|d| selected(d)) {
             per_target.push(run_driver(driver, cases, &verifications));
         }
-        let names = self.names();
+        let names: Vec<String> = self
+            .drivers
+            .iter()
+            .filter(|d| selected(d))
+            .map(|d| d.handshake().name.clone())
+            .collect();
         let processes_policy: Vec<bool> = self
             .drivers
             .iter()
+            .filter(|d| selected(d))
             .map(|d| {
                 let features = &d.handshake().capabilities.features;
                 features.contains(&Feature::PolicyExtensions)
@@ -278,6 +304,12 @@ impl<D: Driver> Differential<D> {
                 CaseResult { targets, findings }
             })
             .collect()
+    }
+
+    /// The issuer SPKI the targets are given to verify `case`, `None` when
+    /// the issuer's key is not a key of `pool`.
+    pub fn issuer_spki(&mut self, pool: &KeyPool, case: &Case) -> Option<Vec<u8>> {
+        self.verification(pool, case).map(|v| v.issuer_spki)
     }
 
     fn verification(&mut self, pool: &KeyPool, case: &Case) -> Option<Verification> {

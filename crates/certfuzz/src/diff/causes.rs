@@ -22,7 +22,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::differential::CaseResult;
 use super::matrix::{Flag, Matrix, MatrixOp};
+use crate::pki::Case;
+use certfuzz_adapter::Handshake;
 
 /// The version of the causes file layout; raised on any incompatible
 /// change.
@@ -87,6 +90,28 @@ pub struct Cause {
     pub row: String,
     /// The flag.
     pub flag: CauseFlag,
+}
+
+impl Cause {
+    /// Whether `case`, answered as `result` says by the target that
+    /// `handshakes` declares, raises this cause.
+    ///
+    /// It is judged by a matrix of that one case, so it is the very judgement
+    /// of a run (the other labels of the case, the relaxed rows and the
+    /// excused rejects included). Only the target of the cause is needed for
+    /// the flags that are about one target's answer; a path flag needs the
+    /// other path targets, and a case with one answer per target cannot raise
+    /// it here.
+    #[must_use]
+    pub fn is_raised_by(&self, handshakes: &[Handshake], case: &Case, result: &CaseResult) -> bool {
+        let mut matrix = Matrix::new(&case.profile, case.pool_seed, handshakes);
+        matrix.add(0, case, result);
+        matrix
+            .causes("")
+            .list
+            .iter()
+            .any(|count| count.cause == *self)
+    }
 }
 
 /// A cause of a run, with how many cases it has there.
