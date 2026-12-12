@@ -10,7 +10,11 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use certfuzz::diff::{CAUSES_FORMAT, Cause, CauseFile, Causes, Classification, Matrix, MatrixOp};
+use certfuzz::diff::{
+    CAUSES_FORMAT, Cause, CauseFile, Causes, Classification, Matrix, MatrixOp, ShrinkEnd, label_ids,
+};
+
+use crate::{ShrunkCause, cut};
 
 /// Reads the causes file `path`.
 ///
@@ -94,11 +98,65 @@ fn cause_text(cause: &Cause) -> String {
     format!("{} {op} {} {}", cause.target, cause.row, cause.flag.name())
 }
 
+fn labels_text(ids: &[&str]) -> String {
+    if ids.is_empty() {
+        "none".to_owned()
+    } else {
+        ids.join(", ")
+    }
+}
+
+fn render_shrunk(out: &mut String, item: &ShrunkCause) {
+    let found = match &item.shrink {
+        Ok(found) => found,
+        Err(message) => {
+            let _ = writeln!(out, "      not shrunk: {message}");
+            for line in &item.panics {
+                let _ = writeln!(out, "      unreproduced panic while shrinking, {line}");
+            }
+            return;
+        }
+    };
+    let (before, after) = (&found.before, &found.after);
+    let files = item
+        .files
+        .as_ref()
+        .map_or(String::new(), |files| format!("; {files}"));
+    if found.end == ShrinkEnd::NotReproduced {
+        let _ = writeln!(
+            out,
+            "      not reproduced; example written unshrunk: labels [{}]; choices {}{files}",
+            labels_text(&label_ids(before)),
+            before.choices.len(),
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "      shrunk: labels [{}] -> [{}]; choices {} -> {}; {} call{}; {}{files}",
+            labels_text(&label_ids(before)),
+            labels_text(&label_ids(after)),
+            before.choices.len(),
+            after.choices.len(),
+            found.calls,
+            plural(found.calls),
+            found.end.name()
+        );
+    }
+    for line in &item.answers {
+        let _ = writeln!(out, "        {}", cut(line, 160));
+    }
+    for line in &item.panics {
+        let _ = writeln!(out, "      unreproduced panic while shrinking, {line}");
+    }
+}
+
 /// The section of the report before the group report: the new causes, the
 /// gone ones, and the count of the suppressed ones beside the counts that
-/// are reported and never gate. Empty without a classification.
+/// are reported and never gate. Each new cause that was shrunk (`shrunk`,
+/// see `--shrink`) is followed by what the shrink found. Empty without a
+/// classification.
 #[must_use]
-pub fn render_triage(triage: &Triage) -> String {
+pub fn render_triage(triage: &Triage, shrunk: &[ShrunkCause]) -> String {
     let Some(classification) = &triage.classification else {
         return String::new();
     };
@@ -113,6 +171,9 @@ pub fn render_triage(triage: &Triage) -> String {
             plural(count.cases),
             count.example
         );
+        if let Some(item) = shrunk.iter().find(|s| s.count.cause == count.cause) {
+            render_shrunk(&mut out, item);
+        }
     }
     let _ = writeln!(out, "gone ({})", classification.gone.len());
     for cause in &classification.gone {

@@ -76,11 +76,26 @@ Options:
   error or any other error (as in diff(1)); a file of another `format`, or one that is not a causes file, is refused
   before the run. Either flag computes the matrix without `--matrix`, for parse and verify and for path profiles. The
   group report that follows is unchanged.
-
-After the groups it lists the panics that a replay did not reproduce (a batch that panicked while its requests one at
-a time did not, or a factory that panicked during the replay); the report counts those batches as returned. Its
-`parity` test checks that generation there matches `crates/certfuzz/tests/parity.golden`; after an intended change to
-generation run `cargo test -p certfuzz --all-features --test parity -- --ignored bless` and commit the file.
+- `--shrink` (needs `--suppress`, since without it every cause is new; parse and verify profiles only, the path causes
+  are not shrunk yet; not with `--replay`) shrinks the example of each new cause, `--shrink-calls N` (10000) replays
+  of a candidate and `--shrink-secs S` (60) seconds at most per cause. The example is case n of the run, drawn again
+  from `--seed` + n; each candidate is drawn again from its choices, run on the target of the cause alone, and counts
+  if the matrix judges that one case to raise the same cause (the same target, operation, row and flag, with the run's
+  own alone, relaxed and excused rules). Labels may change, and dropping the others is the point. Each new cause then
+  has a line `shrunk: labels [...] -> [...]; choices N -> M; K calls; <end>`, where the end is `fixed point` (a sweep
+  of every pass changed nothing), `budget` (the calls ran out, or so many consecutive candidates found nothing
+  smaller, which the engine also limits, that it gave up), `time cap`, or `reused` (see below), and below it what every
+  target of the run did with the shrunk case. A cause whose example no longer raises it (a target that answers
+  differently each time, or a generator that changed) has `not reproduced; example written unshrunk` instead, and its
+  example is what is written. Causes that differ in the target only (the same example case, operation, row and flag)
+  share one shrink: the first target is shrunk, and each other target keeps that case after one run if it raises the
+  cause there too, else is shrunk on its own; the report and the files stay one per cause. `--der-out DIR` gets
+  `new-<i>.replay`, `new-<i>.der` and, for a verify cause, `new-<i>.issuer.der`, `i` counting from 1 in the order of
+  the report. The time cap is checked before each candidate is run, so a cause can overrun it by one round of the
+  targets' requests. A panic that no replay reproduced while a cause was shrunk is listed under that cause, not in
+  the run's unreproduced panics. The same inputs shrink to the same bytes unless the time cap ends a shrink, which
+  depends on the machine; the exit status is unchanged.
+- --ignored bless` and commit the file.
 
 ## Path
 

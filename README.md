@@ -47,6 +47,8 @@ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust --
 # Keep the causes of a run, then report only what is new in a later one (exit status 1 if anything is, 2 on any error)
 ... --causes-out causes.json
 ... --suppress causes.json
+# ... and shrink the example of each new cause to the smallest case that still raises it (cases go to DIR)
+... --suppress causes.json --shrink --der-out DIR
 ```
 
 [docs/tutorial.md](docs/tutorial.md) shows the library API, [docs/how-it-works.md](docs/how-it-works.md) explains

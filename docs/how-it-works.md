@@ -228,6 +228,22 @@ still suppress, without being about this one, and only for a target that is in t
 `targets`, so a run of fewer targets than the file's does not report the others as gone. Matching is exact on the four
 fields. A cause can be new only because the suppressing run did not reach it.
 
+With `--shrink`, the runner shrinks the example of each new parse or verify cause (`certfuzz::diff::shrink_cause`):
+case n is drawn again from the run's seed + n, and its choices go to the engine's shrinker with the predicate that
+the case still raises exactly this cause. A candidate is drawn again from its choices and run on the target of the
+cause alone, because none of the flags it shrinks (`accepts-must-reject`, `rejects-benign`, `crash`, `timeout`,
+`resource`, `violation`) is judged from another target's answer; the judgement is that of a run, a matrix of that one
+case (`Cause::is_raised_by`), so the other labels of the case, the relaxed rows and the excused rejects count as they
+do there. Labels are free to change. An unattributed accept lands in every reject row of its case, and shrinking finds
+the row that carries it alone. The shrink ends at a fixed point of the passes, on its budget (`--shrink-calls`, and the
+engine's limit on consecutive candidates that find nothing smaller), on the wall-clock cap (`--shrink-secs`, kept by
+the runner: the engine has none, since a time limit makes the result depend on the machine; it is checked before each
+candidate runs, so a cause can overrun it by one round of the targets' requests) or because the example does not raise
+the cause again, in which case the example is written unshrunk and reported as not reproduced. Causes that differ in
+the target only share one shrink (`shrink_or_reuse`): the shrunk case of the first is kept for each other target that
+it raises the cause on. The shrunk case is
+written as `.replay` (with `certfuzz_version`), DER and, for verify, the issuer SPKI. Path causes are not shrunk yet.
+
 ## Targets that do not process policies
 
 RFC 5280 4.2 has a validator refuse a certificate with a critical extension it does not recognise. A target that

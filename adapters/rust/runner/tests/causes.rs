@@ -258,3 +258,380 @@ fn any_other_error_exits_2_too() {
     let output = runner(&["--profile", "no-such-profile"], &[]);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
 }
+
+fn options(args: &[&str]) -> Result<Options, String> {
+    Options::parse(args.iter().map(|s| (*s).to_owned()))
+}
+
+/// A causes file that lists nothing, of its own per test: tests run in
+/// parallel and a write that another test reads half done is not JSON.
+fn no_causes(name: &str) -> PathBuf {
+    write(
+        &format!("causes-none-{name}.json"),
+        r#"{"format":1,"certfuzz_version":"0","profile":"p","kind":"k","seed":0,"targets":[],"causes":[]}"#,
+    )
+}
+
+#[test]
+fn the_shrink_flags_are_read_and_refused_where_they_make_no_sense() {
+    let o = options(&[
+        "--shrink",
+        "--suppress",
+        "a",
+        "--shrink-calls",
+        "50",
+        "--shrink-secs",
+        "7",
+    ])
+    .unwrap();
+    assert!(o.shrink);
+    assert_eq!((o.shrink_calls, o.shrink_secs), (50, 7));
+    let defaults = options(&["--shrink", "--suppress", "a"]).unwrap();
+    assert_eq!((defaults.shrink_calls, defaults.shrink_secs), (10_000, 60));
+    assert!(!options(&[]).unwrap().shrink);
+    for bad in [
+        &["--shrink"][..],
+        &["--shrink", "--suppress", "a", "--replay", "r"],
+        &["--shrink-calls", "5", "--suppress", "a"],
+        &["--shrink-secs", "5"],
+        &["--shrink", "--suppress", "a", "--shrink-calls", "0"],
+        &["--shrink", "--suppress", "a", "--shrink-secs", "x"],
+    ] {
+        assert!(options(bad).is_err(), "{bad:?}");
+    }
+    let output = runner(&["--shrink"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--shrink needs --suppress"));
+}
+
+#[test]
+fn a_path_run_refuses_shrink() {
+    let none = no_causes("path");
+    let output = runner(
+        &[&PATH[..], &["--shrink"]].concat(),
+        &[("--suppress", &none)],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("path"), "{}", stderr(&output));
+}
+
+const SHRINK: [&str; 8] = [
+    "--seed",
+    "1",
+    "--cases",
+    "80",
+    "--shrink",
+    "--shrink-calls",
+    "120",
+    "--shrink-secs",
+];
+
+fn shrink_run(dir: &Path) -> Output {
+    let none = no_causes(&dir.file_name().unwrap().to_string_lossy());
+    let _ = std::fs::remove_dir_all(dir);
+    runner(
+        &[&SHRINK[..], &["600"]].concat(),
+        &[("--suppress", &none), ("--der-out", dir)],
+    )
+}
+
+#[test]
+fn every_new_cause_is_shrunk_to_a_case_that_replays() {
+    let dir = out("shrink-files");
+    let output = shrink_run(&dir);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    let new: usize = text
+        .strip_prefix("new (")
+        .and_then(|rest| rest.split(')').next())
+        .and_then(|n| n.parse().ok())
+        .expect("a count of new causes");
+    assert!(new > 1, "{text}");
+    assert_eq!(
+        text.matches("      shrunk: labels [").count(),
+        new,
+        "{text}"
+    );
+    for at in 1..=new {
+        for extension in ["replay", "der"] {
+            assert!(dir.join(format!("new-{at}.{extension}")).exists(), "{at}");
+        }
+        assert!(text.contains(&format!("new-{at}.*")), "{text}");
+    }
+    assert!(!text.contains("not reproduced"), "{text}");
+    assert!(
+        text.contains("; reused; new-"),
+        "targets that share an example share a shrink: {text}"
+    );
+    assert!(!text.contains("not shrunk"), "{text}");
+    let first = text
+        .lines()
+        .nth(1)
+        .and_then(|line| line.trim().split("  ").next())
+        .expect("a first cause");
+    let [target, op, row, flag] = first.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{first:?} is not a cause");
+    };
+    let causes = out("shrink-replay-causes.json");
+    let replayed = runner(
+        &[],
+        &[
+            ("--replay", &dir.join("new-1.replay")),
+            ("--causes-out", &causes),
+        ],
+    );
+    assert!(replayed.status.success(), "{}", stderr(&replayed));
+    assert!(
+        read_causes(&causes).unwrap().causes.iter().any(|c| {
+            (c.target.as_str(), c.row.as_str(), c.flag.name()) == (target, row, flag)
+                && format!("{:?}", c.op).to_lowercase() == op
+        }),
+        "the shrunk case of {first} does not raise it"
+    );
+    let replay = std::fs::read_to_string(dir.join("new-1.replay")).unwrap();
+    assert!(replay.starts_with("certfuzz_version="), "{replay}");
+    let replayed = runner(&[], &[("--replay", &dir.join("new-1.replay"))]);
+    assert!(replayed.status.success(), "{}", stderr(&replayed));
+    assert!(
+        stdout(&replayed).contains("1 cases"),
+        "{}",
+        stdout(&replayed)
+    );
+    let verify = text
+        .split("\ngone (")
+        .next()
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            line.starts_with("  ") && !line.starts_with("   ") && line.contains(" verify ")
+        })
+        .count();
+    let issuers = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("new-") && name.ends_with(".issuer.der")
+        })
+        .count();
+    assert_eq!(issuers, verify, "{text}");
+}
+
+#[test]
+fn the_same_inputs_shrink_to_the_same_bytes() {
+    let (a, b) = (out("shrink-a"), out("shrink-b"));
+    let (first, second) = (shrink_run(&a), shrink_run(&b));
+    assert_eq!(stdout(&first), stdout(&second));
+    let names = |dir: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&a), names(&b));
+    for name in names(&a) {
+        assert_eq!(
+            std::fs::read(a.join(&name)).unwrap(),
+            std::fs::read(b.join(&name)).unwrap(),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn a_shrink_with_no_time_says_so_for_every_cause() {
+    let none = no_causes("time");
+    let options = Options {
+        seed: 1,
+        cases: 80,
+        shrink: true,
+        suppress: vec![none.clone()],
+        ..Options::default()
+    };
+    let mut run = certfuzz_rust::run_with_matrix(&options).expect("runs");
+    let matrix = run.matrix.take().expect("a matrix");
+    let triage = certfuzz_rust::triage(&matrix, "ed25519", &[read_causes(&none).unwrap()]);
+    let new = triage.classification.expect("classified").new;
+    let mut live = run.live.take().expect("live targets");
+    let shrunk = certfuzz_rust::shrink_new(&mut live, &run.unreproduced, 1, &new, 100, 0);
+    assert_eq!(shrunk.len(), new.len());
+    assert!(!shrunk.is_empty());
+    use certfuzz::diff::ShrinkEnd::{Reused, TimeUp};
+    for item in &shrunk {
+        let found = item.shrink.as_ref().expect("a result");
+        // What an earlier cause's shrunk case already raises needs no time.
+        assert!(matches!(found.end, TimeUp | Reused), "{:?}", found.end);
+        assert_eq!(found.calls, 1);
+    }
+    assert_eq!(shrunk[0].shrink.as_ref().unwrap().end, TimeUp);
+    let text = certfuzz_rust::render_triage(
+        &certfuzz_rust::triage(&matrix, "ed25519", &[read_causes(&none).unwrap()]),
+        &shrunk,
+    );
+    assert!(text.contains("1 call; time cap"), "{text}");
+    let mut shrunk = shrunk;
+    shrunk[0].shrink.as_mut().unwrap().end = certfuzz::diff::ShrinkEnd::NotReproduced;
+    let text = certfuzz_rust::render_triage(
+        &certfuzz_rust::triage(&matrix, "ed25519", &[read_causes(&none).unwrap()]),
+        &shrunk,
+    );
+    assert!(
+        text.contains("      not reproduced; example written unshrunk: labels ["),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("      shrunk: labels [").count(),
+        shrunk.len() - 1
+    );
+}
+
+#[test]
+fn the_files_of_a_shrunk_verify_cause_include_its_issuer() {
+    use certfuzz::diff::{Cause, CauseCount, CauseFlag, CauseShrink, MatrixOp, ShrinkEnd};
+    use certfuzz::engine::{Budget, TestCase};
+    use certfuzz::pki::{KeyKind, KeyPool, Profile, Rfc5280};
+    use std::rc::Rc;
+
+    let pool = KeyPool::new(3);
+    let case = Rfc5280::new(KeyKind::Ed25519)
+        .generate(&mut TestCase::random(5, Budget::default()), &pool)
+        .expect("generates");
+    let item = |op, spki: Option<Vec<u8>>| certfuzz_rust::ShrunkCause {
+        count: CauseCount {
+            cause: Cause {
+                target: "t".into(),
+                op,
+                row: "conforming".into(),
+                flag: CauseFlag::RejectsBenign,
+            },
+            cases: 1,
+            example: 5,
+        },
+        shrink: Ok(CauseShrink {
+            example: 5,
+            cause: Cause {
+                target: "t".into(),
+                op,
+                row: "conforming".into(),
+                flag: CauseFlag::RejectsBenign,
+            },
+            before: Rc::new(case.clone()),
+            after: Rc::new(case.clone()),
+            issuer_spki: spki,
+            calls: 1,
+            end: ShrinkEnd::FixedPoint,
+        }),
+        answers: Vec::new(),
+        panics: Vec::new(),
+        files: None,
+    };
+    let dir = out("shrink-issuer");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut items = [
+        item(MatrixOp::Verify, Some(vec![1, 2, 3])),
+        item(MatrixOp::Parse, Some(vec![4])),
+        item(MatrixOp::Verify, None),
+    ];
+    certfuzz_rust::write_shrunk(&dir, &mut items).expect("writes");
+    assert_eq!(
+        std::fs::read(dir.join("new-1.issuer.der")).unwrap(),
+        [1, 2, 3]
+    );
+    assert!(!dir.join("new-2.issuer.der").exists());
+    assert!(!dir.join("new-3.issuer.der").exists());
+    for at in 1..=3 {
+        assert_eq!(
+            std::fs::read(dir.join(format!("new-{at}.der"))).unwrap(),
+            case.der
+        );
+        let text = std::fs::read_to_string(dir.join(format!("new-{at}.replay"))).unwrap();
+        assert!(text.starts_with(&format!("certfuzz_version={}\n", case.certfuzz_version)));
+    }
+    assert_eq!(items[0].files.as_deref(), Some("new-1.*"));
+}
+
+#[test]
+fn panics_that_no_replay_reproduced_during_a_shrink_are_the_causes_and_not_the_runs() {
+    use certfuzz::diff::{Cause, CauseCount, CauseFlag, Differential, MatrixOp};
+    use certfuzz::engine::{Budget, TestCase};
+    use certfuzz::pki::{KeyKind, KeyPool, Profile, Rfc5280, Violations};
+    use certfuzz_adapter::{
+        CONTRACT_VERSION, Capabilities, Handshake, Op, Outcome, Request, Response, Verdict,
+    };
+
+    /// Accepts every parse and notes a panic that no replay reproduced, as
+    /// the in-process driver does, whenever it is asked.
+    struct Noting(Handshake, certfuzz_rust::Unreproduced);
+
+    impl certfuzz::diff::Driver for Noting {
+        fn handshake(&self) -> &Handshake {
+            &self.0
+        }
+
+        fn run_gated(
+            &mut self,
+            batch: &[Request<'_>],
+            _: &[Option<certfuzz::diff::Requirement>],
+        ) -> Vec<Outcome> {
+            let mut notes = self.1.borrow_mut();
+            notes.entry("noting".into()).or_insert((0, "boom".into())).0 += 1;
+            batch
+                .iter()
+                .map(|_| Outcome::Returned(Verdict::Accept(Response::Parsed(Box::default()))))
+                .collect()
+        }
+    }
+
+    let mut capabilities = Capabilities::default();
+    capabilities.ops.insert(Op::Parse);
+    let handshake = Handshake {
+        contract_version: CONTRACT_VERSION,
+        name: "noting".into(),
+        version: "0".into(),
+        build: String::new(),
+        capabilities,
+    };
+    let unreproduced = certfuzz_rust::Unreproduced::default();
+    unreproduced
+        .borrow_mut()
+        .insert("earlier".into(), (3, "from the run".into()));
+    let pool = KeyPool::new(1);
+    let profile = Rfc5280::new(KeyKind::Ed25519).with_violations(Violations::Random);
+    let row = "asn1.integer.empty";
+    let example = (0..3000)
+        .find(|seed| {
+            profile
+                .generate(&mut TestCase::random(*seed, Budget::default()), &pool)
+                .is_ok_and(|case| case.labels.iter().any(|(_, label)| label.id == row))
+        })
+        .expect("a case with the label");
+    let mut live = certfuzz_rust::Live {
+        differential: Differential::new(vec![
+            Box::new(Noting(handshake, unreproduced.clone())) as Box<dyn certfuzz::diff::Driver>
+        ]),
+        profile: Box::new(profile),
+        pool,
+    };
+    let new = [CauseCount {
+        cause: Cause {
+            target: "noting".into(),
+            op: MatrixOp::Parse,
+            row: row.into(),
+            flag: CauseFlag::AcceptsMustReject,
+        },
+        cases: 1,
+        example,
+    }];
+    let shrunk = certfuzz_rust::shrink_new(&mut live, &unreproduced, 0, &new, 20, 600);
+    assert_eq!(shrunk[0].panics.len(), 1, "{:?}", shrunk[0].panics);
+    assert!(
+        shrunk[0].panics[0].starts_with("noting: "),
+        "{:?}",
+        shrunk[0].panics
+    );
+    let kept = unreproduced.borrow();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept["earlier"], (3, "from the run".to_owned()));
+}

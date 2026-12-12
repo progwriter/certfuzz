@@ -28,6 +28,7 @@ use certfuzz_adapter_x509_cert::X509CertAdapter;
 use certfuzz_adapter_x509_parser::X509ParserAdapter;
 
 mod path;
+mod shrink;
 mod triage;
 
 pub use path::{
@@ -35,6 +36,7 @@ pub use path::{
     is_path_profile, path_source, render_path, render_path_stats, replay_path_case, run_path,
     run_path_with_matrix,
 };
+pub use shrink::{Live, ShrunkCause, shrink_new, write_shrunk};
 pub use triage::{Triage, read_causes, render_triage, triage, write_causes};
 
 /// A factory of one adapter, which the driver calls again to rebuild it after
@@ -591,14 +593,22 @@ pub struct Options {
     /// The causes files of earlier runs ([`read_causes`]): the causes they
     /// list are known, any other cause of the run is new and fails the run.
     pub suppress: Vec<PathBuf>,
+    /// Shrink the example of each new cause ([`shrink_new`]); needs
+    /// `suppress`, since without it every cause is new.
+    pub shrink: bool,
+    /// Most replays of a candidate for one cause's shrink.
+    pub shrink_calls: u64,
+    /// Most seconds of wall-clock time for one cause's shrink.
+    pub shrink_secs: u64,
 }
 
 /// The usage text.
 pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
-[--request-timeout SECS] [--memory-mib MIB] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]...
+[--request-timeout SECS] [--memory-mib MIB] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
+--shrink-calls 10000 --shrink-secs 60
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
 <lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
 flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
@@ -607,7 +617,14 @@ and verify or path (a count per violation, target and operation, with flags), as
 causes of the run (the flagged cells of the matrix that fail a run: target, operation, row, flag) as JSON; each
 --suppress FILE (repeatable) reads such a file of an earlier run, the report then starts with the causes that no file
 lists (new), those a file lists and the run did not produce (gone) and a count of the rest, and the exit status is 1
-if any is new. Either flag makes the run compute the matrix.
+if any is new. Either flag makes the run compute the matrix. --shrink (it needs --suppress, and applies to the parse and
+verify profiles) shrinks the example of each new cause to the smallest case that still raises the same cause on that
+target alone, with at most --shrink-calls replays and --shrink-secs seconds per cause; the report gives the
+labels and the number of choices before and after, the calls and how the shrink ended, and what every target did with
+the shrunk case, and --der-out DIR gets new-<i>.replay, new-<i>.der and, for a verify cause, new-<i>.issuer.der.
+Causes that differ in the target only (the same example case, operation, row and flag) share one shrink where its shrunk
+case raises them all (reused); a cause whose example no longer raises it is reported as not reproduced and its example
+is written unshrunk.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 rfc5280;policy-critical=off draws no critical certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy
 in conforming certificates (a CA then has no policy controls), so that a target without policy processing (webpki) still
@@ -641,6 +658,9 @@ impl Default for Options {
             matrix: None,
             causes_out: None,
             suppress: Vec::new(),
+            shrink: false,
+            shrink_calls: 10_000,
+            shrink_secs: 60,
         }
     }
 }
@@ -653,6 +673,7 @@ impl Options {
     /// A message for an unknown flag, a missing or malformed value.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self::default();
+        let mut shrink_limits = false;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -683,6 +704,15 @@ impl Options {
                     options.causes_out = Some(PathBuf::from(value("--causes-out")?));
                 }
                 "--suppress" => options.suppress.push(PathBuf::from(value("--suppress")?)),
+                "--shrink" => options.shrink = true,
+                "--shrink-calls" => {
+                    options.shrink_calls = positive("--shrink-calls", value("--shrink-calls")?)?;
+                    shrink_limits = true;
+                }
+                "--shrink-secs" => {
+                    options.shrink_secs = positive("--shrink-secs", value("--shrink-secs")?)?;
+                    shrink_limits = true;
+                }
                 "--targets" => {
                     let list = value("--targets")?;
                     options.targets = list.split(',').map(str::to_owned).collect();
@@ -721,6 +751,15 @@ impl Options {
                 "--stats" => options.stats = true,
                 _ => return Err(format!("unknown argument {flag:?}")),
             }
+        }
+        if options.shrink && options.suppress.is_empty() {
+            return Err("--shrink needs --suppress: without it every cause is new".to_owned());
+        }
+        if options.shrink && options.replay.is_some() {
+            return Err("--shrink does not apply to --replay, which runs one case".to_owned());
+        }
+        if shrink_limits && !options.shrink {
+            return Err("--shrink-calls and --shrink-secs need --shrink".to_owned());
         }
         let entry = options
             .violations
@@ -777,6 +816,13 @@ impl Options {
     }
 }
 
+fn positive(name: &str, text: String) -> Result<u64, String> {
+    text.parse()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("{name} needs a positive integer"))
+}
+
 /// Whether the options ask for the path differential: a path profile
 /// ([`is_path_profile`]), or a replay file of a path case.
 ///
@@ -828,6 +874,9 @@ pub struct MatrixRun {
     pub stats: Stats,
     /// The results matrix, if [`Options::matrix`] asked for one.
     pub matrix: Option<Matrix>,
+    /// The targets, profile and key pool of the run, if [`Options::shrink`]
+    /// asks for the new causes to be shrunk.
+    pub live: Option<Live>,
 }
 
 /// Like [`run_measured`], and returns the results [`Matrix`] of the run if
@@ -847,6 +896,7 @@ pub fn run_with_matrix(options: &Options) -> Result<MatrixRun, String> {
             unreproduced,
             stats,
             matrix,
+            live: None,
         });
     }
     let profile = options.profile()?;
@@ -866,12 +916,19 @@ pub fn run_with_matrix(options: &Options) -> Result<MatrixRun, String> {
             }
         },
     );
+    let names = differential.names();
+    let live = options.shrink.then(|| Live {
+        differential,
+        profile,
+        pool,
+    });
     Ok(MatrixRun {
-        names: differential.names(),
+        names,
         report,
         unreproduced,
         stats,
         matrix,
+        live,
     })
 }
 
