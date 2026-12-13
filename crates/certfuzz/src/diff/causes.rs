@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::differential::CaseResult;
 use super::matrix::{Flag, Matrix, MatrixOp};
-use crate::pki::Case;
+use super::path_report::PathCaseResult;
+use crate::pki::{Case, PathCase};
 use certfuzz_adapter::Handshake;
 
 /// The version of the causes file layout; raised on any incompatible
@@ -99,13 +100,38 @@ impl Cause {
     /// It is judged by a matrix of that one case, so it is the very judgement
     /// of a run (the other labels of the case, the relaxed rows and the
     /// excused rejects included). Only the target of the cause is needed for
-    /// the flags that are about one target's answer; a path flag needs the
-    /// other path targets, and a case with one answer per target cannot raise
-    /// it here.
+    /// the flags that are about one target's answer; a path flag is judged by
+    /// [`Cause::is_raised_by_path`].
     #[must_use]
     pub fn is_raised_by(&self, handshakes: &[Handshake], case: &Case, result: &CaseResult) -> bool {
         let mut matrix = Matrix::new(&case.profile, case.pool_seed, handshakes);
         matrix.add(0, case, result);
+        matrix
+            .causes("")
+            .list
+            .iter()
+            .any(|count| count.cause == *self)
+    }
+}
+
+impl Cause {
+    /// Whether the path `case`, answered as `result` says by the target that
+    /// `handshakes` declares, raises this cause: the judgement of a run, by
+    /// a matrix of that one case.
+    ///
+    /// The target of the cause alone is needed: each path flag is about the
+    /// answer of one target against the expectation, its own model and the
+    /// chain it accepted. A split among targets is the one finding that
+    /// reads the others, and no cause is made of it.
+    #[must_use]
+    pub fn is_raised_by_path(
+        &self,
+        handshakes: &[Handshake],
+        case: &PathCase,
+        result: &PathCaseResult,
+    ) -> bool {
+        let mut matrix = Matrix::new(&case.profile, case.pool_seed, handshakes);
+        matrix.add_path(0, case, result);
         matrix
             .causes("")
             .list

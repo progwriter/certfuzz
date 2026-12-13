@@ -80,12 +80,27 @@ impl<D: Driver> Differential<D> {
             .expect("one result per case")
     }
 
+    /// Runs one path case on the target named `target` only. What a target
+    /// answers, and the findings about it (against the expectation, its
+    /// model and the chain it accepted), do not depend on the other
+    /// targets; only a split of accept against reject does, and no cell of
+    /// the matrix reads it.
+    pub fn run_path_case_on(&mut self, case: &PathCase, target: &str) -> PathCaseResult {
+        self.run_path_cases_on(std::slice::from_ref(case), Some(target))
+            .pop()
+            .expect("one result per case")
+    }
+
     /// Runs `cases`, one batch per target. A target is sent a case only if
     /// it declares [`Op::Path`], the algorithm and key size of every
     /// signature the case needs checked and every feature its context needs
     /// ([`path_requirements`]); otherwise its result is
     /// [`Observed::Skipped`] with what was missing.
     pub fn run_path_cases(&mut self, cases: &[PathCase]) -> Vec<PathCaseResult> {
+        self.run_path_cases_on(cases, None)
+    }
+
+    fn run_path_cases_on(&mut self, cases: &[PathCase], only: Option<&str>) -> Vec<PathCaseResult> {
         let contexts: Vec<PathContext> = cases.iter().map(|c| path_context(&c.context)).collect();
         let needs: Vec<PathRequirements> = cases.iter().map(path_requirements).collect();
         let pools: Vec<Vec<&[u8]>> = cases
@@ -94,11 +109,13 @@ impl<D: Driver> Differential<D> {
             .collect();
         let mut per_target = Vec::new();
         let mut models = Vec::new();
-        for driver in self.drivers_mut() {
+        let mut names = Vec::new();
+        let selected = |d: &D| only.is_none_or(|name| d.handshake().name == name);
+        for driver in self.drivers_mut().iter_mut().filter(|d| selected(d)) {
             models.push(TargetModel::of(driver.handshake()));
+            names.push(driver.handshake().name.clone());
             per_target.push(run_driver(driver, cases, &pools, &contexts, &needs));
         }
-        let names = self.names();
         let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
         cases
             .iter()

@@ -16,9 +16,9 @@
 //!   both report the field, compared after normalisation, and
 //! - every crash and contract violation, which are findings of their own.
 //!
-//! The example of a cause is shrunk by [`shrink_cause`]: a candidate runs on
-//! the target of the cause alone and counts if the one-case matrix still
-//! flags the same cause.
+//! The example of a cause is shrunk by [`shrink_cause`] (parse and verify) or
+//! [`shrink_path_cause`] (path): a candidate runs on the target of the cause
+//! alone and counts if the one-case matrix still flags the same cause.
 //!
 //! A target that did not declare `Feature::PolicyExtensions` may refuse a
 //! certificate that marks certificatePolicies, policyMappings,
@@ -115,7 +115,10 @@ pub use report::{
     ADAPTER_DETAIL_PREFIX, Finding, Group, GroupKey, Kind, OpStats, Partition, Replay, Report,
     TargetReport, TargetStats,
 };
-pub use shrink::{CauseShrink, ShrinkEnd, label_ids, shrink_cause, shrink_or_reuse};
+pub use shrink::{
+    CauseShrink, PathCauseShrink, PathDrift, PathStanding, ShrinkEnd, label_ids, path_label_ids,
+    path_standings, shrink_cause, shrink_or_reuse, shrink_path_cause, shrink_path_or_reuse,
+};
 pub use signing::signing;
 
 #[cfg(doc)]
