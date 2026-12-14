@@ -184,6 +184,15 @@ fn full_steps(nextest: bool) -> Vec<Step> {
         action: Action::JavaAdapters,
     });
     v.extend(test_steps(Tier::Full, nextest));
+    // The tests above build with all features, so a test that needs one the
+    // default build lacks passes there and fails for a user. The ignored slow
+    // tests run too, since they are the ones that draw from profiles. `--lib`
+    // is required: it keeps tests/parity.rs, whose ignored `bless` rewrites
+    // its golden file (which depends on the features), from being built.
+    v.push(cargo(
+        "tests (default features)",
+        &["test", "-p", "certfuzz", "--lib", "--", "--include-ignored"],
+    ));
     // The digests of generated certificates must not depend on the features
     // the crate is built with; the tests above build it with all of them.
     v.push(cargo(
@@ -480,6 +489,36 @@ mod tests {
             }
         }
         assert!(names(false).iter().any(|n| n.starts_with("msrv")));
+    }
+
+    #[test]
+    fn the_lib_tests_also_run_with_default_features_including_the_ignored_ones() {
+        for nextest in [false, true] {
+            let step = steps(Tier::Full, nextest)
+                .into_iter()
+                .find(|s| s.name == "tests (default features)")
+                .expect("a default-features test step");
+            let Action::Cargo { args, .. } = step.action else {
+                panic!("a cargo invocation");
+            };
+            assert_eq!(
+                args,
+                [
+                    "test",
+                    "--locked",
+                    "-p",
+                    "certfuzz",
+                    "--lib",
+                    "--",
+                    "--include-ignored"
+                ]
+            );
+        }
+        assert!(
+            !steps(Tier::Fast, false)
+                .iter()
+                .any(|s| s.name == "tests (default features)")
+        );
     }
 
     #[test]
