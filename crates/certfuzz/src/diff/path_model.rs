@@ -2707,7 +2707,7 @@ mod tests {
         };
         // A reachable case where leaving out one certificate webpki's
         // search enters leaves a path with a bad signature (a decoy).
-        let (case, edge) = (0..4000)
+        let (case, edge) = (0..20000)
             .find_map(|seed| {
                 let case = find_seeded(seed, 4, 0, 2)?;
                 if !reachable(&case) || model.predicts_accept(&case) != Some(true) {
@@ -2976,29 +2976,42 @@ mod tests {
     /// makes it differ from the one outside it, and webpki refuses the
     /// certificate for that (SignatureAlgorithmMismatch): an Algorithm
     /// reject that the encoding violation explains, as it does one for an
-    /// OID's deviation.
+    /// OID's deviation. The certificate searched for has an encoding
+    /// violation, and nothing else on it explains an Algorithm reject, so
+    /// that only the differing identifiers can.
     #[test]
+    #[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
     fn an_encoding_deviation_that_makes_the_algorithm_identifiers_differ_explains_an_algorithm_reject()
      {
         let profile = ChainProfile::from_config(
-            "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519,ecdsa-p256;violations-max=2",
+            "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ed25519;violations-max=2",
         )
         .expect("a profile");
         let pool = KeyPool::new(41);
-        let (case, differing) = (0..4000)
+        let mismatch = rejected(RejectClass::Algorithm, "SignatureAlgorithmMismatch");
+        let (case, edge) = (0..20000)
             .find_map(|seed| {
                 let case = profile
                     .generate(&mut TestCase::random(seed, Budget::default()), &pool)
                     .ok()?;
-                let differing: Vec<usize> = (0..case.graph.pool.len())
-                    .filter(|&at| algorithm_identifiers_differ(&case.certs[at]))
-                    .map(|at| case.graph.pool[at])
-                    .collect();
-                (!differing.is_empty()).then_some((case, differing))
+                let edge = (0..case.graph.pool.len()).find_map(|at| {
+                    let edge = case.graph.pool[at];
+                    let violations = &case.graph.edges.get(edge)?.violations;
+                    let labels: Vec<&str> = case.labels.get(at)?.iter().map(|l| l.id).collect();
+                    let alone = violations.iter().any(|&v| {
+                        violation_reasons(v, &labels)
+                            .iter()
+                            .any(|reason| reason.allows(&mismatch))
+                    });
+                    (algorithm_identifiers_differ(&case.certs[at])
+                        && violations.contains(&CertViolation::Encoding)
+                        && !alone)
+                        .then_some(edge)
+                })?;
+                Some((case, edge))
             })
-            .expect("a certificate with differing identifiers");
-        let used: BTreeSet<usize> = differing.iter().copied().collect();
-        let mismatch = rejected(RejectClass::Algorithm, "SignatureAlgorithmMismatch");
+            .expect("a certificate whose encoding violation makes the identifiers differ");
+        let used = BTreeSet::from([edge]);
         assert!(violation_on(&case, &used, Some(&mismatch)));
         let mut plain = case.clone();
         for edge in &mut plain.graph.edges {
