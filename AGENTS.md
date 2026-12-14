@@ -171,8 +171,8 @@ commit.
 
 ```
 cargo xtask ci            # fast tier, every commit: fmt, clippy (all features), check-layers, unit tests
-cargo xtask ci --full     # every step: also C/Java workers, all tests, parity, docs, deny, adapters, duvet, MSRV,
-                          # release-check
+cargo xtask ci --full     # every step: also C/Java workers, all tests, the lib tests with default features,
+                          # parity, docs, deny, adapters, duvet, MSRV, release-check
 cargo xtask adapters      # fmt, clippy, tests and deny for adapters/rust; no panic = "abort" in any profile
 cargo xtask check-layers
 cargo xtask release-check # also scans for patterns from an untracked local .release-check-patterns file, if present
@@ -189,4 +189,4 @@ cargo xtask release-check # also scans for patterns from an untracked local .rel
 | release-check: forbidden patterns (with the local patterns file) | determinism; encoding and signing order; test and checker rules |
 | duvet: snapshot; every label has a `type=test` annotation per clause and one violation row; every MUST of RFC 5280 4.1, 4.2 and 6.1 is tested, cited, implied, an exception or a todo with a reason; no exception or todo on an ITU text | that each exception or todo reason is true and each annotation quotes a test that exercises the rule |
 | adapters: fmt, clippy `-D warnings`, tests and deny (`adapters/rust/deny.toml`) on `adapters/rust`, all `--locked` except fmt (which resolves nothing); `panic = "abort"` in no profile and no `build`/`target.*` rustflags of either workspace; SKIP when the C compiler that aws-lc-sys or ring needs is missing | adapters workspace members have `publish = false` and a licence |
-| tests with all features (the fast tier skips the slow ones and the integration tests) | commit format; every commit passes CI; fixup workflow; branch naming |
+| tests with all features (the fast tier skips the slow ones and the integration tests); the `certfuzz` lib tests with default features, including the slow ones | commit format; every commit passes CI; fixup workflow; branch naming |
