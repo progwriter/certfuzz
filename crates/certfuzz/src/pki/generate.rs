@@ -3320,8 +3320,11 @@ mod tests {
                 extensions[tbs_children - 7] += 1;
             }
         }
-        // Every certificate that is not self-signed has an extension.
-        assert!(extensions[1] > 0, "{extensions:?}");
+        // Every certificate that is not self-signed has an extension. With
+        // no key family compiled in there is no certificate to count.
+        if !kinds().is_empty() {
+            assert!(extensions[1] > 0, "{extensions:?}");
+        }
     }
 
     #[test]
