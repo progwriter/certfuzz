@@ -109,7 +109,7 @@ $R --replay OUT/007.replay                                                     #
 - `--causes-out FILE` and `--suppress FILE` (repeatable): keep the causes of a run, then fail a later run (exit status
   1, and 2 for any error) that has a cause no file lists. Accepting a state is rerunning with `--causes-out` and
   keeping the file; see [how it works](docs/how-it-works.md#causes). `--shrink` (with `--suppress`) shrinks the example
-  of each new parse or verify cause and writes it to `--der-out` as `new-<i>.*`.
+  of each new cause, parse, verify or path, and writes it to `--der-out` as `new-<i>.*`.
 
 [adapters/rust/README.md](adapters/rust/README.md) lists every option and describes the path classifier. The wire
 protocol is [spec/adapter-protocol.md](spec/adapter-protocol.md), and [docs/traceability.md](docs/traceability.md)

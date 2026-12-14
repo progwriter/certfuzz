@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use certfuzz::diff::{
-    Explanation, Matrix, PathClass, PathFinding, PathGroup, PathGroupKey, PathKind, PathReport,
-    Undetermined,
+    Cause, Explanation, Matrix, MatrixOp, PathCaseResult, PathClass, PathDrift, PathFinding,
+    PathGroup, PathGroupKey, PathKind, PathReport, Undetermined,
 };
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
 use certfuzz::pki::{
@@ -22,8 +22,8 @@ use certfuzz::pki::{
 use certfuzz_adapter::Op;
 
 use crate::{
-    Options, Stats, Unreproduced, choices_text, cut, differential_for, read_replay, replay_text,
-    warn_version,
+    Options, PathLive, Stats, Unreproduced, choices_text, cut, differential_for, read_replay,
+    replay_text, warn_version,
 };
 
 /// The profile id of the minimal chains with the default limits.
@@ -128,6 +128,33 @@ pub fn run_path_with_matrix(
     unreproduced: &Unreproduced,
     stats: &Stats,
 ) -> Result<(Vec<String>, PathReport, Option<Matrix>), String> {
+    run_path_live(options, unreproduced, stats).map(|run| (run.names, run.report, run.matrix))
+}
+
+/// What [`run_path_live`] returns.
+pub struct PathRun {
+    /// The target names.
+    pub names: Vec<String>,
+    /// The report.
+    pub report: PathReport,
+    /// The results matrix, if [`Options::matrix`] asked for one.
+    pub matrix: Option<Matrix>,
+    /// The targets, source and key pool of the run, if [`Options::shrink`]
+    /// asks for the new causes to be shrunk.
+    pub live: Option<PathLive>,
+}
+
+/// Like [`run_path_with_matrix`], and keeps the targets of the run running
+/// if [`Options::shrink`] asks for the new causes to be shrunk.
+///
+/// # Errors
+///
+/// As [`run_path`].
+pub fn run_path_live(
+    options: &Options,
+    unreproduced: &Unreproduced,
+    stats: &Stats,
+) -> Result<PathRun, String> {
     let mut differential = differential_for(options, unreproduced, stats)?;
     // x509-parser and x509-cert have no path validation: they would count
     // every case as gated.
@@ -158,14 +185,20 @@ pub fn run_path_with_matrix(
         if let Some(matrix) = &mut matrix {
             matrix.add_path(0, &case, &result);
         }
-        return Ok((differential.names(), report, matrix));
+        return Ok(PathRun {
+            names: differential.names(),
+            report,
+            matrix,
+            live: None,
+        });
     }
     let pool = KeyPool::new(options.seed);
-    let (report, matrix) = match path_source(options)? {
+    let source = path_source(options)?;
+    let (report, matrix) = match &source {
         PathSource::Profile(profile) => {
             let mut matrix = new_matrix(&profile.config(), options.seed);
             let report = differential.run_chain_profile_observed(
-                &profile,
+                profile,
                 &pool,
                 options.seed,
                 options.cases,
@@ -178,6 +211,7 @@ pub fn run_path_with_matrix(
             (report, matrix)
         }
         PathSource::BetterTls(kind) => {
+            let kind = *kind;
             let cases: Vec<PathCase> = bettertls_cases(&pool, kind)
                 .map_err(|stop| format!("the BetterTLS cases do not build: {stop:?}"))?
                 .into_iter()
@@ -198,7 +232,18 @@ pub fn run_path_with_matrix(
             (report, matrix)
         }
     };
-    Ok((differential.names(), report, matrix))
+    let names = differential.names();
+    let live = options.shrink.then(|| PathLive {
+        differential,
+        source,
+        pool,
+    });
+    Ok(PathRun {
+        names,
+        report,
+        matrix,
+        live,
+    })
 }
 
 fn kind_text(kind: &PathKind) -> String {
@@ -513,6 +558,89 @@ fn sidecar(key: &PathGroupKey, example: &PathFinding) -> String {
                 .as_ref()
                 .map_or(String::new(), |e| format!(" [{}]", explanation_text(e)))
         );
+    }
+    out
+}
+
+/// What each target did with a path case, one line per target, with what
+/// the differential found about it (the kind of finding and its
+/// explanation).
+pub(crate) fn path_answer_lines(result: &PathCaseResult) -> Vec<String> {
+    result
+        .targets
+        .iter()
+        .map(|target| {
+            let findings: Vec<String> = result
+                .findings
+                .iter()
+                .filter(|f| f.targets.iter().any(|t| t.target == target.target))
+                .map(|f| {
+                    format!(
+                        "{}: {}",
+                        kind_text(&f.kind),
+                        explanation_text(&f.explanation)
+                    )
+                })
+                .collect();
+            let notes = if findings.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", findings.join("; "))
+            };
+            format!(
+                "{} path: {}{notes}",
+                target.target,
+                target.observed.describe()
+            )
+        })
+        .collect()
+}
+
+/// The `new-<i>.case.txt` of a shrunk path cause: the cause, the leaf, the
+/// intermediates and anchors, the context, the expectation, every
+/// certificate's labels and every target's answer, as one `key=value` line
+/// each (the layout of the sidecar of an exported finding).
+pub(crate) fn shrunk_sidecar(
+    cause: &Cause,
+    case: &PathCase,
+    drift: &[PathDrift],
+    answers: &[String],
+) -> String {
+    let op = match cause.op {
+        MatrixOp::Parse => "parse",
+        MatrixOp::Verify => "verify",
+        MatrixOp::Path => "path",
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "cause={} {op} {} {}",
+        cause.target,
+        cause.row,
+        cause.flag.name()
+    );
+    let _ = writeln!(out, "leaf={}", case.leaf);
+    let _ = writeln!(out, "intermediates={}", indices(&case.intermediates));
+    let _ = writeln!(out, "anchors={}", indices(&case.anchors));
+    context_lines(&mut out, &case.context);
+    let _ = writeln!(out, "expected={}", expected_text(&case.expected));
+    for (at, labels) in case.labels.iter().enumerate() {
+        let ids: Vec<&str> = labels.iter().map(|l| l.id).collect();
+        let _ = writeln!(out, "cert.{at}.labels={}", ids.join(","));
+    }
+    let context: Vec<&str> = case.context_labels.iter().map(|l| l.id).collect();
+    let _ = writeln!(out, "context.labels={}", context.join(","));
+    for d in drift {
+        let _ = writeln!(
+            out,
+            "drift.{}={} -> {}",
+            d.target,
+            d.before.name(),
+            d.after.name()
+        );
+    }
+    for line in answers {
+        let _ = writeln!(out, "answer={line}");
     }
     out
 }

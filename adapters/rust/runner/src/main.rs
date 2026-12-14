@@ -8,8 +8,8 @@ use certfuzz::diff::{CauseFile, Matrix};
 use certfuzz_rust::{
     MatrixRun, Options, Stats, Triage, USAGE, Unreproduced, describe, differential_for, export,
     export_path, plan, read_causes, render, render_path, render_path_stats, render_stats,
-    render_triage, render_unreproduced, run_path_with_matrix, run_with_matrix, shrink_new, triage,
-    wants_path, write_causes, write_matrix, write_shrunk,
+    render_triage, render_unreproduced, run_path_live, run_with_matrix, shrink_new,
+    shrink_new_path, triage, wants_path, write_causes, write_matrix, write_shrunk,
 };
 
 fn main() -> ExitCode {
@@ -55,10 +55,6 @@ fn main() -> ExitCode {
     };
     let start = Instant::now();
     match wants_path(&options) {
-        Ok(true) if options.shrink => {
-            eprintln!("certfuzz-rust: --shrink does not apply to the path differential yet");
-            return ExitCode::from(2);
-        }
         Ok(true) => return main_path(&options, &suppress, start),
         Ok(false) => {}
         Err(message) => {
@@ -140,8 +136,8 @@ fn main() -> ExitCode {
 fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitCode {
     let unreproduced = Unreproduced::default();
     let stats = Stats::default();
-    let (report, matrix) = match run_path_with_matrix(options, &unreproduced, &stats) {
-        Ok((_, report, matrix)) => (report, matrix),
+    let (report, matrix, live) = match run_path_live(options, &unreproduced, &stats) {
+        Ok(run) => (run.report, run.matrix, run.live),
         Err(message) => {
             eprintln!("certfuzz-rust: {message}");
             return ExitCode::from(2);
@@ -154,11 +150,31 @@ fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitC
     let triage = matrix
         .as_ref()
         .map(|m| triage(m, &options.kind.config_name(), suppress));
+    let mut shrunk = match (live, &triage) {
+        (Some(mut live), Some(triage)) => shrink_new_path(
+            &mut live,
+            &unreproduced,
+            options.seed,
+            triage
+                .classification
+                .as_ref()
+                .map_or(&[][..], |c| &c.new[..]),
+            options.shrink_calls,
+            options.shrink_secs,
+        ),
+        _ => Vec::new(),
+    };
+    if let Some(dir) = &options.der_out
+        && let Err(message) = write_shrunk(dir, &mut shrunk)
+    {
+        eprintln!("certfuzz-rust: {message}");
+        return ExitCode::from(2);
+    }
     print!(
         "{}",
         triage
             .as_ref()
-            .map_or_else(String::new, |t| render_triage(t, &[]))
+            .map_or_else(String::new, |t| render_triage(t, &shrunk))
     );
     print!("{}", render_path(options, &report, options.show_choices));
     print!("{}", render_unreproduced(&unreproduced));

@@ -305,14 +305,210 @@ fn the_shrink_flags_are_read_and_refused_where_they_make_no_sense() {
 }
 
 #[test]
-fn a_path_run_refuses_shrink() {
+fn a_path_run_takes_shrink_and_has_nothing_to_shrink_without_a_new_cause() {
     let none = no_causes("path");
-    let output = runner(
-        &[&PATH[..], &["--shrink"]].concat(),
-        &[("--suppress", &none)],
+    for profile in [&PATH[..], &["--profile", "bettertls"][..]] {
+        let output = runner(&[profile, &["--shrink"]].concat(), &[("--suppress", &none)]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(
+            stdout(&output).starts_with("new (0)\n"),
+            "{}",
+            stdout(&output)
+        );
+    }
+}
+
+/// A target that rejects every chain, which makes every chain with a valid
+/// path an unexplained divergence, and counts what it is asked.
+struct Rejecting(
+    certfuzz_adapter::Handshake,
+    std::rc::Rc<std::cell::Cell<usize>>,
+);
+
+impl certfuzz::diff::Driver for Rejecting {
+    fn handshake(&self) -> &certfuzz_adapter::Handshake {
+        &self.0
+    }
+
+    fn run_gated(
+        &mut self,
+        batch: &[certfuzz_adapter::Request<'_>],
+        _: &[Option<certfuzz::diff::Requirement>],
+    ) -> Vec<certfuzz_adapter::Outcome> {
+        use certfuzz_adapter::{Outcome, Reject, RejectClass, Verdict};
+        self.1.set(self.1.get() + batch.len());
+        batch
+            .iter()
+            .map(|_| {
+                Outcome::Returned(Verdict::Reject(Reject {
+                    class: RejectClass::Path,
+                    detail: "no".into(),
+                }))
+            })
+            .collect()
+    }
+}
+
+/// The causes of 60 chains of `source` through a `Rejecting` target named
+/// `m`, as a run finds them, with the live targets to shrink them.
+fn rejected_chains(
+    source: certfuzz_rust::PathSource,
+) -> (
+    certfuzz_rust::PathLive,
+    Vec<certfuzz::diff::CauseCount>,
+    std::rc::Rc<std::cell::Cell<usize>>,
+) {
+    use certfuzz::diff::{Differential, Matrix};
+    use certfuzz::pki::{KeyPool, bettertls_cases};
+    use certfuzz_adapter::{CONTRACT_VERSION, Capabilities, Handshake, Op, SigAlg};
+
+    let mut capabilities = Capabilities::default();
+    capabilities.ops.insert(Op::Path);
+    capabilities
+        .sig_algs
+        .insert((Op::Path, SigAlg::Ed25519), None);
+    let handshake = Handshake {
+        contract_version: CONTRACT_VERSION,
+        name: "m".into(),
+        version: "0".into(),
+        build: String::new(),
+        capabilities,
+    };
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let driver = Rejecting(handshake, std::rc::Rc::clone(&asked));
+    let mut differential =
+        Differential::new(vec![Box::new(driver) as Box<dyn certfuzz::diff::Driver>]);
+    let pool = KeyPool::new(1);
+    let mut matrix = Matrix::new("p", 0, &differential.handshakes());
+    match &source {
+        certfuzz_rust::PathSource::Profile(profile) => {
+            differential.run_chain_profile_observed(profile, &pool, 0, 60, |n, case, result| {
+                matrix.add_path(n, case, result);
+            });
+        }
+        certfuzz_rust::PathSource::BetterTls(kind) => {
+            let cases: Vec<_> = bettertls_cases(&pool, *kind)
+                .expect("builds")
+                .into_iter()
+                .map(|(_, _, case)| case)
+                .collect();
+            for (n, (case, result)) in cases
+                .iter()
+                .zip(differential.run_path_cases(&cases))
+                .enumerate()
+            {
+                matrix.add_path(u64::try_from(n).unwrap(), case, &result);
+            }
+        }
+    }
+    let causes = matrix.causes("ed25519").list;
+    let live = certfuzz_rust::PathLive {
+        differential,
+        source,
+        pool,
+    };
+    (live, causes, asked)
+}
+
+#[test]
+fn a_path_cause_is_shrunk_and_written_with_every_certificate_of_its_chain() {
+    use certfuzz::diff::CauseFlag;
+    use certfuzz::pki::{ChainProfile, KeyKind};
+    let profile = ChainProfile::new(vec![KeyKind::Ed25519])
+        .unwrap()
+        .with_violations_max(2);
+    let (mut live, causes, _) = rejected_chains(certfuzz_rust::PathSource::Profile(profile));
+    let new: Vec<_> = causes
+        .into_iter()
+        .filter(|c| c.cause.flag == CauseFlag::PathUnexplained && c.cause.row != "conforming")
+        .take(3)
+        .collect();
+    assert!(!new.is_empty());
+    let unreproduced = certfuzz_rust::Unreproduced::default();
+    let mut shrunk = certfuzz_rust::shrink_new_path(&mut live, &unreproduced, 0, &new, 2_000, 600);
+    assert_eq!(shrunk.len(), new.len());
+    let dir = out("shrink-path");
+    let _ = std::fs::remove_dir_all(&dir);
+    certfuzz_rust::write_shrunk(&dir, &mut shrunk).expect("writes");
+    for (at, item) in shrunk.iter().enumerate() {
+        let Ok(certfuzz_rust::Shrunk::Path(found)) = &item.shrink else {
+            panic!("{:?}", item.shrink);
+        };
+        let (before, after) = (found.before.choices.len(), found.after.choices.len());
+        assert!(after <= before, "{before} -> {after}");
+        let name = format!("new-{}", at + 1);
+        assert_eq!(item.files.as_deref(), Some(format!("{name}.*").as_str()));
+        for (k, der) in found.after.certs.iter().enumerate() {
+            assert_eq!(
+                &std::fs::read(dir.join(format!("{name}.{k}.der"))).unwrap(),
+                der
+            );
+        }
+        assert!(
+            !dir.join(format!("{name}.{}.der", found.after.certs.len()))
+                .exists(),
+            "one file per certificate"
+        );
+        let text = std::fs::read_to_string(dir.join(format!("{name}.case.txt"))).unwrap();
+        assert!(
+            text.starts_with(&format!("cause=m path {}", item.count.cause.row)),
+            "{text}"
+        );
+        assert!(text.contains("\nanswer=m path: reject"), "{text}");
+        let replay = std::fs::read_to_string(dir.join(format!("{name}.replay"))).unwrap();
+        assert!(replay.starts_with("certfuzz_version="), "{replay}");
+        assert!(
+            replay.contains(&format!("\nprofile={}\n", found.after.profile)),
+            "{replay}"
+        );
+        let replayed = certfuzz_rust::replay_path_case(
+            &found.after.profile,
+            &certfuzz::pki::KeyPool::new(found.after.pool_seed),
+            found.after.choices.clone(),
+        )
+        .unwrap();
+        assert_eq!(replayed.certs, found.after.certs);
+    }
+    let text = certfuzz_rust::render_triage(
+        &certfuzz_rust::Triage {
+            causes: certfuzz::diff::Matrix::new("p", 0, &[]).causes(""),
+            classification: Some(certfuzz::diff::Classification {
+                new: new.clone(),
+                gone: Vec::new(),
+                suppressed_causes: 0,
+                suppressed_cases: 0,
+            }),
+        },
+        &shrunk,
     );
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("path"), "{}", stderr(&output));
+    assert_eq!(
+        text.matches("      shrunk: labels [").count(),
+        new.len(),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_bettertls_fixture_is_never_shrunk_and_its_target_is_not_asked_again() {
+    use certfuzz::pki::KeyKind;
+    let (mut live, causes, asked) =
+        rejected_chains(certfuzz_rust::PathSource::BetterTls(KeyKind::Ed25519));
+    assert!(!causes.is_empty());
+    let before = asked.get();
+    let unreproduced = certfuzz_rust::Unreproduced::default();
+    let mut shrunk =
+        certfuzz_rust::shrink_new_path(&mut live, &unreproduced, 0, &causes, 2_000, 600);
+    assert_eq!(shrunk.len(), causes.len());
+    for item in &shrunk {
+        let message = item.shrink.as_ref().expect_err("not shrunk");
+        assert!(message.contains("no choices"), "{message}");
+        assert!(item.answers.is_empty());
+    }
+    assert_eq!(asked.get(), before);
+    let dir = out("shrink-fixture");
+    let _ = std::fs::remove_dir_all(&dir);
+    certfuzz_rust::write_shrunk(&dir, &mut shrunk).expect("writes");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
 
 const SHRINK: [&str; 8] = [
@@ -462,17 +658,20 @@ fn a_shrink_with_no_time_says_so_for_every_cause() {
     for item in &shrunk {
         let found = item.shrink.as_ref().expect("a result");
         // What an earlier cause's shrunk case already raises needs no time.
-        assert!(matches!(found.end, TimeUp | Reused), "{:?}", found.end);
-        assert_eq!(found.calls, 1);
+        assert!(matches!(found.end(), TimeUp | Reused), "{:?}", found.end());
+        assert_eq!(found.calls(), 1);
     }
-    assert_eq!(shrunk[0].shrink.as_ref().unwrap().end, TimeUp);
+    assert_eq!(shrunk[0].shrink.as_ref().unwrap().end(), TimeUp);
     let text = certfuzz_rust::render_triage(
         &certfuzz_rust::triage(&matrix, "ed25519", &[read_causes(&none).unwrap()]),
         &shrunk,
     );
     assert!(text.contains("1 call; time cap"), "{text}");
     let mut shrunk = shrunk;
-    shrunk[0].shrink.as_mut().unwrap().end = certfuzz::diff::ShrinkEnd::NotReproduced;
+    let Ok(certfuzz_rust::Shrunk::Case(first)) = shrunk[0].shrink.as_mut() else {
+        panic!("a shrunk case");
+    };
+    first.end = certfuzz::diff::ShrinkEnd::NotReproduced;
     let text = certfuzz_rust::render_triage(
         &certfuzz_rust::triage(&matrix, "ed25519", &[read_causes(&none).unwrap()]),
         &shrunk,
@@ -509,7 +708,7 @@ fn the_files_of_a_shrunk_verify_cause_include_its_issuer() {
             cases: 1,
             example: 5,
         },
-        shrink: Ok(CauseShrink {
+        shrink: Ok(certfuzz_rust::Shrunk::Case(CauseShrink {
             example: 5,
             cause: Cause {
                 target: "t".into(),
@@ -522,7 +721,7 @@ fn the_files_of_a_shrunk_verify_cause_include_its_issuer() {
             issuer_spki: spki,
             calls: 1,
             end: ShrinkEnd::FixedPoint,
-        }),
+        })),
         answers: Vec::new(),
         panics: Vec::new(),
         files: None,
@@ -634,4 +833,139 @@ fn panics_that_no_replay_reproduced_during_a_shrink_are_the_causes_and_not_the_r
     let kept = unreproduced.borrow();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept["earlier"], (3, "from the run".to_owned()));
+}
+
+/// Case 506 of this run is accepted by AWS-LC although a self-issued CA
+/// with pathLenConstraint 0 has four CAs below it, which BoringSSL and
+/// OpenSSL refuse: AWS-LC skips the check for a self-issued certificate
+/// (`crypto/x509/x509_vfy.c`). Needs the AWS-LC worker.
+#[test]
+#[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]
+fn a_path_cause_of_aws_lc_is_shrunk_to_a_chain_that_replays_the_accept() {
+    let worker = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/c/aws-lc/plain/certfuzz-worker");
+    if !worker.exists() {
+        eprintln!("skipped: {} is not built", worker.display());
+        return;
+    }
+    let none = no_causes("path-aws-lc");
+    let (a, b) = (out("shrink-path-aws-lc-a"), out("shrink-path-aws-lc-b"));
+    let run = |dir: &Path| {
+        let _ = std::fs::remove_dir_all(dir);
+        runner(
+            &[
+                "--profile",
+                "chain;depth-max=4;defects-max=2;extras-max=2;kinds=ecdsa-p384;violations-max=2",
+                "--kind",
+                "ecdsa-p384",
+                "--seed",
+                "191000000",
+                "--cases",
+                "507",
+                "--targets",
+                "aws-lc",
+                "--shrink",
+                "--shrink-calls",
+                "2000",
+                "--shrink-secs",
+                "3600",
+            ],
+            &[("--suppress", &none), ("--der-out", dir)],
+        )
+    };
+    let (first, second) = (run(&a), run(&b));
+    assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
+    let text = stdout(&first);
+    assert!(
+        text.contains("aws-lc path pki.chain.self-issued path-unexplained"),
+        "{text}"
+    );
+    assert!(!text.contains("not shrunk"), "{text}");
+    assert_eq!(stdout(&second), text);
+    let sidecar = std::fs::read_to_string(a.join("new-1.case.txt")).unwrap();
+    assert!(sidecar.contains("answer=aws-lc path: accept"), "{sidecar}");
+    let replayed = runner(
+        &[
+            "--targets",
+            "aws-lc,boringssl,openssl",
+            "--causes-out",
+            out("shrink-path-aws-lc-replay.json").to_str().unwrap(),
+        ],
+        &[("--replay", &a.join("new-1.replay"))],
+    );
+    assert!(replayed.status.success(), "{}", stderr(&replayed));
+    let causes = read_causes(&out("shrink-path-aws-lc-replay.json")).unwrap();
+    assert!(
+        causes
+            .causes
+            .iter()
+            .any(|c| (c.target.as_str(), c.row.as_str(), c.flag)
+                == (
+                    "aws-lc",
+                    "pki.chain.self-issued",
+                    CauseFlag::PathUnexplained
+                )),
+        "{causes:?}"
+    );
+}
+
+#[test]
+fn a_drifted_path_shrink_says_which_targets_stand_otherwise_in_the_report_and_the_files() {
+    use certfuzz::diff::{CauseFlag, PathDrift, PathStanding};
+    use certfuzz::pki::{ChainProfile, KeyKind};
+    let profile = ChainProfile::new(vec![KeyKind::Ed25519]).unwrap();
+    let (mut live, causes, _) = rejected_chains(certfuzz_rust::PathSource::Profile(profile));
+    let new: Vec<_> = causes
+        .into_iter()
+        .filter(|c| c.cause.flag == CauseFlag::PathUnexplained)
+        .take(2)
+        .collect();
+    assert_eq!(new.len(), 2);
+    let unreproduced = certfuzz_rust::Unreproduced::default();
+    let mut shrunk = certfuzz_rust::shrink_new_path(&mut live, &unreproduced, 0, &new, 200, 600);
+    for item in &shrunk {
+        let Ok(certfuzz_rust::Shrunk::Path(found)) = &item.shrink else {
+            panic!("{:?}", item.shrink);
+        };
+        assert_eq!(found.drift, [], "one target cannot drift from itself");
+    }
+    // Only the first shrink drifted.
+    let Ok(certfuzz_rust::Shrunk::Path(first)) = shrunk[0].shrink.as_mut() else {
+        panic!("a path shrink");
+    };
+    first.drift = vec![PathDrift {
+        target: "other".into(),
+        before: PathStanding::Agrees,
+        after: PathStanding::DisagreesUnexplained,
+    }];
+    let dir = out("shrink-drift");
+    let _ = std::fs::remove_dir_all(&dir);
+    certfuzz_rust::write_shrunk(&dir, &mut shrunk).expect("writes");
+    let sidecar =
+        |at: usize| std::fs::read_to_string(dir.join(format!("new-{at}.case.txt"))).unwrap();
+    assert!(
+        sidecar(1).contains("\ndrift.other=agrees -> disagrees (unexplained)\n"),
+        "{}",
+        sidecar(1)
+    );
+    assert!(!sidecar(2).contains("drift."), "{}", sidecar(2));
+    let text = certfuzz_rust::render_triage(
+        &certfuzz_rust::Triage {
+            causes: certfuzz::diff::Matrix::new("p", 0, &[]).causes(""),
+            classification: Some(certfuzz::diff::Classification {
+                new,
+                gone: Vec::new(),
+                suppressed_causes: 0,
+                suppressed_cases: 0,
+            }),
+        },
+        &shrunk,
+    );
+    assert_eq!(
+        text.matches("drifted (the shrunk chain stands otherwise on other targets): other agrees -> disagrees (unexplained)\n")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(text.matches("drifted").count(), 1, "{text}");
 }

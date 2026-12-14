@@ -83,9 +83,9 @@ It differs from them in a few ways:
 - a target that does not support an algorithm or feature is not counted as rejecting it;
 - path divergences are checked against a model of each library's path builder.
 
-certfuzz has no verified component, does not yet shrink findings or use coverage guidance, generates no CRLs, imports
-no real certificates, and has a hand-written violation catalog. None of its findings has been confirmed upstream as a
-bug, and it has not been measured against any of the tools above.
+certfuzz has no verified component, does not use coverage guidance, generates no CRLs, imports no real certificates, and
+has a hand-written violation catalog. None of its findings has been confirmed upstream as a bug, and it has not been
+measured against any of the tools above.
 
 ## Licence and contributing
 

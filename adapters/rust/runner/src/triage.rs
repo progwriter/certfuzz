@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use certfuzz::diff::{
-    CAUSES_FORMAT, Cause, CauseFile, Causes, Classification, Matrix, MatrixOp, ShrinkEnd, label_ids,
+    CAUSES_FORMAT, Cause, CauseFile, Causes, Classification, Matrix, MatrixOp, ShrinkEnd,
 };
 
 use crate::{ShrunkCause, cut};
@@ -117,29 +117,39 @@ fn render_shrunk(out: &mut String, item: &ShrunkCause) {
             return;
         }
     };
-    let (before, after) = (&found.before, &found.after);
+    let ((labels_before, labels_after), (choices_before, choices_after)) =
+        (found.labels(), found.choices());
     let files = item
         .files
         .as_ref()
         .map_or(String::new(), |files| format!("; {files}"));
-    if found.end == ShrinkEnd::NotReproduced {
+    if found.end() == ShrinkEnd::NotReproduced {
         let _ = writeln!(
             out,
-            "      not reproduced; example written unshrunk: labels [{}]; choices {}{files}",
-            labels_text(&label_ids(before)),
-            before.choices.len(),
+            "      not reproduced; example written unshrunk: labels [{}]; choices {choices_before}{files}",
+            labels_text(&labels_before),
         );
     } else {
         let _ = writeln!(
             out,
-            "      shrunk: labels [{}] -> [{}]; choices {} -> {}; {} call{}; {}{files}",
-            labels_text(&label_ids(before)),
-            labels_text(&label_ids(after)),
-            before.choices.len(),
-            after.choices.len(),
-            found.calls,
-            plural(found.calls),
-            found.end.name()
+            "      shrunk: labels [{}] -> [{}]; choices {choices_before} -> {choices_after}; {} call{}; {}{files}",
+            labels_text(&labels_before),
+            labels_text(&labels_after),
+            found.calls(),
+            plural(found.calls()),
+            found.end().name()
+        );
+    }
+    let drift: Vec<String> = found
+        .drift()
+        .iter()
+        .map(|d| format!("{} {} -> {}", d.target, d.before.name(), d.after.name()))
+        .collect();
+    if !drift.is_empty() {
+        let _ = writeln!(
+            out,
+            "      drifted (the shrunk chain stands otherwise on other targets): {}",
+            drift.join("; ")
         );
     }
     for line in &item.answers {

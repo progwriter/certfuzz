@@ -32,11 +32,11 @@ mod shrink;
 mod triage;
 
 pub use path::{
-    BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, PathSource, explanation_text, export_path,
-    is_path_profile, path_source, render_path, render_path_stats, replay_path_case, run_path,
-    run_path_with_matrix,
+    BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, PathRun, PathSource, explanation_text,
+    export_path, is_path_profile, path_source, render_path, render_path_stats, replay_path_case,
+    run_path, run_path_live, run_path_with_matrix,
 };
-pub use shrink::{Live, ShrunkCause, shrink_new, write_shrunk};
+pub use shrink::{Live, PathLive, Shrunk, ShrunkCause, shrink_new, shrink_new_path, write_shrunk};
 pub use triage::{Triage, read_causes, render_triage, triage, write_causes};
 
 /// A factory of one adapter, which the driver calls again to rebuild it after
@@ -593,8 +593,9 @@ pub struct Options {
     /// The causes files of earlier runs ([`read_causes`]): the causes they
     /// list are known, any other cause of the run is new and fails the run.
     pub suppress: Vec<PathBuf>,
-    /// Shrink the example of each new cause ([`shrink_new`]); needs
-    /// `suppress`, since without it every cause is new.
+    /// Shrink the example of each new cause ([`shrink_new`] for parse and
+    /// verify, [`shrink_new_path`] for path); needs `suppress`, since
+    /// without it every cause is new.
     pub shrink: bool,
     /// Most replays of a candidate for one cause's shrink.
     pub shrink_calls: u64,
@@ -617,14 +618,17 @@ and verify or path (a count per violation, target and operation, with flags), as
 causes of the run (the flagged cells of the matrix that fail a run: target, operation, row, flag) as JSON; each
 --suppress FILE (repeatable) reads such a file of an earlier run, the report then starts with the causes that no file
 lists (new), those a file lists and the run did not produce (gone) and a count of the rest, and the exit status is 1
-if any is new. Either flag makes the run compute the matrix. --shrink (it needs --suppress, and applies to the parse and
-verify profiles) shrinks the example of each new cause to the smallest case that still raises the same cause on that
-target alone, with at most --shrink-calls replays and --shrink-secs seconds per cause; the report gives the
-labels and the number of choices before and after, the calls and how the shrink ended, and what every target did with
-the shrunk case, and --der-out DIR gets new-<i>.replay, new-<i>.der and, for a verify cause, new-<i>.issuer.der.
-Causes that differ in the target only (the same example case, operation, row and flag) share one shrink where its shrunk
-case raises them all (reused); a cause whose example no longer raises it is reported as not reproduced and its example
-is written unshrunk.
+if any is new. Either flag makes the run compute the matrix. --shrink (it needs --suppress) shrinks the example of each
+new cause to the smallest case (a chain, for a path cause) that still raises the same cause on that target alone, with
+at most --shrink-calls replays and --shrink-secs seconds per cause; the report gives the labels and the number of
+choices before and after, the calls and how the shrink ended, and what every target did with the shrunk case. --der-out
+DIR gets new-<i>.replay, new-<i>.der and, for a verify cause, new-<i>.issuer.der; for a path cause it gets
+new-<i>.replay, new-<i>.K.der for every certificate K of the chain's pool and new-<i>.case.txt (the leaf, intermediates,
+anchors, context, expectation, labels per certificate and each target's answer). A target other than the cause's that
+stands otherwise on the shrunk chain than on the example is reported as drifted. BetterTLS fixtures have no choices and
+are reported as not shrunk. Causes that differ in the target only (the same example case, operation, row and flag) share
+one shrink where its shrunk case raises them all (reused); a cause whose example no longer raises it is reported as not
+reproduced and its example is written unshrunk.
 KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
 rfc5280;policy-critical=off draws no critical certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy
 in conforming certificates (a CA then has no policy controls), so that a target without policy processing (webpki) still

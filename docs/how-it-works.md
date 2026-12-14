@@ -49,7 +49,7 @@ flowchart LR
 The shrinker never edits a certificate. It edits the choices and runs the generator again, so every smaller case is
 one the generator could have produced: signatures are recomputed and links between certificates stay consistent.
 "The same way" is the `origin` the property returns. The engine's runner shrinks property-test failures; the
-differential runner does not yet shrink its findings.
+differential runner shrinks the example of each new cause with `--shrink` (see [Causes](#causes)).
 
 ### Chains
 
@@ -228,21 +228,35 @@ still suppress, without being about this one, and only for a target that is in t
 `targets`, so a run of fewer targets than the file's does not report the others as gone. Matching is exact on the four
 fields. A cause can be new only because the suppressing run did not reach it.
 
-With `--shrink`, the runner shrinks the example of each new parse or verify cause (`certfuzz::diff::shrink_cause`):
-case n is drawn again from the run's seed + n, and its choices go to the engine's shrinker with the predicate that
-the case still raises exactly this cause. A candidate is drawn again from its choices and run on the target of the
-cause alone, because none of the flags it shrinks (`accepts-must-reject`, `rejects-benign`, `crash`, `timeout`,
-`resource`, `violation`) is judged from another target's answer; the judgement is that of a run, a matrix of that one
-case (`Cause::is_raised_by`), so the other labels of the case, the relaxed rows and the excused rejects count as they
-do there. Labels are free to change. An unattributed accept lands in every reject row of its case, and shrinking finds
-the row that carries it alone. The shrink ends at a fixed point of the passes, on its budget (`--shrink-calls`, and the
-engine's limit on consecutive candidates that find nothing smaller), on the wall-clock cap (`--shrink-secs`, kept by
-the runner: the engine has none, since a time limit makes the result depend on the machine; it is checked before each
-candidate runs, so a cause can overrun it by one round of the targets' requests) or because the example does not raise
-the cause again, in which case the example is written unshrunk and reported as not reproduced. Causes that differ in
-the target only share one shrink (`shrink_or_reuse`): the shrunk case of the first is kept for each other target that
-it raises the cause on. The shrunk case is
-written as `.replay` (with `certfuzz_version`), DER and, for verify, the issuer SPKI. Path causes are not shrunk yet.
+With `--shrink`, the runner shrinks the example of each new cause (`certfuzz::diff::shrink_cause` for parse and verify,
+`shrink_path_cause` for path): case n is drawn again from the run's seed + n, and its choices go to the engine's
+shrinker with the predicate that the case still raises exactly this cause. A candidate is drawn again from its choices
+and run on the target of the cause alone, because none of the flags it shrinks (`accepts-must-reject`, `rejects-benign`,
+`crash`, `timeout`, `resource`, `violation`) is judged from another target's answer; the judgement is that of a run, a
+matrix of that one case (`Cause::is_raised_by`), so the other labels of the case, the relaxed rows and the excused
+rejects count as they do there. Labels are free to change. An unattributed accept lands in every reject row of its case,
+and shrinking finds the row that carries it alone. The shrink ends at a fixed point of the passes, on its budget
+(`--shrink-calls`, and the engine's limit on consecutive candidates that find nothing smaller), on the wall-clock cap
+(`--shrink-secs`, kept by the runner: the engine has none, since a time limit makes the result depend on the machine; it
+is checked before each candidate runs, so a cause can overrun it by one round of the targets' requests) or because the
+example does not raise the cause again, in which case the example is written unshrunk and reported as not reproduced.
+Causes that differ in the target only share one shrink (`shrink_or_reuse`): the shrunk case of the first is kept for
+each other target that it raises the cause on. The shrunk case is written as `.replay` (with `certfuzz_version`), DER
+and, for verify, the issuer SPKI.
+
+A path cause is shrunk the same way: the chain is generated again from the shrunk choices of the chain profile
+(`PathCase`), run on the target of the cause alone (`Differential::run_path_case_on`) and judged by a matrix of that one
+chain (`Cause::is_raised_by_path`). One target is enough for every path flag, `path-unexplained` and `model-mismatch`
+included: each is about the answer of that target against the expectation, its own model and the chain it accepted. Only
+a split among targets reads the others, and no cause is made of it. The chain is written as `.replay`, the DER of every
+certificate of its pool as `<K>.der` (K the index in the pool) and a `case.txt` that names the leaf, intermediates and
+anchors, the context, the expectation, the labels of each certificate and what each target answered. After the shrink,
+the example and the shrunk chain are each run once on every path target of the run, and a target other than the cause's
+whose standing against the expectation (agrees, disagrees explained or unexplained, undecided, no answer) differs
+between the two is reported as drifted, before and after, in the report and in `case.txt`: the shrink kept the cause on
+its target and left what the others do with the chain. These two runs are not calls of the shrink and the time cap does
+not apply to them. A BetterTLS fixture has no choices: its causes are reported as not shrunk, and nothing is run for
+them.
 
 ## Targets that do not process policies
 
