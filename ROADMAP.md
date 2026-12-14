@@ -65,7 +65,8 @@ not a commitment. Nothing here has been released.
 ## Violation catalog and results matrix
 
 - [ ] Complete the violation catalog across certificates and chains
-- [ ] Results matrix of requirement by target, keyed by Duvet requirement
+- [x] Results matrix of violation row by target and operation, with flagged cells (`--matrix`)
+- [ ] Key the matrix by Duvet requirement
 
 ## Metamorphic relations and resource oracle
 
@@ -75,8 +76,9 @@ not a commitment. Nothing here has been released.
 
 ## Grouping, expectations and interoperability
 
-- [ ] Grouping by root cause, and shrinking that stays within a group
-- [ ] Expectations file of known divergences, so CI fails only on new ones
+- [x] Shrinking of the example of a new cause, parse, verify or path, that stays within the cause (`--shrink`)
+- [ ] Grouping by root cause
+- [x] Causes file of known divergences, so a run fails only on new ones (`--causes-out`, `--suppress`)
 - [ ] Export of minimized cases as x509-limbo testcases and seed corpora, starting with a minimal export and an import
   smoke test of limbo's `pathlen` and `pathological` cases
 - [ ] Import of x509-limbo, PKITS, BetterTLS and Wycheproof cases as seeds and regression suites

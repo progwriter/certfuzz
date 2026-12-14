@@ -63,46 +63,45 @@ Options:
   `classes`), `undecided` and `model_mismatch`, and carry the flag `path-expectation-conflict` (a row the table
   expects rejected in paths, on a certificate of the path of a reachable case that a target accepted). Case number n
   is the case of seed `--seed` + n (for `bettertls`, the nth fixture): the same `--seed` and a `--cases` above n make
-  it again. The flags are advisory and do not change the exit status; the same verdicts write the same bytes (timeouts
-  and resource kills depend on the host). Presentation is left to a tool that reads the JSON (`docs/how-it-works.md`
-  has the layout).
+  it again. The flags are advisory in the matrix: only the gated ones are causes, and only `--suppress` turns a cause
+  into an exit status. The same verdicts write the same bytes (timeouts and resource kills depend on the host).
+  Presentation is left to a tool that reads the JSON (`docs/how-it-works.md` has the layout).
 - `--causes-out FILE` writes the causes of the run as JSON (`format`, `certfuzz_version`, `profile`, `kind`, `seed`,
-  `targets`, `causes`: sorted `{target, op, row, flag}`): the flagged cells of the matrix that fail a run, which
-  `docs/how-it-works.md` lists. `--suppress FILE`, repeatable, reads such files from earlier runs and puts a section
-  before the group report: `new (N)` (a line per cause that no file lists, with its cases and an example case number),
-  `gone (N)` (a line per cause the run did not produce that a file of the same profile and `--kind` lists; the files
-  of other runs only suppress) and `suppressed: N causes, M cases` with the split cells and the explained or flagged
-  path findings, which are reported and never gate. The exit status is 1 if a cause is new, else 0, and 2 for a usage
-  error or any other error (as in diff(1)); a file of another `format`, or one that is not a causes file, is refused
-  before the run. Either flag computes the matrix without `--matrix`, for parse and verify and for path profiles. The
-  group report that follows is unchanged.
+  `targets`, `causes`: sorted `{target, op, row, flag}`), the flagged cells of the matrix that fail a run (what a cause
+  is and which flags gate is in [how it works](../../docs/how-it-works.md#causes)). `--suppress FILE`, repeatable (one
+  file per run of a set), reads such files of earlier runs; a cause that no file lists is new, whatever the file it is
+  in. The report starts with a section: `new (N)` (a line per new cause, with its cases and an example case number),
+  `gone (N)` (a cause that a file lists and the run did not produce, only for the files of the same profile and `--kind`
+  as the run and only for a target that the run and the file share; the other files only suppress) and `suppressed: N
+  causes, M cases`, with the split cells and the explained or flagged path findings, which are reported and never gate.
+  The exit status is 1 if a cause is new, else 0, and 2 for a usage error or any other error (as in diff(1)); a file of
+  another `format`, or one that is not a causes file, is refused before the run. Either flag computes the matrix without
+  `--matrix`, for parse and verify and for path profiles. The group report that follows is unchanged.
 - `--shrink` (needs `--suppress`, since without it every cause is new; not with `--replay`) shrinks the example of each
-  new cause, parse, verify or path, `--shrink-calls N` (10000) replays of a candidate and `--shrink-secs S` (60) seconds
-  at most per cause. The example is case n of the run, drawn again from `--seed` + n; each candidate is drawn again from
-  its choices, run on the target of the cause alone, and counts if the matrix judges that one case to raise the same
-  cause (the same target, operation, row and flag, with the run's own alone, relaxed and excused rules). Labels may
-  change, and dropping the others is the point. Each new cause then has a line `shrunk: labels [...] -> [...]; choices N
-  -> M; K calls; <end>`, where the end is `fixed point` (a sweep of every pass changed nothing), `budget` (the calls ran
-  out, or so many consecutive candidates found nothing smaller, which the engine also limits, that it gave up), `time
-  cap`, or `reused` (see below), and below it what every target of the run did with the shrunk case. A cause whose
-  example no longer raises it (a target that answers differently each time, or a generator that changed) has `not
-  reproduced; example written unshrunk` instead, and its example is what is written. Causes that differ in the target
-  only (the same example case, operation, row and flag) share one shrink: the first target is shrunk, and each other
-  target keeps that case after one run if it raises the cause there too, else is shrunk on its own; the report and the
-  files stay one per cause. `--der-out DIR` gets `new-<i>.replay`, `new-<i>.der` and, for a verify cause,
-  `new-<i>.issuer.der`, `i` counting from 1 in the order of the report; for a path cause (a chain, shrunk from the
-  choices of the chain profile and run on the target of the cause alone) `new-<i>.replay`, `new-<i>.<K>.der` for every
-  certificate K of the chain's pool (as an exported finding names them) and `new-<i>.case.txt` (the cause, the leaf,
-  intermediates and anchors, the context, the expectation, the labels of each certificate and what each target answered,
-  one `key=value` line each). After a path shrink the example and the shrunk chain are run once on every target, and a
-  target other than the cause's that stands otherwise against the expectation (agrees, disagrees, undecided, no answer)
-  on the shrunk chain is listed under the cause as `drifted`, before and after, and in `case.txt` as
-  `drift.<target>=before -> after`. A BetterTLS fixture has no choices: its causes are listed as `not shrunk` and
-  nothing is run for them. The time cap is checked before each candidate is run, so a cause can overrun it by one round
-  of the targets' requests. A panic that no replay reproduced while a cause was shrunk is listed under that cause, not
-  in the run's unreproduced panics. The same inputs shrink to the same bytes unless the time cap ends a shrink, which
-  depends on the machine; the exit status is unchanged.
-- --ignored bless` and commit the file.
+  new cause, parse, verify or path, with at most `--shrink-calls N` (10000) replays of a candidate and `--shrink-secs S`
+  (60) seconds per cause; both must be positive and are refused without `--shrink`. The time cap is checked before each
+  candidate is run, so a cause can overrun it by one round of the targets' requests. How a cause is shrunk (the example,
+  the predicate, the one target, the reuse between targets and the drift check) is in [how it
+  works](../../docs/how-it-works.md#causes). Under each new cause the report has `shrunk: labels [...] -> [...]; choices
+  N -> M; K calls; <end>`, where the end is `fixed point` (a sweep of every pass changed nothing), `budget` (the calls
+  ran out, or so many consecutive candidates found nothing smaller, which the engine also limits, that it gave up),
+  `time cap` or `reused` (the shrunk case of another target with the same example, operation, row and flag raises the
+  cause here too); for a path cause one line `drifted (...): <target> <before> -> <after>; ...` that joins every other
+  target whose standing against the expectation on the shrunk chain differs from that on the example, each standing one
+  of `agrees`, `disagrees (explained)`, `disagrees (unexplained)`, `undecided` or `no answer`; and what every target of
+  the run did with the shrunk case. A cause whose example no longer raises it (a target that answers differently each
+  time, or a generator that changed) has `not reproduced; example written unshrunk` instead, and a BetterTLS fixture,
+  which has no choices, `not shrunk` (nothing is run for it). `--der-out DIR` gets, with `i` counting from 1 in the
+  order of the report, `new-<i>.replay` and, for a parse or verify cause, `new-<i>.der` and, for a verify cause,
+  `new-<i>.issuer.der`; for a path cause `new-<i>.<K>.der` for every certificate K of the chain's pool (as an exported
+  finding names them) and `new-<i>.case.txt`: the cause, the leaf, intermediates and anchors, the context, the
+  expectation, the labels of each certificate, `drift.<target>=before -> after` for each drifted target and what each
+  target answered, one `key=value` line each. A panic that no replay reproduced while a cause was shrunk is listed under
+  that cause, not in the run's unreproduced panics. The same inputs shrink to the same bytes unless the time cap ends a
+  shrink, which depends on the machine; the exit status is unchanged.
+
+After the groups the report lists the panics that a replay did not reproduce (a batch that panicked while its requests
+one at a time did not, or a factory that panicked during the replay); it counts those batches as returned.
 
 ## Path
 

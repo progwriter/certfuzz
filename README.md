@@ -44,7 +44,8 @@ cargo xtask fetch-java-libs && cargo xtask build-java-adapters
 cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
     --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
 
-# Keep the causes of a run, then report only what is new in a later one (exit status 1 if anything is, 2 on any error)
+# Keep the causes of a run, then report only what is new in a later one:
+# exit status 1 if a cause is new, 0 if not, 2 on any error
 ... --causes-out causes.json
 ... --suppress causes.json
 # ... and shrink the example of each new cause to the smallest case that still raises it (cases go to DIR)

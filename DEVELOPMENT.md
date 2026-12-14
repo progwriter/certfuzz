@@ -104,12 +104,11 @@ $R --replay OUT/007.replay                                                     #
 - `--targets`: `rust` (default), `c`, `java`, `all`, or target names.
 - `--seed N --cases N`: case `i` uses seed `N + i`, so keep the seeds of separate runs at least `--cases` apart.
 - `--der-out DIR` writes the DER and a replay file for each group's example.
-- `--matrix FILE` writes the results matrix, parse and verify or path, as JSON (needs the `serde` feature of
-  `certfuzz`, which the runner enables).
-- `--causes-out FILE` and `--suppress FILE` (repeatable): keep the causes of a run, then fail a later run (exit status
-  1, and 2 for any error) that has a cause no file lists. Accepting a state is rerunning with `--causes-out` and
-  keeping the file; see [how it works](docs/how-it-works.md#causes). `--shrink` (with `--suppress`) shrinks the example
-  of each new cause, parse, verify or path, and writes it to `--der-out` as `new-<i>.*`.
+- Triage of a run: `--matrix FILE`, `--causes-out FILE`, `--suppress FILE` (repeatable), `--shrink` with
+  `--shrink-calls` and `--shrink-secs`. `--matrix` needs the `serde` feature of `certfuzz`, which the runner enables.
+  What each does, the exit status and the files written are in the runner's README
+  ([adapters/rust/README.md](adapters/rust/README.md)); what a cause is and when one is new or gone is in [how it
+  works](docs/how-it-works.md#causes).
 
 [adapters/rust/README.md](adapters/rust/README.md) lists every option and describes the path classifier. The wire
 protocol is [spec/adapter-protocol.md](spec/adapter-protocol.md), and [docs/traceability.md](docs/traceability.md)
