@@ -77,10 +77,11 @@ cargo xtask fetch-c-libs        # adapters/c/fetch.toml -> target/c/src
 cargo xtask build-c-adapters    # build the libraries and a plain and an ASan/UBSan worker per library
 cargo xtask fetch-java-libs     # adapters/java/fetch.toml -> target/java/libs (--from DIR to copy local jars)
 cargo xtask build-java-adapters # build the JVM worker and the adapters into target/java
+cargo xtask fetch-limbo         # corpora/fetch.toml -> target/limbo/limbo.json, the x509-limbo suite (the `limbo` profile)
 ```
 
-`ci` never downloads anything. Tests that need a worker that is not built pass without running it. See
-[adapters/c/README.md](adapters/c/README.md) and [adapters/java/README.md](adapters/java/README.md).
+`ci` never downloads anything. Tests that need a worker that is not built, or the limbo file, pass without running it.
+See [adapters/c/README.md](adapters/c/README.md) and [adapters/java/README.md](adapters/java/README.md).
 
 ## Running the differential
 

@@ -16,6 +16,7 @@ mod java_adapters;
 mod java_libs;
 mod labels;
 mod layers;
+mod limbo;
 mod pinned;
 mod release;
 mod specs;
@@ -72,6 +73,10 @@ const IMPLEMENTED: &[(&str, &str)] = &[
     (
         "fetch-java-libs",
         "download and verify the pinned BouncyCastle jars (--from DIR: copy verified ones from DIR first)",
+    ),
+    (
+        "fetch-limbo",
+        "download and verify the pinned x509-limbo test suite into target/limbo/",
     ),
     (
         "ci",
@@ -141,6 +146,7 @@ fn main() -> ExitCode {
         Some("adapters") => report(adapters::run(&repo_root())),
         Some("build-c-adapters") => report(c_adapters::run(&repo_root())),
         Some("fetch-c-libs") => report(c_libs::run(&repo_root())),
+        Some("fetch-limbo") => report(limbo::run(&repo_root())),
         Some("build-java-adapters") => report(java_adapters::run(&repo_root())),
         Some("fetch-java-libs") => match (args.next(), args.next(), args.next()) {
             (None, _, _) => report(java_libs::run(&repo_root(), None)),
