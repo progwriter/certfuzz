@@ -12,9 +12,9 @@
 //! need to know what the node is: an element after the last component of a
 //! SEQUENCE, octets after the Certificate, an empty Extensions SEQUENCE.
 //! One more, `extn-value`, applies any of the others (but the ones that
-//! need the Certificate and the trailing element, see [`NOT_INSIDE`]) to a
-//! node of the value of an extension and encodes
-//! the value into its `extnValue` again, whose labels say what it holds.
+//! need the Certificate, the trailing element and the empty Extensions, see
+//! [`NOT_INSIDE`]) to a node of the value of an extension and encodes the
+//! value into its `extnValue` again, whose labels say what it holds.
 //!
 //! A case picks the stage, then one deviation among those that apply to some
 //! node, then a node where it applies (the top levels more often than the
@@ -154,11 +154,12 @@ fn certificate_root(_: &Node, site: Site) -> bool {
 /// inside the value.
 const EXTN_VALUE: &str = "extn-value";
 
-/// The deviations not drawn inside an `extnValue`: itself, and an element
-/// after the last component of a SEQUENCE, whose label cites the
-/// Certificate syntax of RFC 5280 4.1, which does not cover the syntax of
-/// an extension's value.
-const NOT_INSIDE: [&str; 2] = [EXTN_VALUE, "sequence.trailing-element"];
+/// The deviations not drawn inside an `extnValue`: itself, and those whose
+/// label cites the Certificate syntax of RFC 5280 4.1, which does not cover
+/// the syntax of an extension's value: an element after the last component
+/// of a SEQUENCE, and an empty Extensions SEQUENCE (which the `[3]` of a
+/// GeneralName looks like).
+const NOT_INSIDE: [&str; 3] = [EXTN_VALUE, "sequence.trailing-element", "extensions.empty"];
 
 /// An Extension SEQUENCE (`extnID`, an optional `critical`, `extnValue`)
 /// whose value is DER that [`value_tree`] reads.
@@ -1220,6 +1221,58 @@ mod tests {
                     .all(|(_, l)| *l != TRAILING_ELEMENT),
                 "seed {seed}"
             );
+        }
+    }
+
+    /// A SAN whose only name is an x400Address, `[3] { SEQUENCE { INTEGER } }`,
+    /// which has the shape of the Extensions wrapper.
+    fn san_with_an_x400_address() -> Node {
+        use crate::asn1::{oid, sequence};
+        let value = [0x30, 0x07, 0xa3, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00];
+        sequence(vec![oid(&[2, 5, 29, 17]), octet_string(&value)])
+    }
+
+    #[test]
+    fn an_x400_address_looks_like_the_extensions_wrapper_but_is_not_given_the_deviation() {
+        let extension = san_with_an_x400_address();
+        let Body::Constructed(children) = &extension.body else {
+            panic!("a SEQUENCE");
+        };
+        let tree = value_tree(children.last().expect("the value")).expect("a value tree");
+        let site = Site {
+            after_signing: false,
+            root: false,
+        };
+        assert!(
+            nodes(&tree)
+                .iter()
+                .any(|(path, _)| node_at(&tree, path).is_some_and(|n| extensions_wrapper(n, site))),
+            "the precondition: an x400Address matches extensions_wrapper"
+        );
+        let only = Some(index_of("extensions.empty"));
+        let offered = |except: &[&str]| {
+            pick(
+                &mut TestCase::random(0, Budget::default()),
+                &tree,
+                false,
+                only,
+                except,
+            )
+            .is_ok()
+        };
+        assert!(offered(&[]));
+        assert!(!offered(&NOT_INSIDE));
+        for seed in 0..100 {
+            let mut extension = san_with_an_x400_address();
+            let mut tc = TestCase::random(seed, Budget::default());
+            if inside_value(&mut extension, &mut tc, &[]).is_ok() {
+                assert!(
+                    collect_labels(&extension)
+                        .iter()
+                        .all(|(_, l)| *l != EXTENSIONS_EMPTY),
+                    "seed {seed}"
+                );
+            }
         }
     }
 
