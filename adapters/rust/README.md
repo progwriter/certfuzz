@@ -159,3 +159,41 @@ alone. The test `adapters/rust/runner/tests/path_differential.rs` runs a few hun
 flavours and fails on any unexplained divergence and on any model mismatch;
 `adapters/rust/runner/tests/webpki_budgets.rs` runs requests that stop at and just short of webpki's signature and
 path-building budgets.
+
+### limbo
+
+`--profile limbo` runs the [x509-limbo](https://github.com/C2SP/x509-limbo) testcases through the path targets;
+`--profile limbo;id=PREFIX` runs those whose id starts with `PREFIX` (`limbo;id=webpki::`). The file is `--limbo FILE`,
+by default `target/limbo/limbo.json`, which `cargo xtask fetch-limbo` downloads at the pinned commit and checks against
+its SHA-256 (the tests that need it pass without running it when it is missing). `--cases` and `--kind` are not used. A
+testcase is an external case: certificates, a context and the verdict limbo expects, with no graph or labels
+(`certfuzz::io::ExternalPathCase`). The pool is the peer certificate, the intermediates and the trusted certificates,
+without repeats; `validation_time` (a null one is a second after the leaf's notBefore, so that a run does not depend on
+the clock where limbo's harnesses use now; `pathological::multiple-chains-expired-intermediate` loses its point there),
+the extended key usage of a server validation (serverAuth when the testcase lists none), `expected_peer_name` (DNS, IP
+or RFC 822) and `max_chain_depth` make the context; `SUCCESS` expects a valid path and `FAILURE` none. A testcase
+certfuzz cannot express is not run and the report counts it by reason in its `limbo:` line: `crl` (it lists CRLs),
+`client-validation`, `key-usage`, `signature-algorithms`, `extended-key-usage` (not one of serverAuth, clientAuth and
+anyExtendedKeyUsage), `feature <name>` (limbo `features` are honoured: only name-constraint-dn, max-chain-depth,
+denial-of-service, has-mldsa and rfc5280-incompatible-with-webpki run; has-cert-policies and no-cert-policies depend on
+the target, so they are skipped like the rest), `conflicts-with` (of a conflicting pair the `rfc5280::` testcase runs
+and the other is skipped; a pair without one is skipped whole) and `fractional-time` (a validation time with a fraction
+of a second, which the context in whole seconds cannot carry), `unreadable` (a testcase that does not decode; its id and
+reason go to stderr and the corpus goes on; a file that does not parse stays an error). Because the `rfc5280::` side
+runs and the context asks for serverAuth, `rfc5280::ca-as-leaf` and `pathlen::validation-ignores-pathlen-in-leaf`
+diverge on every target, by design of those two choices.
+
+Each testcase is also gated on what its certificates need, as a generated case is. A target that cannot verify a
+signature algorithm of the pool is not sent a testcase that expects a path (it is counted as skipped); a testcase that
+expects none is sent anyway, since a target that cannot verify rejects and agrees. A reject by a target that lacks a
+name constraint kind (email, DNS, directory name, URI, IP) that a CA of the pool constrains and a certificate below it
+presents is flagged as feature-only, not as unexplained; an accept of a testcase that expects no path never is.
+
+With no graph there is no model, so a verdict that is not limbo's is an unexplained divergence unless it is that
+feature-only reject, and its cause (`--causes-out`) is `path-unexplained` with the testcase id as the row
+(`webpki::eku::ee-anyeku`); a crash, timeout, resource kill or contract violation is a cause of the id too. Limbo cases
+are never shrunk (`--shrink` lists them as not shrunk, like BetterTLS fixtures); `--der-out` writes each example as a
+replay file, `profile=limbo;id=<id>`, which `--replay` reads again by exact id from the limbo file, and the
+certificates. The replay file records the SHA-256 of the pool's certificates (`certs_sha256=`, over each one's length
+and bytes, in order), and `--replay` fails when the limbo file's testcase has other certificates; the `NNN.K.der` files
+are for reading only.

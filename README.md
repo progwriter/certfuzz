@@ -70,7 +70,8 @@ generation, labels and the Duvet annotations, [DEVELOPMENT.md](DEVELOPMENT.md) c
 certfuzz borrows from several of these. Its engine follows
 [Hypothesis](https://github.com/HypothesisWorks/hypothesis) in shrinking the choice sequence instead of the value
 (no code was taken). Its chains are BetterTLS's trust graphs, with reachability as the expected result, and its
-validation context has x509-limbo's shape. Like Frankencert, mucert and NEZHA, it uses implementations as each other's
+validation context has x509-limbo's shape, and it runs the x509-limbo testcases that a path request can express
+as external cases. Like Frankencert, mucert and NEZHA, it uses implementations as each other's
 oracle, and like RFCcert it ties violations to RFC clauses.
 
 It differs from them in a few ways:

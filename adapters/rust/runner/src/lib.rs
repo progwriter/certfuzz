@@ -645,9 +645,10 @@ limbo runs the x509-limbo testcases of FILE (--limbo, default target/limbo/limbo
 downloads) through the path targets, those that can be asked (--cases and --kind are not used); limbo;id=PREFIX runs
 those whose id starts with PREFIX. The report says how many testcases were skipped for each reason (CRLs, client
 validation, a key usage or signature algorithm list, an extended key usage that is not one purpose, a feature
-limbo marks as not runnable, a conflicting pair's other side, an unreadable testcase). A target that
-answers otherwise than the testcase expects is an unexplained divergence, and a cause whose row is the testcase id.
-Limbo cases have no choices and are reported as not shrunk; --replay of an exported one reads the testcase again by id.
+limbo marks as not runnable, a conflicting pair's other side, a validation time with a fraction of a second, an
+unreadable testcase). A target that answers otherwise than the testcase expects is an unexplained divergence, and a cause whose row is the testcase id.
+Limbo cases have no choices and are reported as not shrunk; --replay of an exported one reads the testcase again by id and
+fails if its certificates are not those the replay file recorded (certs_sha256).
 Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
 unreadable or refused file, a target or configuration that does not start).";
 

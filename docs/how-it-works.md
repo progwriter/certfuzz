@@ -190,6 +190,21 @@ case is never counted under the class `search-limit` that the report explains it
 of the expected path of a case that targets accepted, where the table and the model disagree about the rule; a label
 on a certificate that is not on the path is no conflict, as the case does not accept it.
 
+A case that a corpus states (`ExternalPathCase`, from `io`: the x509-limbo testcases) has certificates, a context and a
+verdict, and no graph, choices or labels, so there is nothing a model can explain it by.
+`Differential::run_external_cases` sends it through the same gating and drivers, with the signature algorithms and name
+constraint kinds read from the pool's certificates (for a case that expects a path, a target without a signature
+algorithm skips it; a reject by a target without a name constraint kind that a CA of the pool constrains and a
+certificate below it presents is flagged as feature-only); a verdict that is not the corpus's is a `VsExpectation`
+finding, unexplained unless it is that reject, and a split marks the targets that are wrong. `Matrix::add_external`
+counts these cases per target (`external` in the JSON: `counts` and `path`, over all cases, with no row each) and keeps
+a gated flag under the id of the case, so that the cause is `{target, path, <testcase id>, path-unexplained}`; a cause
+of a corpus case is named by the case, not by a label. The reader (`io::read_limbo`, feature `limbo`) maps the testcase
+fields and skips and counts those a path request cannot carry (CRLs, client validation, a key usage or signature
+algorithm list, an extended key usage that is not one purpose, features it does not run, the other side of a conflicting
+pair, a validation time with a fraction of a second, an unreadable testcase); see the [runner's
+README](../adapters/rust/README.md#limbo).
+
 With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --matrix FILE` writes: `format` (1),
 `certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
 `level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`,
@@ -251,9 +266,9 @@ a split among targets reads the others, and no cause is made of it. If the shrin
 and the shrunk chain are each run once on every path target of the run, and a target other than the cause's whose
 standing against the expectation (agrees, disagrees explained or unexplained, undecided, no answer) differs between the
 two is reported as drifted, before and after: the shrink kept the cause on its target and left what the others do with
-the chain. These two runs are not calls of the shrink and the time cap does not apply to them. A BetterTLS fixture has
-no choices, so its causes are not shrunk and nothing is run for them. The report lines and the files written are
-described in the [runner's README](../adapters/rust/README.md).
+the chain. These two runs are not calls of the shrink and the time cap does not apply to them. A BetterTLS fixture or a
+limbo testcase has no choices, so its causes are not shrunk and nothing is run for them. The report lines and the files
+written are described in the [runner's README](../adapters/rust/README.md).
 
 ## Targets that do not process policies
 
