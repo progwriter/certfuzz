@@ -23,6 +23,9 @@
 
 #![warn(missing_docs)]
 
+/// The version of certfuzz: what a case records as the one that made it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod asn1;
 #[cfg(feature = "cli")]
 pub mod cli;

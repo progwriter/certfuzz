@@ -208,7 +208,9 @@ pub struct Classification {
 
 impl Matrix {
     /// The causes of the run, which drew its cases with the key kind `kind`:
-    /// every cell that raised a gated flag, once per flag.
+    /// every cell that raised a gated flag, once per flag, and every
+    /// external case a target answered against the corpus or failed on,
+    /// with the id of the case as the row.
     #[must_use]
     pub fn causes(&self, kind: &str) -> Causes {
         let mut list: BTreeMap<Cause, CauseCount> = BTreeMap::new();
@@ -235,6 +237,22 @@ impl Matrix {
                     );
                 }
             }
+        }
+        for ((target, id, flag), tally) in &self.external_causes {
+            let cause = Cause {
+                target: target.clone(),
+                op: MatrixOp::Path,
+                row: id.clone(),
+                flag: *flag,
+            };
+            list.insert(
+                cause.clone(),
+                CauseCount {
+                    cause,
+                    cases: tally.cases,
+                    example: tally.example,
+                },
+            );
         }
         Causes {
             certfuzz_version: self.certfuzz_version.to_owned(),

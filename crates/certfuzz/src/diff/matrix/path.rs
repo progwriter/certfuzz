@@ -6,7 +6,9 @@
 //! report counted per row instead of per group, and the check of the table
 //! against the model. It must not contain target calls or the decision of
 //! which answers disagree, which `path_diff` makes and this module reads
-//! from the findings.
+//! from the findings. The cases of an external corpus ([`Matrix::add_external`])
+//! are counted per target in [`ExternalCell`]s, with no row: a gated flag of
+//! one is kept under its id.
 //!
 //! A path case counts in the row of every label of its certificates and of
 //! its context, and of every violation applied to its certificates
@@ -38,13 +40,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CONFORMING, Cell, Flag, Matrix, MatrixOp, Resolved, Seen, count_group, note, note_failure,
-    raise, resolve, seen,
+    CONFORMING, Cell, Counts, ExternalCell, Flag, Matrix, MatrixOp, Resolved, Seen, count_group,
+    note, note_failure, raise, resolve, seen,
 };
-use crate::diff::CauseFlag;
 use crate::diff::path_diff::expected_reachable;
 use crate::diff::path_model::{Explanation, PathClass};
 use crate::diff::path_report::{PathCaseResult, PathKind, case_labels};
+use crate::diff::{CauseFlag, CellCause};
+use crate::io::ExternalPathCase;
 use crate::pki::{Expectation, PathCase};
 
 /// What the verdicts of one target on the cases of a row come to against the
@@ -220,6 +223,64 @@ impl Matrix {
                 &targets,
                 MatrixOp::Path,
             );
+        }
+    }
+
+    /// Counts the external `case`, which targets answered as `result` says,
+    /// as number `number`. It counts in the [`ExternalCell`] of each target,
+    /// not in a row, and a gated flag it raises is kept under the id of the
+    /// case, which [`Matrix::causes`] gives as the row of the cause.
+    pub fn add_external(&mut self, number: u64, case: &ExternalPathCase, result: &PathCaseResult) {
+        self.cases += 1;
+        let reachable = Some(case.expect_reachable);
+        for target in &result.targets {
+            let declares_path = self
+                .targets
+                .iter()
+                .find(|t| t.name == target.target)
+                .is_some_and(|t| t.ops.contains(&MatrixOp::Path));
+            if !declares_path {
+                continue;
+            }
+            let observed = seen(&target.observed);
+            let cell = self
+                .external
+                .entry(target.target.clone())
+                .or_insert_with(|| ExternalCell {
+                    target: target.target.clone(),
+                    counts: Counts::default(),
+                    path: PathCounts::default(),
+                });
+            cell.counts.add(observed);
+            let mut flag = match observed {
+                Seen::Crash => Some(CauseFlag::Crash),
+                Seen::Timeout => Some(CauseFlag::Timeout),
+                Seen::Resource => Some(CauseFlag::Resource),
+                Seen::Violation => Some(CauseFlag::Violation),
+                _ => None,
+            };
+            if matches!(observed, Seen::Accept | Seen::Reject(_)) {
+                match standing(result, &target.target, reachable) {
+                    Standing::Agrees { .. } => cell.path.agree += 1,
+                    Standing::Disagrees(explanation) => {
+                        cell.path.disagrees(explanation);
+                        flag = matches!(explanation, Explanation::Unexplained)
+                            .then_some(CauseFlag::PathUnexplained);
+                    }
+                    Standing::Undecided => cell.path.undecided += 1,
+                }
+            }
+            if let Some(flag) = flag {
+                let tally = self
+                    .external_causes
+                    .entry((target.target.clone(), case.id.clone(), flag))
+                    .or_insert(CellCause {
+                        cases: 0,
+                        example: number,
+                    });
+                tally.cases += 1;
+                tally.example = tally.example.min(number);
+            }
         }
     }
 

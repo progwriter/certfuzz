@@ -275,6 +275,19 @@ impl Cell {
     }
 }
 
+/// One target's answers to the cases of an external corpus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ExternalCell {
+    /// The target's handshake name.
+    pub target: String,
+    /// Every case.
+    pub counts: Counts,
+    /// What the verdicts come to against the corpus's: every divergence is
+    /// unexplained, since nothing explains a case that has no graph.
+    pub path: PathCounts,
+}
+
 /// A row: one violation, or `conforming`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -331,6 +344,18 @@ pub struct Matrix {
     /// The rows, sorted by id.
     #[cfg_attr(feature = "serde", serde(serialize_with = "values"))]
     pub rows: BTreeMap<&'static str, MatrixRow>,
+    /// What every target did with the cases of an external corpus, over all
+    /// of them, by target name; empty unless [`Matrix::add_external`] was
+    /// called. The cases are not rows: each has an id of its own, which a
+    /// cause names (see [`Matrix::causes`]).
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "values", skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub external: BTreeMap<String, ExternalCell>,
+    /// The gated flags of the external cases, by target, case id and flag.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) external_causes: BTreeMap<(String, String, CauseFlag), CellCause>,
     #[cfg_attr(feature = "serde", serde(skip))]
     features: BTreeMap<String, BTreeSet<Feature>>,
     /// The path findings of the cases that a model explains or flags, once
@@ -553,6 +578,8 @@ impl Matrix {
             cases: 0,
             targets,
             rows,
+            external: BTreeMap::new(),
+            external_causes: BTreeMap::new(),
             features,
             grouped: BTreeMap::new(),
             grouped_paths: BTreeMap::new(),

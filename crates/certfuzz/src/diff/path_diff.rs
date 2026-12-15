@@ -5,7 +5,9 @@
 //! its [`PathRequirements`], checking each accepted chain against the
 //! case's graph, and deciding which answers disagree: with each other (a
 //! split of accept against reject) and with the case's [`Expectation`]. It
-//! must not contain transports or report counting.
+//! must not contain transports or report counting. The cases of an
+//! external corpus ([`ExternalPathCase`]) go through the same gating and
+//! drivers and are compared with the corpus's verdict only.
 //!
 //! The expectation holds one path found by a depth-first search, and a
 //! case can have several, so an accepted chain is not compared with it: it
@@ -15,17 +17,21 @@
 //! already checked that it starts at the leaf, ends at an anchor and passes
 //! only offered intermediates.
 
+use std::collections::BTreeSet;
+
 use super::differential::{Differential, Driver, Observed, in_batches, violation_name};
+use super::external_needs::{self, Needs};
 use super::path::{path_context, path_requirements};
 use super::path_model::{Explanation, PathClass, TargetModel};
 use super::path_report::{
     PathCaseResult, PathFinding, PathKind, PathReport, PathTargetReport, PathTargetResult,
 };
 use super::report::is_adapter_reject;
+use crate::io::ExternalPathCase;
 use crate::pki::{self, ChainProfile, Expectation, KeyPool, PathCase, SEARCH_LIMIT};
 use certfuzz_adapter::{
-    Capabilities, Capability, Op, Outcome, PathContext, PathRequirements, Request, Requirement,
-    Response, Verdict, Violation,
+    Capabilities, Capability, Feature, Op, Outcome, PathContext, PathRequirements, Request,
+    Requirement, Response, Verdict, Violation,
 };
 
 impl<D: Driver> Differential<D> {
@@ -107,19 +113,134 @@ impl<D: Driver> Differential<D> {
             .iter()
             .map(|c| c.certs.iter().map(Vec::as_slice).collect())
             .collect();
+        let jobs: Vec<Job<'_>> = cases
+            .iter()
+            .zip(&pools)
+            .zip(&contexts)
+            .zip(&needs)
+            .map(|(((case, pool), context), need)| Job {
+                certs: pool,
+                leaf: case.leaf,
+                intermediates: &case.intermediates,
+                anchors: &case.anchors,
+                context,
+                need,
+            })
+            .collect();
+        self.run_jobs(&jobs, only, |i, targets, models, _| {
+            let case = cases.get(i).expect("one case per job");
+            analyze(case, targets, models)
+        })
+    }
+
+    /// Runs the cases of an external corpus, one batch per target, gated
+    /// like [`Differential::run_path_cases`]: a target is sent a case if it
+    /// declares the features of its context and, for a case that expects a
+    /// path, the signature algorithm and key size of each certificate that is
+    /// not a trust anchor, which are read from the certificates
+    /// (`external_needs`; an issuer that is not in the pool gives none).
+    ///
+    /// Without a graph there is no model: a verdict is compared with the
+    /// corpus only, and one that differs is [`PathKind::VsExpectation`],
+    /// unexplained, unless it is a reject of a case that expects a path and a
+    /// CA of the pool constrains a kind of name that a certificate below it
+    /// presents and the target does not declare (`NameConstraints*`): the verdict is then
+    /// explained by the feature alone, as for a generated case, and flagged
+    /// instead of failing a run. No chain is checked beyond what the driver
+    /// checks of every accepted one.
+    pub fn run_external_cases(&mut self, cases: &[ExternalPathCase]) -> Vec<PathCaseResult> {
+        let contexts: Vec<PathContext> = cases.iter().map(|c| path_context(&c.context)).collect();
+        let read: Vec<Needs> = cases.iter().map(external_needs::needs).collect();
+        let needs: Vec<PathRequirements> = contexts
+            .iter()
+            .zip(&read)
+            .zip(cases)
+            .map(|((context, read), case)| {
+                // A target that cannot verify a signature rejects, which is
+                // what a FAILURE case asks, so only a case that expects a
+                // path needs the signatures declared.
+                let edges = if case.expect_reachable {
+                    read.edges.clone()
+                } else {
+                    Vec::new()
+                };
+                PathRequirements::new(context, edges)
+            })
+            .collect();
+        let pools: Vec<Vec<&[u8]>> = cases
+            .iter()
+            .map(|c| c.certs.iter().map(Vec::as_slice).collect())
+            .collect();
+        let jobs: Vec<Job<'_>> = cases
+            .iter()
+            .zip(&pools)
+            .zip(&contexts)
+            .zip(&needs)
+            .map(|(((case, pool), context), need)| Job {
+                certs: pool,
+                leaf: case.leaf,
+                intermediates: &case.intermediates,
+                anchors: &case.anchors,
+                context,
+                need,
+            })
+            .collect();
+        self.run_jobs(&jobs, None, |i, targets, _, caps| {
+            let case = cases.get(i).expect("one case per job");
+            let constrained = read.get(i).map(|n| &n.name_constraints);
+            analyze_external(case, constrained.unwrap_or(&BTreeSet::new()), targets, caps)
+        })
+    }
+
+    /// Like [`Differential::run_external_cases`], in batches, and passes
+    /// every case with its result to `observe` as it is counted, with its
+    /// number: its place in `cases`.
+    pub fn run_external_cases_observed(
+        &mut self,
+        cases: &[ExternalPathCase],
+        mut observe: impl FnMut(u64, &ExternalPathCase, &PathCaseResult),
+    ) -> PathReport {
+        const BATCH: usize = 32;
+        let mut report = PathReport::new(&self.names());
+        for (batch, chunk) in cases.chunks(BATCH).enumerate() {
+            let results = self.run_external_cases(chunk);
+            for (i, (case, result)) in chunk.iter().zip(results).enumerate() {
+                report.add(&result);
+                let number = u64::try_from(batch * BATCH + i).expect("a case number fits u64");
+                observe(number, case, &result);
+            }
+        }
+        report
+    }
+
+    /// Runs `jobs` through the selected targets and makes the result of
+    /// job `i` from its answers and the models of the targets, with
+    /// `findings`.
+    fn run_jobs(
+        &mut self,
+        jobs: &[Job<'_>],
+        only: Option<&str>,
+        findings: impl Fn(
+            usize,
+            &[PathTargetResult],
+            &[TargetModel],
+            &[Capabilities],
+        ) -> Vec<PathFinding>,
+    ) -> Vec<PathCaseResult> {
         let mut per_target = Vec::new();
         let mut models = Vec::new();
         let mut names = Vec::new();
+        let mut caps = Vec::new();
         let selected = |d: &D| only.is_none_or(|name| d.handshake().name == name);
         for driver in self.drivers_mut().iter_mut().filter(|d| selected(d)) {
             models.push(TargetModel::of(driver.handshake()));
             names.push(driver.handshake().name.clone());
-            per_target.push(run_driver(driver, cases, &pools, &contexts, &needs));
+            caps.push(driver.handshake().capabilities.clone());
+            per_target.push(run_driver(driver, jobs));
         }
         let mut per_target: Vec<_> = per_target.into_iter().map(Vec::into_iter).collect();
-        cases
-            .iter()
-            .map(|case| {
+        (0..jobs.len())
+            .map(|i| {
                 let targets: Vec<PathTargetResult> = per_target
                     .iter_mut()
                     .zip(&names)
@@ -128,41 +249,44 @@ impl<D: Driver> Differential<D> {
                         observed: results.next().expect("one result per case and target"),
                     })
                     .collect();
-                let findings = analyze(case, &targets, &models);
+                let findings = findings(i, &targets, &models, &caps);
                 PathCaseResult { targets, findings }
             })
             .collect()
     }
 }
 
-fn run_driver<D: Driver>(
-    driver: &mut D,
-    cases: &[PathCase],
-    pools: &[Vec<&[u8]>],
-    contexts: &[PathContext],
-    needs: &[PathRequirements],
-) -> Vec<Observed> {
+/// What one path request is made of.
+struct Job<'a> {
+    certs: &'a [&'a [u8]],
+    leaf: u32,
+    intermediates: &'a [u32],
+    anchors: &'a [u32],
+    context: &'a PathContext,
+    need: &'a PathRequirements,
+}
+
+fn run_driver<D: Driver>(driver: &mut D, jobs: &[Job<'_>]) -> Vec<Observed> {
     let caps = driver.handshake().capabilities.clone();
-    let mut results: Vec<Option<Observed>> = vec![None; cases.len()];
+    let mut results: Vec<Option<Observed>> = vec![None; jobs.len()];
     let mut batch = Vec::new();
     let mut requirements = Vec::new();
     let mut slots = Vec::new();
-    let each = cases.iter().zip(pools).zip(contexts).zip(needs);
-    for (i, (((case, pool), context), need)) in each.enumerate() {
-        if !caps.supports_path(need) {
+    for (i, job) in jobs.iter().enumerate() {
+        if !caps.supports_path(job.need) {
             if let Some(result) = results.get_mut(i) {
-                *result = Some(Observed::Skipped(missing(&caps, need)));
+                *result = Some(Observed::Skipped(missing(&caps, job.need)));
             }
             continue;
         }
         batch.push(Request::Path {
-            certs: pool,
-            leaf: case.leaf,
-            intermediates: &case.intermediates,
-            anchors: &case.anchors,
-            context,
+            certs: job.certs,
+            leaf: job.leaf,
+            intermediates: job.intermediates,
+            anchors: job.anchors,
+            context: job.context,
         });
-        requirements.push(Some(Requirement::Path(need.clone())));
+        requirements.push(Some(Requirement::Path(job.need.clone())));
         slots.push(i);
     }
     let mut outcomes = if batch.is_empty() {
@@ -383,9 +507,111 @@ fn analyze(
     findings
 }
 
+/// The findings of one external case: the crashes and violations, the split
+/// of accept against reject, and each verdict that is not the corpus's.
+/// `constrained` are the `NameConstraints*` features of the kinds of name
+/// that a certificate below a CA presents and the CA constrains; a target
+/// that lacks one explains its reject of a case that expects a path by that
+/// alone.
+fn analyze_external(
+    case: &ExternalPathCase,
+    constrained: &BTreeSet<Feature>,
+    targets: &[PathTargetResult],
+    caps: &[Capabilities],
+) -> Vec<PathFinding> {
+    let explanation_of = |target: &PathTargetResult| {
+        let at = targets.iter().position(|t| std::ptr::eq(t, target));
+        // Only a reject of a case that expects a path is the fail-closed
+        // behaviour: a target that accepts a case expecting none is wrong
+        // for another reason.
+        let lacks = case.expect_reachable
+            && at
+                .and_then(|at| caps.get(at))
+                .is_some_and(|caps| constrained.iter().any(|&f| !caps.has(f)));
+        if lacks {
+            Explanation::FeatureOnly(vec![PathClass::NameConstraintsFailClosed])
+        } else {
+            Explanation::Unexplained
+        }
+    };
+    let wrong_report = |target: &PathTargetResult| {
+        let mut report = report(target);
+        report.explanation = Some(explanation_of(target));
+        report
+    };
+    let one = |kind: PathKind, report: PathTargetReport| {
+        let explanation = report
+            .explanation
+            .clone()
+            .unwrap_or(Explanation::Unexplained);
+        PathFinding::external(case, kind, explanation, vec![report], vec![0])
+    };
+    let mut findings = Vec::new();
+    let (mut accepting, mut rejecting) = (Vec::new(), Vec::new());
+    for target in targets {
+        let kind = match &target.observed {
+            Observed::Ran(Outcome::Crash { .. }) => PathKind::Crash,
+            Observed::Ran(Outcome::Timeout { .. }) => PathKind::Timeout,
+            Observed::Ran(Outcome::Resource { .. }) => PathKind::Resource,
+            Observed::Ran(Outcome::Violation(v)) => PathKind::Violation(violation_name(v)),
+            Observed::Ran(Outcome::Returned(Verdict::Accept(_))) => {
+                accepting.push(target);
+                continue;
+            }
+            Observed::Ran(Outcome::Returned(Verdict::Reject(_))) => {
+                rejecting.push(target);
+                continue;
+            }
+            Observed::Ran(Outcome::Returned(Verdict::Unsupported(_)) | Outcome::NotRun { .. })
+            | Observed::Skipped(_) => continue,
+        };
+        findings.push(one(kind, report(target)));
+    }
+    let wrong = if case.expect_reachable {
+        &rejecting
+    } else {
+        &accepting
+    };
+    if !accepting.is_empty() && !rejecting.is_empty() {
+        let reports: Vec<PathTargetReport> = accepting
+            .iter()
+            .chain(&rejecting)
+            .map(|&t| {
+                if wrong.iter().any(|w| std::ptr::eq(*w, t)) {
+                    wrong_report(t)
+                } else {
+                    report(t)
+                }
+            })
+            .collect();
+        let explanation = reports
+            .iter()
+            .filter_map(|r| r.explanation.clone())
+            .reduce(Explanation::and)
+            .unwrap_or(Explanation::Unexplained);
+        let classes = accepting
+            .iter()
+            .map(|_| 0)
+            .chain(rejecting.iter().map(|_| 1))
+            .collect();
+        findings.push(PathFinding::external(
+            case,
+            PathKind::Split,
+            explanation,
+            reports,
+            classes,
+        ));
+    }
+    for &target in wrong {
+        findings.push(one(PathKind::VsExpectation, wrong_report(target)));
+    }
+    findings
+}
+
 #[cfg(all(test, feature = "ed25519"))]
 mod tests {
     use super::*;
+    use crate::diff::{CauseFlag, Matrix};
     use crate::engine::{Budget, TestCase};
     use crate::pki::EdgeDefect;
     use crate::pki::KeyKind;
@@ -479,6 +705,285 @@ mod tests {
 
     fn kinds(result: &PathCaseResult) -> Vec<PathKind> {
         result.findings.iter().map(|f| f.kind.clone()).collect()
+    }
+
+    fn external(id: &str, expect_reachable: bool) -> ExternalPathCase {
+        ExternalPathCase {
+            source: "limbo",
+            id: id.to_owned(),
+            certs: vec![vec![1], vec![2], vec![3]],
+            leaf: 0,
+            intermediates: vec![1],
+            anchors: vec![2],
+            context: crate::pki::ChainContext {
+                time: 0,
+                purpose: None,
+                peer_name: Some(crate::pki::PeerName::Dns(b"example.com".to_vec())),
+                max_depth: None,
+                policy: None,
+            },
+            expect_reachable,
+        }
+    }
+
+    fn named(name: &str, answer: Outcome) -> Mock {
+        mock(name, &[Feature::PeerNameDns], move |_| answer.clone())
+    }
+
+    fn with_certs(certs: Vec<Vec<u8>>, anchor: u32) -> ExternalPathCase {
+        ExternalPathCase {
+            certs,
+            intermediates: vec![],
+            anchors: vec![anchor],
+            context: crate::pki::ChainContext {
+                peer_name: None,
+                ..external("x::y", true).context
+            },
+            ..external("x::y", true)
+        }
+    }
+
+    fn constrained_ip_pool(san: &[u32]) -> Vec<Vec<u8>> {
+        use super::external_needs::tests::{ED_25519, cert, cert_with_names, ed_key};
+        vec![
+            cert_with_names("leaf", "ca", san),
+            cert("ca", "ca", ed_key(), ED_25519, &[7]),
+        ]
+    }
+
+    fn against(result: &PathCaseResult) -> Vec<(&str, &Explanation)> {
+        result
+            .findings
+            .iter()
+            .filter(|f| f.kind == PathKind::VsExpectation)
+            .map(|f| (f.targets[0].target.as_str(), &f.explanation))
+            .collect()
+    }
+
+    #[test]
+    fn a_target_that_lacks_the_name_constraints_of_the_pool_is_explained_by_that_alone() {
+        use super::external_needs::tests::{ED_25519, cert, ed_key};
+        let case = with_certs(constrained_ip_pool(&[7]), 1);
+        let mut differential = Differential::new(vec![
+            mock("lacks", &[], |_| reject()),
+            mock("has", &[Feature::NameConstraintsIp], |_| reject()),
+        ]);
+        let result = differential.run_external_cases(&[case]).remove(0);
+        assert_eq!(
+            against(&result),
+            [
+                (
+                    "lacks",
+                    &Explanation::FeatureOnly(vec![PathClass::NameConstraintsFailClosed])
+                ),
+                ("has", &Explanation::Unexplained)
+            ]
+        );
+        // A pool without a constraint leaves both unexplained.
+        let ca = cert("ca", "ca", ed_key(), ED_25519, &[]);
+        let leaf = cert("leaf", "ca", ed_key(), ED_25519, &[]);
+        let result = differential
+            .run_external_cases(&[with_certs(vec![leaf, ca], 1)])
+            .remove(0);
+        assert!(
+            result
+                .findings
+                .iter()
+                .all(|f| f.explanation == Explanation::Unexplained)
+        );
+    }
+
+    #[test]
+    fn a_subtree_that_no_name_below_it_meets_does_not_excuse_a_reject() {
+        let case = with_certs(constrained_ip_pool(&[2]), 1);
+        let mut differential = Differential::new(vec![mock("lacks", &[], |_| reject())]);
+        let result = differential.run_external_cases(&[case]).remove(0);
+        assert_eq!(against(&result), [("lacks", &Explanation::Unexplained)]);
+    }
+
+    #[test]
+    fn a_target_that_lacks_the_kind_and_accepts_a_case_expecting_no_path_stays_unexplained() {
+        let case = ExternalPathCase {
+            expect_reachable: false,
+            ..with_certs(constrained_ip_pool(&[7]), 1)
+        };
+        let mut differential = Differential::new(vec![mock("lacks", &[], |_| accept(vec![0, 1]))]);
+        let result = differential.run_external_cases(&[case]).remove(0);
+        assert_eq!(against(&result), [("lacks", &Explanation::Unexplained)]);
+    }
+
+    #[test]
+    fn a_target_that_cannot_check_a_signature_of_the_pool_is_not_asked() {
+        use super::external_needs::tests::{RSA_SHA256, cert, ed_key, rsa_key};
+        let leaf = cert("leaf", "ca", ed_key(), RSA_SHA256, &[]);
+        let ca = cert("ca", "ca", rsa_key(2048), RSA_SHA256, &[]);
+        let mut differential = Differential::new(vec![mock("ed-only", &[], |_| reject())]);
+        let result = differential
+            .run_external_cases(&[with_certs(vec![leaf, ca], 1)])
+            .remove(0);
+        assert!(matches!(result.targets[0].observed, Observed::Skipped(_)));
+        assert!(result.findings.is_empty());
+    }
+
+    #[test]
+    fn a_case_expecting_no_path_is_sent_to_a_target_that_cannot_check_its_signatures() {
+        use super::external_needs::tests::{RSA_SHA256, cert, ed_key, rsa_key};
+        let leaf = cert("leaf", "ca", ed_key(), RSA_SHA256, &[]);
+        let ca = cert("ca", "ca", rsa_key(2048), RSA_SHA256, &[]);
+        let case = ExternalPathCase {
+            expect_reachable: false,
+            ..with_certs(vec![leaf, ca], 1)
+        };
+        let mut differential = Differential::new(vec![mock("ed-only", &[], |_| reject())]);
+        let result = differential.run_external_cases(&[case]).remove(0);
+        assert!(matches!(
+            result.targets[0].observed,
+            Observed::Ran(Outcome::Returned(Verdict::Reject(_)))
+        ));
+        assert!(result.findings.is_empty());
+    }
+
+    #[test]
+    fn an_external_case_that_every_target_answers_as_the_corpus_does_has_no_finding() {
+        let mut differential = Differential::new(vec![
+            named("a", accept(vec![0, 1, 2])),
+            named("b", accept(vec![0, 2])),
+        ]);
+        let results = differential.run_external_cases(&[external("x::y", true)]);
+        assert!(results[0].findings.is_empty(), "{:?}", results[0].findings);
+        let mut differential = Differential::new(vec![named("a", reject()), named("b", reject())]);
+        let results = differential.run_external_cases(&[external("x::y", false)]);
+        assert!(results[0].findings.is_empty());
+    }
+
+    #[test]
+    fn a_verdict_against_the_corpus_is_unexplained_and_replays_by_the_id() {
+        let mut differential = Differential::new(vec![
+            named("a", accept(vec![0, 1, 2])),
+            named("b", reject()),
+        ]);
+        let case = external("x::y", true);
+        let result = differential
+            .run_external_cases(std::slice::from_ref(&case))
+            .remove(0);
+        assert_eq!(
+            kinds(&result),
+            vec![PathKind::Split, PathKind::VsExpectation]
+        );
+        let against = &result.findings[1];
+        assert_eq!(against.explanation, Explanation::Unexplained);
+        assert_eq!(against.targets.len(), 1);
+        assert_eq!(against.targets[0].target, "b");
+        assert!(against.labels.is_empty());
+        assert_eq!(against.replay.profile, "limbo;id=x::y");
+        assert_eq!(against.replay.certs, case.certs);
+        assert_eq!(against.replay.expected, Expectation::Reachable(Vec::new()));
+        let split = &result.findings[0];
+        assert_eq!(
+            split.partition(),
+            vec![("a".to_owned(), 0), ("b".to_owned(), 1)]
+        );
+        assert_eq!(
+            split
+                .targets
+                .iter()
+                .filter(|t| t.explanation.is_some())
+                .count(),
+            1
+        );
+        let unreachable = external("x::z", false);
+        let result = differential.run_external_cases(&[unreachable]).remove(0);
+        assert_eq!(result.findings[1].targets[0].target, "a");
+        assert_eq!(
+            result.findings[1].replay.expected,
+            Expectation::Unreachable(Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_crash_is_a_finding_of_an_external_case_and_a_target_that_lacks_a_feature_is_skipped() {
+        let crash = Outcome::Crash {
+            detail: "signal 11".to_owned(),
+        };
+        let mut differential = Differential::new(vec![named("a", crash), named("b", reject())]);
+        let results = differential.run_external_cases(&[external("x::y", true)]);
+        assert!(kinds(&results[0]).contains(&PathKind::Crash));
+        assert!(kinds(&results[0]).contains(&PathKind::VsExpectation));
+        let mut skipped = Differential::new(vec![mock("lacking", &[], |_| reject())]);
+        let result = skipped
+            .run_external_cases(&[external("x::y", true)])
+            .remove(0);
+        assert!(matches!(result.targets[0].observed, Observed::Skipped(_)));
+        assert!(result.findings.is_empty());
+    }
+
+    #[test]
+    fn external_cases_are_numbered_across_batches_and_counted() {
+        let mut differential = Differential::new(vec![named("a", reject())]);
+        let cases: Vec<ExternalPathCase> = (0..70)
+            .map(|i| external(&format!("x::{i}"), i % 2 == 0))
+            .collect();
+        let mut seen = Vec::new();
+        let report = differential.run_external_cases_observed(&cases, |n, case, result| {
+            assert_eq!(case.id, format!("x::{n}"));
+            seen.push((n, result.findings.len()));
+        });
+        assert_eq!(report.cases, 70);
+        assert_eq!(seen.len(), 70);
+        assert_eq!(seen[69].0, 69);
+        assert_eq!(report.unexplained().map(|(_, g)| g.count).sum::<u64>(), 35);
+    }
+
+    #[test]
+    fn external_causes_are_named_by_the_case_id() {
+        let mut differential = Differential::new(vec![
+            named("a", accept(vec![0, 1, 2])),
+            named("b", reject()),
+        ]);
+        let handshakes: Vec<Handshake> = differential
+            .names()
+            .iter()
+            .map(|n| named(n, reject()).handshake)
+            .collect();
+        let mut matrix = Matrix::new("limbo", 0, &handshakes);
+        let cases = [
+            external("x::agree", true),
+            external("x::disagree", false),
+            external("x::also", false),
+        ];
+        differential.run_external_cases_observed(&cases, |n, case, result| {
+            matrix.add_external(n, case, result);
+        });
+        assert_eq!(matrix.cases, 3);
+        let causes = matrix.causes("");
+        let list: Vec<_> = causes
+            .list
+            .iter()
+            .map(|c| {
+                (
+                    c.cause.target.as_str(),
+                    c.cause.row.as_str(),
+                    c.cause.flag,
+                    c.cases,
+                    c.example,
+                )
+            })
+            .collect();
+        assert_eq!(
+            list,
+            vec![
+                ("a", "x::also", CauseFlag::PathUnexplained, 1, 2),
+                ("a", "x::disagree", CauseFlag::PathUnexplained, 1, 1),
+                ("b", "x::agree", CauseFlag::PathUnexplained, 1, 0),
+            ]
+        );
+        let a = &matrix.external["a"];
+        assert_eq!(
+            (a.path.agree, a.path.disagree, a.path.unexplained),
+            (1, 2, 2)
+        );
+        assert_eq!(a.counts.accept, 3);
+        assert!(matrix.rows.values().all(|row| row.cells.is_empty()));
     }
 
     #[test]

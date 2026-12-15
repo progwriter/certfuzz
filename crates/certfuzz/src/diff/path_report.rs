@@ -9,6 +9,7 @@ use super::differential::Observed;
 use super::path_model::Explanation;
 use super::report::{OpStats, Partition};
 use crate::engine::Choice;
+use crate::io::ExternalPathCase;
 use crate::pki::{ChainContext, Expectation, PathCase};
 use std::collections::BTreeMap;
 
@@ -67,6 +68,28 @@ pub struct PathReplay {
 }
 
 impl PathReplay {
+    /// The replay of an external case: its profile names it (`limbo;id=…`),
+    /// and it has no seed, choices or labels.
+    fn of_external(case: &ExternalPathCase) -> Self {
+        Self {
+            certfuzz_version: crate::VERSION.to_owned(),
+            profile: case.profile(),
+            pool_seed: 0,
+            choices: Vec::new(),
+            certs: case.certs.clone(),
+            leaf: case.leaf,
+            intermediates: case.intermediates.clone(),
+            anchors: case.anchors.clone(),
+            context: case.context.clone(),
+            expected: if case.expect_reachable {
+                Expectation::Reachable(Vec::new())
+            } else {
+                Expectation::Unreachable(Vec::new())
+            },
+            cert_labels: vec![Vec::new(); case.certs.len()],
+        }
+    }
+
     fn of(case: &PathCase) -> Self {
         Self {
             certfuzz_version: case.certfuzz_version.clone(),
@@ -165,6 +188,24 @@ impl PathFinding {
             targets,
             classes,
             replay: PathReplay::of(case),
+        }
+    }
+
+    /// A finding about an external case, which has no labels.
+    pub(super) fn external(
+        case: &ExternalPathCase,
+        kind: PathKind,
+        explanation: Explanation,
+        targets: Vec<PathTargetReport>,
+        classes: Vec<usize>,
+    ) -> Self {
+        Self {
+            kind,
+            explanation,
+            labels: Vec::new(),
+            targets,
+            classes,
+            replay: PathReplay::of_external(case),
         }
     }
 

@@ -89,6 +89,7 @@
 
 mod causes;
 mod differential;
+mod external_needs;
 mod matrix;
 mod normalize;
 mod path;
@@ -102,8 +103,8 @@ mod signing;
 pub use causes::{CAUSES_FORMAT, Cause, CauseCount, CauseFile, CauseFlag, Causes, Classification};
 pub use differential::{CaseResult, Differential, Driver, Observed, Requirement, TargetResult};
 pub use matrix::{
-    CONFORMING, Cell, CellCause, Counts, ExpectView, ExpectedView, FORMAT, Flag, Matrix, MatrixOp,
-    MatrixRow, MatrixTarget, PathCounts, Resolved,
+    CONFORMING, Cell, CellCause, Counts, ExpectView, ExpectedView, ExternalCell, FORMAT, Flag,
+    Matrix, MatrixOp, MatrixRow, MatrixTarget, PathCounts, Resolved,
 };
 pub use path::{exercised_features, path_context, path_requirements};
 pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};
