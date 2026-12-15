@@ -27,10 +27,16 @@ use certfuzz_adapter_webpki::WebpkiAdapter;
 use certfuzz_adapter_x509_cert::X509CertAdapter;
 use certfuzz_adapter_x509_parser::X509ParserAdapter;
 
+mod corpus;
 mod path;
 mod shrink;
 mod triage;
 
+pub use corpus::{
+    Bounds as CorpusBounds, CORPUS_PROFILE, CorpusCounts, CorpusDir, CorpusRun, MAX_ENTRIES,
+    MAX_FILE_BYTES, MAX_TOTAL_BYTES, Skip as CorpusSkip, digest as corpus_digest, export_corpus,
+    read_corpus_dir, read_corpus_dir_within, render_corpus, run_corpus, wants_corpus,
+};
 pub use path::{
     BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, LIMBO_PROFILE, LimboCounts, PathRun,
     PathSource, explanation_text, export_path, is_path_profile, path_source, render_limbo,
@@ -605,13 +611,16 @@ pub struct Options {
     /// The `limbo.json` of the `limbo` profile; `target/limbo/limbo.json`,
     /// which `cargo xtask fetch-limbo` writes, if not given.
     pub limbo: Option<PathBuf>,
+    /// The directory of the `corpus` profile: every file in it is a parse
+    /// input.
+    pub corpus: Option<PathBuf>,
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX] \
+pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
-[--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
+[--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--corpus DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --shrink-calls 10000 --shrink-secs 60
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
@@ -649,6 +658,17 @@ limbo marks as not runnable, a conflicting pair's other side, a validation time 
 unreadable testcase). A target that answers otherwise than the testcase expects is an unexplained divergence, and a cause whose row is the testcase id.
 Limbo cases have no choices and are reported as not shrunk; --replay of an exported one reads the testcase again by id and
 fails if its certificates are not those the replay file recorded (certs_sha256).
+corpus runs the parse operation of the targets over every file directly in DIR (--corpus; --cases, --kind, --seed and
+--violations are refused): each file is an input with no expectation, e.g. AWS-LC's fuzz/cert_corpus. A symlink (never
+followed), a directory, a file over 1 MiB, a file that cannot be opened, is swapped for another between listing and
+opening or grows past the bound, and a name that is not UTF-8 or has a control character are skipped and counted; more
+than 10000 entries or 256 MiB of files is an error. The report counts what each target did and the inputs on which
+targets split (some accept, others reject), by who accepted and who rejected, which never gate; a crash, timeout,
+resource limit or contract violation of a target is a cause with the row corpus:NAME (--causes-out, --suppress; the
+causes file has no key kind, and is meaningful for the directory it was made from). --der-out DIR (not DIR itself or
+inside it) gets NAME.replay for the examples of every split group and of every failed target and flag (ten each),
+holding the path of the file and the sha256 of the bytes that ran; --replay reads it and refuses a file that has
+changed (--corpus does not go with --replay). A corpus run never shrinks.
 Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
 unreadable or refused file, a target or configuration that does not start).";
 
@@ -678,6 +698,7 @@ impl Default for Options {
             shrink_calls: 10_000,
             shrink_secs: 60,
             limbo: None,
+            corpus: None,
         }
     }
 }
@@ -691,23 +712,30 @@ impl Options {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut options = Self::default();
         let mut shrink_limits = false;
+        let mut corpus_unused: Vec<&'static str> = Vec::new();
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
             match flag.as_str() {
                 "--profile" => options.profile = value("--profile")?,
                 "--kind" => {
+                    corpus_unused.push("--kind");
                     let name = value("--kind")?;
                     options.kind = KeyKind::from_config_name(&name)
                         .ok_or_else(|| format!("{name:?} is not a key kind of this build"))?;
                 }
-                "--violations" => options.violations = value("--violations")?,
+                "--violations" => {
+                    corpus_unused.push("--violations");
+                    options.violations = value("--violations")?;
+                }
                 "--seed" => {
+                    corpus_unused.push("--seed");
                     options.seed = value("--seed")?
                         .parse()
                         .map_err(|_| "--seed needs an unsigned integer".to_owned())?;
                 }
                 "--cases" => {
+                    corpus_unused.push("--cases");
                     options.cases = value("--cases")?
                         .parse()
                         .map_err(|_| "--cases needs an unsigned integer".to_owned())?;
@@ -722,6 +750,7 @@ impl Options {
                 }
                 "--suppress" => options.suppress.push(PathBuf::from(value("--suppress")?)),
                 "--limbo" => options.limbo = Some(PathBuf::from(value("--limbo")?)),
+                "--corpus" => options.corpus = Some(PathBuf::from(value("--corpus")?)),
                 "--shrink" => options.shrink = true,
                 "--shrink-calls" => {
                     options.shrink_calls = positive("--shrink-calls", value("--shrink-calls")?)?;
@@ -775,6 +804,28 @@ impl Options {
         }
         if options.shrink && options.replay.is_some() {
             return Err("--shrink does not apply to --replay, which runs one case".to_owned());
+        }
+        if options.corpus.is_some() && options.profile != corpus::CORPUS_PROFILE {
+            return Err("--corpus needs --profile corpus".to_owned());
+        }
+        if options.profile == corpus::CORPUS_PROFILE {
+            if options.shrink {
+                return Err(
+                    "--shrink does not apply to the corpus profile, which never shrinks".to_owned(),
+                );
+            }
+            if let Some(flag) = corpus_unused.first() {
+                return Err(format!("{flag} does not apply to the corpus profile"));
+            }
+            if options.corpus.is_some() && options.replay.is_some() {
+                return Err(
+                    "--corpus and --replay do not go together: a replay names its own file"
+                        .to_owned(),
+                );
+            }
+            if options.corpus.is_none() && options.replay.is_none() {
+                return Err("--profile corpus needs --corpus DIR".to_owned());
+            }
         }
         if shrink_limits && !options.shrink {
             return Err("--shrink-calls and --shrink-secs need --shrink".to_owned());

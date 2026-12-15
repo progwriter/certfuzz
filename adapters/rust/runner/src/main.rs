@@ -7,9 +7,10 @@ use std::time::Instant;
 use certfuzz::diff::{CauseFile, Matrix};
 use certfuzz_rust::{
     MatrixRun, Options, Stats, Triage, USAGE, Unreproduced, describe, differential_for, export,
-    export_path, plan, read_causes, render, render_limbo, render_path, render_path_stats,
-    render_stats, render_triage, render_unreproduced, run_path_live, run_with_matrix, shrink_new,
-    shrink_new_path, triage, wants_path, write_causes, write_matrix, write_shrunk,
+    export_corpus, export_path, plan, read_causes, render, render_corpus, render_limbo,
+    render_path, render_path_stats, render_stats, render_triage, render_unreproduced, run_corpus,
+    run_path_live, run_with_matrix, shrink_new, shrink_new_path, triage, wants_corpus, wants_path,
+    write_causes, write_matrix, write_shrunk,
 };
 
 fn main() -> ExitCode {
@@ -54,6 +55,14 @@ fn main() -> ExitCode {
         }
     };
     let start = Instant::now();
+    match wants_corpus(&options) {
+        Ok(true) => return main_corpus(&options, &suppress, start),
+        Ok(false) => {}
+        Err(message) => {
+            eprintln!("certfuzz-rust: {message}");
+            return ExitCode::from(2);
+        }
+    }
     match wants_path(&options) {
         Ok(true) => return main_path(&options, &suppress, start),
         Ok(false) => {}
@@ -129,6 +138,52 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The corpus run: the parse operation over the files of a directory, with
+/// the corpus report and export.
+fn main_corpus(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitCode {
+    let unreproduced = Unreproduced::default();
+    let stats = Stats::default();
+    let run = match run_corpus(options, &unreproduced, &stats) {
+        Ok(run) => run,
+        Err(message) => {
+            eprintln!("certfuzz-rust: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    if options.stats {
+        eprint!(
+            "{}",
+            render_stats(&stats, start.elapsed(), run.report.inputs)
+        );
+    }
+    let triage = run.matrix.as_ref().map(|m| triage(m, "", suppress));
+    print!(
+        "{}",
+        triage
+            .as_ref()
+            .map_or_else(String::new, |t| render_triage(t, &[]))
+    );
+    print!("{}", render_corpus(&run));
+    print!("{}", render_unreproduced(&unreproduced));
+    if let Err(message) = write_outputs(options, run.matrix.as_ref(), triage.as_ref()) {
+        eprintln!("certfuzz-rust: {message}");
+        return ExitCode::from(2);
+    }
+    if let Some(dir) = &options.der_out {
+        match export_corpus(dir, &run) {
+            Ok(written) => eprintln!(
+                "certfuzz-rust: wrote {written} replay files to {}",
+                dir.display()
+            ),
+            Err(message) => {
+                eprintln!("certfuzz-rust: {message}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    exit_status(triage.as_ref())
 }
 
 /// The path differential: like the parse and verify run, with the path

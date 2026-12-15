@@ -188,6 +188,7 @@ dependencies = [
  "certfuzz-adapter-webpki",
  "certfuzz-adapter-x509-cert",
  "certfuzz-adapter-x509-parser",
+ "libc",
  "rand_core",
  "serde_json",
  "sha2",
