@@ -26,20 +26,21 @@ certfuzz = { path = "../../../crates/certfuzz", default-features = false, featur
     "weak-crypto",
     "driver-subprocess",
     "serde",
+    "limbo",
 ] }
 # Writes the results matrix of `certfuzz::diff` as JSON (`--matrix`). The
 # matrix types serialize with the `serde` feature of certfuzz above; this is
 # the only writer, and a hand-written one would be a JSON encoder to keep
 # right.
 serde_json = "1"
+# The digest of the certificates of a limbo replay file, so that a replay
+# by id can tell that the limbo file has changed (the same crate, version and
+# features as the core crate's own, and already in the lock file).
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 # `SeedableRng`, to seed the generator of the odd-sized RSA keys that the
 # tests of the C shims make.
 rand_core = { version = "0.10", default-features = false }
-# The digest of the parity test (the same crate, version and features as the
-# core crate's own).
-sha2 = { version = "0.11", default-features = false }
-
 [lints]
 workspace = true

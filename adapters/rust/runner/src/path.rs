@@ -1,25 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The path differential of `certfuzz-rust`: chain profiles and the
-//! BetterTLS fixtures through every target, the replay of one path case
-//! from its configuration, the text report and the export.
+//! The path differential of `certfuzz-rust`: chain profiles, the BetterTLS
+//! fixtures and the x509-limbo testcases through every target, the replay of
+//! one path case from its configuration, the text report and the export.
 //!
 //! Owns the reading of a path profile from the options, the replay of a
 //! path case (`chain;…` from its choices, `bettertls;…` from its
-//! configuration alone) and the rendering and export of a `PathReport`.
+//! configuration alone, `limbo;id=…` from the testcase id) and the
+//! rendering and export of a `PathReport`.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use certfuzz::diff::{
     Cause, Explanation, Matrix, MatrixOp, PathCaseResult, PathClass, PathDrift, PathFinding,
     PathGroup, PathGroupKey, PathKind, PathReport, Undetermined,
 };
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
+use certfuzz::io::{ExternalPathCase, LIMBO_PROFILE as LIMBO, Limbo, read_limbo};
 use certfuzz::pki::{
     BETTERTLS, CHAIN, ChainContext, ChainProfile, Expectation, KeyKind, KeyPool, PathCase,
     PeerName, Purpose, bettertls_case_from_config, bettertls_cases,
 };
 use certfuzz_adapter::Op;
+use sha2::{Digest, Sha256};
 
 use crate::{
     Options, PathLive, Stats, Unreproduced, choices_text, cut, differential_for, read_replay,
@@ -34,6 +37,12 @@ pub const BR_CHAIN_PROFILE: &str = "br-chain";
 /// The profile id of the BetterTLS explicit path-building cases.
 pub const BETTERTLS_PROFILE: &str = BETTERTLS;
 
+/// The profile id of the x509-limbo testcases.
+pub const LIMBO_PROFILE: &str = LIMBO;
+/// What follows `limbo;` in the profile that selects testcases by the prefix
+/// of their id, and names one by its id in a replay.
+const LIMBO_ID: &str = "limbo;id=";
+
 /// What a path run generates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathSource {
@@ -41,21 +50,30 @@ pub enum PathSource {
     Profile(ChainProfile),
     /// Every built BetterTLS case, with keys of this kind.
     BetterTls(KeyKind),
+    /// The x509-limbo testcases whose id starts with the prefix.
+    Limbo {
+        /// The prefix of the ids; empty for every testcase.
+        id_prefix: String,
+    },
 }
 
 /// Whether `profile` (the `--profile` value) names a path run: `chain`,
-/// `br-chain`, `bettertls` or a chain configuration (`chain;…`).
+/// `br-chain`, `bettertls`, a chain configuration (`chain;…`), `limbo` or
+/// `limbo;id=PREFIX`.
 #[must_use]
 pub fn is_path_profile(profile: &str) -> bool {
     profile == BR_CHAIN_PROFILE
         || profile == BETTERTLS_PROFILE
         || profile == CHAIN_PROFILE
+        || profile == LIMBO_PROFILE
         || profile.starts_with("chain;")
+        || profile.starts_with(LIMBO_ID)
 }
 
 /// What the options' path profile generates: `chain` and `br-chain` with
 /// the default limits and `--kind` for every entity, `bettertls` with
-/// `--kind`, a chain configuration as it says.
+/// `--kind`, `limbo` with the testcases its id prefix selects, a chain
+/// configuration as it says.
 ///
 /// # Errors
 ///
@@ -66,9 +84,123 @@ pub fn path_source(options: &Options) -> Result<PathSource, String> {
         CHAIN_PROFILE => ChainProfile::new(kinds).map(PathSource::Profile),
         BR_CHAIN_PROFILE => ChainProfile::br(kinds).map(PathSource::Profile),
         BETTERTLS_PROFILE => Ok(PathSource::BetterTls(options.kind)),
+        LIMBO_PROFILE => Ok(PathSource::Limbo {
+            id_prefix: String::new(),
+        }),
+        limbo if limbo.starts_with(LIMBO_ID) => Ok(PathSource::Limbo {
+            id_prefix: limbo[LIMBO_ID.len()..].to_owned(),
+        }),
         config => ChainProfile::from_config(config).map(PathSource::Profile),
     }
     .map_err(|e| e.to_string())
+}
+
+/// The file the limbo testcases are read from: `--limbo`, else the file
+/// `cargo xtask fetch-limbo` writes.
+fn limbo_file(options: &Options) -> PathBuf {
+    options.limbo.clone().unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/limbo/limbo.json")
+    })
+}
+
+/// The limbo testcases whose id starts with `id_prefix`, from the file the
+/// options name.
+fn read_limbo_file(options: &Options, id_prefix: &str) -> Result<Limbo, String> {
+    let path = limbo_file(options);
+    let json = std::fs::read(&path).map_err(|e| {
+        format!(
+            "{}: {e} (`cargo xtask fetch-limbo` downloads it)",
+            path.display()
+        )
+    })?;
+    read_limbo(&json, id_prefix).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The limbo testcase `id`, as an external case.
+///
+/// # Errors
+///
+/// A message when the file cannot be read or has no testcase of this id
+/// that can run.
+pub fn replay_limbo_case(options: &Options, id: &str) -> Result<ExternalPathCase, String> {
+    read_limbo_file(options, id)?
+        .cases
+        .into_iter()
+        .find(|case| case.id == id)
+        .ok_or_else(|| format!("the limbo file has no testcase {id} that can run"))
+}
+
+/// The digest of the certificates of a pool, in order, that a replay file of
+/// a limbo testcase records: SHA-256 over each certificate's length (eight
+/// octets, big-endian) and bytes, in lowercase hexadecimal.
+pub(crate) fn pool_digest(certs: &[Vec<u8>]) -> String {
+    let mut hash = Sha256::new();
+    for cert in certs {
+        hash.update(u64::try_from(cert.len()).unwrap_or(u64::MAX).to_be_bytes());
+        hash.update(cert);
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Checks the digest that the replay file recorded against the
+/// certificates of `case`, which the limbo file gives now: a different file
+/// would otherwise replay another case under the same id. A file without the
+/// digest (one written by hand) is not checked.
+fn check_pool_digest(
+    replay: &Path,
+    recorded: Option<&str>,
+    case: &ExternalPathCase,
+) -> Result<(), String> {
+    match recorded {
+        Some(recorded) if recorded != pool_digest(&case.certs) => Err(format!(
+            "{}: the certificates of testcase {} in the limbo file differ from those the replay was written for: it is another version of the corpus",
+            replay.display(),
+            case.id,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// How many testcases of a limbo run were selected and which were not run,
+/// by reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LimboCounts {
+    /// The testcases the id prefix selected.
+    pub selected: u64,
+    /// The testcases that ran.
+    pub run: u64,
+    /// The testcases that did not, per reason, in the order of the reasons.
+    pub skipped: Vec<(String, u64)>,
+}
+
+impl LimboCounts {
+    fn of(limbo: &Limbo) -> Self {
+        Self {
+            selected: limbo.selected,
+            run: u64::try_from(limbo.cases.len()).unwrap_or(u64::MAX),
+            skipped: limbo.skipped.iter().map(|(s, n)| (s.name(), *n)).collect(),
+        }
+    }
+}
+
+/// One line: the testcases selected and run, and those skipped per reason.
+#[must_use]
+pub fn render_limbo(counts: &LimboCounts) -> String {
+    let skipped: u64 = counts.skipped.iter().map(|(_, n)| n).sum();
+    let reasons: Vec<String> = counts
+        .skipped
+        .iter()
+        .map(|(reason, n)| format!("{reason} {n}"))
+        .collect();
+    let reasons = if reasons.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", reasons.join(", "))
+    };
+    format!(
+        "limbo: {} testcases selected, {} run, {skipped} skipped{reasons}\n",
+        counts.selected, counts.run
+    )
 }
 
 /// The path case that `profile` (a [`PathCase::profile`]), the pool and
@@ -98,7 +230,9 @@ pub fn replay_path_case(
 pub(crate) fn is_path_replay(text: &str) -> bool {
     text.lines()
         .find_map(|line| line.strip_prefix("profile="))
-        .is_some_and(|p| p.starts_with("chain;") || p.starts_with("bettertls;"))
+        .is_some_and(|p| {
+            p.starts_with("chain;") || p.starts_with("bettertls;") || p.starts_with(LIMBO_ID)
+        })
 }
 
 /// Runs the path differential the options describe: the cases of the path
@@ -142,6 +276,8 @@ pub struct PathRun {
     /// The targets, source and key pool of the run, if [`Options::shrink`]
     /// asks for the new causes to be shrunk.
     pub live: Option<PathLive>,
+    /// For a limbo run, how many testcases ran and which were skipped.
+    pub limbo: Option<LimboCounts>,
 }
 
 /// Like [`run_path_with_matrix`], and keeps the targets of the run running
@@ -171,6 +307,27 @@ pub fn run_path_live(
     if let Some(path) = &options.replay {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let file = read_replay(&text)?;
+        if let Some(id) = file.profile.strip_prefix(LIMBO_ID) {
+            let case = replay_limbo_case(options, id)?;
+            check_pool_digest(path, file.certs_sha256.as_deref(), &case)?;
+            warn_version(path, file.certfuzz_version.as_deref(), certfuzz::VERSION);
+            let mut report = PathReport::new(&differential.names());
+            let result = differential
+                .run_external_cases(std::slice::from_ref(&case))
+                .remove(0);
+            report.add(&result);
+            let mut matrix = new_matrix(&file.profile, 0);
+            if let Some(matrix) = &mut matrix {
+                matrix.add_external(0, &case, &result);
+            }
+            return Ok(PathRun {
+                names: differential.names(),
+                report,
+                matrix,
+                live: None,
+                limbo: None,
+            });
+        }
         let pool_seed = file.pool_seed;
         let case = replay_path_case(&file.profile, &KeyPool::new(pool_seed), file.choices)?;
         warn_version(
@@ -190,10 +347,12 @@ pub fn run_path_live(
             report,
             matrix,
             live: None,
+            limbo: None,
         });
     }
     let pool = KeyPool::new(options.seed);
     let source = path_source(options)?;
+    let mut limbo_counts = None;
     let (report, matrix) = match &source {
         PathSource::Profile(profile) => {
             let mut matrix = new_matrix(&profile.config(), options.seed);
@@ -231,6 +390,21 @@ pub fn run_path_live(
             }
             (report, matrix)
         }
+        PathSource::Limbo { id_prefix } => {
+            let limbo = read_limbo_file(options, id_prefix)?;
+            for (id, reason) in &limbo.unreadable {
+                eprintln!("certfuzz-rust: limbo testcase {id} is unreadable: {reason}");
+            }
+            limbo_counts = Some(LimboCounts::of(&limbo));
+            let mut matrix = new_matrix(&options.profile, options.seed);
+            let report =
+                differential.run_external_cases_observed(&limbo.cases, |number, case, result| {
+                    if let Some(matrix) = &mut matrix {
+                        matrix.add_external(number, case, result);
+                    }
+                });
+            (report, matrix)
+        }
     };
     let names = differential.names();
     let live = options.shrink.then(|| PathLive {
@@ -243,6 +417,7 @@ pub fn run_path_live(
         report,
         matrix,
         live,
+        limbo: limbo_counts,
     })
 }
 
@@ -662,12 +837,15 @@ pub fn export_path(dir: &Path, report: &PathReport) -> Result<usize, String> {
         for (_, example) in group.partitions.values() {
             let name = format!("{count:03}");
             let replay = &example.replay;
-            let text = replay_text(
+            let mut text = replay_text(
                 &replay.certfuzz_version,
                 &replay.profile,
                 replay.pool_seed,
                 &replay.choices,
             );
+            if replay.profile.starts_with(LIMBO_ID) {
+                let _ = writeln!(text, "certs_sha256={}", pool_digest(&replay.certs));
+            }
             let mut files = vec![
                 (format!("{name}.replay"), text.into_bytes()),
                 (
@@ -694,16 +872,40 @@ mod tests {
     use certfuzz::pki::bettertls_cases;
 
     #[test]
+    fn the_pool_digest_depends_on_the_order_and_the_boundaries_of_the_certificates() {
+        let a = vec![b"ab".to_vec(), b"c".to_vec()];
+        assert_eq!(pool_digest(&a), pool_digest(&a.clone()));
+        assert_ne!(
+            pool_digest(&a),
+            pool_digest(&[b"a".to_vec(), b"bc".to_vec()])
+        );
+        assert_ne!(
+            pool_digest(&a),
+            pool_digest(&[b"c".to_vec(), b"ab".to_vec()])
+        );
+        assert_eq!(pool_digest(&a).len(), 64);
+    }
+
+    #[test]
     fn path_profiles_are_told_from_the_others() {
         for profile in [
             "chain",
             "br-chain",
             "bettertls",
+            "limbo",
+            "limbo;id=webpki::",
             "chain;depth-max=1;defects-max=0;extras-max=0;kinds=ed25519",
         ] {
             assert!(is_path_profile(profile), "{profile}");
         }
-        for profile in ["rfc5280", "br-leaf", "chains", "bettertls;graph=X"] {
+        for profile in [
+            "rfc5280",
+            "br-leaf",
+            "chains",
+            "bettertls;graph=X",
+            "limbos",
+            "limbo;kind=x",
+        ] {
             assert!(!is_path_profile(profile), "{profile}");
         }
     }
@@ -747,6 +949,48 @@ mod tests {
         );
         // The Baseline Requirements allow no Ed25519 key.
         assert!(path_source(&options("br-chain")).is_err());
+    }
+
+    #[test]
+    fn the_limbo_profile_selects_testcases_by_the_prefix_of_their_id() {
+        let source = |profile: &str| {
+            path_source(&Options {
+                profile: profile.to_owned(),
+                ..Options::default()
+            })
+        };
+        let limbo = |id_prefix: &str| {
+            Ok(PathSource::Limbo {
+                id_prefix: id_prefix.to_owned(),
+            })
+        };
+        assert_eq!(source("limbo"), limbo(""));
+        assert_eq!(source("limbo;id="), limbo(""));
+        assert_eq!(source("limbo;id=webpki::eku::"), limbo("webpki::eku::"));
+        assert!(is_path_replay("profile=limbo;id=a::b\npool_seed=0\n"));
+        assert!(!is_path_replay("profile=rfc5280\npool_seed=0\n"));
+    }
+
+    #[test]
+    fn the_limbo_counts_say_what_was_skipped_and_why() {
+        let counts = LimboCounts {
+            selected: 9,
+            run: 5,
+            skipped: vec![("crl".to_owned(), 1), ("feature pedantic-x".to_owned(), 3)],
+        };
+        assert_eq!(
+            render_limbo(&counts),
+            "limbo: 9 testcases selected, 5 run, 4 skipped: crl 1, feature pedantic-x 3\n"
+        );
+        let none = LimboCounts {
+            selected: 2,
+            run: 2,
+            skipped: Vec::new(),
+        };
+        assert_eq!(
+            render_limbo(&none),
+            "limbo: 2 testcases selected, 2 run, 0 skipped\n"
+        );
     }
 
     /// A chain is made again from its configuration and choices, a

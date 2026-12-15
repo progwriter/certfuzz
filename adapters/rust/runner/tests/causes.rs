@@ -400,6 +400,29 @@ fn rejected_chains(
                 matrix.add_path(u64::try_from(n).unwrap(), case, &result);
             }
         }
+        certfuzz_rust::PathSource::Limbo { .. } => {
+            let cases: Vec<_> = (0..3)
+                .map(|n| certfuzz::io::ExternalPathCase {
+                    source: "limbo",
+                    id: format!("x::{n}"),
+                    certs: vec![vec![1], vec![2]],
+                    leaf: 0,
+                    intermediates: vec![],
+                    anchors: vec![1],
+                    context: certfuzz::pki::ChainContext {
+                        time: 0,
+                        purpose: None,
+                        peer_name: None,
+                        max_depth: None,
+                        policy: None,
+                    },
+                    expect_reachable: true,
+                })
+                .collect();
+            differential.run_external_cases_observed(&cases, |n, case, result| {
+                matrix.add_external(n, case, result);
+            });
+        }
     }
     let causes = matrix.causes("ed25519").list;
     let live = certfuzz_rust::PathLive {
@@ -509,6 +532,28 @@ fn a_bettertls_fixture_is_never_shrunk_and_its_target_is_not_asked_again() {
     let _ = std::fs::remove_dir_all(&dir);
     certfuzz_rust::write_shrunk(&dir, &mut shrunk).expect("writes");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
+fn a_limbo_testcase_is_never_shrunk_and_its_cause_is_named_by_its_id() {
+    let source = certfuzz_rust::PathSource::Limbo {
+        id_prefix: String::new(),
+    };
+    let (mut live, causes, asked) = rejected_chains(source);
+    let rows: Vec<&str> = causes.iter().map(|c| c.cause.row.as_str()).collect();
+    assert_eq!(rows, ["x::0", "x::1", "x::2"]);
+    let before = asked.get();
+    let unreproduced = certfuzz_rust::Unreproduced::default();
+    let shrunk = certfuzz_rust::shrink_new_path(&mut live, &unreproduced, 0, &causes, 2_000, 600);
+    assert_eq!(shrunk.len(), 3);
+    for item in &shrunk {
+        let message = item.shrink.as_ref().expect_err("not shrunk");
+        assert!(
+            message.contains("limbo testcases have no choices"),
+            "{message}"
+        );
+    }
+    assert_eq!(asked.get(), before);
 }
 
 const SHRINK: [&str; 8] = [

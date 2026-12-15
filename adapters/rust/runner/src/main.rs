@@ -7,8 +7,8 @@ use std::time::Instant;
 use certfuzz::diff::{CauseFile, Matrix};
 use certfuzz_rust::{
     MatrixRun, Options, Stats, Triage, USAGE, Unreproduced, describe, differential_for, export,
-    export_path, plan, read_causes, render, render_path, render_path_stats, render_stats,
-    render_triage, render_unreproduced, run_path_live, run_with_matrix, shrink_new,
+    export_path, plan, read_causes, render, render_limbo, render_path, render_path_stats,
+    render_stats, render_triage, render_unreproduced, run_path_live, run_with_matrix, shrink_new,
     shrink_new_path, triage, wants_path, write_causes, write_matrix, write_shrunk,
 };
 
@@ -136,8 +136,8 @@ fn main() -> ExitCode {
 fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitCode {
     let unreproduced = Unreproduced::default();
     let stats = Stats::default();
-    let (report, matrix, live) = match run_path_live(options, &unreproduced, &stats) {
-        Ok(run) => (run.report, run.matrix, run.live),
+    let (report, matrix, live, limbo) = match run_path_live(options, &unreproduced, &stats) {
+        Ok(run) => (run.report, run.matrix, run.live, run.limbo),
         Err(message) => {
             eprintln!("certfuzz-rust: {message}");
             return ExitCode::from(2);
@@ -176,6 +176,9 @@ fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitC
             .as_ref()
             .map_or_else(String::new, |t| render_triage(t, &shrunk))
     );
+    if let Some(limbo) = &limbo {
+        print!("{}", render_limbo(limbo));
+    }
     print!("{}", render_path(options, &report, options.show_choices));
     print!("{}", render_unreproduced(&unreproduced));
     if let Err(message) = write_outputs(options, matrix.as_ref(), triage.as_ref()) {

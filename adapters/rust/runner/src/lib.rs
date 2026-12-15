@@ -32,9 +32,10 @@ mod shrink;
 mod triage;
 
 pub use path::{
-    BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, PathRun, PathSource, explanation_text,
-    export_path, is_path_profile, path_source, render_path, render_path_stats, replay_path_case,
-    run_path, run_path_live, run_path_with_matrix,
+    BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, LIMBO_PROFILE, LimboCounts, PathRun,
+    PathSource, explanation_text, export_path, is_path_profile, path_source, render_limbo,
+    render_path, render_path_stats, replay_limbo_case, replay_path_case, run_path, run_path_live,
+    run_path_with_matrix,
 };
 pub use shrink::{Live, PathLive, Shrunk, ShrunkCause, shrink_new, shrink_new_path, write_shrunk};
 pub use triage::{Triage, read_causes, render_triage, triage, write_causes};
@@ -539,8 +540,8 @@ pub struct Options {
     /// The profile id: `rfc5280`, `br-leaf`, `br-intermediate` or `br-root`
     /// for the parse and verify differential, which `rfc5280` takes with
     /// `;policy-critical=off` after it; `chain`, `br-chain`,
-    /// `bettertls` or a chain configuration (`chain;…`) for the path
-    /// differential ([`is_path_profile`]).
+    /// `bettertls`, a chain configuration (`chain;…`), `limbo` or
+    /// `limbo;id=PREFIX` for the path differential ([`is_path_profile`]).
     pub profile: String,
     /// The kind of the subject's and the issuer's keys.
     pub kind: KeyKind,
@@ -601,13 +602,16 @@ pub struct Options {
     pub shrink_calls: u64,
     /// Most seconds of wall-clock time for one cause's shrink.
     pub shrink_secs: u64,
+    /// The `limbo.json` of the `limbo` profile; `target/limbo/limbo.json`,
+    /// which `cargo xtask fetch-limbo` writes, if not given.
+    pub limbo: Option<PathBuf>,
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...] \
+pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
-[--request-timeout SECS] [--memory-mib MIB] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
+[--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --shrink-calls 10000 --shrink-secs 60
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
@@ -637,6 +641,13 @@ it is expected, not a split (PolicyExtensions).
 chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
 is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits, and
 a trailing ;violations-max=V puts up to V single-certificate violations on the chain's certificates.
+limbo runs the x509-limbo testcases of FILE (--limbo, default target/limbo/limbo.json, which `cargo xtask fetch-limbo`
+downloads) through the path targets, those that can be asked (--cases and --kind are not used); limbo;id=PREFIX runs
+those whose id starts with PREFIX. The report says how many testcases were skipped for each reason (CRLs, client
+validation, a key usage or signature algorithm list, an extended key usage that is not one purpose, a feature
+limbo marks as not runnable, a conflicting pair's other side, an unreadable testcase). A target that
+answers otherwise than the testcase expects is an unexplained divergence, and a cause whose row is the testcase id.
+Limbo cases have no choices and are reported as not shrunk; --replay of an exported one reads the testcase again by id.
 Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
 unreadable or refused file, a target or configuration that does not start).";
 
@@ -665,6 +676,7 @@ impl Default for Options {
             shrink: false,
             shrink_calls: 10_000,
             shrink_secs: 60,
+            limbo: None,
         }
     }
 }
@@ -708,6 +720,7 @@ impl Options {
                     options.causes_out = Some(PathBuf::from(value("--causes-out")?));
                 }
                 "--suppress" => options.suppress.push(PathBuf::from(value("--suppress")?)),
+                "--limbo" => options.limbo = Some(PathBuf::from(value("--limbo")?)),
                 "--shrink" => options.shrink = true,
                 "--shrink-calls" => {
                     options.shrink_calls = positive("--shrink-calls", value("--shrink-calls")?)?;
@@ -989,10 +1002,15 @@ pub(crate) struct ReplayFile {
     pub(crate) profile: String,
     pub(crate) pool_seed: u64,
     pub(crate) choices: Vec<Choice>,
+    /// The digest of the certificates of the pool, which the replay of a
+    /// limbo testcase writes (see `path::pool_digest`); a hand-written
+    /// file has none.
+    pub(crate) certs_sha256: Option<String>,
 }
 
 /// Reads a replay file: the lines `certfuzz_version=` (optional),
-/// `profile=`, `pool_seed=` and `choices=`.
+/// `profile=`, `pool_seed=` and `choices=`, and for a limbo testcase
+/// `certs_sha256=` (optional).
 pub(crate) fn read_replay(text: &str) -> Result<ReplayFile, String> {
     let find = |name: &str| {
         text.lines()
@@ -1008,6 +1026,7 @@ pub(crate) fn read_replay(text: &str) -> Result<ReplayFile, String> {
         profile: field("profile")?.to_owned(),
         pool_seed,
         choices: parse_choices(field("choices")?)?,
+        certs_sha256: find("certs_sha256").map(str::to_owned),
     })
 }
 

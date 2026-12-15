@@ -40,7 +40,8 @@ pub struct PathLive {
     /// The targets of the run.
     pub differential: Differential<Box<dyn Driver>>,
     /// What the run generated: a chain profile, whose cases have choices to
-    /// shrink, or the BetterTLS fixtures, which have none.
+    /// shrink, or the BetterTLS fixtures or limbo testcases, which have
+    /// none.
     pub source: PathSource,
     /// The key pool of the run.
     pub pool: KeyPool,
@@ -165,8 +166,8 @@ pub fn shrink_new(
 
 /// [`shrink_new`] for the causes of a path run. A chain profile's causes
 /// are shrunk on the target of each cause alone ([`shrink_path_or_reuse`]);
-/// a BetterTLS fixture has no choices, so its causes are listed as not
-/// shrunk.
+/// a BetterTLS fixture or a limbo testcase has no choices, so its causes
+/// are listed as not shrunk.
 pub fn shrink_new_path(
     live: &mut PathLive,
     unreproduced: &Unreproduced,
@@ -175,12 +176,17 @@ pub fn shrink_new_path(
     calls: u64,
     secs: u64,
 ) -> Vec<ShrunkCause> {
-    if matches!(live.source, PathSource::BetterTls(_)) {
+    let no_choices = match live.source {
+        PathSource::BetterTls(_) => Some("BetterTLS fixtures have no choices"),
+        PathSource::Limbo { .. } => Some("limbo testcases have no choices"),
+        PathSource::Profile(_) => None,
+    };
+    if let Some(reason) = no_choices {
         return new
             .iter()
             .map(|count| ShrunkCause {
                 count: count.clone(),
-                shrink: Err("BetterTLS fixtures have no choices".to_owned()),
+                shrink: Err(reason.to_owned()),
                 answers: Vec::new(),
                 panics: Vec::new(),
                 files: None,
