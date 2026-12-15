@@ -197,3 +197,39 @@ replay file, `profile=limbo;id=<id>`, which `--replay` reads again by exact id f
 certificates. The replay file records the SHA-256 of the pool's certificates (`certs_sha256=`, over each one's length
 and bytes, in order), and `--replay` fails when the limbo file's testcase has other certificates; the `NNN.K.der` files
 are for reading only.
+
+### corpus
+
+`--profile corpus --corpus DIR` runs the parse operation of the targets over every file directly in `DIR`: a corpus of
+inputs that have no expectation, such as AWS-LC's `fuzz/cert_corpus` (336 files, in `target/c/src/aws-lc-5.15.0/` after
+`cargo xtask fetch-c-libs`). `--cases`, `--kind`, `--seed` and `--violations` are refused, `--corpus` does not go with
+`--replay`, and a run never shrinks (`--shrink` is refused). Only the targets that declare the parse operation take
+part. The directory is read under bounds: a symlink is never followed (it is looked at, then opened with `O_NOFOLLOW`
+and `O_NONBLOCK` where the platform has them, so a corpus cannot make a run read outside its directory), a subdirectory
+is not entered, and the entries that are not inputs are skipped and counted in the first line of the report: a symlink,
+a directory or special file (`not-a-file`), a file over 1 MiB (`too-large`, also one that grew past it while it was
+read), a file that cannot be opened or read, or that is another file (device and inode) when opened than when looked at
+(`unreadable`; a file rewritten in place is not detected, but the bytes read are the ones that run and that the replay
+digest covers) and a name that is not UTF-8 or has a control character (`unusable-name`). More than 10000 entries or
+more than 256 MiB of files is an error. An input is a `certfuzz::io::ParseInput`: its name is the file name.
+
+The report counts per target what it did (accepted, rejected, excused, failed, other) and the inputs on which targets
+split, some accepting and others rejecting, by who accepted and who rejected and with the first ten names of each group,
+then by pair of targets (accepting / rejecting). A split is reported and never gates: nothing says which side is right,
+and a target that rejects a critical policy extension it does not process is excused, as for a generated case. A crash,
+timeout, resource kill or contract violation of a target is a gated cause (`{target, parse, corpus:<file name>, crash}`,
+and `timeout`, `resource`, `violation`; the `corpus:` prefix keeps a file name from being taken for a violation row or a
+limbo testcase id), which `--causes-out` writes and `--suppress` reads. The causes file of a corpus run has the profile
+`corpus` and an empty key kind, so a file of a generated run suppresses nothing of it and its causes are never `gone`
+for it; it is meaningful only for the directory it was made from, since its rows are file names. Field differences
+between targets that all accepted an input are not compared. The only operation that takes a corpus is parse: the SPKI
+corpus (`spki_corpus`) would be the issuer key of a verification, which needs a certificate that the key signed, so no
+verification of an input without one tells anything but a crash, and it is not run.
+
+`--der-out DIR` writes `NAME.replay` for the examples of every split group (the first ten of each) and of every failed
+target and flag (the first ten of each): `profile=corpus`, the path of the file (made absolute) and the SHA-256 of the
+bytes that ran (`corpus_file=`, `corpus_sha256=`). `DIR` may not be the corpus directory or inside it, since a later run
+would read the replay files as inputs, and a path that is not UTF-8 or has a control character is refused. `--replay`
+reads the file again and runs it as a corpus of that one file. A replay is refused when the file is not a regular file
+(a symlink included), is over the size bound, has another digest than the replay recorded, or when the replay has no
+digest.

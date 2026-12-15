@@ -98,6 +98,8 @@ $R --replay OUT/007.replay                                                     #
 - `--profile`: `rfc5280`, `br-leaf`, `br-intermediate`, `br-root` (parse and verify); `chain`, `br-chain`,
   `bettertls`, `limbo` (after `cargo xtask fetch-limbo`; `limbo;id=PREFIX` selects testcases by id), or a chain
   configuration such as `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256` (path).
+  `corpus` with `--corpus DIR` runs the parse operation over every file of a directory, as inputs with no expectation
+  (for example `target/c/src/aws-lc-5.15.0/fuzz/cert_corpus`); splits are reported, never gated.
 - `rfc5280;policy-critical=off` as the profile: no critical certificatePolicies, policyMappings, policyConstraints or
   inhibitAnyPolicy in conforming certificates, so a target without policy processing (webpki) judges every other
   violation; see [how it works](docs/how-it-works.md#targets-that-do-not-process-policies).

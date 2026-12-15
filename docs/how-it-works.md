@@ -205,6 +205,15 @@ algorithm list, an extended key usage that is not one purpose, features it does 
 pair, a validation time with a fraction of a second, an unreadable testcase); see the [runner's
 README](../adapters/rust/README.md#limbo).
 
+An input of a corpus of files (`ParseInput`: a name and bytes, no expectation; AWS-LC's `cert_corpus` is one) goes
+through the parse operation only: `Differential::run_parse_inputs` asks every target that declares it, with no
+verification and no field comparison, and `CorpusReport` counts what each target did and the inputs on which targets
+split, by who accepted and who rejected, and by pair. A split never gates. `Matrix::add_parse_input` counts per target
+(`corpus` in the JSON) and keeps a crash, timeout, resource or violation flag under the row `corpus:<file name>`, so
+that the cause is `{target, parse, corpus:<file name>, crash}`. The runner reads the directory under bounds, never
+follows a symlink and replays an input by path and SHA-256; see the [runner's
+README](../adapters/rust/README.md#corpus).
+
 With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --matrix FILE` writes: `format` (1),
 `certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
 `level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`,
