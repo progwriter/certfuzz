@@ -19,7 +19,7 @@ const MODULE_RULES: &[(&str, &[&str])] = &[
     ("engine", &[]),
     ("pki", &["asn1", "engine"]),
     ("driver", &[ADAPTER_CRATE]),
-    ("io", &["pki", "engine"]),
+    ("io", &["asn1", "pki", "engine"]),
     ("diff", &["asn1", "engine", "pki", "io", ADAPTER_CRATE]),
     (
         "cli",
@@ -496,11 +496,19 @@ mod tests {
 
     #[test]
     fn grouped_use_is_scanned() {
-        let src = "use crate::{\n    asn1::X,\n    diff::Y,\n};\n";
+        let src = "use crate::{\n    driver::X,\n    diff::Y,\n};\n";
         let v = check_source("io.rs", &["io"], src);
         assert_eq!(v.len(), 2);
-        assert!(v.iter().any(|v| v.message.contains("`asn1`")));
+        assert!(v.iter().any(|v| v.message.contains("`driver`")));
         assert!(v.iter().any(|v| v.message.contains("`diff`")));
+    }
+
+    #[test]
+    fn io_may_use_asn1_to_read_a_time_but_not_the_oracle_layers() {
+        let allowed = "use crate::asn1::parse;\nuse crate::pki::Time;\n";
+        assert!(check_source("io.rs", &["io"], allowed).is_empty());
+        let oracle = "use crate::diff::Differential;\n";
+        assert_eq!(check_source("io.rs", &["io"], oracle).len(), 1);
     }
 
     #[test]

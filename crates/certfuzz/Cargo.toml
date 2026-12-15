@@ -64,6 +64,10 @@ dsa = ["dep:dsa"]
 # certfuzz reads as JSON. Off by default: the library has no other use of
 # serde.
 serde = ["dep:serde"]
+# `io::limbo`: the reader of the x509-limbo corpus (JSON that holds PEM
+# certificates), which `cargo xtask fetch-limbo` downloads. Off by default:
+# nothing else reads JSON or PEM.
+limbo = ["serde", "dep:serde_json", "dep:pem-rfc7468", "dep:time"]
 
 [[bin]]
 name = "certfuzz"
@@ -119,6 +123,18 @@ dsa = { version = "0.7", default-features = false, features = ["hazmat"], option
 sha2 = { version = "0.11", default-features = false }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "std"], optional = true }
+# The same crate and version as the runner's and xtask's: the limbo corpus is
+# JSON.
+serde_json = { version = "1", optional = true }
+# RFC 7468 PEM, by the RustCrypto project (Apache-2.0 OR MIT, one dependency,
+# base64ct, which the signer crates already pull in). The limbo corpus holds
+# every certificate as PEM; this decodes only, certfuzz writes no PEM.
+pem-rfc7468 = { version = "1", default-features = false, features = ["alloc"], optional = true }
+# RFC 3339 parsing of `validation_time` (Apache-2.0 OR MIT), with only the
+# `parsing` feature: no macros, no formatting, no std clock. Its dependencies
+# are time-core, num-conv, deranged and powerfmt, all of the same authors or
+# of the `time` project.
+time = { version = "0.3", default-features = false, features = ["parsing"], optional = true }
 
 # `process` is the only memory limit there is; elsewhere
 # `MemoryLimit::AddressSpace` is refused. Only the "process" feature (prlimit) and std are enabled.
