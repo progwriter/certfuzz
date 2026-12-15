@@ -273,7 +273,7 @@ impl Matrix {
             if let Some(flag) = flag {
                 let tally = self
                     .external_causes
-                    .entry((target.target.clone(), case.id.clone(), flag))
+                    .entry((target.target.clone(), MatrixOp::Path, case.id.clone(), flag))
                     .or_insert(CellCause {
                         cases: 0,
                         example: number,

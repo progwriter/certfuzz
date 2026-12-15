@@ -12,7 +12,8 @@
 //! The gated flags are the ones that mean a target or the table is wrong:
 //! `accepts-must-reject`, `rejects-benign`, `path-expectation-conflict`,
 //! `path-unexplained` (a path cell with an unexplained divergence),
-//! `model-mismatch`, `crash`, `timeout`, `resource` and `violation`. A
+//! `model-mismatch`, `crash`, `timeout`, `resource` and `violation` (the
+//! last four are the only flags of a parse corpus, by input name). A
 //! `split` is implementation-defined behaviour on an `Either` row, and the
 //! path divergences that a model explains or flags are known by
 //! construction; both are counted ([`Causes::split_cells`],
@@ -209,8 +210,9 @@ pub struct Classification {
 impl Matrix {
     /// The causes of the run, which drew its cases with the key kind `kind`:
     /// every cell that raised a gated flag, once per flag, and every
-    /// external case a target answered against the corpus or failed on,
-    /// with the id of the case as the row.
+    /// external case a target answered against the corpus or failed on and
+    /// every parse input a target failed on, with the id of the case, or
+    /// `corpus:` and the name of the input, as the row.
     #[must_use]
     pub fn causes(&self, kind: &str) -> Causes {
         let mut list: BTreeMap<Cause, CauseCount> = BTreeMap::new();
@@ -238,10 +240,10 @@ impl Matrix {
                 }
             }
         }
-        for ((target, id, flag), tally) in &self.external_causes {
+        for ((target, op, id, flag), tally) in &self.external_causes {
             let cause = Cause {
                 target: target.clone(),
-                op: MatrixOp::Path,
+                op: *op,
                 row: id.clone(),
                 flag: *flag,
             };

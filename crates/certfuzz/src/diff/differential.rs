@@ -457,7 +457,7 @@ fn parsed(observed: &Observed) -> Option<&FieldView> {
 /// Whether `observed` is a reject that a case with a critical policy
 /// extension (`critical_policy`) explains in a target that does not
 /// (`processes` is false) declare [`Feature::PolicyExtensions`].
-fn excused(critical_policy: bool, processes: bool, observed: &Observed) -> bool {
+pub(super) fn excused(critical_policy: bool, processes: bool, observed: &Observed) -> bool {
     critical_policy
         && !processes
         && matches!(

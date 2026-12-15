@@ -56,8 +56,10 @@ use crate::pki::{
 };
 use certfuzz_adapter::{Feature, Handshake, Op, Outcome, RejectClass, Verdict};
 
+mod corpus;
 mod path;
 
+pub use corpus::CorpusCell;
 pub use path::PathCounts;
 
 /// The version of the JSON layout; raised on any incompatible change.
@@ -353,9 +355,17 @@ pub struct Matrix {
         serde(serialize_with = "values", skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub external: BTreeMap<String, ExternalCell>,
-    /// The gated flags of the external cases, by target, case id and flag.
+    /// What every target did with the inputs of a parse corpus, by target
+    /// name; empty unless [`Matrix::add_parse_input`] was called.
+    #[cfg_attr(
+        feature = "serde",
+        serde(serialize_with = "values", skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub corpus: BTreeMap<String, CorpusCell>,
+    /// The gated flags of the external cases and corpus inputs, by target,
+    /// operation, case id and flag.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub(crate) external_causes: BTreeMap<(String, String, CauseFlag), CellCause>,
+    pub(crate) external_causes: BTreeMap<(String, MatrixOp, String, CauseFlag), CellCause>,
     #[cfg_attr(feature = "serde", serde(skip))]
     features: BTreeMap<String, BTreeSet<Feature>>,
     /// The path findings of the cases that a model explains or flags, once
@@ -579,6 +589,7 @@ impl Matrix {
             targets,
             rows,
             external: BTreeMap::new(),
+            corpus: BTreeMap::new(),
             external_causes: BTreeMap::new(),
             features,
             grouped: BTreeMap::new(),

@@ -88,6 +88,7 @@
 //! `pki`, `asn1` and `io`.
 
 mod causes;
+mod corpus;
 mod differential;
 mod external_needs;
 mod matrix;
@@ -101,10 +102,11 @@ mod shrink;
 mod signing;
 
 pub use causes::{CAUSES_FORMAT, Cause, CauseCount, CauseFile, CauseFlag, Causes, Classification};
+pub use corpus::{CorpusReport, Examples, InputResult, InputTally, InputTarget, SplitKey};
 pub use differential::{CaseResult, Differential, Driver, Observed, Requirement, TargetResult};
 pub use matrix::{
-    CONFORMING, Cell, CellCause, Counts, ExpectView, ExpectedView, ExternalCell, FORMAT, Flag,
-    Matrix, MatrixOp, MatrixRow, MatrixTarget, PathCounts, Resolved,
+    CONFORMING, Cell, CellCause, CorpusCell, Counts, ExpectView, ExpectedView, ExternalCell,
+    FORMAT, Flag, Matrix, MatrixOp, MatrixRow, MatrixTarget, PathCounts, Resolved,
 };
 pub use path::{exercised_features, path_context, path_requirements};
 pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};

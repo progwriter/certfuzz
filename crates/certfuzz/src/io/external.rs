@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The path case of an external corpus.
+//! The cases of an external corpus.
 //!
-//! Owns what a path case is when no graph made it: certificates, a context
-//! and a verdict that a corpus states. It must not contain a reader of any
+//! Owns what a path case is when no graph made it (certificates, a context
+//! and a verdict that a corpus states) and what a parse input is (bytes a
+//! corpus holds, with no verdict). It must not contain a reader of any
 //! corpus or a target call.
 
 use crate::pki::ChainContext;
@@ -43,4 +44,15 @@ impl ExternalPathCase {
     pub fn profile(&self) -> String {
         format!("{};id={}", self.source, self.id)
     }
+}
+
+/// One parse input of a corpus of files: bytes that may or may not be a
+/// certificate, with no expectation of what a parser does with them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseInput {
+    /// The name the corpus gives the input (a file name); it is the row of a
+    /// cause about the input.
+    pub name: String,
+    /// The bytes handed to the parse operation.
+    pub der: Vec<u8>,
 }
