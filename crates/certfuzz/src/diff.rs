@@ -106,7 +106,7 @@ pub use corpus::{CorpusReport, Examples, InputResult, InputTally, InputTarget, S
 pub use differential::{CaseResult, Differential, Driver, Observed, Requirement, TargetResult};
 pub use matrix::{
     CONFORMING, Cell, CellCause, CorpusCell, Counts, ExpectView, ExpectedView, ExternalCell,
-    FORMAT, Flag, Matrix, MatrixOp, MatrixRow, MatrixTarget, PathCounts, Resolved,
+    FORMAT, Flag, Matrix, MatrixOp, MatrixRow, MatrixTarget, PathCounts, Resolved, feature_name,
 };
 pub use path::{exercised_features, path_context, path_requirements};
 pub use path_model::{Explanation, PathClass, TargetModel, Undetermined};

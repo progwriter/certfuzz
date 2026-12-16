@@ -221,7 +221,7 @@ fn the_binary_writes_the_matrix_of_a_path_profile() {
     let path = out("matrix-path-bin.json");
     let _ = std::fs::remove_file(&path);
     let output = Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
-        .args(["--profile", "chain", "--cases", "10", "--matrix"])
+        .args(["run", "--profile", "chain", "--cases", "10", "--matrix"])
         .arg(&path)
         .output()
         .expect("runs");

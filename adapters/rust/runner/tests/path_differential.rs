@@ -407,6 +407,7 @@ fn exported_examples_replay_to_the_same_finding() {
 fn the_runner_runs_a_chain_profile() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
         .args([
+            "run",
             "--profile",
             "chain",
             "--cases",

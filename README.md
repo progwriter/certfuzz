@@ -34,7 +34,7 @@ cargo test --workspace --all-features
 
 # Parse and verify differential over the Rust adapters
 cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
-    --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000
+    run --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000
 
 # Add the C and JVM targets (network access once; cmake, ninja, perl, make, a C compiler, JDK 21)
 cargo xtask fetch-c-libs && cargo xtask build-c-adapters
@@ -42,7 +42,7 @@ cargo xtask fetch-java-libs && cargo xtask build-java-adapters
 
 # Path validation differential over every target that supports it
 cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
-    --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
+    run --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
 
 # Keep the causes of a run, then report only what is new in a later one:
 # exit status 1 if a cause is new, 0 if not, 2 on any error

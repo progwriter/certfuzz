@@ -178,8 +178,8 @@ C and JVM targets run as worker processes instead; see [adapters/c](../adapters/
 
 ```
 R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --"
-$R --profile rfc5280 --kind ecdsa-p256 --violations random --seed 1 --cases 1000 --der-out OUT
-$R --replay OUT/003.replay
+$R run --profile rfc5280 --kind ecdsa-p256 --violations random --seed 1 --cases 1000 --der-out OUT
+$R replay OUT/003.replay
 ```
 
 [DEVELOPMENT.md](../DEVELOPMENT.md) covers building the C and JVM targets and the runner's options.

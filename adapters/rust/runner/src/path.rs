@@ -25,8 +25,8 @@ use certfuzz_adapter::Op;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Options, PathLive, Stats, Unreproduced, choices_text, cut, differential_for, read_replay,
-    replay_text, warn_version,
+    Options, PathLive, RunMeta, Stats, Unreproduced, choices_text, cut, differential_for,
+    read_replay, replay_text, warn_version,
 };
 
 /// The profile id of the minimal chains with the default limits.
@@ -267,6 +267,8 @@ pub fn run_path_with_matrix(
 
 /// What [`run_path_live`] returns.
 pub struct PathRun {
+    /// The targets, profile and seed.
+    pub meta: RunMeta,
     /// The target names.
     pub names: Vec<String>,
     /// The report.
@@ -321,6 +323,11 @@ pub fn run_path_live(
                 matrix.add_external(0, &case, &result);
             }
             return Ok(PathRun {
+                meta: RunMeta {
+                    handshakes: differential.handshakes(),
+                    profile: file.profile.clone(),
+                    seed: 0,
+                },
                 names: differential.names(),
                 report,
                 matrix,
@@ -343,6 +350,11 @@ pub fn run_path_live(
             matrix.add_path(0, &case, &result);
         }
         return Ok(PathRun {
+            meta: RunMeta {
+                handshakes: differential.handshakes(),
+                profile: case.profile.clone(),
+                seed: pool_seed,
+            },
             names: differential.names(),
             report,
             matrix,
@@ -407,12 +419,18 @@ pub fn run_path_live(
         }
     };
     let names = differential.names();
+    let meta = RunMeta {
+        handshakes: differential.handshakes(),
+        profile: options.profile.clone(),
+        seed: options.seed,
+    };
     let live = options.shrink.then(|| PathLive {
         differential,
         source,
         pool,
     });
     Ok(PathRun {
+        meta,
         names,
         report,
         matrix,
@@ -421,7 +439,7 @@ pub fn run_path_live(
     })
 }
 
-fn kind_text(kind: &PathKind) -> String {
+pub(crate) fn kind_text(kind: &PathKind) -> String {
     match kind {
         PathKind::Split => "split path".to_owned(),
         PathKind::VsExpectation => "path vs expectation".to_owned(),
@@ -483,7 +501,7 @@ pub fn explanation_text(explanation: &Explanation) -> String {
     }
 }
 
-fn expected_text(expected: &Expectation) -> String {
+pub(crate) fn expected_text(expected: &Expectation) -> String {
     match expected {
         Expectation::Reachable(path) => format!("reachable {}", indices(path)),
         Expectation::Unreachable(labels) => {
@@ -563,14 +581,14 @@ fn describe_group(out: &mut String, key: &PathGroupKey, group: &PathGroup, full:
 
 /// The text report of a path run.
 #[must_use]
-pub fn render_path(options: &Options, report: &PathReport, full: bool) -> String {
+pub fn render_path(options: &Options, meta: &RunMeta, report: &PathReport, full: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "path profile {} kind {} seed {}: {} cases ({} not generated)",
-        options.profile,
-        options.kind.config_name(),
-        options.seed,
+        "path profile {}{} seed {}: {} cases ({} not generated)",
+        meta.profile,
+        crate::run_kind(options, meta).map_or(String::new(), |kind| format!(" kind {kind}")),
+        meta.seed,
         report.cases,
         report.ungenerated
     );
@@ -821,7 +839,7 @@ pub(crate) fn shrunk_sidecar(
 }
 
 /// Writes, for the example of every partition of every group of `report`,
-/// a replay file (`NNN.replay`, which `--replay` reads), every certificate
+/// a replay file (`NNN.replay`, which `replay` reads), every certificate
 /// of the pool (`NNN.K.der`, K its index) and a sidecar (`NNN.case.txt`:
 /// the finding, the leaf, intermediates and anchors, the context, the
 /// expectation, each certificate's labels and each target's answer) to

@@ -11,10 +11,21 @@ path differentials over these adapters, the C workers and the JVM workers.
 
 ```
 cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
-    --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000
+    run --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000
 ```
 
-Options:
+Commands (`certfuzz-run help` and `certfuzz-run help COMMAND` print the usage; every error goes to stderr with exit
+status 2, and the flat form without a command, `certfuzz-run --profile ...`, is refused with a hint):
+
+- `run [flags]` generates cases, reads a corpus or runs the limbo testcases, and reports. The options below are its
+  flags.
+- `replay FILE [flags]` runs the one case of a replay file (see `--der-out`). The profile, key kind and seed come from
+  the file, so `--profile`, `--kind`, `--seed`, `--cases`, `--violations`, `--corpus` and `--shrink` are refused; the
+  target flags (`--targets`, `--c-workers`, `--java-workers`, `--java`, `--request-timeout`, `--memory-mib`),
+  `--limbo`, `--show-choices`, `--format`, `--der-out`, `--stats`, `--matrix`, `--causes-out` and `--suppress` apply.
+- `targets [target flags]` prints one line per target with its version and build.
+
+Options of `run`:
 
 - `--profile rfc5280|br-leaf|br-intermediate|br-root`, `--kind KEY_KIND`, `--seed N`, `--cases N`. Case `i` is drawn
   from seed `N + i` and the key pool from seed `N`, so runs with nearby seeds draw the same choices for the cases they
@@ -27,9 +38,10 @@ Options:
   (webpki here) refuses a certificate with one of them critical, which is expected and not a split; the option lets it
   judge every other rule the certificate breaks. Violations of the catalog that are about a policy extension still
   carry it, critical as the violation says.
-- `--violations never|random|entry=N`. With `random`, a third of the cases are conforming, a third carry one violation
-  of the profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the TBS
-  before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
+- `--violations never|random|entry=N` (parse and verify profiles only; the path profiles refuse it, and a chain
+  configuration takes `;violations-max=V`). With `random`, a third of the cases are conforming, a third carry one
+  violation of the profile's catalog and a third one encoding deviation (a framing or content deviation at a node of the
+  TBS before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
   the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last
   deviation is a configuration error.
 - `--targets T,...` (default `rust`) picks the targets: `rust`, `c`, `java`, `all`, a C library (`aws-lc`,
@@ -43,12 +55,14 @@ Options:
   `CLASSPATH`. `--request-timeout SECS` (5, per verdict; a C worker's start has 10 s, a JVM worker's 30 s) and
   `--memory-mib MIB` (1024, 0 for none) limit each worker: an address-space limit for a C worker, `-Xmx` for a JVM
   worker, whose exhausted heap the driver reads as a resource kill (`MemoryLimit::Worker`).
-- `--show-choices`, `--list-targets`, and `--stats`, which prints the batches, requests and time per request of every
-  target on stderr, and for a JVM worker how many of its rejects an unchecked exception made.
+- `--show-choices`, `--format text|json` (see [the JSON report](#the-json-report)), and `--stats`, which prints the
+  batches, requests and time per request of every target on stderr, and for a JVM worker how many of its rejects an
+  unchecked exception made.
 - `--der-out DIR` writes the DER, a replay file and, for a verify finding, the issuer SPKI (`NNN.issuer.der`) of each
-  example; `--replay FILE` runs one. A replay file has the lines `certfuzz_version=`, `profile=`, `pool_seed=` and
+  example; `replay FILE` runs one. A replay file has the lines `certfuzz_version=`, `profile=`, `pool_seed=` and
   `choices=`; a file without the version line (an older one) is still read, and one written by another version runs with
-  a warning on stderr, since the choices may then draw something else. An unknown flag prints the usage.
+  a warning on stderr, since the choices may then draw something else. A command line the parser refuses (an unknown
+  flag, a flag the command does not take, a missing value) prints the message and where to read the usage, and exits 2.
 - `--matrix FILE` writes the results matrix of the run as JSON: for every violation row of
   `certfuzz::pki::violations()` and a `conforming` row, per target and operation (a `+received-tbs` sibling is a
   column of its own), the count of accepts, rejects per class, excused rejects (a target that does not process policy
@@ -77,7 +91,7 @@ Options:
   The exit status is 1 if a cause is new, else 0, and 2 for a usage error or any other error (as in diff(1)); a file of
   another `format`, or one that is not a causes file, is refused before the run. Either flag computes the matrix without
   `--matrix`, for parse and verify and for path profiles. The group report that follows is unchanged.
-- `--shrink` (needs `--suppress`, since without it every cause is new; not with `--replay`) shrinks the example of each
+- `--shrink` (needs `--suppress`, since without it every cause is new; not with `replay`) shrinks the example of each
   new cause, parse, verify or path, with at most `--shrink-calls N` (10000) replays of a candidate and `--shrink-secs S`
   (60) seconds per cause; both must be positive and are refused without `--shrink`. The time cap is checked before each
   candidate is run, so a cause can overrun it by one round of the targets' requests. How a cause is shrunk (the example,
@@ -106,7 +120,7 @@ one at a time did not, or a factory that panicked during the replay); it counts 
 ## Path
 
 `--profile chain`, `br-chain` (Baseline Requirements certificates) or `bettertls` (the 36 BetterTLS explicit
-path-building cases; `--cases` is not used), each with `--kind` for every key, or a chain configuration such as
+path-building cases; `--cases` is refused), each with `--kind` for every key, or a chain configuration such as
 `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256` (`chain;profile=br;...` for BR certificates),
 runs the path differential instead, over the targets that declare the path operation (the others are left out). A
 trailing `;violations-max=V` also puts up to V single-certificate violations (catalog entries and encoding deviations)
@@ -116,7 +130,7 @@ anchor.
 
 ```
 cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
-    --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
+    run --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
 ```
 
 A target that declares the signatures and the context items a case needs gets it; the others count it as skipped
@@ -153,7 +167,7 @@ with the target's model: the other verdict, or a reject for a reason the model d
 the model. `--stats` adds each target's accept, reject and gated counts and its findings by kind and class; `--der-out
 DIR` writes for each example a replay file, every certificate of the pool (`NNN.K.der`) and a sidecar (`NNN.case.txt`:
 the leaf, the intermediates, the anchors, the context, the expectation, each certificate's labels and each target's
-answer); `--replay FILE` replays a chain from its configuration and choices and a BetterTLS case from its configuration
+answer); `replay FILE` replays a chain from its configuration and choices and a BetterTLS case from its configuration
 alone. The test `adapters/rust/runner/tests/path_differential.rs` runs a few hundred chains of three profiles
 (`CERTFUZZ_PATH_CASES` sets the number) and the BetterTLS cases through webpki, the C libraries and the BouncyCastle
 flavours and fails on any unexplained divergence and on any model mismatch;
@@ -165,23 +179,24 @@ path-building budgets.
 `--profile limbo` runs the [x509-limbo](https://github.com/C2SP/x509-limbo) testcases through the path targets;
 `--profile limbo;id=PREFIX` runs those whose id starts with `PREFIX` (`limbo;id=webpki::`). The file is `--limbo FILE`,
 by default `target/limbo/limbo.json`, which `cargo xtask fetch-limbo` downloads at the pinned commit and checks against
-its SHA-256 (the tests that need it pass without running it when it is missing). `--cases` and `--kind` are not used. A
-testcase is an external case: certificates, a context and the verdict limbo expects, with no graph or labels
-(`certfuzz::io::ExternalPathCase`). The pool is the peer certificate, the intermediates and the trusted certificates,
-without repeats; `validation_time` (a null one is a second after the leaf's notBefore, so that a run does not depend on
-the clock where limbo's harnesses use now; `pathological::multiple-chains-expired-intermediate` loses its point there),
-the extended key usage of a server validation (serverAuth when the testcase lists none), `expected_peer_name` (DNS, IP
-or RFC 822) and `max_chain_depth` make the context; `SUCCESS` expects a valid path and `FAILURE` none. A testcase
-certfuzz cannot express is not run and the report counts it by reason in its `limbo:` line: `crl` (it lists CRLs),
-`client-validation`, `key-usage`, `signature-algorithms`, `extended-key-usage` (not one of serverAuth, clientAuth and
-anyExtendedKeyUsage), `feature <name>` (limbo `features` are honoured: only name-constraint-dn, max-chain-depth,
-denial-of-service, has-mldsa and rfc5280-incompatible-with-webpki run; has-cert-policies and no-cert-policies depend on
-the target, so they are skipped like the rest), `conflicts-with` (of a conflicting pair the `rfc5280::` testcase runs
-and the other is skipped; a pair without one is skipped whole) and `fractional-time` (a validation time with a fraction
-of a second, which the context in whole seconds cannot carry), `unreadable` (a testcase that does not decode; its id and
-reason go to stderr and the corpus goes on; a file that does not parse stays an error). Because the `rfc5280::` side
-runs and the context asks for serverAuth, `rfc5280::ca-as-leaf` and `pathlen::validation-ignores-pathlen-in-leaf`
-diverge on every target, by design of those two choices.
+its SHA-256 (the tests that need it pass without running it when it is missing). `--cases`, `--kind` and `--seed` are
+refused, since each testcase runs once. A testcase is an external case: certificates, a context and the verdict limbo
+expects, with no graph or labels (`certfuzz::io::ExternalPathCase`). The pool is the peer certificate, the intermediates
+and the trusted certificates, without repeats; `validation_time` (a null one is a second after the leaf's notBefore, so
+that a run does not depend on the clock where limbo's harnesses use now;
+`pathological::multiple-chains-expired-intermediate` loses its point there), the extended key usage of a server
+validation (serverAuth when the testcase lists none), `expected_peer_name` (DNS, IP or RFC 822) and `max_chain_depth`
+make the context; `SUCCESS` expects a valid path and `FAILURE` none. A testcase certfuzz cannot express is not run and
+the report counts it by reason in its `limbo:` line: `crl` (it lists CRLs), `client-validation`, `key-usage`,
+`signature-algorithms`, `extended-key-usage` (not one of serverAuth, clientAuth and anyExtendedKeyUsage), `feature
+<name>` (limbo `features` are honoured: only name-constraint-dn, max-chain-depth, denial-of-service, has-mldsa and
+rfc5280-incompatible-with-webpki run; has-cert-policies and no-cert-policies depend on the target, so they are skipped
+like the rest), `conflicts-with` (of a conflicting pair the `rfc5280::` testcase runs and the other is skipped; a pair
+without one is skipped whole) and `fractional-time` (a validation time with a fraction of a second, which the context in
+whole seconds cannot carry), `unreadable` (a testcase that does not decode; its id and reason go to stderr and the
+corpus goes on; a file that does not parse stays an error). Because the `rfc5280::` side runs and the context asks for
+serverAuth, `rfc5280::ca-as-leaf` and `pathlen::validation-ignores-pathlen-in-leaf` diverge on every target, by design
+of those two choices.
 
 Each testcase is also gated on what its certificates need, as a generated case is. A target that cannot verify a
 signature algorithm of the pool is not sent a testcase that expects a path (it is counted as skipped); a testcase that
@@ -193,17 +208,17 @@ With no graph there is no model, so a verdict that is not limbo's is an unexplai
 feature-only reject, and its cause (`--causes-out`) is `path-unexplained` with the testcase id as the row
 (`webpki::eku::ee-anyeku`); a crash, timeout, resource kill or contract violation is a cause of the id too. Limbo cases
 are never shrunk (`--shrink` lists them as not shrunk, like BetterTLS fixtures); `--der-out` writes each example as a
-replay file, `profile=limbo;id=<id>`, which `--replay` reads again by exact id from the limbo file, and the
+replay file, `profile=limbo;id=<id>`, which `replay` reads again by exact id from the limbo file, and the
 certificates. The replay file records the SHA-256 of the pool's certificates (`certs_sha256=`, over each one's length
-and bytes, in order), and `--replay` fails when the limbo file's testcase has other certificates; the `NNN.K.der` files
+and bytes, in order), and `replay` fails when the limbo file's testcase has other certificates; the `NNN.K.der` files
 are for reading only.
 
 ### corpus
 
 `--profile corpus --corpus DIR` runs the parse operation of the targets over every file directly in `DIR`: a corpus of
 inputs that have no expectation, such as AWS-LC's `fuzz/cert_corpus` (336 files, in `target/c/src/aws-lc-5.15.0/` after
-`cargo xtask fetch-c-libs`). `--cases`, `--kind`, `--seed` and `--violations` are refused, `--corpus` does not go with
-`--replay`, and a run never shrinks (`--shrink` is refused). Only the targets that declare the parse operation take
+`cargo xtask fetch-c-libs`). `--cases`, `--kind`, `--seed` and `--violations` are refused, `replay` takes no
+`--corpus`, and a run never shrinks (`--shrink` is refused). Only the targets that declare the parse operation take
 part. The directory is read under bounds: a symlink is never followed (it is looked at, then opened with `O_NOFOLLOW`
 and `O_NONBLOCK` where the platform has them, so a corpus cannot make a run read outside its directory), a subdirectory
 is not entered, and the entries that are not inputs are skipped and counted in the first line of the report: a symlink,
@@ -229,7 +244,54 @@ verification of an input without one tells anything but a crash, and it is not r
 `--der-out DIR` writes `NAME.replay` for the examples of every split group (the first ten of each) and of every failed
 target and flag (the first ten of each): `profile=corpus`, the path of the file (made absolute) and the SHA-256 of the
 bytes that ran (`corpus_file=`, `corpus_sha256=`). `DIR` may not be the corpus directory or inside it, since a later run
-would read the replay files as inputs, and a path that is not UTF-8 or has a control character is refused. `--replay`
+would read the replay files as inputs, and a path that is not UTF-8 or has a control character is refused. `replay`
 reads the file again and runs it as a corpus of that one file. A replay is refused when the file is not a regular file
 (a symlink included), is over the size bound, has another digest than the replay recorded, or when the replay has no
 digest.
+
+## The JSON report
+
+`--format json` (`run` and `replay`) writes the whole report as one JSON document on stdout instead of the text; the
+diagnostics, `--stats` and the notes about files written stay on stderr, and an error that stops the run before it has a
+report prints no document (exit status 2); a file that cannot be written does not stop it (see `write_errors`). The text
+report stays the default. The document is deterministic: two runs of the same arguments against the same targets give
+the same bytes (no time, no batch counts; keys are in alphabetical order). Lists are in a fixed order: `targets`,
+`counts.targets` and `corpus.tallies` in the order the targets ran; `sections.*.list` by group key, `partitions` by
+partition, `corpus.splits` by accepting then rejecting targets, `corpus.pairs` by accepting then rejecting target,
+`corpus.failures` by target then flag, and `triage.causes` and `classification.new` by cause (the text report sorts some
+of these by count instead); `unreproduced` by target. Strings that describe an example (`observed`, `kind`,
+`explanation`) are the texts of the text report, so a consumer can rely on their presence, not on a parse of their
+wording; the structured fields are the interface.
+
+The `format` is 1. Within a format version fields are only added: a consumer ignores a key it does not know, and a
+renamed, removed or reinterpreted field is a new `format`. A key that does not apply to the run is `null`, not absent.
+
+| Field | Meaning |
+|---|---|
+| `format` | 1 |
+| `certfuzz_version` | the version that wrote the document |
+| `command` | `run` or `replay` |
+| `report` | `parse-verify`, `path` (also limbo and BetterTLS) or `corpus` |
+| `run.profile` | the profile as given (`run`) or the configuration the replay file recorded (`replay`) |
+| `run.kind` | the key kind of a generated run; `null` for `corpus`, `limbo` and a replay |
+| `run.violations` | `never`, `random` or `entry=N` of a parse and verify run; `null` otherwise |
+| `run.seed` | the `--seed` given (0 by default); a replay's pool seed |
+| `run.cases` | cases run (inputs run for `corpus`) |
+| `run.replay`, `run.limbo`, `run.corpus`, `run.der_out` | the paths given, or `null` |
+| `targets[]` | `name`, `version`, `build`, `contract_version` of each target as it declared itself, in run order |
+| `counts.cases`, `counts.ungenerated` | cases run and cases the profile did not produce; `counts` is `null` for `corpus` |
+| `counts.targets[]` | `target` and, per operation (`parse` and `verify`, or `path`), `accept`, `reject`, `skipped`, `crash`, `timeout`, `resource`, `violation`, `not_run` and, for parse and verify, `excused` |
+| `sections` | `null` for `corpus`; else an object of sections, each `{groups, findings, list}`: for `parse-verify` `divergences`, `crashes`, `violations`; for `path` `unexplained`, `model_mismatches`, `flagged`, `explained`, `crashes`, `violations` |
+| `sections.*.list[]` | a group: `class` (`split`, `field`, `crash`, `timeout`, `resource`, `violation`; for `path` also `path-expectation`, `invalid-chain`, `model-mismatch`), `op` (`parse`, `verify` or `path`), `field` (`serial`, `issuer`, `subject`, `validity`, `spki`, `extensions`, `basic-constraints`, `key-usage`, `ext-key-usage`, `subject-alt-name`; only for class `field`, else `null`), `detail` (the text of a contract violation, else `null`), `kind` (the text report's label for the group, such as `split parse`; not `run.kind`), `labels`, `count`, for `path` also `explanation`, and `partitions[]` |
+| `partitions[]` | `count` of findings with this split, `classes` (the targets that agree, one list per class) and `example` |
+| `example` | `certfuzz_version`, `profile`, `pool_seed`, `choices` (how many; with `--show-choices` also `choices_text`), `targets[]` (`target`, `observed` (the text), `verdict` (`accept`, `reject`, `unsupported`, `skipped`, `crash`, `timeout`, `resource`, `violation`, `not_run`: the keys of `counts`, except that `unsupported` is counted as `skipped`), `reject_class` (`encoding`, `structure`, `policy`, `signature`, `algorithm`, `time`, `usage`, `name`, `path`, `other` for a reject, else `null`), `path` (for an accepted path the target reported, the pool indices from the leaf to the anchor, else `null`), `capability` (for `skipped` and `unsupported`: `op`, `sig_alg`, `key_bits` and `feature` that the target did not declare, each `null` if not the cause; else `null`), `adapter_reject`; `value` and `rejected_parse` for parse and verify; `chain_breaks` and `explanation` for path) and, for path, `expected` |
+| `limbo` | `selected`, `run` and `skipped[]` (`reason`, `count`) of a limbo run; else `null` |
+| `corpus` | `dir`, `run`, `skipped[]` (`reason`, `count`), `tallies[]` (`target`, `accept`, `reject`, `excused`, `failed`, `other`), `split_inputs`, `splits[]` (`accepting`, `rejecting`, `count`, `examples`), `pairs[]` (`accepting`, `rejecting`, `count`) and `failures[]` (`target`, `flag`, `count`, `examples`); else `null` |
+| `triage` | `null` unless the run computed its causes (`--matrix`, `--causes-out` or `--suppress`); else `causes[]` (`cause` as in a causes file, `cases`, `example`), `split_cells`, `explained_path_findings` and `classification` |
+| `triage.classification` | `null` without `--suppress`; else `new[]` (as `causes[]`), `gone[]` (causes), `suppressed_causes`, `suppressed_cases` |
+| `shrunk[]` | one per new cause with `--shrink`: `cause`, `cases`, `example`, `shrink_status` (`shrunk`; `budget` when the calls or time ran out; `not-reproduced` when the example did not raise the cause when run again; `failed` when the shrink errored; `not-applicable` for a limbo testcase or BetterTLS fixture, which has no choices), `reason` (why not `shrunk`, else `null`), `shrink`, `error` (the message of a missing shrink), `answers` (what each target did with the shrunk case, as text lines), `answer_records[]` (the same as `target`, `op`, `verdict`, `reject_class`, `path`, `capability` and `observed` (the text), as for an example's targets), `panics` (text lines) and `files` (the names written to `--der-out` that were written: empty without it or when the write failed) |
+| `shrunk[].shrink` | `null` when there is none (`reason` says why); else `labels_before`, `labels_after`, `choices_before`, `choices_after`, `calls`, `end`, `reproduced` and `drift[]` (`target`, `before`, `after`: a target whose standing on the shrunk chain is not its standing on the example) |
+| `unreproduced[]` | `target`, `batches`, `first`: panics or crashes that no replay reproduced, which the report counts as returned |
+| `write_errors[]` | `path` and `error` of each file or directory that `--matrix`, `--causes-out` or `--der-out` named and that could not be written; the run writes everything before it prints the report, goes on after a failure and lists them here (and on stderr) |
+| `exit_status` | the status the process exits with: 0, 1 when `--suppress` was given and a cause is new, 2 when `write_errors` is not empty |
+

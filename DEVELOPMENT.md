@@ -88,11 +88,13 @@ See [adapters/c/README.md](adapters/c/README.md) and [adapters/java/README.md](a
 ```
 R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --"
 
-$R --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000   # parse and verify, Rust targets
-$R --targets all --profile br-leaf --kind ecdsa-p256 --cases 1000              # plus every built C and JVM worker
-$R --targets all --profile chain --kind ecdsa-p256 --seed 1 --cases 500        # path differential
-$R --list-targets
-$R --replay OUT/007.replay                                                     # one exported example
+$R run --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000   # parse and verify, Rust targets
+$R run --targets all --profile br-leaf --kind ecdsa-p256 --cases 1000          # plus every built C and JVM worker
+$R run --targets all --profile chain --kind ecdsa-p256 --seed 1 --cases 500    # path differential
+$R targets
+$R replay OUT/007.replay                                                         # one exported example
+$R run --cases 100 --format json                                                # the report as one JSON document
+$R help run                                                                     # the usage of a command
 ```
 
 - `--profile`: `rfc5280`, `br-leaf`, `br-intermediate`, `br-root` (parse and verify); `chain`, `br-chain`,

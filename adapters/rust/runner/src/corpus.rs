@@ -18,7 +18,7 @@ use certfuzz::io::ParseInput;
 use certfuzz_adapter::Op;
 use sha2::{Digest, Sha256};
 
-use crate::{Options, Stats, Unreproduced, differential_for, warn_version};
+use crate::{Options, RunMeta, Stats, Unreproduced, differential_for, warn_version};
 
 /// The profile id of a directory of parse inputs.
 pub const CORPUS_PROFILE: &str = "corpus";
@@ -243,7 +243,7 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 /// The text of the replay file of the input `file`, which holds `bytes`:
-/// the version, the profile, the path and the digest, which `--replay`
+/// the version, the profile, the path and the digest, which `replay`
 /// reads.
 ///
 /// # Errors
@@ -320,6 +320,8 @@ pub struct CorpusCounts {
 
 /// What [`run_corpus`] returns.
 pub struct CorpusRun {
+    /// The targets, profile and seed.
+    pub meta: RunMeta,
     /// The target names.
     pub names: Vec<String>,
     /// The report.
@@ -338,7 +340,7 @@ pub struct CorpusRun {
 }
 
 /// Runs the parse operation of the targets over the corpus the options
-/// name: the files of `--corpus`, or the one file of `--replay`.
+/// name: the files of `--corpus`, or the one file of `replay`.
 ///
 /// # Errors
 ///
@@ -410,6 +412,11 @@ pub fn run_corpus(
         .map(|input| (input.name.clone(), digest(&input.der)))
         .collect();
     Ok(CorpusRun {
+        meta: RunMeta {
+            handshakes: differential.handshakes(),
+            profile: CORPUS_PROFILE.to_owned(),
+            seed: 0,
+        },
         names: differential.names(),
         report,
         matrix,

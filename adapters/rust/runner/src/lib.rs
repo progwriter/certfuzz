@@ -27,23 +27,30 @@ use certfuzz_adapter_webpki::WebpkiAdapter;
 use certfuzz_adapter_x509_cert::X509CertAdapter;
 use certfuzz_adapter_x509_parser::X509ParserAdapter;
 
+mod cli;
 mod corpus;
+mod json;
 mod path;
 mod shrink;
 mod triage;
 
+pub use cli::{Format, Invocation, Subcommand, USAGE, hint_for, parse_command};
 pub use corpus::{
     Bounds as CorpusBounds, CORPUS_PROFILE, CorpusCounts, CorpusDir, CorpusRun, MAX_ENTRIES,
     MAX_FILE_BYTES, MAX_TOTAL_BYTES, Skip as CorpusSkip, digest as corpus_digest, export_corpus,
     read_corpus_dir, read_corpus_dir_within, render_corpus, run_corpus, wants_corpus,
 };
+pub use json::{Body, Document, FORMAT as JSON_FORMAT, WriteError, render_json};
 pub use path::{
     BETTERTLS_PROFILE, BR_CHAIN_PROFILE, CHAIN_PROFILE, LIMBO_PROFILE, LimboCounts, PathRun,
     PathSource, explanation_text, export_path, is_path_profile, path_source, render_limbo,
     render_path, render_path_stats, replay_limbo_case, replay_path_case, run_path, run_path_live,
     run_path_with_matrix,
 };
-pub use shrink::{Live, PathLive, Shrunk, ShrunkCause, shrink_new, shrink_new_path, write_shrunk};
+pub use shrink::{
+    Answer, Live, PathLive, Shrunk, ShrunkCause, keep_written, shrink_new, shrink_new_path,
+    stage_shrunk, write_shrunk, write_staged,
+};
 pub use triage::{Triage, read_causes, render_triage, triage, write_causes};
 
 /// A factory of one adapter, which the driver calls again to rebuild it after
@@ -560,11 +567,11 @@ pub struct Options {
     pub cases: u64,
     /// Print the choices of each example in full.
     pub show_choices: bool,
-    /// Print the handshakes and exit.
-    pub list_targets: bool,
     /// Run the one case of this replay file (see [`export`]) instead of
-    /// generating cases.
+    /// generating cases; the `replay` subcommand sets it.
     pub replay: Option<PathBuf>,
+    /// How the report is written on stdout.
+    pub format: Format,
     /// Write the DER, the replay file and, for verify findings, the issuer
     /// SPKI of the example of every group of divergences, crashes and
     /// violations to this directory.
@@ -616,62 +623,6 @@ pub struct Options {
     pub corpus: Option<PathBuf>,
 }
 
-/// The usage text.
-pub const USAGE: &str = "usage: certfuzz-run [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] \
-[--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
-[--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
-[--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--corpus DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
-defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
---shrink-calls 10000 --shrink-secs 60
---c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
-<lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
-flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
-limit of a C worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of the run, parse
-and verify or path (a count per violation, target and operation, with flags), as JSON. --causes-out FILE writes the
-causes of the run (the flagged cells of the matrix that fail a run: target, operation, row, flag) as JSON; each
---suppress FILE (repeatable) reads such a file of an earlier run, the report then starts with the causes that no file
-lists (new), those a file lists and the run did not produce (gone) and a count of the rest, and the exit status is 1
-if any is new. Either flag makes the run compute the matrix. --shrink (it needs --suppress) shrinks the example of each
-new cause to the smallest case (a chain, for a path cause) that still raises the same cause on that target alone, with
-at most --shrink-calls replays and --shrink-secs seconds per cause; the report gives the labels and the number of
-choices before and after, the calls and how the shrink ended, and what every target did with the shrunk case. --der-out
-DIR gets new-<i>.replay, new-<i>.der and, for a verify cause, new-<i>.issuer.der; for a path cause it gets
-new-<i>.replay, new-<i>.K.der for every certificate K of the chain's pool and new-<i>.case.txt (the leaf, intermediates,
-anchors, context, expectation, labels per certificate and each target's answer). A target other than the cause's that
-stands otherwise on the shrunk chain than on the example is reported as drifted. BetterTLS fixtures have no choices and
-are reported as not shrunk. Causes that differ in the target only (the same example case, operation, row and flag) share
-one shrink where its shrunk case raises them all (reused); a cause whose example no longer raises it is reported as not
-reproduced and its example is written unshrunk.
-KEY_KIND is a name such as ed25519, ecdsa-p256, ecdsa-p384, rsa-2048, ml-dsa-44, dsa-2048-256.
-rfc5280;policy-critical=off draws no critical certificatePolicies, policyMappings, policyConstraints or inhibitAnyPolicy
-in conforming certificates (a CA then has no policy controls), so that a target without policy processing (webpki) still
-judges every other violation; without it about one conforming certificate in ten has one, and that target's reject of
-it is expected, not a split (PolicyExtensions).
-chain, br-chain and bettertls run the path differential with --kind for every key (bettertls: its 36 cases, --cases
-is not used); chain;depth-max=N;defects-max=M;extras-max=E;kinds=a,b (chain;profile=br;... for BR) sets the limits, and
-a trailing ;violations-max=V puts up to V single-certificate violations on the chain's certificates.
-limbo runs the x509-limbo testcases of FILE (--limbo, default target/limbo/limbo.json, which `cargo xtask fetch-limbo`
-downloads) through the path targets, those that can be asked (--cases and --kind are not used); limbo;id=PREFIX runs
-those whose id starts with PREFIX. The report says how many testcases were skipped for each reason (CRLs, client
-validation, a key usage or signature algorithm list, an extended key usage that is not one purpose, a feature
-limbo marks as not runnable, a conflicting pair's other side, a validation time with a fraction of a second, an
-unreadable testcase). A target that answers otherwise than the testcase expects is an unexplained divergence, and a cause whose row is the testcase id.
-Limbo cases have no choices and are reported as not shrunk; --replay of an exported one reads the testcase again by id and
-fails if its certificates are not those the replay file recorded (certs_sha256).
-corpus runs the parse operation of the targets over every file directly in DIR (--corpus; --cases, --kind, --seed and
---violations are refused): each file is an input with no expectation, e.g. AWS-LC's fuzz/cert_corpus. A symlink (never
-followed), a directory, a file over 1 MiB, a file that cannot be opened, is swapped for another between listing and
-opening or grows past the bound, and a name that is not UTF-8 or has a control character are skipped and counted; more
-than 10000 entries or 256 MiB of files is an error. The report counts what each target did and the inputs on which
-targets split (some accept, others reject), by who accepted and who rejected, which never gate; a crash, timeout,
-resource limit or contract violation of a target is a cause with the row corpus:NAME (--causes-out, --suppress; the
-causes file has no key kind, and is meaningful for the directory it was made from). --der-out DIR (not DIR itself or
-inside it) gets NAME.replay for the examples of every split group and of every failed target and flag (ten each),
-holding the path of the file and the sha256 of the bytes that ran; --replay reads it and refuses a file that has
-changed (--corpus does not go with --replay). A corpus run never shrinks.
-Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
-unreadable or refused file, a target or configuration that does not start).";
-
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -681,8 +632,8 @@ impl Default for Options {
             seed: 0,
             cases: 100,
             show_choices: false,
-            list_targets: false,
             replay: None,
+            format: Format::Text,
             der_out: None,
             targets: vec!["rust".to_owned()],
             c_workers: None,
@@ -710,39 +661,64 @@ impl Options {
     ///
     /// A message for an unknown flag, a missing or malformed value.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        Self::parse_for(Subcommand::Run, args)
+    }
+
+    /// Reads the arguments after the subcommand `sub`, which allows only
+    /// its own flags (and, for `replay`, the one positional replay file).
+    ///
+    /// # Errors
+    ///
+    /// A message for an unknown flag, one the subcommand does not take, a
+    /// missing or malformed value.
+    pub fn parse_for(
+        sub: Subcommand,
+        args: impl IntoIterator<Item = String>,
+    ) -> Result<Self, String> {
         let mut options = Self::default();
         let mut shrink_limits = false;
-        let mut corpus_unused: Vec<&'static str> = Vec::new();
-        let mut args = args.into_iter();
+        let mut chosen: Vec<&'static str> = Vec::new();
+        let mut args = args.into_iter().peekable();
         while let Some(flag) = args.next() {
-            let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+            let mut value = |name: &str| {
+                args.next_if(|next| !cli::is_flag_like(next))
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+            if flag.starts_with('-') {
+                match cli::flag_spec(&flag) {
+                    None => return Err(format!("unknown argument {flag:?}")),
+                    Some(spec) if !sub.allows(spec) => {
+                        return Err(format!("{flag} does not apply to {}", sub.name()));
+                    }
+                    Some(_) => {}
+                }
+            }
             match flag.as_str() {
                 "--profile" => options.profile = value("--profile")?,
                 "--kind" => {
-                    corpus_unused.push("--kind");
+                    chosen.push("--kind");
                     let name = value("--kind")?;
                     options.kind = KeyKind::from_config_name(&name)
                         .ok_or_else(|| format!("{name:?} is not a key kind of this build"))?;
                 }
                 "--violations" => {
-                    corpus_unused.push("--violations");
+                    chosen.push("--violations");
                     options.violations = value("--violations")?;
                 }
                 "--seed" => {
-                    corpus_unused.push("--seed");
+                    chosen.push("--seed");
                     options.seed = value("--seed")?
                         .parse()
                         .map_err(|_| "--seed needs an unsigned integer".to_owned())?;
                 }
                 "--cases" => {
-                    corpus_unused.push("--cases");
+                    chosen.push("--cases");
                     options.cases = value("--cases")?
                         .parse()
                         .map_err(|_| "--cases needs an unsigned integer".to_owned())?;
                 }
                 "--show-choices" => options.show_choices = true,
-                "--list-targets" => options.list_targets = true,
-                "--replay" => options.replay = Some(PathBuf::from(value("--replay")?)),
+                "--format" => options.format = Format::parse(&value("--format")?)?,
                 "--der-out" => options.der_out = Some(PathBuf::from(value("--der-out")?)),
                 "--matrix" => options.matrix = Some(PathBuf::from(value("--matrix")?)),
                 "--causes-out" => {
@@ -796,14 +772,23 @@ impl Options {
                         .map_err(|_| "--memory-mib needs an unsigned integer".to_owned())?;
                 }
                 "--stats" => options.stats = true,
+                _ if sub == Subcommand::Replay
+                    && !flag.starts_with('-')
+                    && options.replay.is_none() =>
+                {
+                    options.replay = Some(PathBuf::from(flag));
+                }
                 _ => return Err(format!("unknown argument {flag:?}")),
             }
         }
+        if sub == Subcommand::Replay && options.replay.is_none() {
+            return Err("replay needs a replay FILE".to_owned());
+        }
+        if sub != Subcommand::Run {
+            return Ok(options);
+        }
         if options.shrink && options.suppress.is_empty() {
             return Err("--shrink needs --suppress: without it every cause is new".to_owned());
-        }
-        if options.shrink && options.replay.is_some() {
-            return Err("--shrink does not apply to --replay, which runs one case".to_owned());
         }
         if options.corpus.is_some() && options.profile != corpus::CORPUS_PROFILE {
             return Err("--corpus needs --profile corpus".to_owned());
@@ -814,18 +799,34 @@ impl Options {
                     "--shrink does not apply to the corpus profile, which never shrinks".to_owned(),
                 );
             }
-            if let Some(flag) = corpus_unused.first() {
+            if let Some(flag) = chosen.first() {
                 return Err(format!("{flag} does not apply to the corpus profile"));
             }
-            if options.corpus.is_some() && options.replay.is_some() {
-                return Err(
-                    "--corpus and --replay do not go together: a replay names its own file"
-                        .to_owned(),
-                );
-            }
-            if options.corpus.is_none() && options.replay.is_none() {
+            if options.corpus.is_none() {
                 return Err("--profile corpus needs --corpus DIR".to_owned());
             }
+        }
+        if is_path_profile(&options.profile) && chosen.contains(&"--violations") {
+            return Err(
+                "--violations does not apply to the path profiles: a chain configuration takes ;violations-max=V"
+                    .to_owned(),
+            );
+        }
+        let refused: &[&str] = match options.profile.as_str() {
+            path::BETTERTLS_PROFILE => &["--cases"],
+            path::LIMBO_PROFILE => &["--kind", "--cases", "--seed"],
+            other if other.starts_with("limbo;id=") => &["--kind", "--cases", "--seed"],
+            _ => &[],
+        };
+        if let Some(flag) = chosen.iter().find(|flag| refused.contains(flag)) {
+            return Err(format!(
+                "{flag} does not apply to the {} profile, which runs a fixed set of cases",
+                if options.profile == path::BETTERTLS_PROFILE {
+                    "bettertls"
+                } else {
+                    "limbo"
+                }
+            ));
         }
         if shrink_limits && !options.shrink {
             return Err("--shrink-calls and --shrink-secs need --shrink".to_owned());
@@ -931,8 +932,32 @@ pub fn run_measured(
     Ok((run.names, run.report, run.unreproduced, run.stats))
 }
 
+/// The key kind a report names: that of a run which draws keys by it, not of
+/// a replay (the file records its own), a corpus or the limbo testcases.
+pub(crate) fn run_kind(options: &Options, meta: &RunMeta) -> Option<String> {
+    (options.replay.is_none()
+        && options.profile != corpus::CORPUS_PROFILE
+        && !meta.profile.starts_with(path::LIMBO_PROFILE))
+    .then(|| options.kind.config_name())
+}
+
+/// What a report names about its run besides the counts: the targets as
+/// they declared themselves, and the profile and seed the cases came from (a
+/// replay's are the replay file's).
+#[derive(Clone, Debug)]
+pub struct RunMeta {
+    /// The handshakes of the targets, in order.
+    pub handshakes: Vec<Handshake>,
+    /// The profile configuration.
+    pub profile: String,
+    /// The seed of the first case, or the pool seed of a replay.
+    pub seed: u64,
+}
+
 /// What [`run_with_matrix`] returns.
 pub struct MatrixRun {
+    /// The targets, profile and seed.
+    pub meta: RunMeta,
     /// The target names.
     pub names: Vec<String>,
     /// The report.
@@ -958,9 +983,10 @@ pub fn run_with_matrix(options: &Options) -> Result<MatrixRun, String> {
     let unreproduced = Unreproduced::default();
     let stats = Stats::default();
     if let Some(path) = &options.replay {
-        let (names, report, matrix) = replay(path, options, &unreproduced, &stats)?;
+        let (meta, report, matrix) = replay(path, options, &unreproduced, &stats)?;
         return Ok(MatrixRun {
-            names,
+            names: meta.handshakes.iter().map(|h| h.name.clone()).collect(),
+            meta,
             report,
             unreproduced,
             stats,
@@ -986,12 +1012,18 @@ pub fn run_with_matrix(options: &Options) -> Result<MatrixRun, String> {
         },
     );
     let names = differential.names();
+    let meta = RunMeta {
+        handshakes: differential.handshakes(),
+        profile: options.profile.clone(),
+        seed: options.seed,
+    };
     let live = options.shrink.then(|| Live {
         differential,
         profile,
         pool,
     });
     Ok(MatrixRun {
+        meta,
         names,
         report,
         unreproduced,
@@ -1019,7 +1051,7 @@ fn replay(
     options: &Options,
     unreproduced: &Unreproduced,
     stats: &Stats,
-) -> Result<(Vec<String>, Report, Option<Matrix>), String> {
+) -> Result<(RunMeta, Report, Option<Matrix>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let file = read_replay(&text)?;
     let pool_seed = file.pool_seed;
@@ -1043,7 +1075,12 @@ fn replay(
         matrix.add(0, &case, &result);
         matrix
     });
-    Ok((differential.names(), report, matrix))
+    let meta = RunMeta {
+        handshakes: differential.handshakes(),
+        profile: case.profile.clone(),
+        seed: pool_seed,
+    };
+    Ok((meta, report, matrix))
 }
 
 /// What a replay file says.
@@ -1082,7 +1119,7 @@ pub(crate) fn read_replay(text: &str) -> Result<ReplayFile, String> {
     })
 }
 
-/// The text of a replay file, which `--replay` reads.
+/// The text of a replay file, which `replay` reads.
 pub(crate) fn replay_text(
     certfuzz_version: &str,
     profile: &str,
@@ -1139,7 +1176,7 @@ fn parse_choices(text: &str) -> Result<Vec<Choice>, String> {
 
 /// Writes, for the example of every partition of every group of `report`,
 /// the DER (`NNN.der`), a replay file (`NNN.replay`: the profile
-/// configuration, the pool seed and the choices, which `--replay` reads)
+/// configuration, the pool seed and the choices, which `replay` reads)
 /// and, for a finding about a verification, the issuer SPKI the targets were
 /// given (`NNN.issuer.der`, for inspection) to `dir`, which is created. Returns how many examples were written.
 ///
@@ -1278,15 +1315,19 @@ fn describe_group(out: &mut String, key: &GroupKey, group: &Group, full: bool) {
 
 /// The text report of a run.
 #[must_use]
-pub fn render(options: &Options, report: &Report, full: bool) -> String {
+pub fn render(options: &Options, meta: &RunMeta, report: &Report, full: bool) -> String {
     let mut out = String::new();
+    let violations = options
+        .replay
+        .is_none()
+        .then(|| format!(" violations {}", options.violations));
     let _ = writeln!(
         out,
-        "profile {} kind {} violations {} seed {}: {} cases ({} not generated)",
-        options.profile,
-        options.kind.config_name(),
-        options.violations,
-        options.seed,
+        "profile {}{}{} seed {}: {} cases ({} not generated)",
+        meta.profile,
+        run_kind(options, meta).map_or(String::new(), |kind| format!(" kind {kind}")),
+        violations.unwrap_or_default(),
+        meta.seed,
         report.cases,
         report.ungenerated
     );
@@ -1679,7 +1720,7 @@ mod tests {
         assert_eq!(o.profile, "br-leaf");
         assert_eq!(o.kind.config_name(), "ecdsa-p256");
         assert_eq!((o.violations.as_str(), o.seed, o.cases), ("never", 7, 9));
-        assert!(o.show_choices && !o.list_targets);
+        assert!(o.show_choices);
         assert_eq!(Options::parse(args(&[])), Ok(Options::default()));
     }
 
@@ -1692,7 +1733,7 @@ mod tests {
             &["--kind", "rot13"],
             &["--violations", "sometimes"],
             &["--cases", "1", "extra"],
-            &["--replay"],
+            &["--format"],
             &["--der-out"],
         ] {
             assert!(Options::parse(args(bad)).is_err(), "{bad:?}");
@@ -1837,7 +1878,12 @@ mod tests {
         let (names, report, _) = run(&options).expect("runs");
         assert_eq!(names.len(), 3);
         assert_eq!(report.cases, 4);
-        let text = render(&options, &report, false);
+        let meta = RunMeta {
+            handshakes: Vec::new(),
+            profile: options.profile.clone(),
+            seed: options.seed,
+        };
+        let text = render(&options, &meta, &report, false);
         assert!(text.contains("4 cases"), "{text}");
         assert!(text.contains("x509-parser"), "{text}");
         assert!(text.contains("divergences: 0 groups"), "{text}");

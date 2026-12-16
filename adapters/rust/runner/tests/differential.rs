@@ -545,7 +545,19 @@ fn first_run_with_three_thousand_cases_per_key_kind() {
             seed: 1,
             ..certfuzz_run::Options::default()
         };
-        println!("{}", certfuzz_run::render(&options, &report, false));
+        println!(
+            "{}",
+            certfuzz_run::render(
+                &options,
+                &certfuzz_run::RunMeta {
+                    handshakes: Vec::new(),
+                    profile: options.profile.clone(),
+                    seed: options.seed
+                },
+                &report,
+                false
+            )
+        );
         assert_known_splits(kind);
         assert_no_crash_or_violation(&report, &kind.config_name());
     }

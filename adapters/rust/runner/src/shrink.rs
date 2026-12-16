@@ -14,13 +14,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use certfuzz::diff::{
-    CauseCount, CauseShrink, Differential, Driver, MatrixOp, PathCauseShrink, PathDrift, ShrinkEnd,
-    label_ids, path_label_ids, shrink_or_reuse, shrink_path_or_reuse,
+    CauseCount, CauseShrink, Differential, Driver, MatrixOp, Observed, PathCauseShrink, PathDrift,
+    ShrinkEnd, label_ids, path_label_ids, shrink_or_reuse, shrink_path_or_reuse,
 };
 use certfuzz::pki::{KeyPool, Profile};
 
 use crate::path::{PathSource, path_answer_lines, shrunk_sidecar};
-use crate::{Unreproduced, cut, replay_text};
+use crate::{Unreproduced, WriteError, cut, replay_text};
 
 /// What `--shrink` needs of the run that found the causes: its targets
 /// (still running), the profile and the key pool.
@@ -105,6 +105,17 @@ impl Shrunk {
     }
 }
 
+/// What one target did with a shrunk case, for one operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The target.
+    pub target: String,
+    /// `parse`, `verify` or `path`.
+    pub op: &'static str,
+    /// What it did.
+    pub observed: Observed,
+}
+
 /// The shrink of one new cause.
 pub struct ShrunkCause {
     /// The cause and its example, as the report lists them.
@@ -114,11 +125,18 @@ pub struct ShrunkCause {
     /// What every target of the run did with the shrunk case: one line per
     /// target and operation.
     pub answers: Vec<String>,
+    /// The same, as data.
+    pub records: Vec<Answer>,
+    /// There is nothing to shrink for this kind of case (a limbo testcase, a
+    /// BetterTLS fixture): `shrink` is an `Err` that is not a failure.
+    pub not_applicable: bool,
     /// The panics of the targets that no replay reproduced while this cause
     /// was shrunk, one line per target; the run's own are not among them.
     pub panics: Vec<String>,
     /// The files written for it, `new-<i>.*`, if `--der-out` was given.
     pub files: Option<String>,
+    /// Their names, once [`stage_shrunk`] has chosen them.
+    pub file_names: Vec<String>,
 }
 
 /// Shrinks the example of each cause of `new`, in order, with at most
@@ -188,8 +206,11 @@ pub fn shrink_new_path(
                 count: count.clone(),
                 shrink: Err(reason.to_owned()),
                 answers: Vec::new(),
+                records: Vec::new(),
+                not_applicable: true,
                 panics: Vec::new(),
                 files: None,
+                file_names: Vec::new(),
             })
             .collect();
     }
@@ -227,7 +248,7 @@ fn shrink_each<C, T: Clone>(
     new: &[CauseCount],
     secs: u64,
     mut shrink: impl FnMut(&mut C, &CauseCount, &[T], &mut dyn FnMut() -> bool) -> Result<T, String>,
-    mut answers: impl FnMut(&mut C, &T) -> Vec<String>,
+    mut answers: impl FnMut(&mut C, &T) -> (Vec<String>, Vec<Answer>),
     wrap: fn(T) -> Shrunk,
 ) -> Vec<ShrunkCause> {
     let run_notes = unreproduced.take();
@@ -244,9 +265,9 @@ fn shrink_each<C, T: Clone>(
             );
             let deadline = Instant::now() + Duration::from_secs(secs);
             let found = shrink(live, count, &done, &mut || Instant::now() >= deadline);
-            let lines = found
+            let (lines, records) = found
                 .as_ref()
-                .map_or_else(|_| Vec::new(), |found| answers(live, found));
+                .map_or_else(|_| (Vec::new(), Vec::new()), |found| answers(live, found));
             if let Ok(found) = &found {
                 done.push(found.clone());
             }
@@ -261,8 +282,11 @@ fn shrink_each<C, T: Clone>(
                 count: count.clone(),
                 shrink: found.map(wrap),
                 answers: lines,
+                records,
+                not_applicable: false,
                 panics,
                 files: None,
+                file_names: Vec::new(),
             }
         })
         .collect();
@@ -275,20 +299,25 @@ fn answers(
     differential: &mut Differential<Box<dyn Driver>>,
     pool: &KeyPool,
     shrunk: &CauseShrink,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<Answer>) {
     let result = differential.run_case(pool, &shrunk.after);
-    let mut lines = Vec::new();
+    let (mut lines, mut records) = (Vec::new(), Vec::new());
     for target in &result.targets {
-        lines.push(format!(
-            "{} parse: {}",
-            target.target,
-            target.parse.describe()
-        ));
-        if let Some(verify) = &target.verify {
-            lines.push(format!("{} verify: {}", target.target, verify.describe()));
+        let observed = [
+            ("parse", Some(&target.parse)),
+            ("verify", target.verify.as_ref()),
+        ];
+        for (op, observed) in observed {
+            let Some(observed) = observed else { continue };
+            lines.push(format!("{} {op}: {}", target.target, observed.describe()));
+            records.push(Answer {
+                target: target.target.clone(),
+                op,
+                observed: observed.clone(),
+            });
         }
     }
-    lines
+    (lines, records)
 }
 
 /// What each target of the run did with the shrunk chain, with the
@@ -296,8 +325,18 @@ fn answers(
 fn path_answers(
     differential: &mut Differential<Box<dyn Driver>>,
     shrunk: &PathCauseShrink,
-) -> Vec<String> {
-    path_answer_lines(&differential.run_path_case(&shrunk.after))
+) -> (Vec<String>, Vec<Answer>) {
+    let result = differential.run_path_case(&shrunk.after);
+    let records = result
+        .targets
+        .iter()
+        .map(|target| Answer {
+            target: target.target.clone(),
+            op: "path",
+            observed: target.observed.clone(),
+        })
+        .collect();
+    (path_answer_lines(&result), records)
 }
 
 /// Writes the shrunk cases to `dir` (created) and records the names in
@@ -314,7 +353,48 @@ fn path_answers(
 ///
 /// The message of the failed file operation.
 pub fn write_shrunk(dir: &Path, shrunk: &mut [ShrunkCause]) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (_, errors) = write_staged(dir, &stage_shrunk(shrunk));
+    errors
+        .into_iter()
+        .next()
+        .map_or(Ok(()), |first| Err(first.error))
+}
+
+/// Writes the files [`stage_shrunk`] returned to `dir` (created), going on
+/// after a failure. Returns the names written and the failures.
+pub fn write_staged(dir: &Path, files: &[(String, Vec<u8>)]) -> (Vec<String>, Vec<WriteError>) {
+    let (mut written, mut errors) = (Vec::new(), Vec::new());
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        errors.push(WriteError::new(dir, &e));
+        return (written, errors);
+    }
+    for (file, bytes) in files {
+        let path = dir.join(file);
+        match std::fs::write(&path, bytes) {
+            Ok(()) => written.push(file.clone()),
+            Err(e) => errors.push(WriteError::new(&path, &e)),
+        }
+    }
+    (written, errors)
+}
+
+/// Drops from `shrunk` the names of the staged files that were not written
+/// (`written` is what [`write_staged`] returned), so that a report lists
+/// only files that exist.
+pub fn keep_written(shrunk: &mut [ShrunkCause], written: &[String]) {
+    for item in shrunk {
+        item.file_names.retain(|name| written.contains(name));
+        if item.file_names.is_empty() {
+            item.files = None;
+        }
+    }
+}
+
+/// The files [`write_shrunk`] writes, with their names recorded in `shrunk`
+/// (`files`, `file_names`) but nothing written, so that a report can name
+/// them before the first write.
+pub fn stage_shrunk(shrunk: &mut [ShrunkCause]) -> Vec<(String, Vec<u8>)> {
+    let mut staged = Vec::new();
     for (at, item) in shrunk.iter_mut().enumerate() {
         let Ok(found) = &item.shrink else { continue };
         let name = format!("new-{}", at + 1);
@@ -360,11 +440,9 @@ pub fn write_shrunk(dir: &Path, shrunk: &mut [ShrunkCause]) -> Result<(), String
                 files
             }
         };
-        for (file, bytes) in files {
-            let path = dir.join(file);
-            std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        item.file_names = files.iter().map(|(file, _)| file.clone()).collect();
+        staged.extend(files);
         item.files = Some(format!("{name}.*"));
     }
-    Ok(())
+    staged
 }

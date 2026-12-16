@@ -10,7 +10,8 @@ use certfuzz::diff::{Cause, CauseFlag, MatrixOp};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{KeyKind, KeyPool, Profile as _, Rfc5280, Violations};
 use certfuzz_run::{
-    CorpusBounds, CorpusSkip, Options, corpus_digest, read_corpus_dir, read_corpus_dir_within,
+    CorpusBounds, CorpusSkip, Options, corpus_digest, parse_command, read_corpus_dir,
+    read_corpus_dir_within,
 };
 
 fn scratch(name: &str) -> PathBuf {
@@ -22,6 +23,15 @@ fn scratch(name: &str) -> PathBuf {
 
 fn runner(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
+        .arg("run")
+        .args(args)
+        .output()
+        .expect("runs")
+}
+
+fn replayer(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
+        .arg("replay")
         .args(args)
         .output()
         .expect("runs")
@@ -110,7 +120,6 @@ fn the_flags_of_the_corpus_profile_are_checked() {
         "--shrink",
     ]);
     assert!(shrink.unwrap_err().contains("never shrinks"));
-    assert!(parse(&["--profile", "corpus", "--replay", "/r"]).is_ok());
     for flag in [
         ["--kind", "ed25519"],
         ["--seed", "1"],
@@ -124,8 +133,13 @@ fn the_flags_of_the_corpus_profile_are_checked() {
             "{error}"
         );
     }
-    let both = parse(&["--profile", "corpus", "--corpus", "/x", "--replay", "/r"]);
-    assert!(both.unwrap_err().contains("do not go together"));
+    let replay = parse_command(["replay", "/r", "--corpus", "/x"].map(str::to_owned));
+    assert!(
+        replay
+            .unwrap_err()
+            .contains("--corpus does not apply to replay")
+    );
+    assert!(parse_command(["replay", "/r"].map(str::to_owned)).is_ok());
 }
 
 #[test]
@@ -455,7 +469,7 @@ fn an_example_is_replayed_by_path_and_digest() {
         written.contains(&format!("corpus_sha256={}\n", corpus_digest(&bytes))),
         "{written}"
     );
-    let output = runner(&["--replay", text(&replay)]);
+    let output = replayer(&[text(&replay)]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stdout(&output).contains("1 inputs run"),
@@ -479,7 +493,7 @@ fn a_replay_of_a_changed_file_or_a_symlink_is_refused() {
     let mut changed = original.clone();
     changed.push(1);
     std::fs::write(&file, &changed).unwrap();
-    let output = runner(&["--replay", text(&replay)]);
+    let output = replayer(&[text(&replay)]);
     assert_eq!(output.status.code(), Some(2));
     assert!(
         stderr(&output).contains("differs from the one the replay was written for"),
@@ -492,7 +506,7 @@ fn a_replay_of_a_changed_file_or_a_symlink_is_refused() {
         let elsewhere = dir.with_extension("elsewhere");
         std::fs::write(&elsewhere, &original).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
-        let output = runner(&["--replay", text(&replay)]);
+        let output = replayer(&[text(&replay)]);
         assert_eq!(output.status.code(), Some(2));
         assert!(stderr(&output).contains("symlink"), "{}", stderr(&output));
     }
@@ -510,11 +524,204 @@ fn a_replay_file_without_the_digest_is_refused() {
         ),
     )
     .unwrap();
-    let output = runner(&["--replay", text(&replay)]);
+    let output = replayer(&[text(&replay)]);
     assert_eq!(output.status.code(), Some(2));
     assert!(
         stderr(&output).contains("corpus_sha256"),
         "{}",
         stderr(&output)
     );
+}
+
+/// The text and the JSON report of the same command; two runs of the JSON
+/// are the same bytes.
+fn corpus_report(command: &[&str]) -> (serde_json::Value, String) {
+    let with = |format: &str| {
+        let mut args = command.to_vec();
+        args.extend(["--format", format]);
+        let output = if command[0] == "replay" {
+            replayer(&args[1..])
+        } else {
+            runner(&args[1..])
+        };
+        assert!(output.status.success(), "{}", stderr(&output));
+        output
+    };
+    let json = with("json");
+    assert_eq!(json.stdout, with("json").stdout);
+    let doc = serde_json::from_slice(&json.stdout).expect("a JSON document");
+    (doc, stdout(&with("text")))
+}
+
+fn check_corpus_document(doc: &serde_json::Value, text: &str, command: &str) {
+    assert_eq!(doc["format"], 1);
+    assert_eq!(doc["command"], command);
+    assert_eq!(doc["report"], "corpus");
+    assert!(doc["counts"].is_null() && doc["sections"].is_null());
+    let corpus = &doc["corpus"];
+    let skipped: u64 = corpus["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["count"].as_u64().unwrap())
+        .sum();
+    let run = corpus["run"].as_u64().unwrap();
+    assert!(
+        text.contains(&format!(": {run} inputs run, {skipped} skipped")),
+        "{text}"
+    );
+    for tally in corpus["tallies"].as_array().unwrap() {
+        let line = format!(
+            "  {}: accepted {}, rejected {}, excused {}, failed {}, other {}\n",
+            tally["target"].as_str().unwrap(),
+            tally["accept"],
+            tally["reject"],
+            tally["excused"],
+            tally["failed"],
+            tally["other"]
+        );
+        assert!(text.contains(&line), "{line}{text}");
+    }
+    let groups = corpus["splits"].as_array().unwrap().len();
+    assert!(
+        text.contains(&format!(
+            "splits: {} inputs in {groups} groups",
+            corpus["split_inputs"]
+        )),
+        "{text}"
+    );
+    for split in corpus["splits"].as_array().unwrap() {
+        let line = format!(
+            "  accepted by {} / rejected by {}: {} inputs, e.g. {}\n",
+            split["accepting"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(", "),
+            split["rejecting"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(", "),
+            split["count"],
+            split["examples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        assert!(text.contains(&line), "{line}{text}");
+    }
+    let pairs = corpus["pairs"].as_array().unwrap();
+    assert_eq!(pairs.is_empty(), !text.contains("split pairs"), "{text}");
+    for pair in pairs {
+        let line = format!(
+            "  {} / {}: {}\n",
+            pair["accepting"].as_str().unwrap(),
+            pair["rejecting"].as_str().unwrap(),
+            pair["count"]
+        );
+        assert!(text.contains(&line), "{line}{text}");
+    }
+    assert!(
+        text.contains(&format!(
+            "failures: {} groups",
+            corpus["failures"].as_array().unwrap().len()
+        )),
+        "{text}"
+    );
+    assert!(doc["targets"].as_array().is_some_and(|t| !t.is_empty()));
+}
+
+#[test]
+fn a_corpus_run_matches_its_text_report_in_json() {
+    let dir = synthetic("json-run");
+    let (doc, report) = corpus_report(&[
+        "run",
+        "--profile",
+        "corpus",
+        "--corpus",
+        text(&dir),
+        "--targets",
+        "rust",
+    ]);
+    check_corpus_document(&doc, &report, "run");
+    assert_eq!(doc["run"]["profile"], "corpus");
+    assert_eq!(doc["run"]["corpus"], text(&dir));
+    assert!(doc["run"]["kind"].is_null() && doc["run"]["violations"].is_null());
+    assert!(!doc["corpus"]["splits"].as_array().unwrap().is_empty());
+    assert!(doc["corpus"]["skipped"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_corpus_replay_matches_its_text_report_in_json() {
+    let dir = synthetic("json-replay");
+    let replay = replay_of_a_split(&dir);
+    let (doc, report) = corpus_report(&["replay", text(&replay), "--targets", "rust"]);
+    check_corpus_document(&doc, &report, "replay");
+    assert_eq!(doc["corpus"]["run"], 1);
+    assert_eq!(doc["run"]["replay"], text(&replay));
+}
+
+#[test]
+fn the_skipped_entries_of_a_corpus_are_counted_by_reason_in_json() {
+    let dir = synthetic("json-skips");
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let (doc, report) = corpus_report(&[
+        "run",
+        "--profile",
+        "corpus",
+        "--corpus",
+        text(&dir),
+        "--targets",
+        "rust",
+    ]);
+    check_corpus_document(&doc, &report, "run");
+    let skipped = doc["corpus"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(skipped[0]["count"], 1);
+}
+
+#[test]
+fn a_failed_write_of_a_corpus_run_follows_the_whole_report() {
+    let dir = synthetic("json-write-fail");
+    let file = out_file("corpus-json-blocked");
+    for flag in ["--causes-out", "--der-out", "--matrix"] {
+        let blocked = file.join("sub");
+        let args = [
+            "--profile",
+            "corpus",
+            "--corpus",
+            text(&dir),
+            "--targets",
+            "rust",
+            flag,
+            text(&blocked),
+        ];
+        let json = runner(&[&args[..], &["--format", "json"]].concat());
+        assert_eq!(json.status.code(), Some(2), "{flag}");
+        let doc: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert_eq!(doc["exit_status"], 2);
+        assert!(
+            !doc["write_errors"].as_array().unwrap().is_empty(),
+            "{flag}"
+        );
+        assert!(doc["corpus"]["run"].as_u64().unwrap() > 0);
+        let plain = runner(&args);
+        assert_eq!(plain.status.code(), Some(2), "{flag}");
+        assert!(stdout(&plain).contains(" inputs run"), "{flag}");
+        assert!(stderr(&plain).contains(text(&blocked)), "{flag}");
+    }
+}
+
+fn out_file(name: &str) -> PathBuf {
+    let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&file, b"in the way").unwrap();
+    file
 }

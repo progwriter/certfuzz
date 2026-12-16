@@ -459,7 +459,7 @@ fn the_declarations_are_valid_and_name_the_flavour() {
     });
 }
 
-/// `--list-targets` lists the JVM targets with the others, siblings
+/// `targets` lists the JVM targets with the others, siblings
 /// included, from their handshakes.
 #[test]
 fn list_targets_lists_the_jvm_targets() {
@@ -473,7 +473,7 @@ fn list_targets_lists_the_jvm_targets() {
         return;
     }
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
-        .args(["--targets", "java", "--list-targets"])
+        .args(["targets", "--targets", "java"])
         .output()
         .expect("runs");
     assert!(out.status.success(), "{out:?}");

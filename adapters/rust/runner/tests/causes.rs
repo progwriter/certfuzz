@@ -14,7 +14,16 @@ fn out(name: &str) -> PathBuf {
 
 fn runner(args: &[&str], files: &[(&str, &Path)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_certfuzz-run"));
-    command.args(args);
+    command.arg("run").args(args);
+    for (flag, path) in files {
+        command.arg(flag).arg(path);
+    }
+    command.output().expect("runs")
+}
+
+fn replayer(replay: &Path, args: &[&str], files: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_certfuzz-run"));
+    command.arg("replay").arg(replay).args(args);
     for (flag, path) in files {
         command.arg(flag).arg(path);
     }
@@ -291,7 +300,6 @@ fn the_shrink_flags_are_read_and_refused_where_they_make_no_sense() {
     assert!(!options(&[]).unwrap().shrink);
     for bad in [
         &["--shrink"][..],
-        &["--shrink", "--suppress", "a", "--replay", "r"],
         &["--shrink-calls", "5", "--suppress", "a"],
         &["--shrink-secs", "5"],
         &["--shrink", "--suppress", "a", "--shrink-calls", "0"],
@@ -528,6 +536,7 @@ fn a_bettertls_fixture_is_never_shrunk_and_its_target_is_not_asked_again() {
         assert!(item.answers.is_empty());
     }
     assert_eq!(asked.get(), before);
+    assert_not_applicable(&shrunk, "BetterTLS fixtures have no choices");
     let dir = out("shrink-fixture");
     let _ = std::fs::remove_dir_all(&dir);
     certfuzz_run::write_shrunk(&dir, &mut shrunk).expect("writes");
@@ -554,6 +563,45 @@ fn a_limbo_testcase_is_never_shrunk_and_its_cause_is_named_by_its_id() {
         );
     }
     assert_eq!(asked.get(), before);
+    assert_not_applicable(&shrunk, "limbo testcases have no choices");
+}
+
+/// The `shrunk` list of the JSON document of a run whose shrinks are these.
+fn shrunk_json(shrunk: &[certfuzz_run::ShrunkCause]) -> Vec<serde_json::Value> {
+    let options = Options::default();
+    let text = certfuzz_run::render_json(&certfuzz_run::Document {
+        command: "run",
+        options: &options,
+        meta: &certfuzz_run::RunMeta {
+            handshakes: Vec::new(),
+            profile: "p".to_owned(),
+            seed: 0,
+        },
+        body: certfuzz_run::Body::Path(&certfuzz::diff::PathReport::new(&[]), None),
+        triage: None,
+        shrunk,
+        unreproduced: &certfuzz_run::Unreproduced::default(),
+        exit_status: 0,
+        write_errors: &[],
+    })
+    .expect("renders");
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    doc["shrunk"].as_array().unwrap().clone()
+}
+
+fn assert_not_applicable(shrunk: &[certfuzz_run::ShrunkCause], reason: &str) {
+    for item in shrunk {
+        assert!(item.not_applicable);
+    }
+    let items = shrunk_json(shrunk);
+    assert_eq!(items.len(), shrunk.len());
+    for item in items {
+        assert_eq!(item["shrink_status"], "not-applicable", "{item}");
+        assert!(item["reason"].as_str().unwrap().contains(reason), "{item}");
+        assert!(item["shrink"].is_null());
+        assert_eq!(item["files"], serde_json::json!([]));
+        assert_eq!(item["answer_records"], serde_json::json!([]));
+    }
 }
 
 const SHRINK: [&str; 8] = [
@@ -614,13 +662,7 @@ fn every_new_cause_is_shrunk_to_a_case_that_replays() {
         panic!("{first:?} is not a cause");
     };
     let causes = out("shrink-replay-causes.json");
-    let replayed = runner(
-        &[],
-        &[
-            ("--replay", &dir.join("new-1.replay")),
-            ("--causes-out", &causes),
-        ],
-    );
+    let replayed = replayer(&dir.join("new-1.replay"), &[], &[("--causes-out", &causes)]);
     assert!(replayed.status.success(), "{}", stderr(&replayed));
     assert!(
         read_causes(&causes).unwrap().causes.iter().any(|c| {
@@ -631,7 +673,7 @@ fn every_new_cause_is_shrunk_to_a_case_that_replays() {
     );
     let replay = std::fs::read_to_string(dir.join("new-1.replay")).unwrap();
     assert!(replay.starts_with("certfuzz_version="), "{replay}");
-    let replayed = runner(&[], &[("--replay", &dir.join("new-1.replay"))]);
+    let replayed = replayer(&dir.join("new-1.replay"), &[], &[]);
     assert!(replayed.status.success(), "{}", stderr(&replayed));
     assert!(
         stdout(&replayed).contains("1 cases"),
@@ -712,11 +754,35 @@ fn a_shrink_with_no_time_says_so_for_every_cause() {
         &shrunk,
     );
     assert!(text.contains("1 call; time cap"), "{text}");
+    let statuses = shrunk_json(&shrunk);
+    assert_eq!(statuses[0]["shrink_status"], "budget");
+    assert_eq!(statuses[0]["reason"], "time cap");
+    assert_eq!(statuses[0]["shrink"]["end"], "time cap");
+    for item in &statuses[1..] {
+        let status = item["shrink_status"].as_str().unwrap();
+        assert_eq!(
+            status,
+            if item["shrink"]["end"] == "reused" {
+                "shrunk"
+            } else {
+                "budget"
+            }
+        );
+    }
     let mut shrunk = shrunk;
     let Ok(certfuzz_run::Shrunk::Case(first)) = shrunk[0].shrink.as_mut() else {
         panic!("a shrunk case");
     };
     first.end = certfuzz::diff::ShrinkEnd::NotReproduced;
+    let failed = shrunk_json(&shrunk);
+    assert_eq!(failed[0]["shrink_status"], "not-reproduced");
+    assert_eq!(failed[0]["shrink"]["reproduced"], false);
+    assert!(
+        failed[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not raise")
+    );
     let text = certfuzz_run::render_triage(
         &certfuzz_run::triage(&matrix, "ed25519", &[read_causes(&none).unwrap()]),
         &shrunk,
@@ -768,8 +834,11 @@ fn the_files_of_a_shrunk_verify_cause_include_its_issuer() {
             end: ShrinkEnd::FixedPoint,
         })),
         answers: Vec::new(),
+        records: Vec::new(),
+        not_applicable: false,
         panics: Vec::new(),
         files: None,
+        file_names: Vec::new(),
     };
     let dir = out("shrink-issuer");
     let _ = std::fs::remove_dir_all(&dir);
@@ -929,14 +998,15 @@ fn a_path_cause_of_aws_lc_is_shrunk_to_a_chain_that_replays_the_accept() {
     assert_eq!(stdout(&second), text);
     let sidecar = std::fs::read_to_string(a.join("new-1.case.txt")).unwrap();
     assert!(sidecar.contains("answer=aws-lc path: accept"), "{sidecar}");
-    let replayed = runner(
+    let replayed = replayer(
+        &a.join("new-1.replay"),
         &[
             "--targets",
             "aws-lc,boringssl,openssl",
             "--causes-out",
             out("shrink-path-aws-lc-replay.json").to_str().unwrap(),
         ],
-        &[("--replay", &a.join("new-1.replay"))],
+        &[],
     );
     assert!(replayed.status.success(), "{}", stderr(&replayed));
     let causes = read_causes(&out("shrink-path-aws-lc-replay.json")).unwrap();
@@ -1013,4 +1083,111 @@ fn a_drifted_path_shrink_says_which_targets_stand_otherwise_in_the_report_and_th
         "{text}"
     );
     assert_eq!(text.matches("drifted").count(), 1, "{text}");
+
+    let triage = certfuzz_run::Triage {
+        causes: certfuzz::diff::Matrix::new("p", 0, &[]).causes(""),
+        classification: None,
+    };
+    let options = Options::default();
+    let document = certfuzz_run::render_json(&certfuzz_run::Document {
+        command: "run",
+        options: &options,
+        meta: &certfuzz_run::RunMeta {
+            handshakes: Vec::new(),
+            profile: "p".to_owned(),
+            seed: 0,
+        },
+        body: certfuzz_run::Body::Path(&certfuzz::diff::PathReport::new(&[]), None),
+        triage: Some(&triage),
+        shrunk: &shrunk,
+        unreproduced: &unreproduced,
+        exit_status: 1,
+        write_errors: &[],
+    })
+    .expect("renders");
+    let doc: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let items = doc["shrunk"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0]["shrink"]["drift"],
+        serde_json::json!([{
+            "target": "other",
+            "before": "agrees",
+            "after": "disagrees (unexplained)",
+        }])
+    );
+    assert_eq!(items[1]["shrink"]["drift"], serde_json::json!([]));
+    for item in items {
+        assert!(item["shrink"]["calls"].is_u64() && item["shrink"]["end"].is_string());
+        assert_eq!(item["shrink"]["reproduced"], true);
+        assert!(item["error"].is_null());
+        assert!(item["cause"]["flag"].is_string());
+    }
+}
+
+#[test]
+fn the_json_report_has_a_shrink_for_every_new_cause_and_is_deterministic() {
+    let run = |dir: &Path, format: &str| {
+        let none = no_causes(&dir.file_name().unwrap().to_string_lossy());
+        let _ = std::fs::remove_dir_all(dir);
+        runner(
+            &[&SHRINK[..], &["600", "--format", format]].concat(),
+            &[("--suppress", &none), ("--der-out", dir)],
+        )
+    };
+    let (a, t) = (out("shrink-json-a"), out("shrink-json-t"));
+    let (first, second, text) = (run(&a, "json"), run(&a, "json"), run(&t, "text"));
+    assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
+    assert_eq!(first.stdout, second.stdout);
+    let doc: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(doc["exit_status"], 1);
+    let new = doc["triage"]["classification"]["new"].as_array().unwrap();
+    let shrunk = doc["shrunk"].as_array().unwrap();
+    assert!(new.len() > 1);
+    assert_eq!(shrunk.len(), new.len());
+    let text = stdout(&text);
+    assert_eq!(
+        text.matches("      shrunk: labels [").count()
+            + text
+                .matches("      not reproduced; example written unshrunk")
+                .count(),
+        shrunk.iter().filter(|s| !s["shrink"].is_null()).count(),
+        "{text}"
+    );
+    for item in shrunk {
+        let found = &item["shrink"];
+        assert!(found["labels_after"].is_array(), "{item}");
+        assert!(found["choices_after"].as_u64() <= found["choices_before"].as_u64());
+        let files = item["files"].as_array().unwrap();
+        assert!(
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|f| f.as_str().unwrap().starts_with("new-")),
+            "{item}"
+        );
+        for file in files {
+            assert!(a.join(file.as_str().unwrap()).exists(), "{item}");
+        }
+        assert!(
+            ["shrunk", "budget", "not-reproduced"]
+                .contains(&item["shrink_status"].as_str().unwrap()),
+            "{item}"
+        );
+        let records = item["answer_records"].as_array().unwrap();
+        assert!(!records.is_empty());
+        assert_eq!(records.len(), item["answers"].as_array().unwrap().len());
+        for record in records {
+            assert!(record["target"].is_string() && record["observed"].is_string());
+            assert!(["parse", "verify"].contains(&record["op"].as_str().unwrap()));
+            assert!(record["verdict"].is_string(), "{record}");
+            assert_eq!(
+                record["reject_class"].is_string(),
+                record["verdict"] == "reject",
+                "{record}"
+            );
+        }
+        assert!(item["panics"].is_array());
+    }
+    assert_eq!(doc["run"]["der_out"], a.to_str().unwrap());
 }

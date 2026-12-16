@@ -16,6 +16,15 @@ fn out(name: &str) -> PathBuf {
 
 fn runner(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
+        .arg("run")
+        .args(args)
+        .output()
+        .expect("runs")
+}
+
+fn replayer(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
+        .arg("replay")
         .args(args)
         .output()
         .expect("runs")
@@ -115,7 +124,7 @@ fn a_replay_of_an_id_that_the_file_does_not_have_is_an_error() {
         "certfuzz_version=0\nprofile=limbo;id=a::1\npool_seed=0\nchoices=\n",
     )
     .unwrap();
-    let output = runner(&["--replay", text(&replay), "--limbo", text(&file)]);
+    let output = replayer(&[text(&replay), "--limbo", text(&file)]);
     assert_eq!(output.status.code(), Some(2));
     assert!(
         stderr(&output).contains("no testcase a::1 that can run"),
@@ -161,7 +170,7 @@ fn some_of_the_pinned_testcases_run_and_replay_by_id() {
         "certfuzz_version=0\nprofile=limbo;id=pathlen::max-chain-depth-0\npool_seed=0\nchoices=\n",
     )
     .unwrap();
-    let output = runner(&["--replay", text(&replay)]);
+    let output = replayer(&[text(&replay)]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains(": 1 cases"), "{}", stdout(&output));
 }
@@ -232,7 +241,7 @@ fn an_exported_limbo_example_replays_without_a_version_warning_and_only_against_
     );
     let recorded = std::fs::read_to_string(&replay).unwrap();
     assert!(recorded.contains("\ncerts_sha256="), "{recorded}");
-    let output = runner(&["--replay", text(&replay), "--limbo", text(&file)]);
+    let output = replayer(&[text(&replay), "--limbo", text(&file)]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         !stderr(&output).contains("written by certfuzz"),
@@ -244,7 +253,7 @@ fn an_exported_limbo_example_replays_without_a_version_warning_and_only_against_
     std::fs::remove_file(dir.join("000.0.der")).unwrap();
     let other = out("limbo-synthetic-other.json");
     std::fs::write(&other, synthetic_file("MAMCAQI=")).unwrap();
-    let output = runner(&["--replay", text(&replay), "--limbo", text(&other)]);
+    let output = replayer(&[text(&replay), "--limbo", text(&other)]);
     assert_eq!(output.status.code(), Some(2));
     assert!(
         stderr(&output).contains("differ from those the replay was written for"),
@@ -258,11 +267,51 @@ fn an_exported_limbo_example_replays_without_a_version_warning_and_only_against_
     );
     let old_replay = out("limbo-old.replay");
     std::fs::write(&old_replay, old).unwrap();
-    let output = runner(&["--replay", text(&old_replay), "--limbo", text(&file)]);
+    let output = replayer(&[text(&old_replay), "--limbo", text(&file)]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("the replay was written by certfuzz 0.0.0-other"),
         "{}",
         stderr(&output)
+    );
+}
+
+#[test]
+fn the_limbo_counts_are_in_the_json_report() {
+    let json = format!(
+        r#"{{"version": 1, "testcases": [{}, {}, {}, {}]}}"#,
+        skipped_testcase("a::1", "CLIENT", "[]"),
+        skipped_testcase("a::2", "CLIENT", "[]"),
+        skipped_testcase("a::3", "SERVER", r#"["crl"]"#),
+        skipped_testcase("b::4", "CLIENT", "[]"),
+    );
+    let file = out("limbo-json.json");
+    std::fs::write(&file, json).unwrap();
+    let args = ["--profile", "limbo;id=a::", "--limbo", text(&file)];
+    let with = |format: &str| {
+        let output = runner(&[&args[..], &["--format", format]].concat());
+        assert!(output.status.success(), "{}", stderr(&output));
+        output
+    };
+    let output = with("json");
+    assert_eq!(output.stdout, with("json").stdout);
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["report"], "path");
+    assert_eq!(doc["run"]["profile"], "limbo;id=a::");
+    assert!(doc["run"]["kind"].is_null());
+    assert_eq!(doc["run"]["limbo"], text(&file));
+    assert_eq!(doc["limbo"]["selected"], 3);
+    assert_eq!(doc["limbo"]["run"], 0);
+    assert_eq!(
+        doc["limbo"]["skipped"],
+        serde_json::json!([
+            {"reason": "crl", "count": 1},
+            {"reason": "client-validation", "count": 2},
+        ])
+    );
+    assert!(
+        stdout(&with("text")).contains(
+            "limbo: 3 testcases selected, 0 run, 3 skipped: crl 1, client-validation 2\n"
+        )
     );
 }

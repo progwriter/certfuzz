@@ -395,8 +395,9 @@ fn feature_of(feature: TargetFeature) -> Feature {
     }
 }
 
-/// The name of `feature` in the JSON.
-fn feature_name(feature: Feature) -> &'static str {
+/// The name of `feature` in the JSON, which the runner's report uses too.
+#[must_use]
+pub fn feature_name(feature: Feature) -> &'static str {
     match feature {
         Feature::RejectsTrailingData => "rejects-trailing-data",
         Feature::PeerNameDns => "peer-name-dns",

@@ -235,7 +235,19 @@ fn every_target_run_with_three_thousand_cases_per_key_kind() {
         };
         let (names, report, unreproduced) = certfuzz_run::run(&options).expect("runs");
         assert_eq!(names.len(), 3 + certfuzz_run::C_LIBS.len());
-        println!("{}", certfuzz_run::render(&options, &report, false));
+        println!(
+            "{}",
+            certfuzz_run::render(
+                &options,
+                &certfuzz_run::RunMeta {
+                    handshakes: Vec::new(),
+                    profile: options.profile.clone(),
+                    seed: options.seed
+                },
+                &report,
+                false
+            )
+        );
         assert_eq!(report.crashes().count(), 0);
         assert_eq!(report.violations().count(), 0);
         for t in &report.targets {
