@@ -9,7 +9,7 @@ crates/certfuzz          the library: asn1, engine, pki, driver, diff; io (plann
 crates/certfuzz-adapter  the adapter contract and the wire protocol codec
 xtask                    cargo xtask: CI, layering checks, Duvet gate, fetching and building the targets
 spec/adapter-protocol.md normative wire protocol specification
-adapters/rust            separate workspace: the Rust adapters and the certfuzz-rust runner
+adapters/rust            separate workspace: the Rust adapters and the certfuzz-run runner
 adapters/c               C ABI header, generic C worker, AWS-LC/OpenSSL/BoringSSL shims
 adapters/java            JVM worker and the BouncyCastle adapters
 .duvet                   Duvet configuration, pinned specification texts and snapshot
@@ -86,7 +86,7 @@ See [adapters/c/README.md](adapters/c/README.md) and [adapters/java/README.md](a
 ## Running the differential
 
 ```
-R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust --"
+R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --"
 
 $R --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000   # parse and verify, Rust targets
 $R --targets all --profile br-leaf --kind ecdsa-p256 --cases 1000              # plus every built C and JVM worker

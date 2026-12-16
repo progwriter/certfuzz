@@ -10,7 +10,7 @@ use certfuzz::pki::{
     Case, KeyKind, KeyPool, catalog, deviations, has_critical_policy_extension, profile_from_config,
 };
 use certfuzz_adapter::{Op, Outcome, Verdict};
-use certfuzz_rust::{differential, x509_cert_reads};
+use certfuzz_run::{differential, x509_cert_reads};
 
 const WEBPKI: &str = "rustls-webpki";
 const PARSER: &str = "x509-parser";
@@ -533,19 +533,19 @@ fn no_encoding_deviation_crashes_a_target() {
 }
 
 /// A larger run for the record in `docs/design/findings.md`:
-/// `cargo test -p certfuzz-rust --test differential -- --ignored --nocapture`.
+/// `cargo test -p certfuzz-run --test differential -- --ignored --nocapture`.
 #[test]
 #[ignore = "a larger run; prints the summary"]
 fn first_run_with_three_thousand_cases_per_key_kind() {
     for kind in kinds() {
         let report = run(kind, "random", 3000);
-        let options = certfuzz_rust::Options {
+        let options = certfuzz_run::Options {
             kind,
             cases: 3000,
             seed: 1,
-            ..certfuzz_rust::Options::default()
+            ..certfuzz_run::Options::default()
         };
-        println!("{}", certfuzz_rust::render(&options, &report, false));
+        println!("{}", certfuzz_run::render(&options, &report, false));
         assert_known_splits(kind);
         assert_no_crash_or_violation(&report, &kind.config_name());
     }

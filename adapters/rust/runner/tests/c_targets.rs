@@ -31,7 +31,7 @@ use certfuzz_adapter::{
     Capabilities, Feature, Field, Op, Outcome, Provenance, RejectClass, Request, Response, SigAlg,
     Verdict,
 };
-use certfuzz_rust::{SubprocessDriver, Unreproduced};
+use certfuzz_run::{SubprocessDriver, Unreproduced};
 use rand_core::SeedableRng as _;
 
 const POOL_SEED: u64 = 1;

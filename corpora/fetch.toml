@@ -2,7 +2,7 @@
 #
 # The x509-limbo test suite (https://github.com/C2SP/x509-limbo), fetched by
 # `cargo xtask fetch-limbo` into target/limbo/limbo.json and read by the `limbo`
-# profile of certfuzz-rust. It is downloaded on request and never vendored. Bumping
+# profile of certfuzz-run. It is downloaded on request and never vendored. Bumping
 # the commit means fetching the new file once and recording its sha256 here.
 
 [[corpus]]

@@ -33,7 +33,7 @@ use certfuzz_adapter::{
     Feature, Op, Outcome, PathContext, PathRequirements, PolicyInput, Purpose, Reject, RejectClass,
     Request, Requirement, Response, SigAlg, Verdict,
 };
-use certfuzz_rust::{JAVA_LIBS, Options, RECEIVED_TBS, java_target_command};
+use certfuzz_run::{JAVA_LIBS, Options, RECEIVED_TBS, java_target_command};
 
 const POOL_SEED: u64 = 41;
 

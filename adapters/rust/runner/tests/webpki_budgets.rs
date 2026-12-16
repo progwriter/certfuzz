@@ -15,10 +15,10 @@ use certfuzz_adapter::{Handshake, Op, Outcome, Reject, RejectClass, Request, Ver
 use certfuzz_adapter_webpki::{
     BUILD_BUDGET_DETAIL, NAME_CONSTRAINT_BUDGET_DETAIL, SIGNATURE_BUDGET_DETAIL,
 };
-use certfuzz_rust::InProcessDriver;
+use certfuzz_run::InProcessDriver;
 
 fn webpki() -> Differential<InProcessDriver> {
-    let mut differential = certfuzz_rust::differential().expect("the targets start");
+    let mut differential = certfuzz_run::differential().expect("the targets start");
     differential.retain(|h| h.capabilities.ops.contains(&Op::Path));
     assert_eq!(differential.names(), ["rustls-webpki"]);
     differential

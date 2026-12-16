@@ -36,7 +36,7 @@ not a commitment. Nothing here has been released.
 - [x] Adapter contract: parse and verify operations, verdicts, field views, declared capabilities
 - [x] Adapters for x509-parser, x509-cert (with certfuzz's own verify oracle) and rustls-webpki
 - [x] In-process driver and the parse and verify differential, with grouped findings and replay records
-- [x] `certfuzz-rust` command-line runner
+- [x] `certfuzz-run` command-line runner
 
 ## C targets and the process transport
 

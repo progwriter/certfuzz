@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `corpus` profile of `certfuzz-rust`: a directory of files, each a
+//! The `corpus` profile of `certfuzz-run`: a directory of files, each a
 //! parse input with no expectation, through the parse operation of every
 //! target.
 //!

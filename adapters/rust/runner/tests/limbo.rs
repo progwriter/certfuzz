@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use certfuzz::diff::CauseFlag;
-use certfuzz_rust::read_causes;
+use certfuzz_run::read_causes;
 
 fn out(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
 }
 
 fn runner(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_certfuzz-rust"))
+    Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
         .args(args)
         .output()
         .expect("runs")
@@ -50,7 +50,7 @@ fn skipped_testcase(id: &str, kind: &str, crls: &str) -> String {
 
 #[test]
 fn the_limbo_flag_takes_a_file_and_needs_a_value() {
-    let read = |args: &[&str]| certfuzz_rust::Options::parse(args.iter().map(|s| (*s).to_owned()));
+    let read = |args: &[&str]| certfuzz_run::Options::parse(args.iter().map(|s| (*s).to_owned()));
     assert_eq!(
         read(&["--limbo", "/x/limbo.json"]).unwrap().limbo,
         Some(PathBuf::from("/x/limbo.json"))

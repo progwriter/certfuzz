@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Generation is a function of the seeds alone, whatever features the crate
 //! is built with: the digests are the ones of `parity.golden`, which the
-//! adapters workspace checks too (`certfuzz-rust`'s `parity` test).
+//! adapters workspace checks too (`certfuzz-run`'s `parity` test).
 
 #![cfg(feature = "ed25519")]
 

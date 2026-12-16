@@ -214,7 +214,7 @@ that the cause is `{target, parse, corpus:<file name>, crash}`. The runner reads
 follows a symlink and replays an input by path and SHA-256; see the [runner's
 README](../adapters/rust/README.md#corpus).
 
-With the `serde` feature the matrix serializes as JSON, which `certfuzz-rust --matrix FILE` writes: `format` (1),
+With the `serde` feature the matrix serializes as JSON, which `certfuzz-run --matrix FILE` writes: `format` (1),
 `certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
 `level`, `party`, `clause` (from the row of the violation table), `expect` per operation as `verdict` and `feature`,
 `cases`, `cells` sorted by target and operation). A cell has `target`, `op`, `expected` (the row's verdict for that
@@ -241,7 +241,7 @@ cases that raised the flag in the cell (an accept of a relaxed row is none; a pa
 that a reachable path accepts through the labelled certificate) and an example: the lowest number of such a case,
 which a shrinker starts from (both are `causes` of the cell).
 
-`certfuzz-rust --causes-out FILE` writes the causes of a run as JSON (`format` 1, `certfuzz_version`, `profile`,
+`certfuzz-run --causes-out FILE` writes the causes of a run as JSON (`format` 1, `certfuzz_version`, `profile`,
 `kind` (the runner's `--kind`), `seed`, `targets` (the sorted handshake names) and `causes`). Nobody edits the file;
 to accept the current state, rerun with `--causes-out` and keep the new file. With `--suppress FILE` (repeatable, one
 file per run of a set) a cause of the run that no file lists is **new** and makes the exit status 1 (0 when nothing is

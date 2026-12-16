@@ -174,10 +174,10 @@ C and JVM targets run as worker processes instead; see [adapters/c](../adapters/
 
 ## 7. The command-line runner
 
-`certfuzz-rust` runs the same differentials over the targets in this repository:
+`certfuzz-run` runs the same differentials over the targets in this repository:
 
 ```
-R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust --"
+R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --"
 $R --profile rfc5280 --kind ecdsa-p256 --violations random --seed 1 --cases 1000 --der-out OUT
 $R --replay OUT/003.replay
 ```

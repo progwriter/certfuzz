@@ -10,7 +10,7 @@ use certfuzz::diff::{CaseResult, Differential, Driver, Observed};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{Case, KeyKind, KeyPool, catalog, deviations, profile_from_config};
 use certfuzz_adapter::{Outcome, RejectClass, Verdict};
-use certfuzz_rust::{Options, Stats, Unreproduced, differential_for, plan};
+use certfuzz_run::{Options, Stats, Unreproduced, differential_for, plan};
 
 /// Every pinned AWS-LC version; they share the shim, and each split below
 /// holds for every one of them.
@@ -217,7 +217,7 @@ fn a_utctime_offset_is_a_shim_time_reject_for_aws_lc_and_boringssl() {
 /// The run of `docs/design/findings.md` over the Rust and C targets: 3000 random RFC 5280
 /// cases per key kind. No target may crash, time out, run out of resources
 /// or break the contract.
-/// `cargo test --release -p certfuzz-rust --test c_differential -- --ignored --nocapture`.
+/// `cargo test --release -p certfuzz-run --test c_differential -- --ignored --nocapture`.
 #[test]
 #[ignore = "a larger run; prints the summary"]
 fn every_target_run_with_three_thousand_cases_per_key_kind() {
@@ -233,9 +233,9 @@ fn every_target_run_with_three_thousand_cases_per_key_kind() {
             seed: 1,
             ..options.clone()
         };
-        let (names, report, unreproduced) = certfuzz_rust::run(&options).expect("runs");
-        assert_eq!(names.len(), 3 + certfuzz_rust::C_LIBS.len());
-        println!("{}", certfuzz_rust::render(&options, &report, false));
+        let (names, report, unreproduced) = certfuzz_run::run(&options).expect("runs");
+        assert_eq!(names.len(), 3 + certfuzz_run::C_LIBS.len());
+        println!("{}", certfuzz_run::render(&options, &report, false));
         assert_eq!(report.crashes().count(), 0);
         assert_eq!(report.violations().count(), 0);
         for t in &report.targets {

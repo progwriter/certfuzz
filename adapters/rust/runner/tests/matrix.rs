@@ -7,7 +7,7 @@ use std::process::Command;
 
 use certfuzz::diff::{CONFORMING, FORMAT, MatrixOp};
 use certfuzz::pki::{ChainProfile, KeyKind};
-use certfuzz_rust::{
+use certfuzz_run::{
     Options, Stats, Unreproduced, run_path_with_matrix, run_with_matrix, wants_path, write_matrix,
 };
 
@@ -220,7 +220,7 @@ fn without_the_flag_a_path_run_has_no_matrix() {
 fn the_binary_writes_the_matrix_of_a_path_profile() {
     let path = out("matrix-path-bin.json");
     let _ = std::fs::remove_file(&path);
-    let output = Command::new(env!("CARGO_BIN_EXE_certfuzz-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
         .args(["--profile", "chain", "--cases", "10", "--matrix"])
         .arg(&path)
         .output()

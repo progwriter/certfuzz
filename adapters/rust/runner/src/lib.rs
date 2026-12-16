@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `certfuzz-rust`: runs the parse and verify differential, and the path
+//! `certfuzz-run`: runs the parse and verify differential, and the path
 //! differential of chain profiles and BetterTLS cases (`path`), over the
 //! Rust stack adapters, the C workers and the JVM workers.
 //!
@@ -617,7 +617,7 @@ pub struct Options {
 }
 
 /// The usage text.
-pub const USAGE: &str = "usage: certfuzz-rust [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] \
+pub const USAGE: &str = "usage: certfuzz-run [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] \
 [--kind KEY_KIND] [--violations never|random|entry=N] [--seed N] [--cases N] [--show-choices] [--list-targets] [--replay FILE] [--der-out DIR] \
 [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
 [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--corpus DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
@@ -1108,7 +1108,7 @@ pub(crate) fn version_note(file: Option<&str>, running: &str) -> Option<String> 
 
 pub(crate) fn warn_version(path: &Path, file: Option<&str>, running: &str) {
     if let Some(note) = version_note(file, running) {
-        eprintln!("certfuzz-rust: {}: {note}", path.display());
+        eprintln!("certfuzz-run: {}: {note}", path.display());
     }
 }
 

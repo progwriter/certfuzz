@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `certfuzz-rust` binary: see the library for what it does.
+//! The `certfuzz-run` binary: see the library for what it does.
 
 use std::process::ExitCode;
 use std::time::Instant;
 
 use certfuzz::diff::{CauseFile, Matrix};
-use certfuzz_rust::{
+use certfuzz_run::{
     MatrixRun, Options, Stats, Triage, USAGE, Unreproduced, describe, differential_for, export,
     export_corpus, export_path, plan, read_causes, render, render_corpus, render_limbo,
     render_path, render_path_stats, render_stats, render_triage, render_unreproduced, run_corpus,
@@ -17,18 +17,18 @@ fn main() -> ExitCode {
     let options = match Options::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}\n{USAGE}");
+            eprintln!("certfuzz-run: {message}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     match plan(&options) {
         Ok(plan) => {
             for note in &plan.skipped {
-                eprintln!("certfuzz-rust: skipped {note}");
+                eprintln!("certfuzz-run: skipped {note}");
             }
         }
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}");
+            eprintln!("certfuzz-run: {message}");
             return ExitCode::from(2);
         }
     }
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         match listed(&options) {
             Ok(text) => print!("{text}"),
             Err(message) => {
-                eprintln!("certfuzz-rust: {message}");
+                eprintln!("certfuzz-run: {message}");
                 return ExitCode::from(2);
             }
         }
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     {
         Ok(files) => files,
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}");
+            eprintln!("certfuzz-run: {message}");
             return ExitCode::from(2);
         }
     };
@@ -59,7 +59,7 @@ fn main() -> ExitCode {
         Ok(true) => return main_corpus(&options, &suppress, start),
         Ok(false) => {}
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}");
+            eprintln!("certfuzz-run: {message}");
             return ExitCode::from(2);
         }
     }
@@ -67,7 +67,7 @@ fn main() -> ExitCode {
         Ok(true) => return main_path(&options, &suppress, start),
         Ok(false) => {}
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}");
+            eprintln!("certfuzz-run: {message}");
             return ExitCode::from(2);
         }
     }
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
             if let Some(dir) = &options.der_out
                 && let Err(message) = write_shrunk(dir, &mut shrunk)
             {
-                eprintln!("certfuzz-rust: {message}");
+                eprintln!("certfuzz-run: {message}");
                 return ExitCode::from(2);
             }
             print!(
@@ -115,26 +115,26 @@ fn main() -> ExitCode {
             print!("{}", render(&options, &report, options.show_choices));
             print!("{}", render_unreproduced(&unreproduced));
             if let Err(message) = write_outputs(&options, matrix.as_ref(), triage.as_ref()) {
-                eprintln!("certfuzz-rust: {message}");
+                eprintln!("certfuzz-run: {message}");
                 return ExitCode::from(2);
             }
             if let Some(dir) = &options.der_out {
                 let written = match export(dir, &report) {
                     Ok(count) => count,
                     Err(message) => {
-                        eprintln!("certfuzz-rust: {message}");
+                        eprintln!("certfuzz-run: {message}");
                         return ExitCode::from(2);
                     }
                 };
                 eprintln!(
-                    "certfuzz-rust: wrote {written} examples to {}",
+                    "certfuzz-run: wrote {written} examples to {}",
                     dir.display()
                 );
             }
             exit_status(triage.as_ref())
         }
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}");
+            eprintln!("certfuzz-run: {message}");
             ExitCode::from(2)
         }
     }
@@ -148,7 +148,7 @@ fn main_corpus(options: &Options, suppress: &[CauseFile], start: Instant) -> Exi
     let run = match run_corpus(options, &unreproduced, &stats) {
         Ok(run) => run,
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}");
+            eprintln!("certfuzz-run: {message}");
             return ExitCode::from(2);
         }
     };
@@ -168,17 +168,17 @@ fn main_corpus(options: &Options, suppress: &[CauseFile], start: Instant) -> Exi
     print!("{}", render_corpus(&run));
     print!("{}", render_unreproduced(&unreproduced));
     if let Err(message) = write_outputs(options, run.matrix.as_ref(), triage.as_ref()) {
-        eprintln!("certfuzz-rust: {message}");
+        eprintln!("certfuzz-run: {message}");
         return ExitCode::from(2);
     }
     if let Some(dir) = &options.der_out {
         match export_corpus(dir, &run) {
             Ok(written) => eprintln!(
-                "certfuzz-rust: wrote {written} replay files to {}",
+                "certfuzz-run: wrote {written} replay files to {}",
                 dir.display()
             ),
             Err(message) => {
-                eprintln!("certfuzz-rust: {message}");
+                eprintln!("certfuzz-run: {message}");
                 return ExitCode::from(2);
             }
         }
@@ -194,7 +194,7 @@ fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitC
     let (report, matrix, live, limbo) = match run_path_live(options, &unreproduced, &stats) {
         Ok(run) => (run.report, run.matrix, run.live, run.limbo),
         Err(message) => {
-            eprintln!("certfuzz-rust: {message}");
+            eprintln!("certfuzz-run: {message}");
             return ExitCode::from(2);
         }
     };
@@ -222,7 +222,7 @@ fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitC
     if let Some(dir) = &options.der_out
         && let Err(message) = write_shrunk(dir, &mut shrunk)
     {
-        eprintln!("certfuzz-rust: {message}");
+        eprintln!("certfuzz-run: {message}");
         return ExitCode::from(2);
     }
     print!(
@@ -237,17 +237,17 @@ fn main_path(options: &Options, suppress: &[CauseFile], start: Instant) -> ExitC
     print!("{}", render_path(options, &report, options.show_choices));
     print!("{}", render_unreproduced(&unreproduced));
     if let Err(message) = write_outputs(options, matrix.as_ref(), triage.as_ref()) {
-        eprintln!("certfuzz-rust: {message}");
+        eprintln!("certfuzz-run: {message}");
         return ExitCode::from(2);
     }
     if let Some(dir) = &options.der_out {
         match export_path(dir, &report) {
             Ok(written) => eprintln!(
-                "certfuzz-rust: wrote {written} examples to {}",
+                "certfuzz-run: wrote {written} examples to {}",
                 dir.display()
             ),
             Err(message) => {
-                eprintln!("certfuzz-rust: {message}");
+                eprintln!("certfuzz-run: {message}");
                 return ExitCode::from(2);
             }
         }
@@ -263,11 +263,11 @@ fn write_outputs(
 ) -> Result<(), String> {
     if let (Some(path), Some(matrix)) = (&options.matrix, matrix) {
         write_matrix(path, matrix)?;
-        eprintln!("certfuzz-rust: wrote the matrix to {}", path.display());
+        eprintln!("certfuzz-run: wrote the matrix to {}", path.display());
     }
     if let (Some(path), Some(triage)) = (&options.causes_out, triage) {
         write_causes(path, &triage.causes.file())?;
-        eprintln!("certfuzz-rust: wrote the causes to {}", path.display());
+        eprintln!("certfuzz-run: wrote the causes to {}", path.display());
     }
     Ok(())
 }

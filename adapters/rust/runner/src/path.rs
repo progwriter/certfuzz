@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The path differential of `certfuzz-rust`: chain profiles, the BetterTLS
+//! The path differential of `certfuzz-run`: chain profiles, the BetterTLS
 //! fixtures and the x509-limbo testcases through every target, the replay of
 //! one path case from its configuration, the text report and the export.
 //!
@@ -393,7 +393,7 @@ pub fn run_path_live(
         PathSource::Limbo { id_prefix } => {
             let limbo = read_limbo_file(options, id_prefix)?;
             for (id, reason) in &limbo.unreadable {
-                eprintln!("certfuzz-rust: limbo testcase {id} is unreadable: {reason}");
+                eprintln!("certfuzz-run: limbo testcase {id} is unreadable: {reason}");
             }
             limbo_counts = Some(LimboCounts::of(&limbo));
             let mut matrix = new_matrix(&options.profile, options.seed);

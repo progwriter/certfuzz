@@ -18,7 +18,7 @@ use certfuzz::diff::{
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{ChainProfile, Expectation, KeyKind, KeyPool, PathCase, bettertls_cases};
 use certfuzz_adapter::{Outcome, Verdict};
-use certfuzz_rust::{
+use certfuzz_run::{
     Options, Stats, Unreproduced, differential_for, explanation_text, export_path, plan, run_path,
 };
 
@@ -405,7 +405,7 @@ fn exported_examples_replay_to_the_same_finding() {
 /// `--stats`, the per-target counts.
 #[test]
 fn the_runner_runs_a_chain_profile() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-rust"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
         .args([
             "--profile",
             "chain",

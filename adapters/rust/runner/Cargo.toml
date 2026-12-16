@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [package]
-name = "certfuzz-rust"
+name = "certfuzz-run"
 description = "Runner binary that drives the Rust stack adapters"
 version.workspace = true
 edition.workspace = true

@@ -237,7 +237,7 @@ fn shrink_each<C, T: Clone>(
         .enumerate()
         .map(|(at, count)| {
             eprintln!(
-                "certfuzz-rust: shrinking cause {} of {} (case {})",
+                "certfuzz-run: shrinking cause {} of {} (case {})",
                 at + 1,
                 new.len(),
                 count.example

@@ -1,16 +1,16 @@
-# Rust adapters and the certfuzz-rust runner
+# Rust adapters and the certfuzz-run runner
 
 A separate Cargo workspace (the root workspace excludes it) with the in-process Rust adapters (`webpki`,
-`x509-parser`, `x509-cert`) and `certfuzz-rust` (`runner/`), the command-line runner for the parse, verify and
+`x509-parser`, `x509-cert`) and `certfuzz-run` (`runner/`), the command-line runner for the parse, verify and
 path differentials over these adapters, the C workers and the JVM workers.
 
 ## Parse and verify
 
-`certfuzz-rust` (`adapters/rust/runner`) runs the parse and verify differential over the Rust adapters and, with
+`certfuzz-run` (`adapters/rust/runner`) runs the parse and verify differential over the Rust adapters and, with
 `--targets`, the C workers and the BouncyCastle JVM workers:
 
 ```
-cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
+cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
     --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000
 ```
 
@@ -115,7 +115,7 @@ rule, any other is labelled and leaves the expectation as it was. Only a version
 anchor.
 
 ```
-cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-rust -- \
+cargo run --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
     --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
 ```
 

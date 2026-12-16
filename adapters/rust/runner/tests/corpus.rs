@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use certfuzz::diff::{Cause, CauseFlag, MatrixOp};
 use certfuzz::engine::{Budget, TestCase};
 use certfuzz::pki::{KeyKind, KeyPool, Profile as _, Rfc5280, Violations};
-use certfuzz_rust::{
+use certfuzz_run::{
     CorpusBounds, CorpusSkip, Options, corpus_digest, read_corpus_dir, read_corpus_dir_within,
 };
 
@@ -21,7 +21,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn runner(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_certfuzz-rust"))
+    Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
         .args(args)
         .output()
         .expect("runs")
@@ -278,7 +278,7 @@ fn a_failure_of_a_target_is_a_cause_that_the_causes_file_suppresses() {
         "{}",
         stdout(&first)
     );
-    let file = certfuzz_rust::read_causes(&causes).unwrap();
+    let file = certfuzz_run::read_causes(&causes).unwrap();
     assert_eq!(file.profile, "corpus");
     assert_eq!(file.kind, "");
     assert_eq!(
@@ -333,7 +333,7 @@ fn a_corpus_run_with_no_failure_has_an_empty_causes_file() {
     ]);
     assert!(first.status.success(), "{}", stderr(&first));
     assert!(
-        certfuzz_rust::read_causes(&causes)
+        certfuzz_run::read_causes(&causes)
             .unwrap()
             .causes
             .is_empty()

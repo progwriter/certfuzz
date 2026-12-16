@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The BouncyCastle targets `bc-fips` and `bcprov` (`adapters/java/bc`) and
 //! their verify-only `+received-tbs` siblings through `driver::subprocess`,
-//! started as the runner starts them (`certfuzz_rust::java_target_command`),
+//! started as the runner starts them (`certfuzz_run::java_target_command`),
 //! against certificates made by certfuzz's `pki`, like `c_targets.rs` for the
 //! C shims. Their path operation is in `java_path.rs`.
 //!
@@ -30,7 +30,7 @@ use certfuzz_adapter::{
     Capabilities, Feature, Field, Op, Outcome, Provenance, RejectClass, Request, Response, SigAlg,
     Verdict,
 };
-use certfuzz_rust::{
+use certfuzz_run::{
     JAVA_LIBS, Options, RECEIVED_TBS, java_command, java_target_command, plan, run_measured,
 };
 use rand_core::SeedableRng as _;
@@ -472,7 +472,7 @@ fn list_targets_lists_the_jvm_targets() {
         eprintln!("skipped: {}", plan.skipped.join("; "));
         return;
     }
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-rust"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
         .args(["--targets", "java", "--list-targets"])
         .output()
         .expect("runs");
