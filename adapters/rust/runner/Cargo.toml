@@ -43,6 +43,9 @@ sha2 = { version = "0.11", default-features = false }
 libc = "0.2"
 
 [dev-dependencies]
+# `certfuzz::cli`, to check that `certfuzz emit` writes the cases that this
+# runner runs: the feature is on for the tests only.
+certfuzz = { path = "../../../crates/certfuzz", features = ["cli"] }
 # `SeedableRng`, to seed the generator of the odd-sized RSA keys that the
 # tests of the C shims make.
 rand_core = { version = "0.10", default-features = false }

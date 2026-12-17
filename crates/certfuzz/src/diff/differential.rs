@@ -5,6 +5,7 @@
 //! declared, and deciding which outcomes disagree. It must not contain
 //! transports, normalisation rules or report counting.
 
+use super::matrix::feature_name;
 use super::normalize::{FIELDS, values};
 use super::report::{Finding, Kind, Report, TargetReport, is_adapter_reject};
 use super::signing::{extra_hash, signing};
@@ -279,7 +280,7 @@ impl<D: Driver> Differential<D> {
                     .map(|results| results.next().expect("one result per case and target"))
                     .collect();
                 let mut targets = targets;
-                let critical_policy = has_critical_policy_extension(&case.der);
+                let critical_policy = !excused_without(case).is_empty();
                 for (target, &processes) in targets.iter_mut().zip(&processes_policy) {
                     target.parse_excused = excused(critical_policy, processes, &target.parse);
                     target.verify_excused = target
@@ -454,6 +455,20 @@ fn parsed(observed: &Observed) -> Option<&FieldView> {
     }
 }
 
+/// The features (by [`feature_name`]) that a target must declare for its
+/// reject of `case` not to be excused, sorted: it is the one feature
+/// [`Feature::PolicyExtensions`] when the case has a critical policy
+/// extension and none otherwise. `excused` is the judgement of one answer
+/// by what this says.
+#[must_use]
+pub fn excused_without(case: &Case) -> Vec<&'static str> {
+    if has_critical_policy_extension(&case.der) {
+        vec![feature_name(Feature::PolicyExtensions)]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Whether `observed` is a reject that a case with a critical policy
 /// extension (`critical_policy`) explains in a target that does not
 /// (`processes` is false) declare [`Feature::PolicyExtensions`].
@@ -482,7 +497,7 @@ fn analyze(
     processes_policy: &[bool],
     targets: &[TargetResult],
 ) -> Vec<Finding> {
-    let critical_policy = has_critical_policy_extension(&case.der);
+    let critical_policy = !excused_without(case).is_empty();
     let mut findings = Vec::new();
     for op in [Op::Parse, Op::Verify] {
         let observed: Vec<(usize, &Observed)> = targets

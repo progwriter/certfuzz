@@ -20,9 +20,12 @@ all-features = true
 
 [features]
 default = ["cli", "ed25519"]
-# Gates the `cli` module and the binary; will pull in clap and anyhow once a
-# subcommand exists.
-cli = []
+# Gates the `cli` module and the binary (`certfuzz emit` and `certfuzz
+# explain`). It turns on `serde` and `ed25519` (the default key kind) and the
+# optional JSON and PEM crates: the commands write JSON and PEM. The argument
+# parser is hand-written (one table of flags), so there is no clap, and the
+# errors are one `thiserror` type, so there is no anyhow.
+cli = ["ed25519", "serde", "dep:serde_json", "dep:pem-rfc7468"]
 # Ed25519 keys and signatures (RFC 8410) on ed25519-dalek. On by default: it
 # is the cheapest family (13.5 us per signature, a small dependency tree), so
 # a default build can sign. Without it `KeyKind` and `KeySigner` have no
@@ -61,12 +64,13 @@ ml-dsa = ["dep:ml-dsa"]
 # dsa crate. Off by default.
 dsa = ["dep:dsa"]
 # `serde::Serialize` for the results matrix of `diff`, which a tool outside
-# certfuzz reads as JSON. Off by default: the library has no other use of
-# serde.
+# certfuzz reads as JSON, and for the rows of the violation table that the
+# `cli` describes. Off by default; `cli` and `limbo` turn it on, and the
+# library has no other use of serde.
 serde = ["dep:serde"]
 # `io::limbo`: the reader of the x509-limbo corpus (JSON that holds PEM
 # certificates), which `cargo xtask fetch-limbo` downloads. Off by default:
-# nothing else reads JSON or PEM.
+# the library reads no JSON or PEM otherwise.
 limbo = ["serde", "dep:serde_json", "dep:pem-rfc7468", "dep:time"]
 
 [[bin]]
@@ -124,11 +128,12 @@ sha2 = { version = "0.11", default-features = false }
 primeorder = { version = "0.14", default-features = false, features = ["std"], optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "std"], optional = true }
 # The same crate and version as the runner's and xtask's: the limbo corpus is
-# JSON.
+# JSON, and the `cli` writes the description of a case as JSON.
 serde_json = { version = "1", optional = true }
 # RFC 7468 PEM, by the RustCrypto project (Apache-2.0 OR MIT, one dependency,
 # base64ct, which the signer crates already pull in). The limbo corpus holds
-# every certificate as PEM; this decodes only, certfuzz writes no PEM.
+# every certificate as PEM, and `certfuzz emit` writes PEM with the encoder of
+# the same crate, which `alloc` also enables.
 pem-rfc7468 = { version = "1", default-features = false, features = ["alloc"], optional = true }
 # RFC 3339 parsing of `validation_time` (Apache-2.0 OR MIT), with only the
 # `parsing` feature: no macros, no formatting, no std clock. Its dependencies

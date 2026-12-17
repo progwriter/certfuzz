@@ -1780,6 +1780,201 @@ mod tests {
         assert!(text.contains("divergences: 0 groups"), "{text}");
     }
 
+    /// Case `i` of `certfuzz emit` is case `i` of `run`: the same options
+    /// name the same seeds, pool and generator, so the same replay file and
+    /// certificate. Cases that the profile makes no case for leave the same
+    /// gaps.
+    #[test]
+    fn certfuzz_emit_writes_the_cases_that_run_runs() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-emit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runs = [
+            ("rfc5280", "ed25519", "random", 0),
+            ("rfc5280;policy-critical=off", "ed25519", "never", 7),
+            ("rfc5280", "ecdsa-p256", "random", 3),
+            ("br-leaf", "ecdsa-p256", "random", 1),
+        ];
+        for (n, (profile, kind, violations, seed)) in runs.into_iter().enumerate() {
+            let out = dir.join(n.to_string());
+            let seed_text = seed.to_string();
+            let emitted = certfuzz::cli::run(
+                [
+                    "emit",
+                    "--out",
+                    &out.display().to_string(),
+                    "--profile",
+                    profile,
+                    "--kind",
+                    kind,
+                    "--violations",
+                    violations,
+                    "--seed",
+                    &seed_text,
+                    "--cases",
+                    "40",
+                ]
+                .map(str::to_owned),
+            )
+            .expect("emits");
+            let options = Options {
+                profile: profile.to_owned(),
+                kind: KeyKind::from_config_name(kind).expect("a kind"),
+                violations: violations.to_owned(),
+                seed,
+                cases: 40,
+                ..Options::default()
+            };
+            let mut differential =
+                differential_for(&options, &Unreproduced::default(), &Stats::default())
+                    .expect("targets");
+            let mut ran = Vec::new();
+            differential.run_profile_observed(
+                options.profile().expect("a profile").as_ref(),
+                &KeyPool::new(options.seed),
+                options.seed,
+                options.cases,
+                |number, case, _| {
+                    let text = replay_text(
+                        &case.certfuzz_version,
+                        &case.profile,
+                        case.pool_seed,
+                        &case.choices,
+                    );
+                    ran.push((number, text, case.der.clone()));
+                },
+            );
+            assert!(!ran.is_empty(), "{profile}");
+            for (number, text, der) in &ran {
+                let stem = dir.join(n.to_string()).join(format!("{number:06}"));
+                let read = |extension: &str| {
+                    std::fs::read(stem.with_extension(extension)).expect("an emitted file")
+                };
+                assert_eq!(read("replay"), text.as_bytes(), "{profile} case {number}");
+                assert_eq!(&read("der"), der, "{profile} case {number}");
+            }
+            let written = std::fs::read_dir(&out)
+                .expect("lists")
+                .filter(|e| {
+                    e.as_ref()
+                        .is_ok_and(|e| e.path().extension().is_some_and(|x| x == "replay"))
+                })
+                .count();
+            assert_eq!(written, ran.len(), "{profile}: the same cases, no more");
+            assert_eq!(
+                emitted.stderr.lines().count(),
+                40 - ran.len(),
+                "{profile}: one note per case that was skipped"
+            );
+        }
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    /// A row whose parse cell the matrix counts as relaxed in a case is one
+    /// that `certfuzz emit` calls relaxed in the JSON of that case.
+    #[test]
+    fn the_relaxed_rows_of_an_emitted_case_are_those_of_the_matrix() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-relaxed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        certfuzz::cli::run(
+            [
+                "emit",
+                "--out",
+                &dir.display().to_string(),
+                "--cases",
+                "200",
+            ]
+            .map(str::to_owned),
+        )
+        .expect("emits");
+        let (mut relaxed_cases, mut checked) = (0, 0);
+        for index in 0..200 {
+            let json = dir.join(format!("{index:06}.json"));
+            let Ok(text) = std::fs::read_to_string(&json) else {
+                continue;
+            };
+            let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+            let options = Options {
+                replay: Some(dir.join(format!("{index:06}.replay"))),
+                matrix: Some(dir.join("matrix.json")),
+                ..Options::default()
+            };
+            let matrix = run_with_matrix(&options)
+                .expect("replays")
+                .matrix
+                .expect("a matrix");
+            for row in doc["rows"].as_array().expect("rows") {
+                let id = row["id"].as_str().expect("id");
+                let counted = matrix.rows[id].cells.iter().any(|((_, op), cell)| {
+                    *op == certfuzz::diff::MatrixOp::Parse && cell.counts.relaxed > 0
+                });
+                assert_eq!(
+                    row["relaxed"].as_bool().expect("a flag") && counted,
+                    counted,
+                    "case {index}, row {id}: the matrix relaxes what the JSON does not"
+                );
+                relaxed_cases += usize::from(counted);
+            }
+            checked += 1;
+        }
+        assert!(checked > 100);
+        assert!(relaxed_cases > 0, "no case of seed 0 is relaxed");
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    /// An answer that the differential excuses is on a case whose
+    /// `excused_without` (what `certfuzz emit` writes) names a feature that
+    /// the target does not declare, and no case that names one is excused
+    /// for a target that has it.
+    #[test]
+    fn every_excused_answer_is_on_a_case_that_names_the_missing_feature() {
+        let options = Options {
+            cases: 200,
+            ..Options::default()
+        };
+        let mut differential =
+            differential_for(&options, &Unreproduced::default(), &Stats::default())
+                .expect("targets");
+        let declared: BTreeMap<String, Vec<&'static str>> = differential
+            .handshakes()
+            .iter()
+            .map(|h| {
+                let features = h.capabilities.features.iter();
+                (
+                    h.name.clone(),
+                    features.map(|f| certfuzz::diff::feature_name(*f)).collect(),
+                )
+            })
+            .collect();
+        let (mut excused, mut named) = (0, 0);
+        differential.run_profile_observed(
+            options.profile().expect("a profile").as_ref(),
+            &KeyPool::new(options.seed),
+            options.seed,
+            options.cases,
+            |_, case, result| {
+                let without = certfuzz::diff::excused_without(case);
+                named += usize::from(!without.is_empty());
+                for target in &result.targets {
+                    let lacks = without
+                        .iter()
+                        .any(|f| !declared[&target.target].contains(f));
+                    if target.parse_excused || target.verify_excused {
+                        excused += 1;
+                        assert!(lacks, "{}: excused with {without:?}", target.target);
+                    }
+                    if !lacks {
+                        assert!(!target.parse_excused && !target.verify_excused);
+                    }
+                }
+            },
+        );
+        assert!(
+            named > 0,
+            "no case of seed 0 has a critical policy extension"
+        );
+        assert!(excused > 0, "no answer was excused");
+    }
+
     #[test]
     fn an_exported_example_replays_to_the_same_certificate() {
         let dir = std::env::temp_dir().join(format!("certfuzz-export-{}", std::process::id()));

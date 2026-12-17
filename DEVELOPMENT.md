@@ -5,7 +5,7 @@ The project rules are in [AGENTS.md](AGENTS.md).
 ## Layout
 
 ```
-crates/certfuzz          the library: asn1, engine, pki, driver, diff; io (planned) and cli (placeholder)
+crates/certfuzz          the library: asn1, engine, pki, driver, io, diff, and the `certfuzz` binary (cli: emit)
 crates/certfuzz-adapter  the adapter contract and the wire protocol codec
 xtask                    cargo xtask: CI, layering checks, Duvet gate, fetching and building the targets
 spec/adapter-protocol.md normative wire protocol specification

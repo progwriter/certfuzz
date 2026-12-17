@@ -47,12 +47,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::causes::CauseFlag;
-use super::differential::{CaseResult, Observed};
+use super::differential::{CaseResult, Observed, excused_without};
 use super::path_report::PathGroupKey;
 use super::report::{GroupKey, Kind};
 use crate::pki::{
-    Case, Expect, Expected, Party, RuleLevel, TargetFeature, has_critical_policy_extension,
-    labels_in_optional_extension_values, violations,
+    Case, Expect, Expected, Party, RuleLevel, TargetFeature, labels_in_optional_extension_values,
+    violations,
 };
 use certfuzz_adapter::{Feature, Handshake, Op, Outcome, RejectClass, Verdict};
 
@@ -473,12 +473,75 @@ const ACCEPT: Expect = Expect {
     path: Expected::Accept,
 };
 
-fn view_of(expect: Expect) -> ExpectView {
+/// What `expect`, the expectation of a row, comes to in each operation as the
+/// JSON of the results matrix shows it.
+#[must_use]
+pub fn expect_view(expect: Expect) -> ExpectView {
     ExpectView {
         parse: view(expect.parse),
         verify: view(expect.verify),
         path: view(expect.path),
     }
+}
+
+/// What a row expects of `op` in a case where `relaxed` says whether the
+/// row's label is one a parse may accept (see [`relaxed_rows`]): no more than
+/// `Either`.
+fn relax(expected: Expected, op: MatrixOp, relaxed: bool) -> Expected {
+    match expected {
+        Expected::Reject | Expected::Either(Some(_)) if relaxed && op == MatrixOp::Parse => {
+            Expected::Either(None)
+        }
+        other => other,
+    }
+}
+
+/// Whether the row `id` is relaxed in `case`: a parse may accept though the
+/// row expects a reject (or a reject if the target has a feature), because
+/// the label is in the value of an extension that targets need not
+/// recognise. A row that expects no more than that anyway is not relaxed.
+#[must_use]
+pub fn row_relaxed(case: &Case, id: &str) -> bool {
+    let Some(row) = violations().iter().find(|row| row.id == id) else {
+        return false;
+    };
+    let relaxed = relaxed_rows(case).contains(id);
+    relax(row.expect.parse, MatrixOp::Parse, relaxed) != row.expect.parse
+}
+
+/// What a conforming target answers to `case` in each operation, from the
+/// rows it counts in ([`case_rows`]) and the rows that are relaxed
+/// ([`relaxed_rows`]), as the matrix judges a target: one row that expects a
+/// reject makes the case one that must be rejected; the case is expected to
+/// be accepted when every row expects an accept; otherwise the target
+/// decides, and a feature that decides for a row is kept.
+#[must_use]
+pub fn case_expect(case: &Case) -> ExpectView {
+    let relaxed = relaxed_rows(case);
+    let combined = |op: MatrixOp| {
+        let all: Vec<Expected> = case_rows(case)
+            .into_iter()
+            .map(|id| {
+                let row = violations().iter().find(|row| row.id == id);
+                let expect = row.map_or(ACCEPT, |row| row.expect);
+                relax(expected_in(expect, op), op, relaxed.contains(id))
+            })
+            .collect();
+        if all.contains(&Expected::Reject) {
+            Expected::Reject
+        } else if all.iter().all(|e| *e == Expected::Accept) {
+            Expected::Accept
+        } else {
+            all.into_iter()
+                .find(|e| matches!(e, Expected::Either(Some(_))))
+                .unwrap_or(Expected::Either(None))
+        }
+    };
+    expect_view(Expect {
+        parse: combined(MatrixOp::Parse),
+        verify: combined(MatrixOp::Verify),
+        path: combined(MatrixOp::Path),
+    })
 }
 
 fn expected_in(expect: Expect, op: MatrixOp) -> Expected {
@@ -514,6 +577,25 @@ fn seen(observed: &Observed) -> Seen {
         Observed::Ran(Outcome::Violation(_)) => Seen::Violation,
         Observed::Ran(Outcome::NotRun { .. }) => Seen::NotRun,
     }
+}
+
+/// The ids of the rows `case` counts in: [`CONFORMING`] when it has no label,
+/// and the id of every label and of the violation it applied that has a row of
+/// the violation table. They are the rows whose expectation the case is
+/// judged by.
+#[must_use]
+pub fn case_rows(case: &Case) -> BTreeSet<&'static str> {
+    let mut ids = BTreeSet::new();
+    if case.labels.is_empty() {
+        ids.insert(CONFORMING);
+    }
+    let labelled = case.labels.iter().map(|(_, label)| label.id);
+    for id in labelled.chain(case.violation) {
+        if let Some(row) = violations().iter().find(|row| row.id == id) {
+            ids.insert(row.id);
+        }
+    }
+    ids
 }
 
 impl Matrix {
@@ -560,7 +642,7 @@ impl Matrix {
                         level: Some(v.level),
                         party: Some(v.party),
                         clause: v.clause.to_vec(),
-                        expect: view_of(v.expect),
+                        expect: expect_view(v.expect),
                         verdicts: v.expect,
                         cases: 0,
                         cells: BTreeMap::new(),
@@ -575,7 +657,7 @@ impl Matrix {
                 level: None,
                 party: None,
                 clause: Vec::new(),
-                expect: view_of(ACCEPT),
+                expect: expect_view(ACCEPT),
                 verdicts: ACCEPT,
                 cases: 0,
                 cells: BTreeMap::new(),
@@ -611,7 +693,7 @@ impl Matrix {
             ids,
         };
         let ids = &rows.ids;
-        let critical = has_critical_policy_extension(&case.der);
+        let critical = !excused_without(case).is_empty();
         for target in &result.targets {
             let Some(features) = self.features.get(&target.target).cloned() else {
                 continue;
@@ -658,17 +740,10 @@ impl Matrix {
 
     /// The ids of the rows `case` counts in.
     fn rows_of(&self, case: &Case) -> BTreeSet<&'static str> {
-        let mut ids = BTreeSet::new();
-        if case.labels.is_empty() {
-            ids.insert(CONFORMING);
-        }
-        let labelled = case.labels.iter().map(|(_, label)| label.id);
-        for id in labelled.chain(case.violation) {
-            if let Some((id, _)) = self.rows.get_key_value(id) {
-                ids.insert(*id);
-            }
-        }
-        ids
+        case_rows(case)
+            .into_iter()
+            .filter_map(|id| self.rows.get_key_value(id).map(|(id, _)| *id))
+            .collect()
     }
 
     /// What row `id` expects of a target that declares `features` for `op`.
@@ -687,10 +762,12 @@ impl Matrix {
         features: &BTreeSet<Feature>,
         relaxed: &BTreeSet<&'static str>,
     ) -> Resolved {
-        match self.expectation(id, op, features) {
-            Resolved::Reject if op == MatrixOp::Parse && relaxed.contains(id) => Resolved::Either,
-            other => other,
-        }
+        self.rows.get(id).map_or(Resolved::Either, |row| {
+            resolve(
+                relax(expected_in(row.verdicts, op), op, relaxed.contains(id)),
+                features,
+            )
+        })
     }
 
     fn count(
@@ -803,7 +880,7 @@ struct CaseRows {
 /// The ids of the labels of `case` that a parse may accept though their row
 /// expects a reject: a deviation inside the value of an extension that
 /// RFC 5280 4.2 does not require targets to recognise.
-fn relaxed_rows(case: &Case) -> BTreeSet<&'static str> {
+pub fn relaxed_rows(case: &Case) -> BTreeSet<&'static str> {
     if case.violation == Some("extn-value") {
         labels_in_optional_extension_values(&case.der, &case.labels)
     } else {
@@ -906,7 +983,7 @@ mod tests {
                     .generate(&mut TestCase::random(seed, Budget::default()), &pool)
                     .ok()
             })
-            .find(|case| has_critical_policy_extension(&case.der) == critical_policy)
+            .find(|case| !excused_without(case).is_empty() == critical_policy)
             .expect("a case of that kind");
         case.labels = labels.iter().map(|id| (Path(vec![0]), label(id))).collect();
         case
@@ -991,6 +1068,24 @@ mod tests {
         c.labels = vec![(Path(vec![0, 1]), label(REJECTED))];
         c.violation = Some("extn-value");
         c
+    }
+
+    /// `case_expect` keeps the feature of the first row that has one; with two
+    /// different features in a case that would lose one.
+    #[test]
+    fn the_violation_table_has_at_most_one_feature() {
+        let mut features = BTreeSet::new();
+        for row in violations() {
+            for expected in [row.expect.parse, row.expect.verify, row.expect.path] {
+                if let Expected::Either(Some(feature)) = expected {
+                    features.insert(format!("{feature:?}"));
+                }
+            }
+        }
+        assert!(
+            features.len() <= 1,
+            "{features:?}: the table has a second feature, so `case_expect` has to change to keep them all"
+        );
     }
 
     #[test]
