@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The code of `docs/tutorial.md`, step by step. Run it with
+//! The code of `docs/tutorial.md` (steps 1 to 5) and of `docs/test-your-library.md` (step 6), step by step. Run it with
 //! `cargo run -p certfuzz --example tutorial`; `cargo test` runs it too.
 
 use certfuzz::asn1::{DerVerdict, LabelKind, Limits, parse};

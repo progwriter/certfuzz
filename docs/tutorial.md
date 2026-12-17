@@ -4,16 +4,21 @@ The code below is from [crates/certfuzz/examples/tutorial.rs](../crates/certfuzz
 `cargo test` runs; when this text and the file disagree, the file is right. Run it with
 `cargo run -p certfuzz --example tutorial`. [how-it-works.md](how-it-works.md) explains the ideas with diagrams.
 
+This page is about the Rust library. If you do not use Rust, `certfuzz emit` writes generated certificates to files
+that any test suite can read (see [cli.md](cli.md) and [formats.md](formats.md)). To run your library against others,
+see [test-your-library.md](test-your-library.md).
+
 ## Setup
 
-certfuzz is not on crates.io. The default features give Ed25519 keys; `ec`, `rsa`, `ml-dsa` and `dsa` add the other
-families.
+The default features give Ed25519 keys; `ec`, `rsa`, `ml-dsa` and `dsa` add the other families.
 
 ```toml
 [dev-dependencies]
-certfuzz = { git = "https://github.com/progwriter/certfuzz", features = ["ec"] }
-certfuzz-adapter = { git = "https://github.com/progwriter/certfuzz" }
+certfuzz = { version = "0.1", features = ["ec"] }
 ```
+
+The output shown on this page is the output with certfuzz 0.1.0, the version on crates.io; the example in a checkout
+can print other numbers, because generation changes between versions.
 
 A `KeyPool` derives every key from one seed, and a `Profile` decides what the certificates look like:
 
@@ -37,19 +42,22 @@ for (_, label) in &case.labels {
 ```
 
 ```
-seed 0: 493 bytes of DER
-  asn1.constructed-bit.mismatch (InvalidBer) breaks [".duvet/specifications/itu/x690.md#8-1-2-5"]
+seed 0: 828 bytes of DER
+  pki.name.email-without-rfc822-name (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"]
+  pki.san.dns-not-ia5 (InvalidBer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"]
+seed 1: 968 bytes of DER
+  pki.serial.too-long (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"]
+seed 2: 1410 bytes of DER
+  asn1.bit-string.constructed (BerNotDer) breaks [".duvet/specifications/itu/x690.md#10-2"]
+  asn1.bit-string.unused-in-non-final-segment (InvalidBer) breaks [".duvet/specifications/itu/x690.md#8-6-4"]
   pki.signature.stale (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.1.3"]
-seed 1: 762 bytes of DER
-  pki.san.uri-not-ia5 (InvalidBer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"]
-seed 2: 773 bytes of DER
-  conforming: no labels
-seed 3: 350 bytes of DER
-  pki.san.not-critical-with-empty-subject (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"]
+seed 3: 1109 bytes of DER
+  pki.version.unknown (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1"]
+  pki.version.not-v3-with-extensions (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.1"]
 ```
 
 `case.der` is the certificate. A label names what was broken, what the bytes still are (`kind`) and the clause of the
-rule. Seed 0 changed a node after signing, so it also carries `pki.signature.stale`.
+rule. Seed 2 changed a node after signing, so it also carries `pki.signature.stale`.
 
 ## 2. Replay a case
 
@@ -75,12 +83,12 @@ let verdict = parsed.framing_and_universal_der_verdict(); // Der, NotDer or Unju
 ```
 
 ```
-seed 0: generated ["asn1.constructed-bit.mismatch", "pki.signature.stale"],
-        reader saw ["asn1.constructed-bit.mismatch", "asn1.form.wrong-for-type"], verdict NotDer
+seed 0: generated ["pki.name.email-without-rfc822-name", "pki.san.dns-not-ia5"], reader saw [], verdict Der
 ```
 
-The reader finds the encoding label in the bytes, plus a consequence the generator did not name. It cannot see
-`pki.signature.stale`, which depends on how the case was made.
+The reader judges framing and the universal DER rules, not the content of a field, so it sees neither of this seed's
+labels: `pki.name.email-without-rfc822-name` is about the names in the certificate and `pki.san.dns-not-ia5` is about
+the characters of a string. It finds no deviation and calls the encoding DER.
 
 ## 4. Write a property test
 
@@ -102,7 +110,7 @@ let report = run(
 ```
 
 ```
-failed after 4 cases; shrunk from 849 to 156 choices: invalid BER: pki.san.dns-not-ia5
+failed after 3 cases; shrunk from 2436 to 300 choices: invalid BER: asn1.length.indefinite-primitive
 ```
 
 The shrinker keeps a smaller case only if it fails with the same `origin`. A real property would be something like
@@ -116,7 +124,7 @@ let case = profile.generate(&mut TestCase::random(3, Budget::default()), pool)?;
 ```
 
 ```
-6 certificates, leaf 0, anchors [4], time 2283091566, expected Reachable([0, 1, 3, 2, 5, 4])
+6 certificates, leaf 0, anchors [4], time 2283264366, expected Reachable([0, 1, 3, 2, 5, 4])
 ```
 
 `case.certs` holds the DER, and `case.leaf`, `case.intermediates` and `case.anchors` index into it. `case.context`
@@ -124,62 +132,4 @@ has the time, purpose, peer name, depth and policy inputs. `case.expected` is `R
 `Unreachable(labels)`, where the labels say what blocks every path. `ChainProfile::from_config` takes the runner's
 configuration strings.
 
-## 6. Run a differential over your own adapters
-
-A target implements `certfuzz_adapter::Adapter`: a handshake that declares what it supports, and `run`, which answers a
-batch of requests. This toy parser accepts what certfuzz's reader judges DER, or with `lenient` any SEQUENCE:
-
-```rust
-impl Adapter for ToyParser {
-    fn handshake(&self) -> Handshake {
-        let mut capabilities = Capabilities::default();
-        capabilities.ops.insert(Op::Parse);
-        Handshake {
-            contract_version: CONTRACT_VERSION,
-            name: self.name.to_owned(),
-            version: "0".to_owned(),
-            build: String::new(),
-            capabilities,
-        }
-    }
-
-    fn run(&mut self, batch: &[Request<'_>], out: &mut Vec<Verdict>) {
-        // One verdict per request: Accept(Response::Parsed(..)), Reject(..),
-        // or Unsupported(..) for an operation it did not declare.
-    }
-}
-```
-
-The differential never asks for an operation, algorithm or feature a target did not declare. Wrap each adapter in a
-`diff::Driver` (the example file shows how), then:
-
-```rust
-let mut diff = Differential::new(vec![target("strict", false), target("lenient", true)]);
-let report = diff.run_profile(&profile, &pool, 0, 300);
-for (key, group) in report.divergences() {
-    println!("{key:?}: {} findings", group.count);
-}
-```
-
-```
-34 groups of divergences
-  GroupKey { kind: Split(Parse), labels: ["asn1.bit-string.constructed"] }: 4 findings
-  GroupKey { kind: Split(Parse), labels: ["asn1.bit-string.unused-over-7"] }: 2 findings
-  GroupKey { kind: Split(Parse), labels: ["asn1.boolean.non-ff-true"] }: 1 findings
-```
-
-Each group has an example finding with a replay record. `Differential::run_chain_profile` runs the path differential.
-C and JVM targets run as worker processes instead; see [adapters/c](../adapters/c/README.md) and
-[adapters/java](../adapters/java/README.md).
-
-## 7. The command-line runner
-
-`certfuzz-run` runs the same differentials over the targets in this repository:
-
-```
-R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --"
-$R run --profile rfc5280 --kind ecdsa-p256 --violations random --seed 1 --cases 1000 --der-out OUT
-$R replay OUT/003.replay
-```
-
-[DEVELOPMENT.md](../DEVELOPMENT.md) covers building the C and JVM targets and the runner's options.
+To run a differential over your own adapters, see [test-your-library.md](test-your-library.md).
