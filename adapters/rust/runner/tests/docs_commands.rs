@@ -28,6 +28,7 @@ const PAGES: &[&str] = &[
     "docs/getting-started.md",
     "docs/test-your-library.md",
     "skills/certfuzz-add-target/SKILL.md",
+    "skills/certfuzz-emit-corpus/SKILL.md",
     "skills/certfuzz-triage/SKILL.md",
 ];
 
