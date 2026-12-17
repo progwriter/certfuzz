@@ -50,6 +50,10 @@ Warm, `ci` takes under a minute and `ci --full` a few minutes. A unit test that 
 ``#[ignore = "slow (1 s or more); `cargo xtask ci --full` runs it"]``. To run only those:
 `cargo test --workspace --all-features -- --ignored`.
 
+`docs/cli.md` is the usage text of both binaries; the `adapters` step fails when it differs. After a change to a usage
+text, regenerate it with
+`CERTFUZZ_UPDATE_CLI_DOCS=1 cargo test --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --test cli_docs`.
+
 After an intended change to generation, re-bless the parity golden file and commit it:
 `cargo test -p certfuzz --all-features --test parity -- --ignored bless`.
 
