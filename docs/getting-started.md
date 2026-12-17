@@ -1,0 +1,178 @@
+# Getting started
+
+This page takes about ten minutes. You install the two command-line programs, run the built-in Rust targets against
+each other, read the report, keep a list of known causes so that only new ones show up, and shrink and explain one. It
+uses only the command line. For the Rust library see [tutorial.md](tutorial.md); to test your own library see
+[test-your-library.md](test-your-library.md).
+
+Everything below runs without a network after the install, and every command was run as written. Output is shortened
+where it says so.
+
+## Install
+
+You need Rust 1.98 or newer and a C compiler: the crypto libraries under the Rust targets (aws-lc-sys and ring) compile
+C code. Install the runner, `certfuzz-run`, and the generator, `certfuzz`, from the repository; `--locked` makes the
+build use the dependency versions that were tested:
+
+```console
+$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz-run
+$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz
+```
+
+`certfuzz-run` is not on crates.io, and the `certfuzz` there (0.1.0) has no `emit` or `explain` command yet, so both
+come from git. Cargo puts the programs in `~/.cargo/bin`. The default build of `certfuzz` makes Ed25519 keys only, and
+this page uses them; `certfuzz-run` makes every key kind.
+
+The runner starts with three targets that need nothing else: rustls-webpki, x509-parser and x509-cert with certfuzz's
+own signature check. The C libraries (OpenSSL, AWS-LC, BoringSSL) and the BouncyCastle JVM targets are built from a
+checkout; see [DEVELOPMENT.md](../DEVELOPMENT.md#c-and-java-targets). Everything here works the same with them
+(`--targets all`).
+
+```console
+$ certfuzz-run targets
+```
+
+## Run a differential
+
+`run` generates certificates from a seed, gives the same ones to every target and compares the answers. Case `i` of a
+run is drawn from seed `--seed` plus `i`, so a run is a function of its arguments.
+
+```console
+$ certfuzz-run run --profile rfc5280 --seed 1 --cases 104 --causes-out causes.json
+```
+
+The report is on standard output. It starts with what each target did with the 104 certificates:
+
+```text
+profile rfc5280 kind ed25519 violations random seed 1: 104 cases (0 not generated)
+targets:
+  rustls-webpki                parse  accept 74 reject 30 skipped 0 ...
+  rustls-webpki                verify accept 0 reject 0 skipped 104 ...
+  x509-parser                  parse  accept 88 reject 16 skipped 0 ...
+  x509-parser                  verify accept 78 reject 26 skipped 0 ...
+  x509-cert+certfuzz-verify    parse  accept 66 reject 38 skipped 0 ...
+  x509-cert+certfuzz-verify    verify accept 63 reject 41 skipped 0 ...
+  ...
+```
+
+Output on this page is shortened with `...`: a line that is only `...` stands for omitted lines (a block without one at
+the start or the end shows the first or last line of the output), and a line that ends in `...` stands for the rest of
+that line. The text blocks are checked against the real output by the tests, which run
+the commands.
+
+Under `random`, a third of the certificates conform, a third break one rule of RFC 5280 and a third carry one encoding
+deviation, and each case is labelled with the rule it breaks. webpki does not verify signatures this way, so its verify
+line is all `skipped`: certfuzz never counts a request that a target did not declare as a reject.
+
+Then come the groups where targets disagree, one per set of labels, after a line that counts them:
+
+```text
+...
+divergences: 40 groups, 45 findings
+...
+```
+
+A split is a case that some targets accept and others reject. Each group lists its `labels` (what was wrong with the
+certificate), which targets answered alike, and an example that names the profile, the pool seed and the number of
+choices that make the case, so that it can be generated again. A split is a lead, not a verdict: a library may be
+lenient or strict on purpose, certfuzz's expectations may be wrong, and a finding needs to be reproduced outside
+certfuzz before anyone relies on it. `certfuzz-run help run` and [cli.md](cli.md) list the other sections of the report,
+and [how-it-works.md](how-it-works.md) explains labels and groups.
+
+## Keep what you know, report what is new
+
+`--causes-out` wrote `causes.json`: the causes of the run, each a target, an operation, a rule and a flag. Give it to a
+later run with `--suppress` and the report starts with only what is new. The exit status is 1 if a cause is new, 0 if
+not and 2 for an error, so this works in a script or in CI.
+
+```console
+$ certfuzz-run run --profile rfc5280 --seed 1 --cases 104 --suppress causes.json
+```
+
+```text
+new (0)
+gone (0)
+suppressed: 28 causes, 42 cases    reported: split 39 cells; explained/flagged path 0 findings
+...
+```
+
+The same run has nothing new. Now run one more case, case 104 (the first 104 are the same as before), and shrink what
+is new:
+
+```console
+$ certfuzz-run run --profile rfc5280 --seed 1 --cases 105 --suppress causes.json --shrink --der-out new  # exit 1
+```
+
+```text
+new (2)
+  x509-cert+certfuzz-verify parse conforming rejects-benign  1 case  example case 104
+      shrunk: labels [none] -> [none]; choices 1924 -> 296; 2207 calls; budget; new-1.*
+        rustls-webpki parse: accept (parsed)
+        ...
+        x509-parser parse: accept (parsed)
+        ...
+        x509-cert+certfuzz-verify parse: reject Time: malformed ASN.1 DER value for UTCTime at DER byte 59
+        ...
+  x509-cert+certfuzz-verify verify conforming rejects-benign  1 case  example case 104
+      ...
+```
+
+The new causes are one case seen through two operations: a certificate that conforms (`conforming`), which x509-cert
+rejects (`rejects-benign`). The case has a validity that ends in 1950, and the `der` crate that x509-cert is built on
+documents that its `UtcTime` is "only supported for the years 1970-2049", so this is a documented limit and not a
+bug. `--shrink` cut the choices that made the example from 1924 to 296 while keeping the cause, and `--der-out new`
+wrote the shrunk case as `new/new-1.replay` and `new/new-1.der`, next to the examples of every other group.
+
+## Explain a case
+
+`certfuzz explain` says what a replay file contains: its profile, the labels and, for each rule, where the clause is
+and what a conforming target does.
+
+```console
+$ certfuzz explain new/new-1.replay
+```
+
+```text
+certfuzz ...
+profile rfc5280;subject=ed25519;issuer=ed25519;violations=random
+pool seed 1
+keys: subject ed25519, issuer ed25519
+choices: 296
+violation applied: none
+labels: none, the certificate conforms
+what a conforming target does with this case: parse accept, verify accept, path accept
+the rules, each as the table says:
+  conforming: level -, binds -
+    as the table says: parse accept, verify accept, path accept
+```
+
+To read about a rule on its own, for example one from a `labels:` line of the report:
+
+```console
+$ certfuzz explain --row pki.version.unknown
+```
+
+`certfuzz-run replay` runs the one case of a replay file again, through the same targets:
+
+```console
+$ certfuzz-run replay new/new-1.replay
+```
+
+## Machine-readable output
+
+`--format json` writes the whole report as one JSON document on standard output, with the exit status in
+`exit_status`, and the new causes in `triage.classification.new`. The layout is in
+[formats.md](formats.md#the-run-report).
+
+```console
+$ certfuzz-run run --profile rfc5280 --seed 1 --cases 105 --suppress causes.json --format json > report.json  # exit 1
+```
+
+## Where next
+
+- [test-your-library.md](test-your-library.md): put your own library next to these targets.
+- [cli.md](cli.md): every flag. [runner.md](runner.md): what each option and profile does, including the path
+  profiles (`chain`, `br-chain`, `bettertls`, `limbo`) and the `corpus` profile. [formats.md](formats.md): the files.
+- `certfuzz emit` writes generated certificates to a directory for a test suite in another language; see
+  [formats.md](formats.md#case-files-of-certfuzz-emit).
+- [how-it-works.md](how-it-works.md) explains generation, labels, causes and shrinking.

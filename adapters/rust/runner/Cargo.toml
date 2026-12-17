@@ -46,6 +46,11 @@ libc = "0.2"
 # `certfuzz::cli`, to check that `certfuzz emit` writes the cases that this
 # runner runs: the feature is on for the tests only.
 certfuzz = { path = "../../../crates/certfuzz", features = ["cli"] }
+# Reads the Markdown of the docs in `tests/docs_commands.rs`, which runs every
+# command they show (the crate is the CommonMark parser the guidance asks for
+# instead of a hand-written scan; MIT, and without its default features it
+# adds pulldown-cmark and unicase to the lock file).
+pulldown-cmark = { version = "0.13", default-features = false }
 # `SeedableRng`, to seed the generator of the odd-sized RSA keys that the
 # tests of the C shims make.
 rand_core = { version = "0.10", default-features = false }
