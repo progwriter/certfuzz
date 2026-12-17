@@ -35,7 +35,7 @@ writing stops the command (exit status 2); the files already written stay. The o
 function of the arguments and the version of certfuzz. KEY_KIND is a name such as ed25519, ecdsa-p256, rsa-2048.
 Path profiles (chain, br-chain, bettertls, limbo) and corpus are not emitted: run them with `certfuzz-run`.
 stdout is one summary line; --format json prints {format, out, cases: [{index, files, violation}], skipped} instead.
-The JSON of a case is documented in the README.
+The JSON of a case is documented in docs/formats.md of the certfuzz repository.
 ```
 
 ## `certfuzz explain`
@@ -119,8 +119,8 @@ causes file has no key kind, and is meaningful for the directory it was made fro
 inside it) gets NAME.replay for the examples of every split group and of every failed target and flag (ten each),
 holding the path of the file and the sha256 of the bytes that ran; `certfuzz-run replay` reads it and refuses a file
 that has changed. A corpus run never shrinks.
---format json writes the whole report as one JSON document on stdout instead of the text (see the README of the
-adapters); diagnostics stay on stderr.
+--format json writes the whole report as one JSON document on stdout instead of the text (see docs/formats.md of the
+certfuzz repository); diagnostics stay on stderr.
 Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
 unreadable or refused file, a target or configuration that does not start).
 ```

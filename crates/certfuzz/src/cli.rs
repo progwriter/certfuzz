@@ -49,7 +49,7 @@ writing stops the command (exit status 2); the files already written stay. The o
 function of the arguments and the version of certfuzz. KEY_KIND is a name such as ed25519, ecdsa-p256, rsa-2048.
 Path profiles (chain, br-chain, bettertls, limbo) and corpus are not emitted: run them with `certfuzz-run`.
 stdout is one summary line; --format json prints {format, out, cases: [{index, files, violation}], skipped} instead.
-The JSON of a case is documented in the README.";
+The JSON of a case is documented in docs/formats.md of the certfuzz repository.";
 
 /// The usage of `certfuzz explain`.
 pub const EXPLAIN_USAGE: &str = "usage: certfuzz explain FILE [--format text|json]

@@ -173,22 +173,22 @@ no group report shows), `rejects-benign` (an alone reject where the row expects 
 is the lowest case number that raised a flag: the offset of the case's seed from the seed of the run, so the same seed
 and a case count above it make the case again.
 
-The path operation is counted by `Matrix::add_path` over the cases of a path run (a chain profile, the BetterTLS cases or
-a replay). A path case counts in the row of every label of its certificates and of its context and of every violation
+The path operation is counted by `Matrix::add_path` over the cases of a path run (a chain profile, the BetterTLS cases
+or a replay). A path case counts in the row of every label of its certificates and of its context and of every violation
 applied to it (`PathCase::applied`), and in `conforming` when it has no label. What a target should answer is the case's
 expectation (a valid path exists or it does not), the same for every row of the case, so a path cell has no `alone`
 count; it counts instead, in `path`, the answers of the target against the expectations of the cases: `agree`,
 `disagree` (a finding against the expectation or, for a verdict that is the expectation, an accepted chain that is not a
 valid path) and `undecided` (the search for a path gave up). A disagreement is in exactly one of `unexplained` (the ones
-to look at), `flagged` (explained by the features of a target without a model, `feature_only`, or by a model that
-cannot tell, `undetermined` per reason, `certificate-violation` included) and `explained` (with `classes`, the count
-per class). `model_mismatch` counts the agreeing verdicts that the target's model does not predict, a subset of
-`agree`; an accepted chain that is not a valid path is a disagreement only, even if its verdict is also a model
-mismatch. The verdicts on a case whose expectation is not known are `undecided`, so a split among targets on such a
-case is never counted under the class `search-limit` that the report explains it by. The flag
-`path-expectation-conflict` marks a row whose table verdict for paths is a reject but whose label is on a certificate
-of the expected path of a case that targets accepted, where the table and the model disagree about the rule; a label
-on a certificate that is not on the path is no conflict, as the case does not accept it.
+to look at), `flagged` (explained by the features of a target without a model, `feature_only`, or by a model that cannot
+tell, `undetermined` per reason, `certificate-violation` included) and `explained` (with `classes`, the count per
+class). `model_mismatch` counts the agreeing verdicts that the target's model does not predict, a subset of `agree`; an
+accepted chain that is not a valid path is a disagreement only, even if its verdict is also a model mismatch. The
+verdicts on a case whose expectation is not known are `undecided`, so a split among targets on such a case is never
+counted under the class `search-limit` that the report explains it by. The flag `path-expectation-conflict` marks a row
+whose table verdict for paths is a reject but whose label is on a certificate of the expected path of a case that
+targets accepted, where the table and the model disagree about the rule; a label on a certificate that is not on the
+path is no conflict, as the case does not accept it.
 
 A case that a corpus states (`ExternalPathCase`, from `io`: the x509-limbo testcases) has certificates, a context and a
 verdict, and no graph, choices or labels, so there is nothing a model can explain it by.
@@ -202,8 +202,7 @@ a gated flag under the id of the case, so that the cause is `{target, path, <tes
 of a corpus case is named by the case, not by a label. The reader (`io::read_limbo`, feature `limbo`) maps the testcase
 fields and skips and counts those a path request cannot carry (CRLs, client validation, a key usage or signature
 algorithm list, an extended key usage that is not one purpose, features it does not run, the other side of a conflicting
-pair, a validation time with a fraction of a second, an unreadable testcase); see the [runner's
-README](../adapters/rust/README.md#limbo).
+pair, a validation time with a fraction of a second, an unreadable testcase); see [runner.md](runner.md#limbo).
 
 An input of a corpus of files (`ParseInput`: a name and bytes, no expectation; AWS-LC's `cert_corpus` is one) goes
 through the parse operation only: `Differential::run_parse_inputs` asks every target that declares it, with no
@@ -211,8 +210,7 @@ verification and no field comparison, and `CorpusReport` counts what each target
 split, by who accepted and who rejected, and by pair. A split never gates. `Matrix::add_parse_input` counts per target
 (`corpus` in the JSON) and keeps a crash, timeout, resource or violation flag under the row `corpus:<file name>`, so
 that the cause is `{target, parse, corpus:<file name>, crash}`. The runner reads the directory under bounds, never
-follows a symlink and replays an input by path and SHA-256; see the [runner's
-README](../adapters/rust/README.md#corpus).
+follows a symlink and replays an input by path and SHA-256; see [runner.md](runner.md#corpus).
 
 With the `serde` feature the matrix serializes as JSON, which `certfuzz-run run --matrix FILE` writes: `format` (1),
 `certfuzz_version`, `profile`, `seed`, `cases`, `targets` (`name`, `ops`, `features`) and `rows` (sorted by `id`: `id`,
@@ -277,7 +275,7 @@ standing against the expectation (agrees, disagrees explained or unexplained, un
 two is reported as drifted, before and after: the shrink kept the cause on its target and left what the others do with
 the chain. These two runs are not calls of the shrink and the time cap does not apply to them. A BetterTLS fixture or a
 limbo testcase has no choices, so its causes are not shrunk and nothing is run for them. The report lines and the files
-written are described in the [runner's README](../adapters/rust/README.md).
+written are described in [runner.md](runner.md).
 
 ## Targets that do not process policies
 

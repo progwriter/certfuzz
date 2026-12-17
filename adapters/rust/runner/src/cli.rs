@@ -70,8 +70,8 @@ causes file has no key kind, and is meaningful for the directory it was made fro
 inside it) gets NAME.replay for the examples of every split group and of every failed target and flag (ten each),
 holding the path of the file and the sha256 of the bytes that ran; `certfuzz-run replay` reads it and refuses a file
 that has changed. A corpus run never shrinks.
---format json writes the whole report as one JSON document on stdout instead of the text (see the README of the
-adapters); diagnostics stay on stderr.
+--format json writes the whole report as one JSON document on stdout instead of the text (see docs/formats.md of the
+certfuzz repository); diagnostics stay on stderr.
 Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
 unreadable or refused file, a target or configuration that does not start).";
 
@@ -213,7 +213,7 @@ pub enum Format {
     /// The text report.
     #[default]
     Text,
-    /// One JSON document (see the README of the adapters).
+    /// One JSON document (see docs/formats.md).
     Json,
 }
 

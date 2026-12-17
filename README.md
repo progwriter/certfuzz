@@ -73,35 +73,7 @@ verifier is given), `NNNNNN.replay` (the replay file that `explain` and `certfuz
 At most 1,000,000 cases are written. `--out` may not be a symbolic link. If a write fails, the command stops with exit
 status 2 and the files already written stay.
 
-The JSON of a case is `format` 1, and a later version of certfuzz may add fields to it but not change these:
-
-| Field | Meaning |
-|---|---|
-| `format`, `certfuzz_version` | the version of this JSON and of certfuzz |
-| `index`, `seed` | the number of the case and its seed (`--seed` plus the index) |
-| `profile`, `pool_seed` | the profile configuration and the seed of its key pool, which with the choices name the case |
-| `subject_kind`, `issuer_kind` | the key kinds of the certificate and of its signer |
-| `violation` | the id of the catalog entry or encoding deviation that was applied, or null |
-| `choices` | the number of choices that the replay file holds |
-| `labels` | every rule the certificate breaks: `id` and `path`, the child indexes from the Certificate to the node |
-| `rows` | one per rule (`conforming` when there is none): `id`, `level` (`must`, `should`, `encoding`, `stimulus`; null for `conforming`), `party` (`issuer`, `relying-party`, `both`; null), `clause`, `expect` and `relaxed` |
-| `clause` | where the rule is stated: an RFC section URL, or `.duvet/specifications/...` with the clause number |
-| `expect` (of a row) | what a conforming target answers by the table, as `parse`, `verify` and `path`, each `{verdict, feature}` with the verdict `accept`, `reject` or `either`, the names that the report of `certfuzz-run` uses |
-| `relaxed` | true when a parse may accept the case though this row expects a reject (or a reject by a target that has a feature): the case is a deviation in the value of an extension that targets need not recognise (RFC 5280 4.2). It is false for a row that expects no more than `either` anyway |
-| `expect` (of the case) | what a conforming target answers to the case as a whole, in the form of a row's `expect`: `reject` if any row, after relaxing, expects a reject; `accept` if all expect an accept; otherwise `either`, with the `feature` of a row that has one (the violation table has at most one feature, and a test says so). It does not say that a target without a feature in `excused_without` may reject an accepted case; that list does |
-| `excused_without` | the features, sorted, that a target must declare for a reject of this case to count: a target that lacks one (`policy-extensions`, for a case with a critical policy extension) may reject it and `certfuzz-run` excuses the reject, so an `accept` in `expect` is not a promise to such a target. Empty when nothing is excused |
-| `files`, `replay` | the file names of the case (`issuer_der` is null when there is no issuer key to give), and the text of the replay file |
-
-With `--format json`, `emit` prints `{format, out, cases: [{index, files, violation}], skipped}` instead of its one
-summary line; `skipped` lists the indexes for which the profile made no case.
-
-`explain FILE` generates the case again (the file is at most 1 MiB) and prints the same description (`--format json`:
-the fields above without `index`, `seed`, `files` and `replay`, plus `command` and `input: {kind: "replay", file}`).
-`explain --row ID` describes a row of the violation table:
-`{format, command, input: {kind: "row", id}, row, triggers}`, where `row` is as in `rows` (without `relaxed`) and
-`triggers` says how a case gets the label. The two forms are separate, so a file named like a row is never taken for
-one. Both cite the clause and do not quote its text yet. A replay of a chain, limbo or corpus case is refused: use
-`certfuzz-run replay`.
+The JSON of a case, of `explain` and of the other files is described in [docs/formats.md](docs/formats.md).
 
 [docs/tutorial.md](docs/tutorial.md) shows the library API, [docs/how-it-works.md](docs/how-it-works.md) explains
 generation, labels and the Duvet annotations, [DEVELOPMENT.md](DEVELOPMENT.md) covers the checks and the runner, and
