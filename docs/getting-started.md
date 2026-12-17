@@ -158,6 +158,23 @@ $ certfuzz explain --row pki.version.unknown
 $ certfuzz-run replay new/new-1.replay
 ```
 
+## Cases for a test suite in another language
+
+`certfuzz emit` writes generated certificates to a directory, so that a test suite in any language can read them without
+running certfuzz again. It takes the profile, key kind, violations, seed and case count of `certfuzz-run run`, and case
+`i` is case `i` of that run, so a finding of the runner can be found among the files.
+
+```console
+$ certfuzz emit --out cases --profile rfc5280 --seed 1 --cases 20
+$ certfuzz explain cases/000007.replay
+```
+
+Each case is `NNNNNN.der`, `NNNNNN.pem`, `NNNNNN.issuer.der` (the key that signed it, which a verifier is given),
+`NNNNNN.replay` and `NNNNNN.json`, which labels the certificate with the rules it breaks and what a conforming target
+does with it; [formats.md](formats.md#case-files-of-certfuzz-emit) describes them. `--out` is created if it is missing
+and must be empty. The files are a function of the arguments and the certfuzz version. The path profiles and `corpus`
+are run by `certfuzz-run` and are not emitted; at most 1,000,000 cases are written.
+
 ## Machine-readable output
 
 `--format json` writes the whole report as one JSON document on standard output, with the exit status in
@@ -173,6 +190,4 @@ $ certfuzz-run run --profile rfc5280 --seed 1 --cases 105 --suppress causes.json
 - [test-your-library.md](test-your-library.md): put your own library next to these targets.
 - [cli.md](cli.md): every flag. [runner.md](runner.md): what each option and profile does, including the path
   profiles (`chain`, `br-chain`, `bettertls`, `limbo`) and the `corpus` profile. [formats.md](formats.md): the files.
-- `certfuzz emit` writes generated certificates to a directory for a test suite in another language; see
-  [formats.md](formats.md#case-files-of-certfuzz-emit).
 - [how-it-works.md](how-it-works.md) explains generation, labels, causes and shrinking.

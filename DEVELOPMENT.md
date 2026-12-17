@@ -89,36 +89,12 @@ See [adapters/c/README.md](adapters/c/README.md) and [adapters/java/README.md](a
 
 ## Running the differential
 
-```
-R="cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --"
+[docs/getting-started.md](docs/getting-started.md) shows how to run it, [docs/cli.md](docs/cli.md) lists the flags and
+[docs/runner.md](docs/runner.md) says what each option and profile does. From a checkout, run the runner with
+`cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- ARGS`; `--targets all` adds every
+C and JVM worker that is built. What a cause is and when one is new or gone is in [how it
+works](docs/how-it-works.md#causes).
 
-$R run --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000   # parse and verify, Rust targets
-$R run --targets all --profile br-leaf --kind ecdsa-p256 --cases 1000          # plus every built C and JVM worker
-$R run --targets all --profile chain --kind ecdsa-p256 --seed 1 --cases 500    # path differential
-$R targets
-$R replay OUT/007.replay                                                         # one exported example
-$R run --cases 100 --format json                                                # the report as one JSON document
-$R help run                                                                     # the usage of a command
-```
-
-- `--profile`: `rfc5280`, `br-leaf`, `br-intermediate`, `br-root` (parse and verify); `chain`, `br-chain`,
-  `bettertls`, `limbo` (after `cargo xtask fetch-limbo`; `limbo;id=PREFIX` selects testcases by id), or a chain
-  configuration such as `chain;depth-max=8;defects-max=3;extras-max=4;kinds=ed25519,ecdsa-p256` (path).
-  `corpus` with `--corpus DIR` runs the parse operation over every file of a directory, as inputs with no expectation
-  (for example `target/c/src/aws-lc-5.15.0/fuzz/cert_corpus`); splits are reported, never gated.
-- `rfc5280;policy-critical=off` as the profile: no critical certificatePolicies, policyMappings, policyConstraints or
-  inhibitAnyPolicy in conforming certificates, so a target without policy processing (webpki) judges every other
-  violation; see [how it works](docs/how-it-works.md#targets-that-do-not-process-policies).
-- `--violations never|random|entry=N`: only conforming cases, a mix, or one forced catalog entry.
-- `--targets`: `rust` (default), `c`, `java`, `all`, or target names.
-- `--seed N --cases N`: case `i` uses seed `N + i`, so keep the seeds of separate runs at least `--cases` apart.
-- `--der-out DIR` writes the DER and a replay file for each group's example.
-- Triage of a run: `--matrix FILE`, `--causes-out FILE`, `--suppress FILE` (repeatable), `--shrink` with
-  `--shrink-calls` and `--shrink-secs`. `--matrix` needs the `serde` feature of `certfuzz`, which the runner enables.
-  What each does, the exit status and the files written are in [docs/runner.md](docs/runner.md) and
-  [docs/formats.md](docs/formats.md); what a cause is and when one is new or gone is in [how it
-  works](docs/how-it-works.md#causes).
-
-[docs/runner.md](docs/runner.md) says what every option does and describes the path classifier. The wire
+The wire
 protocol is [spec/adapter-protocol.md](spec/adapter-protocol.md), and [docs/traceability.md](docs/traceability.md)
 explains the Duvet annotations.

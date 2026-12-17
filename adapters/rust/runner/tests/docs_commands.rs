@@ -22,7 +22,11 @@ use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
 /// The pages whose commands are run. A page with a `console` block that is not
 /// listed fails `every_console_block_is_in_a_listed_page`.
-const PAGES: &[&str] = &["docs/getting-started.md", "docs/test-your-library.md"];
+const PAGES: &[&str] = &[
+    "README.md",
+    "docs/getting-started.md",
+    "docs/test-your-library.md",
+];
 
 /// The prefix with which a docs page runs the runner from a checkout; what
 /// follows it is the command line of `certfuzz-run`.

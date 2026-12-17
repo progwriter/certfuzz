@@ -25,59 +25,34 @@ reporting it, and follow [SECURITY.md](SECURITY.md) for anything that may be a v
 
 The C libraries and the jars are downloaded at pinned versions and hashes and built locally.
 
-## Quick start
+## Try it
 
-Requires git and rustup; the pinned toolchain installs itself on first use.
+Needs Rust 1.98 or newer and a C compiler (aws-lc-sys and ring compile C code). This installs the runner, runs the three
+Rust targets against each other on 104 generated certificates, keeps what it found, runs one more case and shrinks the
+new cause, and says what the shrunk case is:
 
-```
-cargo test --workspace --all-features
-
-# Parse and verify differential over the Rust adapters
-cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
-    run --profile rfc5280 --kind rsa-2048 --violations random --seed 1 --cases 1000
-
-# Add the C and JVM targets (network access once; cmake, ninja, perl, make, a C compiler, JDK 21)
-cargo xtask fetch-c-libs && cargo xtask build-c-adapters
-cargo xtask fetch-java-libs && cargo xtask build-java-adapters
-
-# Path validation differential over every target that supports it
-cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- \
-    run --profile chain --kind ecdsa-p256 --targets all --seed 1 --cases 500
-
-# Keep the causes of a run, then report only what is new in a later one:
-# exit status 1 if a cause is new, 0 if not, 2 on any error
-... --causes-out causes.json
-... --suppress causes.json
-# ... and shrink the example of each new cause to the smallest case that still raises it (cases go to DIR)
-... --suppress causes.json --shrink --der-out DIR
+```console
+$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz-run
+$ certfuzz-run run --profile rfc5280 --seed 1 --cases 104 --causes-out causes.json
+$ certfuzz-run run --profile rfc5280 --seed 1 --cases 105 --suppress causes.json --shrink --der-out new  # exit 1
+$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz
+$ certfuzz explain new/new-1.replay
 ```
 
-## Cases for your own test suite
+## Documentation
 
-`certfuzz emit` writes generated certificates to a directory, so that a test suite in any language can read them
-without running certfuzz again. `certfuzz explain` says what a case, or a rule, is.
-
-```
-cargo run --release -p certfuzz -- emit --profile rfc5280 --seed 1 --cases 100 --out cases
-cargo run --release -p certfuzz -- explain cases/000007.replay
-cargo run --release -p certfuzz -- explain --row pki.version.unknown --format json
-```
-
-`emit` takes the profile, key kind, violations, seed and case count of `certfuzz-run run`, and case `i` is case `i` of
-that run. It creates `--out` if it is missing and refuses a directory that has anything in it. For each case it
-writes `NNNNNN.der`, `NNNNNN.pem`, `NNNNNN.issuer.der` (the SubjectPublicKeyInfo of the key that signed it, which a
-verifier is given), `NNNNNN.replay` (the replay file that `explain` and `certfuzz-run replay` read) and
-`NNNNNN.json`. Output is a function of the arguments and the certfuzz version. Path profiles (`chain`, `br-chain`,
-`bettertls`, `limbo`) and `corpus` are not emitted; `certfuzz-run` runs them.
-
-At most 1,000,000 cases are written. `--out` may not be a symbolic link. If a write fails, the command stops with exit
-status 2 and the files already written stay.
-
-The JSON of a case, of `explain` and of the other files is described in [docs/formats.md](docs/formats.md).
-
-[docs/tutorial.md](docs/tutorial.md) shows the library API, [docs/how-it-works.md](docs/how-it-works.md) explains
-generation, labels and the Duvet annotations, [DEVELOPMENT.md](DEVELOPMENT.md) covers the checks and the runner, and
-[ROADMAP.md](ROADMAP.md) lists what is done and planned.
+| To do this | Read |
+|---|---|
+| install certfuzz, run the differential, read and triage a report | [docs/getting-started.md](docs/getting-started.md) |
+| test your own library against the others, in Rust or in any language | [docs/test-your-library.md](docs/test-your-library.md) |
+| generate certificates from Rust code | [docs/tutorial.md](docs/tutorial.md) |
+| generate certificates for a test suite in another language | [docs/getting-started.md](docs/getting-started.md#cases-for-a-test-suite-in-another-language) |
+| look up a flag | [docs/cli.md](docs/cli.md) |
+| look up a file or JSON format | [docs/formats.md](docs/formats.md) |
+| know what an option or a profile does (path, limbo, corpus) | [docs/runner.md](docs/runner.md) |
+| understand generation, labels, causes and shrinking | [docs/how-it-works.md](docs/how-it-works.md), [docs/traceability.md](docs/traceability.md) |
+| write a worker for the adapter protocol | [spec/adapter-protocol.md](spec/adapter-protocol.md), [docs/driver.md](docs/driver.md) |
+| build the C and JVM targets, run the checks, contribute | [DEVELOPMENT.md](DEVELOPMENT.md), [AGENTS.md](AGENTS.md), [ROADMAP.md](ROADMAP.md) |
 
 ## Related work
 
