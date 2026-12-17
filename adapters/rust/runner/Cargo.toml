@@ -51,6 +51,12 @@ certfuzz = { path = "../../../crates/certfuzz", features = ["cli"] }
 # instead of a hand-written scan; MIT, and without its default features it
 # adds pulldown-cmark and unicase to the lock file).
 pulldown-cmark = { version = "0.13", default-features = false }
+# Parses the YAML frontmatter of the agent skills in the same test (a maintained
+# YAML 1.2 parser, MIT or Apache-2.0; hand-checking YAML would accept a
+# description such as `Use when: x`, which is not valid YAML). Without
+# its default features it leaves out encoding_rs, and it adds yaml-rust2,
+# hashlink, hashbrown, foldhash and arraydeque to the lock file.
+yaml-rust2 = { version = "0.13", default-features = false }
 # `SeedableRng`, to seed the generator of the odd-sized RSA keys that the
 # tests of the C shims make.
 rand_core = { version = "0.10", default-features = false }

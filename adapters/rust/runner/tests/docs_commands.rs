@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The commands that the docs show run as written, and the output they show
-//! is the output they give. Every `console` block of the pages below is a list
-//! of `$ command` lines. A `certfuzz-run` or `certfuzz` command runs for real,
-//! in order, in one scratch directory per page, and its exit status must be the
-//! one the line says (`# exit N`, 0 by default). `certfuzz` is a binary built
-//! from the core workspace with its default features, which is what
-//! `cargo install` gives a reader. A `cargo install` command is not run but is
-//! checked against the manifests.
+//! The commands that the docs and the agent skills show run as written, and
+//! the output they show is the output they give. Every `console` block of the
+//! pages below is a list of `$ command` lines. A `certfuzz-run` or `certfuzz`
+//! command runs for real, in order, in one scratch directory per page, and its
+//! exit status must be the one the line says (`# exit N`, 0 by default).
+//! `certfuzz` is a binary built from the core workspace with its default
+//! features, which is what `cargo install` gives a reader. A `cargo install`
+//! command is not run but is checked against the manifests.
 //!
 //! A `text` block shows output, and the output of the last command of the
 //! `console` block before it must contain its lines, in order and next to each
@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, MetadataBlockKind, Options, Parser, Tag, TagEnd};
+use yaml_rust2::{Yaml, YamlLoader};
 
 /// The pages whose commands are run. A page with a `console` block that is not
 /// listed fails `every_console_block_is_in_a_listed_page`.
@@ -26,6 +27,7 @@ const PAGES: &[&str] = &[
     "README.md",
     "docs/getting-started.md",
     "docs/test-your-library.md",
+    "skills/certfuzz-triage/SKILL.md",
 ];
 
 /// The prefix with which a docs page runs the runner from a checkout; what
@@ -54,12 +56,18 @@ struct DocCommand {
     exit: i32,
 }
 
+/// Reads Markdown with the YAML metadata block that a skill starts with, so
+/// that the block is not mistaken for a heading and a rule.
+fn parser(markdown: &str) -> Parser<'_> {
+    Parser::new_ext(markdown, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS)
+}
+
 /// The fenced blocks of `markdown` whose info string is `console` or `text`,
 /// in order, as (info string, text).
 fn blocks(markdown: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut current: Option<(String, String)> = None;
-    for event in Parser::new(markdown) {
+    for event in parser(markdown) {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(kind)))
                 if matches!(&*kind, "console" | "text") =>
@@ -386,7 +394,7 @@ fn every_command_in_the_docs_runs_as_written() {
 }
 
 /// The Markdown files that could show a command: the README, DEVELOPMENT.md,
-/// everything under `docs` and the READMEs under `adapters`.
+/// everything under `docs` and `skills` and the READMEs under `adapters`.
 fn markdown_files() -> Vec<PathBuf> {
     fn walk(dir: &Path, only_readmes: bool, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("a directory") {
@@ -404,6 +412,7 @@ fn markdown_files() -> Vec<PathBuf> {
     let mut files = vec![repo().join("README.md"), repo().join("DEVELOPMENT.md")];
     walk(&repo().join("docs"), false, &mut files);
     walk(&repo().join("adapters"), true, &mut files);
+    walk(&repo().join("skills"), false, &mut files);
     files
 }
 
@@ -425,4 +434,492 @@ fn every_console_block_is_in_a_listed_page() {
             relative.display()
         );
     }
+}
+
+/// The anchors that GitHub makes of the headings of `markdown`: lower case,
+/// spaces as hyphens, and no punctuation but `-` and `_`.
+fn anchors(markdown: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut heading: Option<String> = None;
+    for event in parser(markdown) {
+        match event {
+            Event::Start(Tag::Heading { .. }) => heading = Some(String::new()),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(h) = heading.as_mut() {
+                    h.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(h) = heading.take() {
+                    found.push(
+                        h.to_lowercase()
+                            .chars()
+                            .filter_map(|c| match c {
+                                ' ' => Some('-'),
+                                c if c.is_alphanumeric() || c == '-' || c == '_' => Some(c),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The destinations of the links of `markdown`.
+fn links(markdown: &str) -> Vec<String> {
+    parser(markdown)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What follows the repository's address in `link`, and whether the link is
+/// `https`, if `link` is an address of the repository. GitHub ignores the case
+/// of the host, of the owner and of the name, and `www.` is the same host, so
+/// they are not compared as written.
+fn after_repository<'a>(link: &'a str, repository: &str) -> Option<(bool, &'a str)> {
+    fn bare(url: &str) -> Option<(bool, String)> {
+        let lower = url.to_ascii_lowercase();
+        let (secure, rest) = match lower.strip_prefix("https://") {
+            Some(rest) => (true, rest),
+            None => (false, lower.strip_prefix("http://")?),
+        };
+        Some((secure, rest.strip_prefix("www.").unwrap_or(rest).to_owned()))
+    }
+    let (secure, rest) = bare(link)?;
+    let (_, own) = bare(repository).expect("the repository is a URL");
+    let tail = rest.strip_prefix(&own)?;
+    // ASCII lower-casing keeps every length, so the tail is the end of `link`.
+    let tail = &link[link.len() - tail.len()..];
+    (tail.is_empty() || tail.starts_with(['/', '#'])).then_some((secure, tail))
+}
+
+#[test]
+fn repository_addresses_are_recognised_as_written_or_not() {
+    let repository = "https://github.com/owner/certfuzz";
+    let cases = [
+        ("https://github.com/owner/certfuzz", Some((true, ""))),
+        (
+            "https://www.github.com/owner/certfuzz/blob/main/a.md",
+            Some((true, "/blob/main/a.md")),
+        ),
+        (
+            "HTTPS://GitHub.com/OWNER/Certfuzz/blob/main/A.md#x",
+            Some((true, "/blob/main/A.md#x")),
+        ),
+        (
+            "http://github.com/owner/certfuzz/blob/main/a.md",
+            Some((false, "/blob/main/a.md")),
+        ),
+        ("https://github.com/owner/certfuzz-run/blob/main/a.md", None),
+        ("https://github.com/owner/other", None),
+        ("https://example.com/owner/certfuzz", None),
+        ("docs/runner.md", None),
+    ];
+    for (link, expected) in cases {
+        assert_eq!(after_repository(link, repository), expected, "{link}");
+    }
+}
+
+/// A skill is copied away from this repository, so it links the docs by their
+/// address on GitHub. Every such link, in any page, is `https`, and names a file
+/// (`blob/main`) or a directory (`tree/main`) that exists here, and a heading if
+/// it has an anchor, so that a moved page breaks the build and not the reader.
+/// Any other link into the repository is refused, so that none escapes the
+/// check.
+#[test]
+fn repository_links_name_files_that_exist() {
+    let packages = packages();
+    let repository = packages
+        .iter()
+        .find(|p| p["name"] == "certfuzz")
+        .and_then(|p| p["repository"].as_str())
+        .expect("the certfuzz package names its repository");
+    let mut seen = 0;
+    for path in markdown_files() {
+        let text = std::fs::read_to_string(&path).expect("a readable page");
+        let in_skills = path.starts_with(repo().join("skills"));
+        for link in links(&text) {
+            let Some((secure, tail)) = after_repository(&link, repository) else {
+                assert!(
+                    !in_skills || link.to_ascii_lowercase().starts_with("https://"),
+                    "{}: `{link}` is not an https link, and a relative link breaks when the skill is copied",
+                    path.display()
+                );
+                continue;
+            };
+            assert!(
+                secure,
+                "{}: `{link}` is a link into the repository over http; use https",
+                path.display()
+            );
+            if tail.is_empty() {
+                continue;
+            }
+            let blob = tail.strip_prefix("/blob/main/");
+            let tree = tail.strip_prefix("/tree/main/");
+            let Some(rest) = blob.or(tree) else {
+                panic!(
+                    "{}: `{link}` is a link into the repository that this test does not map to a file",
+                    path.display()
+                );
+            };
+            seen += 1;
+            let (file, anchor) = rest.split_once('#').unwrap_or((rest, ""));
+            let target = repo().join(file.trim_end_matches('/'));
+            if blob.is_some() {
+                assert!(
+                    target.is_file(),
+                    "{}: `{link}` names no file",
+                    path.display()
+                );
+            } else {
+                assert!(
+                    target.is_dir() && anchor.is_empty(),
+                    "{}: `{link}` names no directory",
+                    path.display()
+                );
+            }
+            if !anchor.is_empty() {
+                let page = std::fs::read_to_string(&target).expect("a readable target");
+                assert!(
+                    anchors(&page).iter().any(|a| a == anchor),
+                    "{}: `{link}` names no heading",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(seen > 0, "no page links to the repository");
+}
+
+/// The frontmatter that agents read: a YAML mapping with exactly the string
+/// keys `name` (the folder, which the Agent Skills specification limits to 64
+/// lowercase letters, digits and single hyphens) and `description` (what the
+/// skill does, then when to use it, at most 1,024 characters). Those two are
+/// the only fields that every agent that reads the format accepts: the others
+/// that Claude Code reads (`allowed-tools`, `when_to_use` and so on) are
+/// ignored or refused elsewhere, and the skills need none. A skill is a
+/// folder with one file.
+#[test]
+fn every_skill_has_valid_frontmatter() {
+    let mut count = 0;
+    for entry in std::fs::read_dir(repo().join("skills")).expect("skills exists") {
+        let dir = entry.expect("an entry").path();
+        let folder = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("a UTF-8 name")
+            .to_owned();
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .expect("a skill is a directory")
+            .map(|e| e.expect("an entry").file_name())
+            .collect();
+        assert_eq!(files, ["SKILL.md"], "{folder}: a skill is one SKILL.md");
+        let text = std::fs::read_to_string(dir.join("SKILL.md")).expect("SKILL.md");
+        assert!(text.starts_with("---\n"), "{folder}: no frontmatter");
+        assert!(text.lines().count() < 500, "{folder}: 500 lines or more");
+        let mut events = parser(&text);
+        assert!(
+            matches!(
+                events.next(),
+                Some(Event::Start(Tag::MetadataBlock(
+                    MetadataBlockKind::YamlStyle
+                )))
+            ),
+            "{folder}: the frontmatter is not a YAML block"
+        );
+        let Some(Event::Text(yaml)) = events.next() else {
+            panic!("{folder}: an empty frontmatter");
+        };
+        let documents = YamlLoader::load_from_str(&yaml)
+            .unwrap_or_else(|e| panic!("{folder}: the frontmatter is not YAML: {e}"));
+        let [Yaml::Hash(map)] = &documents[..] else {
+            panic!("{folder}: the frontmatter is not one mapping");
+        };
+        let key = |name: &str| Yaml::String(name.to_owned());
+        assert_eq!(map.len(), 2, "{folder}: exactly name and description");
+        assert_eq!(map.get(&key("name")), Some(&key(&folder)), "{folder}: name");
+        assert!(
+            (1..=64).contains(&folder.len())
+                && folder
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                && !folder.starts_with('-')
+                && !folder.ends_with('-')
+                && !folder.contains("--"),
+            "{folder}: not a name that the Agent Skills specification allows"
+        );
+        let Some(Yaml::String(description)) = map.get(&key("description")) else {
+            panic!("{folder}: no string description");
+        };
+        assert!(
+            description.trim().len() > 20 && description.chars().count() <= 1024,
+            "{folder}: description"
+        );
+        assert!(
+            description.find("Use when").is_some_and(|at| at > 0),
+            "{folder}: the description says what the skill does, then `Use when ...`"
+        );
+        count += 1;
+    }
+    assert!(count > 0, "no skill");
+}
+
+/// The fenced blocks of `markdown` whose info string is neither `console` nor
+/// `text`, as (info string, text).
+fn other_blocks(markdown: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for event in parser(markdown) {
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let info = match kind {
+                    CodeBlockKind::Fenced(info) => info.to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                current = (!matches!(&*info, "console" | "text")).then_some((info, String::new()));
+            }
+            Event::Text(text) => {
+                if let Some((_, block)) = current.as_mut() {
+                    block.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => found.extend(current.take()),
+            _ => {}
+        }
+    }
+    found
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Program {
+    Certfuzz,
+    Runner,
+}
+
+/// A command of a shell line or code span that runs `certfuzz` or
+/// `certfuzz-run`; `args` follow the program, or the `--` of `cargo run`.
+#[derive(Debug)]
+struct Invocation<'a> {
+    program: Program,
+    cargo: bool,
+    args: Vec<&'a str>,
+}
+
+/// A word that may come before the program of a command: a `NAME=value`
+/// assignment or a wrapper.
+fn is_prefix_word(word: &str) -> bool {
+    matches!(word, "time" | "env" | "exec" | "sudo")
+        || word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// The program that `word` names, by the last component of its path, so that
+/// `./target/release/certfuzz-run` is the runner. A directory of the
+/// repository, such as `crates/certfuzz` in a listing, is not a program.
+fn program_named(word: &str) -> Option<Program> {
+    if word.contains('/') && repo().join(word).is_dir() {
+        return None;
+    }
+    match word.rsplit('/').next()? {
+        "certfuzz" => Some(Program::Certfuzz),
+        "certfuzz-run" => Some(Program::Runner),
+        _ => None,
+    }
+}
+
+/// The `certfuzz` and `certfuzz-run` commands of `line`: each command of a
+/// list joined with `;`, `&&`, `||` or `|`, after its `NAME=value` and
+/// wrapper words, whether it names the program or goes through `cargo run`.
+fn invocations(line: &str) -> Vec<Invocation<'_>> {
+    let line = line.trim().trim_start_matches("$ ");
+    line.split([';', '&', '|'])
+        .filter_map(|segment| {
+            let words: Vec<&str> = segment
+                .split_whitespace()
+                .skip_while(|w| is_prefix_word(w))
+                .collect();
+            let (first, rest) = words.split_first()?;
+            if let Some(program) = program_named(first) {
+                return Some(Invocation {
+                    program,
+                    cargo: false,
+                    args: rest.to_vec(),
+                });
+            }
+            if *first == "cargo" && rest.first() == Some(&"run") {
+                let dashes = rest.iter().position(|w| *w == "--");
+                let before = &rest[..dashes.unwrap_or(rest.len())];
+                let program = if before.contains(&"certfuzz-run") {
+                    Program::Runner
+                } else if before.contains(&"certfuzz") {
+                    Program::Certfuzz
+                } else {
+                    return None;
+                };
+                return Some(Invocation {
+                    program,
+                    cargo: true,
+                    args: dashes.map_or_else(Vec::new, |at| rest[at + 1..].to_vec()),
+                });
+            }
+            None
+        })
+        .collect()
+}
+
+/// Whether `line` runs a `certfuzz` or `certfuzz-run` command, directly,
+/// after assignments or `cd dir &&`, by a path, or through `cargo run`.
+fn is_certfuzz_command(line: &str) -> bool {
+    invocations(line).iter().any(|i| {
+        i.cargo
+            || i.args
+                .first()
+                .is_some_and(|w| w.starts_with(|c: char| c.is_ascii_lowercase() || c == '-'))
+    })
+}
+
+/// Only `console` blocks run, so a command in a block of another kind (`sh`,
+/// an untagged block) would show a flag that nothing checks.
+#[test]
+fn no_certfuzz_command_hides_outside_console_blocks() {
+    for path in markdown_files() {
+        let text = std::fs::read_to_string(&path).expect("a readable page");
+        for (info, block) in other_blocks(&text) {
+            if let Some(line) = block.lines().find(|l| is_certfuzz_command(l)) {
+                panic!(
+                    "{}: `{line}` is in a `{info}` block, which is not run; use a `console` block",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn certfuzz_commands_are_recognised_outside_console_blocks() {
+    for line in [
+        "certfuzz emit --out corpus",
+        "$ certfuzz-run run --seed 1",
+        "cargo run --release -p certfuzz-run -- run",
+        "RUST_LOG=1 certfuzz-run run --seed 1",
+        "time certfuzz emit --out corpus",
+        "cd work && certfuzz-run run --seed 1",
+        "make; certfuzz-run run --seed 1",
+        "make | certfuzz-run run --seed 1",
+        "./target/release/certfuzz-run run --seed 1",
+        "FOO=1 BAR=2 /usr/bin/certfuzz emit --out corpus",
+        "cd work && RUST_LOG=1 cargo run -p certfuzz -- emit",
+    ] {
+        assert!(is_certfuzz_command(line), "{line}");
+    }
+    for line in [
+        "cargo install --locked --git URL certfuzz-run",
+        "cp -r skills/certfuzz-triage .",
+        "cd certfuzz && ls",
+        "echo certfuzz-run run",
+        "cargo test -p certfuzz-run",
+        "crates/certfuzz          the library: asn1, engine",
+    ] {
+        assert!(!is_certfuzz_command(line), "{line}");
+    }
+}
+
+/// The flags in the synopsis of a help text: the `usage:` line and the lines
+/// after it that are indented. The prose below it mentions flags of other
+/// commands and of the pages' neighbours, which the command need not accept.
+fn synopsis_flags(help: &str) -> Vec<String> {
+    assert!(
+        help.starts_with("usage:"),
+        "a help text without a synopsis: {help}"
+    );
+    let synopsis: Vec<&str> = help
+        .lines()
+        .enumerate()
+        .take_while(|(i, l)| *i == 0 || l.starts_with(' '))
+        .map(|(_, l)| l)
+        .collect();
+    let mut flags = vec!["--help".to_owned()];
+    for word in synopsis
+        .join(" ")
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+    {
+        if word.starts_with("--") && word.len() > 2 {
+            flags.push(word.to_owned());
+        }
+    }
+    flags
+}
+
+#[test]
+fn synopsis_flags_ignore_the_prose() {
+    let help = "usage: tool run [--seed N] [--format text|json]\n       tool run --row ID\n\
+                defaults: --seed 0\nA prose line that mentions --other and --seed.\n  --indented in prose\n";
+    assert_eq!(
+        synopsis_flags(help),
+        ["--help", "--seed", "--format", "--row"]
+    );
+}
+
+/// The flags that `program command --help` lists in its synopsis.
+fn flags_of(program: &Path, command: &str) -> Vec<String> {
+    let out = Command::new(program)
+        .args([command, "--help"])
+        .output()
+        .expect("the program starts");
+    assert!(
+        out.status.success(),
+        "`{} {command} --help` fails: {}",
+        program.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    synopsis_flags(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The flags of the `certfuzz` and `certfuzz-run` commands that a page shows in
+/// running text, such as `certfuzz-run run --shrink`, are flags of that
+/// command, read from its own help text. The command may come after `NAME=value`
+/// words, `cd dir &&`, a path or `cargo run ... --`.
+#[test]
+fn flags_in_inline_commands_exist() {
+    let mut checked = 0;
+    for path in markdown_files() {
+        let text = std::fs::read_to_string(&path).expect("a readable page");
+        for event in parser(&text) {
+            let Event::Code(span) = event else { continue };
+            for invocation in invocations(&span) {
+                let program = match invocation.program {
+                    Program::Certfuzz => certfuzz_binary(),
+                    Program::Runner => Path::new(env!("CARGO_BIN_EXE_certfuzz-run")),
+                };
+                let Some((command, flags)) = invocation.args.split_first().filter(|(w, _)| {
+                    **w != "help" && w.starts_with(|c: char| c.is_ascii_lowercase())
+                }) else {
+                    continue;
+                };
+                let allowed = flags_of(program, command);
+                for word in flags {
+                    let flag = word.split('=').next().expect("a word");
+                    if flag.starts_with("--") && flag.len() > 2 {
+                        assert!(
+                            allowed.iter().any(|a| a == flag),
+                            "{}: `{span}` uses {flag}, which `{:?} {command}` does not have",
+                            path.display(),
+                            invocation.program
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 0, "no inline command with a flag");
 }
