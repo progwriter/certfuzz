@@ -54,6 +54,13 @@ Warm, `ci` takes under a minute and `ci --full` a few minutes. A unit test that 
 text, regenerate it with
 `CERTFUZZ_UPDATE_CLI_DOCS=1 cargo test --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --test cli_docs`.
 
+The `adapters` step also runs the `console` blocks of the README, `docs/` and `skills/` (`docs_commands`) and checks
+that no `certfuzz` command hides in a block of another kind, that the flags in inline commands exist, and that the `sh`
+install blocks of the getting-started guide put the skills in place (with `HOME` set to a scratch directory). It
+checks links to the repository's GitHub address against the files and headings here, and the front matter of each
+`skills/<name>/SKILL.md`: only `name` (the folder name, in the form the Agent Skills specification allows) and
+`description` of at most 1,024 characters, which says what the skill does and then "Use when ...".
+
 After an intended change to generation, re-bless the parity golden file and commit it:
 `cargo test -p certfuzz --all-features --test parity -- --ignored bless`.
 

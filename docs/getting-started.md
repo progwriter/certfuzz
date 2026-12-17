@@ -185,6 +185,35 @@ are run by `certfuzz-run` and are not emitted; at most 1,000,000 cases are writt
 $ certfuzz-run run --profile rfc5280 --seed 1 --cases 105 --suppress causes.json --format json > report.json  # exit 1
 ```
 
+## Agent skills
+
+The `skills/` directory has three skills for coding agents that read the
+[Agent Skills](https://agentskills.io) format, such as Claude Code. Each is a folder with one `SKILL.md` that tells the
+agent which certfuzz commands to run and which fields of the JSON output to read.
+
+| Skill | Use it to |
+|---|---|
+| `certfuzz-triage` | run `certfuzz-run`, keep known causes and explain new ones, locally |
+| `certfuzz-add-target` | connect another X.509 library, in Rust or as a worker process |
+| `certfuzz-emit-corpus` | write test certificates with expected outcomes for your own project |
+
+From a checkout of this repository, copy or link the folder of a skill into `~/.claude/skills/` to use it in all your
+projects, or into `<project>/.claude/skills/` to use it in one. The folder name must stay the skill name.
+
+```sh
+mkdir -p ~/.claude/skills
+cp -r skills/certfuzz-triage ~/.claude/skills/certfuzz-triage
+ln -s "$PWD/skills/certfuzz-emit-corpus" ~/.claude/skills/certfuzz-emit-corpus
+```
+
+```sh
+mkdir -p ../my-project/.claude/skills
+cp -r skills/certfuzz-add-target ../my-project/.claude/skills/certfuzz-add-target
+```
+
+Other agents take the same folders; see their documentation for where skills go. The skills tell the agent to keep
+findings local: a difference between libraries may be a security issue.
+
 ## Where next
 
 - [test-your-library.md](test-your-library.md): put your own library next to these targets.

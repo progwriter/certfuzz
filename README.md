@@ -47,6 +47,7 @@ $ certfuzz explain new/new-1.replay
 | test your own library against the others, in Rust or in any language | [docs/test-your-library.md](docs/test-your-library.md) |
 | generate certificates from Rust code | [docs/tutorial.md](docs/tutorial.md) |
 | generate certificates for a test suite in another language | [docs/getting-started.md](docs/getting-started.md#cases-for-a-test-suite-in-another-language) |
+| let a coding agent triage, add a target or emit a corpus | [docs/getting-started.md](docs/getting-started.md#agent-skills) |
 | look up a flag | [docs/cli.md](docs/cli.md) |
 | look up a file or JSON format | [docs/formats.md](docs/formats.md) |
 | know what an option or a profile does (path, limbo, corpus) | [docs/runner.md](docs/runner.md) |

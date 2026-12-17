@@ -963,3 +963,76 @@ fn flags_in_inline_commands_exist() {
     }
     assert!(checked > 0, "no inline command with a flag");
 }
+
+/// The `sh` blocks of the getting-started guide that install a skill run in a
+/// scratch directory with `HOME` set to another, and every skill that they
+/// install ends up as a folder with its `SKILL.md`, in the user's directory
+/// and in the one of a project.
+#[test]
+fn install_blocks_put_skills_in_place() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("skill-install");
+    if base.exists() {
+        std::fs::remove_dir_all(&base).expect("removes an earlier run");
+    }
+    let home = base.join("home");
+    let checkout = base.join("work/certfuzz");
+    std::fs::create_dir_all(&home).expect("creates HOME");
+    std::fs::create_dir_all(&checkout).expect("creates the checkout directory");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo().join("skills"), checkout.join("skills"))
+        .expect("links the skills");
+    let text = std::fs::read_to_string(repo().join("docs/getting-started.md")).expect("the guide");
+    let mut ran = 0;
+    for (info, block) in other_blocks(&text) {
+        if info != "sh" || !block.contains(".claude/skills") {
+            continue;
+        }
+        for line in block.lines() {
+            assert!(
+                matches!(line.split_whitespace().next(), Some("mkdir" | "cp" | "ln")),
+                "`{line}` is not a line that this test runs"
+            );
+        }
+        let out = Command::new("sh")
+            .args(["-e", "-c", &block])
+            .current_dir(&checkout)
+            .env("HOME", &home)
+            .output()
+            .expect("sh starts");
+        assert!(
+            out.status.success(),
+            "the install block fails: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ran += 1;
+    }
+    assert!(
+        ran >= 2,
+        "the guide has an install block for HOME and one for a project"
+    );
+    for dir in [
+        home.join(".claude/skills"),
+        base.join("work/my-project/.claude/skills"),
+    ] {
+        let installed: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        assert!(
+            !installed.is_empty(),
+            "{}: nothing installed",
+            dir.display()
+        );
+        for skill in installed {
+            assert!(
+                repo()
+                    .join("skills")
+                    .join(skill.file_name().expect("a name"))
+                    .is_dir()
+                    && skill.join("SKILL.md").is_file(),
+                "{}: not an installed skill",
+                skill.display()
+            );
+        }
+    }
+}
