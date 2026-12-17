@@ -238,6 +238,10 @@ pub enum ConfigError {
     /// profile of this crate.
     #[error("{0:?} is not a profile configuration")]
     Malformed(String),
+    /// The profile named by the user (not a configuration) is not one of
+    /// this crate; only [`profile_from_options`] returns it.
+    #[error("{0:?} is not a profile")]
+    NotAProfile(String),
     /// A key kind that this build does not have.
     #[error("{0:?} is not a key kind of this build")]
     KeyKind(String),
@@ -369,6 +373,56 @@ pub fn profile_from_config(config: &str) -> Result<Box<dyn Profile>, ConfigError
                 .with_violations(violations),
         ),
         _ => return Err(malformed()),
+    })
+}
+
+/// The profile that the options of a command line name: a profile id with
+/// its options after a `;` (`rfc5280;policy-critical=off`), one key kind
+/// for the subject and the issuer, and `violations` as
+/// `never`, `random` or `entry=N` (see [`Violations`]).
+///
+/// A kind that does not sign ([`KeyKind::SUBJECT_ONLY`]) is the subject's
+/// kind only; its issuer is an Ed25519 key. This is the one place that
+/// builds the configuration from options, so the commands of certfuzz agree
+/// on what the same options mean.
+///
+/// # Errors
+///
+/// [`ConfigError::NotAProfile`] when `profile` alone is refused, otherwise
+/// the error of [`profile_from_config`], such as a key kind the profile does
+/// not allow or an `entry=N` past the catalog.
+pub fn profile_from_options(
+    profile: &str,
+    kind: KeyKind,
+    violations: &str,
+) -> Result<Box<dyn Profile>, ConfigError> {
+    let subject = kind.config_name();
+    // The kinds that do not sign exist only with Ed25519 (X25519, X448), so
+    // the lookup finds it whenever it is needed, and the variant is never
+    // named, which a build without the family could not.
+    let issuer = if kind.signs() {
+        subject.clone()
+    } else {
+        KeyKind::from_config_name("ed25519").map_or_else(|| subject.clone(), KeyKind::config_name)
+    };
+    // The options after the id go after the fixed fields, where the
+    // configuration of the profile has them. An empty one (`rfc5280;`) is
+    // kept so that it is refused.
+    let (id, options) = match profile.split_once(';') {
+        Some((id, options)) => (id, format!(";{options}")),
+        None => (profile, String::new()),
+    };
+    let config = |violations: &str| {
+        format!("{id};subject={subject};issuer={issuer};violations={violations}{options}")
+    };
+    profile_from_config(&config(violations)).map_err(|e| match e {
+        // The configuration is built here, so a message that quotes it would
+        // show text the user did not type. When the profile alone is refused
+        // (not the violations), quote what was typed.
+        ConfigError::Malformed(_) if profile_from_config(&config("never")).is_err() => {
+            ConfigError::NotAProfile(profile.to_owned())
+        }
+        e => e,
     })
 }
 
@@ -558,6 +612,38 @@ mod tests {
     use crate::pki::testing::{facts, python_loads, python_reads};
     use crate::pki::{CHECKED, Signer};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn options_name_the_profile_and_refuse_what_is_not_one() {
+        let profile = profile_from_options("rfc5280", KeyKind::Ed25519, "never").unwrap();
+        assert_eq!(
+            profile.config(),
+            "rfc5280;subject=ed25519;issuer=ed25519;violations=never"
+        );
+        let option =
+            profile_from_options("rfc5280;policy-critical=off", KeyKind::Ed25519, "random");
+        assert!(option.unwrap().config().ends_with(";policy-critical=off"));
+        // The configuration is built from the options, so the message names
+        // what was typed.
+        for bad in ["nonsense", "rfc5280;"] {
+            let error = profile_from_options(bad, KeyKind::Ed25519, "never").err();
+            assert_eq!(
+                error,
+                Some(ConfigError::NotAProfile(bad.to_owned())),
+                "{bad}"
+            );
+        }
+        let error = profile_from_options("rfc5280", KeyKind::Ed25519, "sometimes").err();
+        assert!(
+            matches!(error, Some(ConfigError::Malformed(_))),
+            "{error:?}"
+        );
+        let error = profile_from_options("rfc5280", KeyKind::Ed25519, "entry=100000").err();
+        assert!(
+            matches!(error, Some(ConfigError::EntryOutOfRange { .. })),
+            "{error:?}"
+        );
+    }
 
     const SEEDS: u64 = 300;
 

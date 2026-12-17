@@ -21,7 +21,7 @@ use certfuzz::diff::{Differential, Driver, Group, GroupKey, Kind, Matrix, Report
 use certfuzz::driver::InProcess;
 use certfuzz::driver::{MemoryLimit, Subprocess, SubprocessLimits};
 use certfuzz::engine::{Budget, Choice, Tail, TestCase};
-use certfuzz::pki::{ConfigError, KeyKind, KeyPool, Profile, profile_from_config};
+use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config, profile_from_options};
 use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, RejectClass, Request, Verdict};
 use certfuzz_adapter_webpki::WebpkiAdapter;
 use certfuzz_adapter_x509_cert::X509CertAdapter;
@@ -855,34 +855,7 @@ impl Options {
     /// The message of the configuration error: an unknown profile, or a key
     /// kind the profile does not allow.
     pub fn profile(&self) -> Result<Box<dyn Profile>, String> {
-        let kind = self.kind.config_name();
-        // A key that does not sign (X25519, X448) is signed by Ed25519.
-        let issuer = if self.kind.signs() {
-            kind.clone()
-        } else {
-            KeyKind::Ed25519.config_name()
-        };
-        // The options after the id go after the fixed fields, where the
-        // configuration of the profile has them. An empty one (`rfc5280;`)
-        // is kept so that it is refused.
-        let (id, options) = match self.profile.split_once(';') {
-            Some((id, options)) => (id, format!(";{options}")),
-            None => (self.profile.as_str(), String::new()),
-        };
-        let config = |violations: &str, options: &str| {
-            format!("{id};subject={kind};issuer={issuer};violations={violations}{options}")
-        };
-        profile_from_config(&config(&self.violations, &options)).map_err(|e| match e {
-            // The configuration is built here, so a message that quotes it
-            // would show text the user did not type. When the profile
-            // alone is refused (not the --violations flag), quote it.
-            ConfigError::Malformed(_)
-                if profile_from_config(&config("never", &options)).is_err() =>
-            {
-                format!("{:?} is not a profile", self.profile)
-            }
-            e => e.to_string(),
-        })
+        profile_from_options(&self.profile, self.kind, &self.violations).map_err(|e| e.to_string())
     }
 }
 

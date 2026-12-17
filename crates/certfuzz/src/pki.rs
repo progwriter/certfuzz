@@ -288,6 +288,7 @@ pub use policy_constraints::{PolicyConstraints, PolicyConstraintsViolation};
 pub use policy_mappings::{PolicyMapping, PolicyMappings};
 pub use profile::{
     Case, ConfigError, KeyPair, Profile, RFC5280, Rfc5280, Violations, profile_from_config,
+    profile_from_options,
 };
 pub use rng::SeedRng;
 #[cfg(feature = "rsa")]
