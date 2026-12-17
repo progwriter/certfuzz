@@ -55,16 +55,18 @@ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- 
 ## Cases for your own test suite
 
 `certfuzz emit` writes generated certificates to a directory, so that a test suite in any language can read them
-without running certfuzz again.
+without running certfuzz again. `certfuzz explain` says what a case, or a rule, is.
 
 ```
 cargo run --release -p certfuzz -- emit --profile rfc5280 --seed 1 --cases 100 --out cases
+cargo run --release -p certfuzz -- explain cases/000007.replay
+cargo run --release -p certfuzz -- explain --row pki.version.unknown --format json
 ```
 
 `emit` takes the profile, key kind, violations, seed and case count of `certfuzz-run run`, and case `i` is case `i` of
 that run. It creates `--out` if it is missing and refuses a directory that has anything in it. For each case it
 writes `NNNNNN.der`, `NNNNNN.pem`, `NNNNNN.issuer.der` (the SubjectPublicKeyInfo of the key that signed it, which a
-verifier is given), `NNNNNN.replay` (the replay file that `certfuzz-run replay` reads) and
+verifier is given), `NNNNNN.replay` (the replay file that `explain` and `certfuzz-run replay` read) and
 `NNNNNN.json`. Output is a function of the arguments and the certfuzz version. Path profiles (`chain`, `br-chain`,
 `bettertls`, `limbo`) and `corpus` are not emitted; `certfuzz-run` runs them.
 
@@ -92,6 +94,14 @@ The JSON of a case is `format` 1, and a later version of certfuzz may add fields
 
 With `--format json`, `emit` prints `{format, out, cases: [{index, files, violation}], skipped}` instead of its one
 summary line; `skipped` lists the indexes for which the profile made no case.
+
+`explain FILE` generates the case again (the file is at most 1 MiB) and prints the same description (`--format json`:
+the fields above without `index`, `seed`, `files` and `replay`, plus `command` and `input: {kind: "replay", file}`).
+`explain --row ID` describes a row of the violation table:
+`{format, command, input: {kind: "row", id}, row, triggers}`, where `row` is as in `rows` (without `relaxed`) and
+`triggers` says how a case gets the label. The two forms are separate, so a file named like a row is never taken for
+one. Both cite the clause and do not quote its text yet. A replay of a chain, limbo or corpus case is refused: use
+`certfuzz-run replay`.
 
 [docs/tutorial.md](docs/tutorial.md) shows the library API, [docs/how-it-works.md](docs/how-it-works.md) explains
 generation, labels and the Duvet annotations, [DEVELOPMENT.md](DEVELOPMENT.md) covers the checks and the runner, and

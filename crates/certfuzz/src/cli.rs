@@ -3,8 +3,9 @@
 //!
 //! Owns the arguments of the `certfuzz` binary (one table of flags drives the
 //! parser, the refusal of a flag on the wrong command and the scan for
-//! `--help`), the usage texts, and the command that turns a case into files:
-//! `emit` writes a corpus of cases for another test suite.
+//! `--help`), the usage texts, and the two commands that turn a case into
+//! files and words: `emit` writes a corpus of cases for another test suite,
+//! `explain` says what a replay file or a row of the violation table means.
 //!
 //! The functions return the text for stdout and stderr instead of printing
 //! it, so that the library never prints and the commands can be tested; the
@@ -14,18 +15,21 @@
 
 mod describe;
 mod emit;
+mod explain;
 
 use std::path::PathBuf;
 
 use crate::pki::KeyKind;
 
 pub use emit::EmitOptions;
+pub use explain::{MAX_REPLAY_BYTES, Target};
 
 /// The usage of `certfuzz`.
 pub const USAGE: &str = "usage: certfuzz <command> [flags]
 commands:
   emit     write generated certificates (DER, PEM and a JSON description each) for another test suite
-  help     certfuzz help [emit] prints the usage of a command
+  explain  say what a replay file or a row of the violation table means
+  help     certfuzz help [emit|explain] prints the usage of a command
 `certfuzz <command> --help` is the same. Results go to stdout, every error to stderr with exit status 2.
 To run the generated cases through the targets use `certfuzz-run`.";
 
@@ -38,7 +42,7 @@ Writes case i of `certfuzz-run run` with the same profile, kind, violations and 
   NNNNNN.der         the certificate
   NNNNNN.pem         the same as PEM
   NNNNNN.issuer.der  the SubjectPublicKeyInfo of the key that signed it, as a verifier should be given it
-  NNNNNN.replay      the replay file, which `certfuzz-run replay` reads
+  NNNNNN.replay      the replay file, which `certfuzz explain` and `certfuzz-run replay` read
   NNNNNN.json        what the case is: its labels, the rules they break and what a conforming target does
 A seed for which the profile makes no case leaves a gap in the numbering and is noted on stderr. An error while
 writing stops the command (exit status 2); the files already written stay. The output is a
@@ -46,6 +50,20 @@ function of the arguments and the version of certfuzz. KEY_KIND is a name such a
 Path profiles (chain, br-chain, bettertls, limbo) and corpus are not emitted: run them with `certfuzz-run`.
 stdout is one summary line; --format json prints {format, out, cases: [{index, files, violation}], skipped} instead.
 The JSON of a case is documented in the README.";
+
+/// The usage of `certfuzz explain`.
+pub const EXPLAIN_USAGE: &str = "usage: certfuzz explain FILE [--format text|json]
+       certfuzz explain --row ID [--format text|json]
+FILE is a replay file that `certfuzz emit` or `certfuzz-run run --der-out` wrote (at most 1 MiB): the case is
+generated again and described: the certfuzz version, profile, key kinds, the violation applied, every label with
+where it sits in the certificate, and for each rule it breaks its level, whom it binds, the clauses that state it and
+what a conforming target answers to parse, verify and path, as the table says and for the case as a whole (a parse
+may accept where a row expects a reject, for a deviation in the value of an extension that targets need not
+recognise). --row ID describes a row of the violation table (pki.version.unknown, or conforming) the same way, with
+how a case gets the label. The two forms are separate so that a file named like a row is never mistaken for one.
+A replay of a chain, limbo or corpus case is not read here: use `certfuzz-run replay`. The clauses are cited by RFC
+section or clause number; the text of the rule is not quoted yet. --format json prints the same as one JSON document
+(format 1, fields are only added).";
 
 /// A command line that cannot be carried out.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -110,18 +128,21 @@ pub const MAX_CASES: u64 = 1_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Subcommand {
     Emit,
+    Explain,
 }
 
 impl Subcommand {
     fn name(self) -> &'static str {
         match self {
             Self::Emit => "emit",
+            Self::Explain => "explain",
         }
     }
 
     fn usage(self) -> &'static str {
         match self {
             Self::Emit => EMIT_USAGE,
+            Self::Explain => EXPLAIN_USAGE,
         }
     }
 }
@@ -137,6 +158,8 @@ struct FlagSpec {
 }
 
 const EMIT: &[Subcommand] = &[Subcommand::Emit];
+const EXPLAIN: &[Subcommand] = &[Subcommand::Explain];
+const BOTH: &[Subcommand] = &[Subcommand::Emit, Subcommand::Explain];
 
 const FLAGS: &[FlagSpec] = &[
     FlagSpec {
@@ -170,9 +193,14 @@ const FLAGS: &[FlagSpec] = &[
         commands: EMIT,
     },
     FlagSpec {
+        name: "--row",
+        takes_value: true,
+        commands: EXPLAIN,
+    },
+    FlagSpec {
         name: "--format",
         takes_value: true,
-        commands: EMIT,
+        commands: BOTH,
     },
 ];
 
@@ -206,6 +234,7 @@ fn asks_for_help(args: &[String]) -> bool {
 enum Invocation {
     Help(&'static str),
     Emit(EmitOptions),
+    Explain { target: Target, format: Format },
 }
 
 fn parse_format(name: &str) -> Result<Format, CliError> {
@@ -261,7 +290,7 @@ fn parse_command(args: Vec<String>) -> Result<Invocation, CliError> {
     let mut args = args.into_iter();
     let sub = match args.next().as_deref() {
         None => {
-            return Err(CliError::new("a command is needed: emit or help"));
+            return Err(CliError::new("a command is needed: emit, explain or help"));
         }
         Some("-h" | "--help") => return Ok(Invocation::Help(USAGE)),
         Some("help") => {
@@ -271,10 +300,12 @@ fn parse_command(args: Vec<String>) -> Result<Invocation, CliError> {
                     Err(CliError::new("help takes at most one command"))
                 }
                 Some("emit") => Ok(Invocation::Help(EMIT_USAGE)),
+                Some("explain") => Ok(Invocation::Help(EXPLAIN_USAGE)),
                 Some(other) => Err(CliError::new(format!("help: {other:?} is not a command"))),
             };
         }
         Some("emit") => Subcommand::Emit,
+        Some("explain") => Subcommand::Explain,
         Some(flag) if flag.starts_with('-') => {
             return Err(CliError::new(format!(
                 "{flag}: flags need a command, e.g. `certfuzz emit {flag} ...`"
@@ -282,7 +313,7 @@ fn parse_command(args: Vec<String>) -> Result<Invocation, CliError> {
         }
         Some(other) => {
             return Err(CliError::new(format!(
-                "{other:?} is not a command: emit or help"
+                "{other:?} is not a command: emit, explain or help"
             )));
         }
     };
@@ -307,6 +338,21 @@ fn parse_command(args: Vec<String>) -> Result<Invocation, CliError> {
         .map_err(|e| fail(e.message))?
         .unwrap_or_default();
     match sub {
+        Subcommand::Explain => {
+            let mut positional = positional.into_iter();
+            let target = match (flag("--row"), positional.next(), positional.next()) {
+                (Some(id), None, None) => Target::Row(id.to_owned()),
+                (None, Some(file), None) => Target::Replay(PathBuf::from(file)),
+                (Some(_), Some(_), _) => {
+                    return Err(fail("--row takes no replay FILE".to_owned()));
+                }
+                (None, None, _) => {
+                    return Err(fail("explain needs a replay FILE or --row ID".to_owned()));
+                }
+                (_, _, Some(extra)) => return Err(fail(format!("unknown argument {extra:?}"))),
+            };
+            Ok(Invocation::Explain { target, format })
+        }
         Subcommand::Emit => {
             if let Some(extra) = positional.first() {
                 return Err(fail(format!("unknown argument {extra:?}")));
@@ -365,6 +411,12 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<Output, CliError> {
             e.command.get_or_insert("emit");
             e
         }),
+        Invocation::Explain { target, format } => {
+            explain::explain(&target, format).map_err(|mut e| {
+                e.command.get_or_insert("explain");
+                e
+            })
+        }
     }
 }
 
@@ -377,18 +429,28 @@ mod tests {
     }
 
     #[test]
-    fn every_flag_of_the_table_is_parsed() {
+    fn every_flag_of_the_table_is_parsed_where_it_is_allowed_and_refused_elsewhere() {
         for spec in FLAGS {
-            let mut line = args(&["emit", spec.name]);
-            if spec.takes_value {
-                line.push("1".to_owned());
+            for sub in [Subcommand::Emit, Subcommand::Explain] {
+                let mut line = vec![sub.name().to_owned()];
+                if sub == Subcommand::Explain {
+                    line.push("x.replay".to_owned());
+                }
+                line.push(spec.name.to_owned());
+                if spec.takes_value {
+                    line.push("1".to_owned());
+                }
+                let error = parse_command(line.clone())
+                    .err()
+                    .map_or_else(String::new, |e| e.message);
+                assert!(!error.contains("unknown argument"), "{line:?}: {error}");
+                assert!(!error.contains("needs a value"), "{line:?}: {error}");
+                assert_eq!(
+                    error.contains("does not apply to"),
+                    !spec.commands.contains(&sub),
+                    "{line:?}: {error}"
+                );
             }
-            let error = parse_command(line.clone())
-                .err()
-                .map_or_else(String::new, |e| e.message);
-            assert!(!error.contains("unknown argument"), "{line:?}: {error}");
-            assert!(!error.contains("needs a value"), "{line:?}: {error}");
-            assert!(!error.contains("does not apply to"), "{line:?}: {error}");
         }
     }
 
@@ -400,8 +462,12 @@ mod tests {
             &["--out", "x"],
             &["emit", "--nope"],
             &["emit", "--out", "d", "extra"],
+            &["explain"],
+            &["explain", "a", "b"],
+            &["explain", "a", "--row", "b"],
+            &["explain", "--row"],
             &["help", "nope"],
-            &["help", "emit", "emit"],
+            &["help", "emit", "explain"],
         ] {
             assert!(parse_command(args(line)).is_err(), "{line:?}");
         }
@@ -423,6 +489,10 @@ mod tests {
         assert_eq!(
             parse_command(args(&["emit", "--help"])),
             Ok(Invocation::Help(EMIT_USAGE))
+        );
+        assert_eq!(
+            parse_command(args(&["help", "explain"])),
+            Ok(Invocation::Help(EXPLAIN_USAGE))
         );
     }
 

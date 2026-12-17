@@ -15,7 +15,7 @@
 //! driver -> certfuzz_adapter
 //! io     -> pki, engine
 //! diff   -> certfuzz_adapter, engine, pki, asn1, io
-//! cli    -> everything (the `certfuzz` binary: emit)
+//! cli    -> everything (the `certfuzz` binary: emit, explain)
 //! ```
 //!
 //! Code under test never appears in this crate's dependency graph; stacks
