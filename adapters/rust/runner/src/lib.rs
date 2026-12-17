@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use certfuzz::diff::{Differential, Driver, Group, GroupKey, Kind, Matrix, Report, Requirement};
 use certfuzz::driver::InProcess;
 use certfuzz::driver::{MemoryLimit, Subprocess, SubprocessLimits};
-use certfuzz::engine::{Budget, Choice, Tail, TestCase};
+use certfuzz::engine::{Budget, Tail, TestCase};
 use certfuzz::pki::{KeyKind, KeyPool, Profile, profile_from_config, profile_from_options};
 use certfuzz_adapter::{Adapter, Handshake, Op, Outcome, RejectClass, Request, Verdict};
 use certfuzz_adapter_webpki::WebpkiAdapter;
@@ -1056,53 +1056,11 @@ fn replay(
     Ok((meta, report, matrix))
 }
 
-/// What a replay file says.
-pub(crate) struct ReplayFile {
-    /// The certfuzz version that wrote it; files from before the line
-    /// existed have none.
-    pub(crate) certfuzz_version: Option<String>,
-    pub(crate) profile: String,
-    pub(crate) pool_seed: u64,
-    pub(crate) choices: Vec<Choice>,
-    /// The digest of the certificates of the pool, which the replay of a
-    /// limbo testcase writes (see `path::pool_digest`); a hand-written
-    /// file has none.
-    pub(crate) certs_sha256: Option<String>,
-}
+pub(crate) use certfuzz::io::{ReplayFile, choices_text, replay_text};
 
-/// Reads a replay file: the lines `certfuzz_version=` (optional),
-/// `profile=`, `pool_seed=` and `choices=`, and for a limbo testcase
-/// `certs_sha256=` (optional).
+/// Reads a replay file, with the message of the refusal as a string.
 pub(crate) fn read_replay(text: &str) -> Result<ReplayFile, String> {
-    let find = |name: &str| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(name).and_then(|v| v.strip_prefix('=')))
-    };
-    let field =
-        |name: &str| find(name).ok_or_else(|| format!("the replay file has no {name} line"));
-    let pool_seed = field("pool_seed")?
-        .parse()
-        .map_err(|_| "pool_seed is not an unsigned integer".to_owned())?;
-    Ok(ReplayFile {
-        certfuzz_version: find("certfuzz_version").map(str::to_owned),
-        profile: field("profile")?.to_owned(),
-        pool_seed,
-        choices: parse_choices(field("choices")?)?,
-        certs_sha256: find("certs_sha256").map(str::to_owned),
-    })
-}
-
-/// The text of a replay file, which `replay` reads.
-pub(crate) fn replay_text(
-    certfuzz_version: &str,
-    profile: &str,
-    pool_seed: u64,
-    choices: &[Choice],
-) -> String {
-    format!(
-        "certfuzz_version={certfuzz_version}\nprofile={profile}\npool_seed={pool_seed}\nchoices={}\n",
-        choices_text(choices)
-    )
+    certfuzz::io::read_replay(text).map_err(|e| e.to_string())
 }
 
 /// The warning for a replay file that a different certfuzz version wrote:
@@ -1120,31 +1078,6 @@ pub(crate) fn warn_version(path: &Path, file: Option<&str>, running: &str) {
     if let Some(note) = version_note(file, running) {
         eprintln!("certfuzz-run: {}: {note}", path.display());
     }
-}
-
-fn parse_choices(text: &str) -> Result<Vec<Choice>, String> {
-    let bad = |item: &str| format!("{item:?} is not a choice");
-    text.split(',')
-        .filter(|item| !item.is_empty())
-        .map(|item| {
-            let (kind, rest) = item.split_at(1);
-            match kind {
-                "i" => rest.parse().map(Choice::Integer).map_err(|_| bad(item)),
-                "b" => match rest {
-                    "0" => Ok(Choice::Boolean(false)),
-                    "1" => Ok(Choice::Boolean(true)),
-                    _ => Err(bad(item)),
-                },
-                "x" if rest.len() % 2 == 0 => (0..rest.len())
-                    .step_by(2)
-                    .map(|at| u8::from_str_radix(&rest[at..at + 2], 16))
-                    .collect::<Result<Vec<u8>, _>>()
-                    .map(Choice::Bytes)
-                    .map_err(|_| bad(item)),
-                _ => Err(bad(item)),
-            }
-        })
-        .collect()
 }
 
 /// Writes, for the example of every partition of every group of `report`,
@@ -1182,21 +1115,6 @@ pub fn export(dir: &Path, report: &Report) -> Result<usize, String> {
         }
     }
     Ok(count)
-}
-
-pub(crate) fn choices_text(choices: &[Choice]) -> String {
-    choices
-        .iter()
-        .map(|c| match c {
-            Choice::Integer(n) => format!("i{n}"),
-            Choice::Boolean(b) => format!("b{}", u8::from(*b)),
-            Choice::Bytes(bytes) => {
-                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-                format!("x{hex}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 pub(crate) fn cut(text: &str, limit: usize) -> String {
@@ -1863,22 +1781,6 @@ mod tests {
     }
 
     #[test]
-    fn choices_read_back_as_they_are_written() {
-        let choices = vec![
-            Choice::Integer(u64::MAX),
-            Choice::Boolean(true),
-            Choice::Boolean(false),
-            Choice::Bytes(vec![0, 255, 16]),
-            Choice::Bytes(Vec::new()),
-        ];
-        assert_eq!(parse_choices(&choices_text(&choices)), Ok(choices));
-        assert_eq!(parse_choices(""), Ok(Vec::new()));
-        for bad in ["i-1", "b2", "xz0", "x123", "q1", "i"] {
-            assert!(parse_choices(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn an_exported_example_replays_to_the_same_certificate() {
         let dir = std::env::temp_dir().join(format!("certfuzz-export-{}", std::process::id()));
         let options = Options {
@@ -1955,23 +1857,6 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_file_has_a_version_that_older_files_lack() {
-        let choices = vec![Choice::Boolean(true), Choice::Integer(3)];
-        let text = replay_text("1.2.3", "p;x=y", 7, &choices);
-        assert!(
-            text.starts_with("certfuzz_version=1.2.3\nprofile=p;x=y\n"),
-            "{text}"
-        );
-        let file = read_replay(&text).expect("reads");
-        assert_eq!(file.certfuzz_version.as_deref(), Some("1.2.3"));
-        assert_eq!((file.profile.as_str(), file.pool_seed), ("p;x=y", 7));
-        assert_eq!(file.choices, choices);
-        let old = read_replay("profile=p\npool_seed=7\nchoices=b1,i3\n").expect("reads");
-        assert_eq!(old.certfuzz_version, None);
-        assert_eq!(old.choices, choices);
-    }
-
-    #[test]
     fn only_a_replay_of_another_version_is_warned_about() {
         assert_eq!(version_note(None, "1"), None);
         assert_eq!(version_note(Some("1"), "1"), None);
@@ -2016,12 +1901,6 @@ mod tests {
         assert!(!without.is_empty());
         assert_eq!(der(Some("0.0.0-other")), without);
         std::fs::remove_dir_all(&dir).expect("cleans up");
-    }
-
-    #[test]
-    fn a_replay_file_that_is_not_one_is_an_error() {
-        assert!(read_replay("profile=x\npool_seed=1\n").is_err());
-        assert!(read_replay("profile=x\npool_seed=q\nchoices=\n").is_err());
     }
 
     #[test]
