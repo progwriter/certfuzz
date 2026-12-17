@@ -27,6 +27,7 @@ const PAGES: &[&str] = &[
     "README.md",
     "docs/getting-started.md",
     "docs/test-your-library.md",
+    "skills/certfuzz-add-target/SKILL.md",
     "skills/certfuzz-triage/SKILL.md",
 ];
 
@@ -205,6 +206,41 @@ fn finish(out: std::process::Output, program: &str, command: &DocCommand) -> (i3
     (code, String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Checks a `cargo test --manifest-path adapters/rust/Cargo.toml -p PACKAGE`
+/// line against the manifests: the package is one of the adapters workspace.
+/// The tests are not run here; `cargo xtask adapters` runs them.
+fn check_test(command: &DocCommand) {
+    let [
+        _,
+        _,
+        "--manifest-path",
+        "adapters/rust/Cargo.toml",
+        "-p",
+        package,
+    ] = command.words.iter().map(String::as_str).collect::<Vec<_>>()[..]
+    else {
+        panic!(
+            "{}: `{}` is not `cargo test --manifest-path adapters/rust/Cargo.toml -p PACKAGE`",
+            command.page, command.line
+        );
+    };
+    let adapters = repo()
+        .join("adapters/rust")
+        .canonicalize()
+        .expect("adapters/rust exists");
+    let in_adapters = packages().iter().any(|p| {
+        p["name"] == package
+            && p["manifest_path"]
+                .as_str()
+                .is_some_and(|m| Path::new(m).starts_with(&adapters))
+    });
+    assert!(
+        in_adapters,
+        "{}: `{package}` is not a package of adapters/rust",
+        command.line
+    );
+}
+
 fn run_runner(args: &[String], dir: &Path, command: &DocCommand) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_certfuzz-run"))
         .args(args)
@@ -365,7 +401,10 @@ fn run_page(page: &'static str) {
                     run_runner(&words[CARGO_RUN.len()..], &dir, &command)
                 }
                 Some("cargo") => {
-                    check_install(&command);
+                    match words.get(1).map(String::as_str) {
+                        Some("test") => check_test(&command),
+                        _ => check_install(&command),
+                    }
                     output = None;
                     continue;
                 }

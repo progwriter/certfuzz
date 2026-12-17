@@ -130,6 +130,12 @@ Two shortcuts exist:
 To run a worker next to the other targets, the runner needs to know its name: the C workers are the libraries of
 `C_LIBS` in `adapters/rust/runner/src/lib.rs`, built to `target/c/<lib>/plain/certfuzz-worker` (or
 `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`), and the JVM flavours are `JAVA_LIBS`. To add one, add its
-name to the list and build the worker to that path; `plan` in the same file then selects it with `--targets NAME`. In
-your own code, `Subprocess::spawn(Command::new(path), limits)` wrapped in `SubprocessDriver` (same file) gives a
+name to the list and build the worker to that path; `plan` in the same file then selects it with `--targets NAME`.
+The lists are fixed-size arrays and `--targets` names them in its usage text, so after changing one, regenerate
+[cli.md](cli.md) (see DEVELOPMENT.md). Every `JAVA_LIBS` entry also gets a `<lib>+received-tbs` target, which
+`java_targets()` starts with the argument `--verify=received-tbs`; only the BouncyCastle worker knows it, so a worker
+for another JVM library must accept it (declaring Verify alone) or `java_targets()` must be changed so that the library
+has no such sibling.
+
+In your own code, `Subprocess::spawn(Command::new(path), limits)` wrapped in `SubprocessDriver` (same file) gives a
 `diff::Driver` for `Differential`.
