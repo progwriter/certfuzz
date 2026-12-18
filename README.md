@@ -27,17 +27,24 @@ The C libraries and the jars are downloaded at pinned versions and hashes and bu
 
 ## Try it
 
-Needs Rust 1.98 or newer and a C compiler (aws-lc-sys and ring compile C code). This installs the runner, runs the three
-Rust targets against each other on 104 generated certificates, keeps what it found, runs one more case and shrinks the
-new cause, and says what the shrunk case is:
+Needs Rust 1.98 or newer (`rustc --version` says which; below that, run `rustup update`, or put `+1.98` after `cargo`
+in the install commands) and a C compiler (aws-lc-sys and ring compile C code, so the first install takes a minute or
+two). The `rust-toolchain.toml` of the repository does not apply to `cargo install --git`. This installs the runner and
+the generator, runs the three Rust targets against each other on 104 generated certificates, keeps what it found, runs
+one more case and shrinks the new cause, and says what the shrunk case is:
 
 ```console
 $ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz-run
+$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz
 $ certfuzz-run run --profile rfc5280 --seed 1 --cases 104 --causes-out causes.json
 $ certfuzz-run run --profile rfc5280 --seed 1 --cases 105 --suppress causes.json --shrink --der-out new  # exit 1
-$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz
 $ certfuzz explain new/new-1.replay
 ```
+
+A cause is one finding of a run that gates it: a target, an operation, a rule and a flag. `rejects-benign` means that a
+target rejected, alone, a certificate that the rule says to accept; `accepts-must-reject` means that a target accepted
+one that the rule says to reject. The exit status 1 above says that the second run found a cause that `causes.json`
+did not list.
 
 ## Documentation
 

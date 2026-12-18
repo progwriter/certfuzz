@@ -1,8 +1,8 @@
 # Getting started
 
-This page takes about ten minutes. You install the two command-line programs, run the built-in Rust targets against
-each other, read the report, keep a list of known causes so that only new ones show up, and shrink and explain one. It
-uses only the command line. For the Rust library see [tutorial.md](tutorial.md); to test your own library see
+This page walks through the command line. You install the two command-line programs, run the built-in Rust targets
+against each other, read the report, keep a list of known causes so that only new ones show up, and shrink and explain
+one. It uses only the command line. For the Rust library see [tutorial.md](tutorial.md); to test your own library see
 [test-your-library.md](test-your-library.md).
 
 Everything below runs without a network after the install, and every command was run as written. Output is shortened
@@ -11,8 +11,11 @@ where it says so.
 ## Install
 
 You need Rust 1.98 or newer and a C compiler: the crypto libraries under the Rust targets (aws-lc-sys and ring) compile
-C code. Install the runner, `certfuzz-run`, and the generator, `certfuzz`, from the repository; `--locked` makes the
-build use the dependency versions that were tested:
+C code, so the first install takes a minute or two. `rustc --version` says which Rust you have. Below 1.98, run
+`rustup update`, or put `+1.98` after `cargo` in the commands below (`cargo +1.98 install ...`), which uses that
+toolchain for the build. The `rust-toolchain.toml` of the repository does not apply to `cargo install --git`. Install
+the runner, `certfuzz-run`, and the generator, `certfuzz`, from the repository; `--locked` makes the build use the
+dependency versions that were tested:
 
 ```console
 $ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz-run
@@ -81,9 +84,11 @@ and [how-it-works.md](how-it-works.md) explains labels and groups.
 
 ## Keep what you know, report what is new
 
-`--causes-out` wrote `causes.json`: the causes of the run, each a target, an operation, a rule and a flag. Give it to a
-later run with `--suppress` and the report starts with only what is new. The exit status is 1 if a cause is new, 0 if
-not and 2 for an error, so this works in a script or in CI.
+`--causes-out` wrote `causes.json`: the causes of the run. A cause is one finding that gates a run: a target, an
+operation, a rule and a flag. The flags that matter first are `rejects-benign` (a target rejected, alone, a certificate
+that the rule says to accept) and `accepts-must-reject` (a target accepted one that the rule says to reject). Give the
+file to a later run with `--suppress` and the report starts with only what is new. The exit status is 1 if a cause is
+new, 0 if not and 2 for an error, so this works in a script or in CI.
 
 ```console
 $ certfuzz-run run --profile rfc5280 --seed 1 --cases 104 --suppress causes.json
