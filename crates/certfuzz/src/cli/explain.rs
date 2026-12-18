@@ -106,15 +106,30 @@ fn explain_replay(path: &Path, format: Format) -> Result<Output, CliError> {
     })
 }
 
+/// The lines that say how a case gets a row's label. The triggers of a row
+/// are alternatives: any one of them gives the label, so several are listed
+/// as such and not as repeated lines of the same sentence.
+fn triggers_text(triggers: &[String]) -> String {
+    match triggers {
+        [] => String::new(),
+        [only] => format!("  a case gets it from: {only}\n"),
+        several => {
+            let mut text = "  a case gets it from any one of:\n".to_owned();
+            for trigger in several {
+                text.push_str(&format!("    - {trigger}\n"));
+            }
+            text
+        }
+    }
+}
+
 fn explain_row(id: &str, format: Format) -> Result<Output, CliError> {
     let triggers: Vec<String> = row(id)
         .map(|row| row.triggers.iter().map(trigger_text).collect())
         .unwrap_or_default();
     let row = row_json(id);
     let mut words = row_text(&row);
-    for trigger in &triggers {
-        words.push_str(&format!("  a case gets it from: {trigger}\n"));
-    }
+    words.push_str(&triggers_text(&triggers));
     let document = json!({
         "format": FORMAT,
         "command": "explain",

@@ -295,6 +295,37 @@ fn explain_of_a_row_says_the_rule_and_what_a_target_does() {
     );
 }
 
+/// The triggers of a row are alternatives, so a row with several says so once
+/// and lists them, and never repeats "a case gets it from" as if each line
+/// were a separate rule.
+#[test]
+fn explain_of_a_row_lists_several_triggers_as_alternatives() {
+    let mut several = 0;
+    for row in certfuzz::pki::violations() {
+        let text = cli::run(args(&["explain", "--row", row.id]))
+            .expect(row.id)
+            .stdout;
+        let json: Value = serde_json::from_str(
+            &cli::run(args(&["explain", "--row", row.id, "--format", "json"]))
+                .expect(row.id)
+                .stdout,
+        )
+        .expect("JSON");
+        let triggers = json["triggers"].as_array().expect("triggers").len();
+        assert_eq!(
+            text.matches("a case gets it from").count(),
+            triggers.min(1),
+            "{text}"
+        );
+        if triggers > 1 {
+            several += 1;
+            assert!(text.contains("a case gets it from any one of:"), "{text}");
+            assert_eq!(text.matches("\n    - ").count(), triggers, "{text}");
+        }
+    }
+    assert!(several > 0, "no row with more than one trigger");
+}
+
 #[test]
 fn explain_refuses_what_it_cannot_read() {
     let dir = scratch("refuse-explain");

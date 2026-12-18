@@ -36,7 +36,8 @@ summary line; `skipped` lists the indexes for which the profile made no case.
 the fields above without `index`, `seed`, `files` and `replay`, plus `command` and `input: {kind: "replay", file}`).
 `explain --row ID` describes a row of the violation table:
 `{format, command, input: {kind: "row", id}, row, triggers}`, where `row` is as in `rows` (without `relaxed`) and
-`triggers` says how a case gets the label. The two forms are separate, so a file named like a row is never taken for
+`triggers` says how a case gets the label (a list of alternatives: any one of them gives it, and the text form says
+"any one of" when there are several). The two forms are separate, so a file named like a row is never taken for
 one. Both cite the clause and do not quote its text yet. A replay of a chain, limbo or corpus case is refused: use
 `certfuzz-run replay`.
 
