@@ -6,6 +6,8 @@
 //! not contain the reading of a flag's value (see [`Options::parse_for`]) or
 //! anything that runs.
 
+use std::sync::OnceLock;
+
 use crate::Options;
 
 /// The usage of `certfuzz-run`.
@@ -17,10 +19,12 @@ commands:
   help     certfuzz-run help [run|replay|targets] prints the usage of a command
 `certfuzz-run <command> --help` is the same. Every error goes to stderr with exit status 2.";
 
-/// The usage of `certfuzz-run run`.
-pub const RUN_USAGE: &str = "usage: certfuzz-run run [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] \
+/// The usage of `certfuzz-run run`, with `@TARGETS@` where the names of the
+/// targets go ([`run_usage`] fills them in from the lists in `lib.rs`, so a
+/// library added to `C_LIBS` or `JAVA_LIBS` shows up here without an edit).
+const RUN_USAGE_TEMPLATE: &str = "usage: certfuzz-run run [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] \
 [--kind KEY_KIND] [--violations never|random|entry=N, parse and verify profiles only] [--seed N] [--cases N] [--show-choices] [--format text|json] [--der-out DIR] \
-[--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
+[--targets @TARGETS@,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
 [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--corpus DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --shrink-calls 10000 --shrink-secs 60
@@ -74,6 +78,25 @@ that has changed. A corpus run never shrinks.
 certfuzz repository); diagnostics stay on stderr.
 Exit status: 0; 1 if --suppress was given and the run has a new cause; 2 for a usage error or any other error (an
 unreadable or refused file, a target or configuration that does not start).";
+
+/// The names that `--targets` takes: the groups, every C library and every JVM
+/// target, from the lists that decide what runs.
+fn target_names() -> String {
+    ["rust", "c", "java", "all"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(crate::C_LIBS.iter().map(|lib| (*lib).to_owned()))
+        .chain(crate::java_targets().into_iter().map(|(name, _)| name))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The usage of `certfuzz-run run`.
+#[must_use]
+pub fn run_usage() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| RUN_USAGE_TEMPLATE.replace("@TARGETS@", &target_names()))
+}
 
 /// The usage of `certfuzz-run replay`.
 pub const REPLAY_USAGE: &str = "usage: certfuzz-run replay FILE [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
@@ -195,7 +218,7 @@ impl Subcommand {
     #[must_use]
     pub fn usage(self) -> &'static str {
         match self {
-            Self::Run => RUN_USAGE,
+            Self::Run => run_usage(),
             Self::Replay => REPLAY_USAGE,
             Self::Targets => TARGETS_USAGE,
         }
@@ -260,7 +283,7 @@ pub fn parse_command(args: impl IntoIterator<Item = String>) -> Result<Invocatio
                 Some(_) if args.next().is_some() => {
                     Err("help takes at most one command".to_owned())
                 }
-                Some("run") => Ok(Invocation::Help(RUN_USAGE)),
+                Some("run") => Ok(Invocation::Help(run_usage())),
                 Some("replay") => Ok(Invocation::Help(REPLAY_USAGE)),
                 Some("targets") => Ok(Invocation::Help(TARGETS_USAGE)),
                 Some(other) => Err(format!("help: {other:?} is not a command")),
@@ -316,6 +339,31 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    /// The usage lists exactly the names that `--targets` accepts, so a library
+    /// added to a list cannot be missing from it.
+    #[test]
+    fn the_run_usage_lists_every_target_name_that_targets_accepts() {
+        let usage = run_usage();
+        let names = target_names();
+        assert!(!usage.contains("@TARGETS@"));
+        assert!(
+            usage.contains(&format!("[--targets {names},...]")),
+            "{usage}"
+        );
+        for name in names.split('|') {
+            assert!(
+                Options::parse_for(Subcommand::Run, args(&["--targets", name])).is_ok(),
+                "{name}"
+            );
+        }
+        for lib in crate::C_LIBS {
+            assert!(names.split('|').any(|n| n == lib), "{lib}");
+        }
+        for (target, _) in crate::java_targets() {
+            assert!(names.split('|').any(|n| n == target), "{target}");
+        }
     }
 
     /// Every flag of the table reaches its arm in the parser on the commands
