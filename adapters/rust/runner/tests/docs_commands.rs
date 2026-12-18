@@ -64,15 +64,23 @@ fn parser(markdown: &str) -> Parser<'_> {
     Parser::new_ext(markdown, Options::ENABLE_YAML_STYLE_METADATA_BLOCKS)
 }
 
-/// The fenced blocks of `markdown` whose info string is `console` or `text`,
-/// in order, as (info string, text).
+/// Whether `block`, of a fenced block tagged `info`, is a shell block that
+/// runs `certfuzz` or `certfuzz-run`: a loop over files, say, that a `console`
+/// block cannot show. The test runs it ([`run_shell_block`]).
+fn is_certfuzz_shell_block(info: &str, block: &str) -> bool {
+    info == "sh" && block.lines().any(is_certfuzz_command)
+}
+
+/// The fenced blocks of `markdown` that a page test reads, in order, as (info
+/// string, text): `console` and `text` blocks and the `sh` blocks that run
+/// certfuzz.
 fn blocks(markdown: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut current: Option<(String, String)> = None;
     for event in parser(markdown) {
         match event {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(kind)))
-                if matches!(&*kind, "console" | "text") =>
+                if matches!(&*kind, "console" | "text" | "sh") =>
             {
                 current = Some((kind.to_string(), String::new()));
             }
@@ -81,7 +89,11 @@ fn blocks(markdown: &str) -> Vec<(String, String)> {
                     block.push_str(&text);
                 }
             }
-            Event::End(TagEnd::CodeBlock) => found.extend(current.take()),
+            Event::End(TagEnd::CodeBlock) => found.extend(
+                current
+                    .take()
+                    .filter(|(info, block)| info != "sh" || is_certfuzz_shell_block(info, block)),
+            ),
             _ => {}
         }
     }
@@ -371,6 +383,173 @@ fn check_output(page: &str, shown: &str, output: Option<&str>) {
     );
 }
 
+/// Words that a line of a `sh` block may start with once `do`, `then` and
+/// `else` are taken off: the loop and condition keywords and the two programs.
+const SHELL_KEYWORDS: &[&str] = &["for", "if", "done", "fi"];
+
+/// Whether a word of a `sh` block could name a path outside the scratch
+/// directory: absolute, under the home directory, or going up.
+fn leaves_the_directory(word: &str) -> bool {
+    let word = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '>');
+    let word = word.trim_matches(['"', '\'']);
+    word.starts_with(['/', '~']) || word.contains("..")
+}
+
+/// Refuses a `sh` block that is more than a loop or condition around the
+/// certfuzz commands of a page. The block runs with `sh -e` and `HOME` set to
+/// the scratch directory, but a shell can do anything, so the test only runs
+/// what it can read: every command is `certfuzz` or `certfuzz-run`, nothing
+/// can turn a failure into success (`||`, `set +e`, `true`), there are no
+/// subshells or substitutions, and no word names a path outside the scratch
+/// directory (which also covers redirections and `--der-out`).
+fn refuse_shell_block(block: &str) -> Result<(), String> {
+    for forbidden in ["||", "(", ")", "`"] {
+        if block.contains(forbidden) {
+            return Err(format!("`{forbidden}` is not allowed in a sh block"));
+        }
+    }
+    for segment in block.split(['\n', ';', '&', '|']) {
+        let mut words: Vec<&str> = segment.split_whitespace().collect();
+        while words
+            .first()
+            .is_some_and(|w| ["do", "then", "else"].contains(w))
+        {
+            words.remove(0);
+        }
+        let Some(first) = words.first().copied() else {
+            continue;
+        };
+        let known = SHELL_KEYWORDS.contains(&first) || program_named(first).is_some();
+        if !known || first.contains('/') {
+            return Err(format!("`{first}` is not a command a sh block may run"));
+        }
+        match first {
+            "done" | "fi" if words.len() > 1 => {
+                return Err(format!("`{}` follows `{first}`", words[1..].join(" ")));
+            }
+            "for" if words.get(2) != Some(&"in") || words.len() < 4 => {
+                return Err(format!("`{}` is not `for NAME in WORDS`", words.join(" ")));
+            }
+            "if" => {
+                let command = words.get(1).copied().unwrap_or_default();
+                if program_named(command).is_none() || command.contains('/') {
+                    return Err(format!("`if {command}` does not test a certfuzz command"));
+                }
+            }
+            _ => {}
+        }
+        if let Some(word) = words.iter().find(|w| leaves_the_directory(w)) {
+            return Err(format!(
+                "`{word}` names a path outside the scratch directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The command that runs a `sh` block in `dir`: `sh -e` with an empty
+/// environment but for a `PATH` of the two programs' directories and the
+/// system's, and `HOME` set to `dir`.
+fn shell_command(block: &str, dir: &Path) -> Command {
+    let programs = [
+        certfuzz_binary()
+            .parent()
+            .expect("the binary has a directory")
+            .to_path_buf(),
+        Path::new(env!("CARGO_BIN_EXE_certfuzz-run"))
+            .parent()
+            .expect("the binary has a directory")
+            .to_path_buf(),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ];
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-e", "-c", block])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::join_paths(programs).expect("a PATH"))
+        .env("HOME", dir);
+    command
+}
+
+/// Runs a `sh` block of a page in the scratch directory of the page (see
+/// [`refuse_shell_block`] and [`shell_command`]), so that a failing command
+/// fails the test.
+fn run_shell_block(page: &str, block: &str, dir: &Path) {
+    if let Err(why) = refuse_shell_block(block) {
+        panic!("{page}: the sh block is refused: {why}\n{block}");
+    }
+    let out = shell_command(block, dir).output().expect("sh starts");
+    assert!(
+        out.status.success(),
+        "{page}: the sh block fails:\n{block}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn sh_blocks_are_refused_unless_they_are_only_certfuzz_commands_in_a_loop() {
+    for block in [
+        "for f in new/new-*.replay; do certfuzz explain \"$f\" --format json > \"${f%.replay}.json\"; done\n",
+        "if certfuzz-run targets; then\n  certfuzz explain a.replay\nfi\n",
+        "certfuzz emit --out cases --cases 2\n",
+    ] {
+        assert_eq!(refuse_shell_block(block), Ok(()), "{block}");
+    }
+    for (block, why) in [
+        ("certfuzz explain f > /tmp/escape.json", "outside"),
+        ("certfuzz explain f >> ../escape.json", "outside"),
+        ("certfuzz explain f 2>~/x", "outside"),
+        ("certfuzz emit --out /tmp/corpus", "outside"),
+        ("certfuzz explain f || true", "`||`"),
+        ("set +e\ncertfuzz explain f", "`set`"),
+        ("true", "`true`"),
+        ("certfuzz explain f; true", "`true`"),
+        ("(certfuzz explain f)", "`(`"),
+        ("certfuzz explain $(rm -rf x)", "`(`"),
+        ("certfuzz explain `rm x`", "```"),
+        ("rm -rf x", "`rm`"),
+        ("echo hi", "`echo`"),
+        ("for f in a; do rm \"$f\"; done", "`rm`"),
+        (
+            "for f in /etc/*; do certfuzz explain \"$f\"; done",
+            "outside",
+        ),
+        ("for f; do certfuzz explain \"$f\"; done", "not `for"),
+        ("if true; then certfuzz explain f; fi", "does not test"),
+        ("FOO=1 certfuzz explain f", "`FOO=1`"),
+        ("./certfuzz explain f", "`./certfuzz`"),
+        ("/usr/bin/curl x", "`/usr/bin/curl`"),
+        ("certfuzz explain f | sh", "`sh`"),
+    ] {
+        let error = refuse_shell_block(block).expect_err(block);
+        assert!(error.contains(why), "{block}: {error}");
+    }
+}
+
+#[test]
+fn sh_blocks_run_in_an_empty_environment_with_home_in_the_scratch_directory() {
+    let dir = Path::new("/scratch");
+    let command = shell_command("certfuzz targets", dir);
+    let mut vars: Vec<(String, String)> = command
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.expect("set").to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    vars.sort();
+    assert_eq!(vars.len(), 2, "{vars:?}");
+    assert_eq!(vars[0].0, "HOME");
+    assert_eq!(vars[0].1, "/scratch");
+    assert_eq!(vars[1].0, "PATH");
+    assert!(vars[1].1.ends_with(":/usr/bin:/bin"), "{vars:?}");
+    assert_eq!(command.get_program(), "/bin/sh");
+}
+
 fn run_page(page: &'static str) {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("docs-{}", page.replace(['/', '.'], "-")));
@@ -384,6 +563,11 @@ fn run_page(page: &'static str) {
     for (info, block) in blocks(&text) {
         if info == "text" {
             check_output(page, &block, output.as_deref());
+            continue;
+        }
+        if info == "sh" {
+            run_shell_block(page, &block, &dir);
+            output = None;
             continue;
         }
         for command in commands(page, &block) {
@@ -754,12 +938,15 @@ struct Invocation<'a> {
 }
 
 /// A word that may come before the program of a command: a `NAME=value`
-/// assignment or a wrapper.
+/// assignment, a wrapper or the keyword that opens the body of a loop or
+/// condition.
 fn is_prefix_word(word: &str) -> bool {
-    matches!(word, "time" | "env" | "exec" | "sudo")
-        || word.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
+    matches!(
+        word,
+        "time" | "env" | "exec" | "sudo" | "do" | "then" | "else"
+    ) || word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 /// The program that `word` names, by the last component of its path, so that
@@ -827,13 +1014,19 @@ fn is_certfuzz_command(line: &str) -> bool {
     })
 }
 
-/// Only `console` blocks run, so a command in a block of another kind (`sh`,
-/// an untagged block) would show a flag that nothing checks.
+/// Only `console` blocks and the `sh` blocks of the listed pages run, so a
+/// command in a block of another kind (an untagged block, an `sh` block of a
+/// page that is not listed) would show a flag that nothing checks.
 #[test]
 fn no_certfuzz_command_hides_outside_console_blocks() {
     for path in markdown_files() {
         let text = std::fs::read_to_string(&path).expect("a readable page");
+        let relative = path.strip_prefix(repo()).expect("under the repository");
+        let listed = PAGES.iter().any(|p| Path::new(p) == relative);
         for (info, block) in other_blocks(&text) {
+            if listed && is_certfuzz_shell_block(&info, &block) {
+                continue;
+            }
             if let Some(line) = block.lines().find(|l| is_certfuzz_command(l)) {
                 panic!(
                     "{}: `{line}` is in a `{info}` block, which is not run; use a `console` block",
@@ -858,6 +1051,8 @@ fn certfuzz_commands_are_recognised_outside_console_blocks() {
         "./target/release/certfuzz-run run --seed 1",
         "FOO=1 BAR=2 /usr/bin/certfuzz emit --out corpus",
         "cd work && RUST_LOG=1 cargo run -p certfuzz -- emit",
+        "for f in a b; do certfuzz explain \"$f\" --format json; done",
+        "if true; then certfuzz-run targets; fi",
     ] {
         assert!(is_certfuzz_command(line), "{line}");
     }
