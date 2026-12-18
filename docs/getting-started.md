@@ -180,6 +180,22 @@ does with it; [formats.md](formats.md#case-files-of-certfuzz-emit) describes the
 and must be empty. The files are a function of the arguments and the certfuzz version. The path profiles and `corpus`
 are run by `certfuzz-run` and are not emitted; at most 1,000,000 cases are written.
 
+For a test suite that wants only certificates that must be accepted, add `--violations never`: every case then
+conforms. `--violations entry=N` makes every case break one rule: N counts the entries of the profile's catalog from 0,
+and the encoding deviations follow the catalog, so an N past the catalog selects a deviation (the `violation` and
+`labels` of a case say which rule N is). Only an N past both is refused, with the valid range. Some entries make no case
+in a profile (on `rfc5280`, for example, 80, 99 and 100): each case is then listed under `skipped`, and the exit status
+is still 0, so check that the run wrote files.
+
+```console
+$ certfuzz emit --out valid --profile rfc5280 --seed 1 --cases 20 --violations never
+```
+
+Names and validity dates are drawn at random, not copied from real certificates: the names are strings of random
+characters and the dates are spread over decades, so a certificate may already have expired or may not be valid yet.
+The expected outcomes in `NNNNNN.json` are for parsing and for the signature check, neither of which looks at the
+clock; a test that validates a certificate against the current time has to fix that time or ignore time errors.
+
 ## Machine-readable output
 
 `--format json` writes the whole report as one JSON document on standard output, with the exit status in

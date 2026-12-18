@@ -39,6 +39,22 @@ it, so that the corpus, the manifest and any failure cannot be committed by acci
    $ certfuzz emit --out corpus --profile rfc5280 --seed 1 --cases 20 --format json > manifest.json
    ```
 
+   For a test that only needs certificates that must be accepted, add `--violations never`; every case then conforms.
+   `--violations entry=N` makes every case break one rule: N counts the entries of the profile's catalog from 0, and the
+   encoding deviations follow the catalog, so an N past the catalog selects a deviation (the `violation` of each case in
+   the manifest says which rule it is). Only an N past both is refused, with the valid range. Some entries make no case
+   in a profile (on `rfc5280`, for example, 80, 99 and 100): each case is then listed under `skipped`, and the exit
+   status is still 0, so check that `cases` is not empty.
+
+   ```console
+   $ certfuzz emit --out valid --profile rfc5280 --seed 1 --cases 20 --violations never
+   ```
+
+   Names and validity dates are random, not realistic: the names are strings of random characters and the dates are
+   spread over decades, so a certificate may be expired or not yet valid. The expected outcomes are for parsing and the
+   signature check, which do not look at the clock; a test that validates against the current time must fix that time
+   or ignore time errors.
+
 2. Read `manifest.json`: `cases[]` has `index`, `files` and `violation` per case, and `skipped` lists the indexes for
    which the profile made no case. Each case `NNNNNN` has `NNNNNN.der` (the certificate), `NNNNNN.pem`,
    `NNNNNN.issuer.der`, `NNNNNN.replay` and `NNNNNN.json`. `NNNNNN.issuer.der` is not a certificate: it is the
