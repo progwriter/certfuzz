@@ -8,8 +8,8 @@ description: >-
 # certfuzz add a target
 
 Write an adapter for an X.509 library, declare what it supports, register it with `certfuzz-run`, and check with a
-small run that it takes part. This skill needs a checkout of the certfuzz repository: a target is registered by
-editing the runner.
+small run that it takes part. This skill needs a checkout of the certfuzz repository: a Rust adapter is registered by
+editing the runner, while a worker in any language is registered with `--worker` and needs no edit.
 
 Use it to put a new library next to the built-in targets. Do not use it to read a report (see `certfuzz-triage`) or to
 make certificates for another project's tests (see `certfuzz-emit-corpus`).
@@ -28,11 +28,16 @@ for the code and for a worker in another language, and follow it where this skil
    view), `adapters/rust/webpki` (path validation), `adapters/c/openssl/shim.c` or `adapters/java/dummy`.
 3. Declare what the library does, and no more (rules below).
 4. Register it. For a Rust adapter add the crate to `members` in `adapters/rust/Cargo.toml`, a path dependency in
-   `adapters/rust/runner/Cargo.toml` and one line in `factories()` in `adapters/rust/runner/src/lib.rs`. For a worker
-   add the name to `C_LIBS` or `JAVA_LIBS` in the same file and build the worker to the path the guide gives. Two
-   things follow from that:
-   - `C_LIBS` and `JAVA_LIBS` are fixed-size arrays (`[&str; 5]`, `[&str; 2]`) whose names are in the usage text of
-     `--targets`, so change the size and regenerate `docs/cli.md` with
+   `adapters/rust/runner/Cargo.toml` and one line in `factories()` in `adapters/rust/runner/src/lib.rs`; it then runs
+   with the `rust` targets. A worker in any language needs no edit: give `--worker NAME=PATH` to `certfuzz-run run`,
+   `replay` and `targets`, where `NAME` is the `name` in the worker's handshake, which you pick (lower case letters,
+   digits, `.`, `_` and `-`, not the name of a built-in target), and `PATH` an executable file that is started with the
+   argument `--no-core-dumps` (a wrapper script must pass `"$@"` on), and
+   select it with `--targets rust,NAME` (or `workers`, or `all`). Replay files hold no targets, so a replay of a case
+   from such a run needs the same `--worker` and `--targets`. Add a name to `C_LIBS` or `JAVA_LIBS` in the runner only
+   for a worker that ships in this repository, built to the path the guide gives. Two things follow from that:
+   - `C_LIBS` and `JAVA_LIBS` are fixed-size arrays (`[&str; 5]`, `[&str; 2]`), so change the size. The `--targets`
+     usage text is generated from them, and the `cli_docs` test fails until `docs/cli.md` is regenerated with
      `CERTFUZZ_UPDATE_CLI_DOCS=1 cargo test --manifest-path adapters/rust/Cargo.toml -p certfuzz-run --test cli_docs`.
    - Every `JAVA_LIBS` entry also gets a `<lib>+received-tbs` target, which `java_targets()` starts with the argument
      `--verify=received-tbs`. Only the BouncyCastle worker knows that argument. A worker for another JVM library
@@ -45,12 +50,12 @@ for the code and for a worker in another language, and follow it where this skil
    ```
 
 6. Smoke: the target must be listed and must take part in a small run. The commands below run the built-in targets,
-   the worked example; with the new adapter registered the new target is in both outputs. For a real check use more
-   `--cases` (hundreds) and a profile that exercises what the target declares. Run them from the checkout root, where
-   the relative `--manifest-path` resolves, and append `> SCRATCH/smoke.json` to the second, where `SCRATCH` is a
-   directory outside the repository, so that the report does not land in the checkout.
-   The build goes to `adapters/rust/target`, or to `CARGO_TARGET_DIR` if that is set; the first build compiles the C
-   code under the Rust targets, so point it at a directory with room.
+   the worked example. For your target add `--targets rust,NAME` (a worker also needs `--worker NAME=PATH`) to both,
+   and the new target is in both outputs. For a real check use more `--cases` (hundreds) and a profile that exercises
+   what the target declares. Run them from the checkout root, where the relative `--manifest-path` resolves, and append
+   `> SCRATCH/smoke.json` to the second, where `SCRATCH` is a directory outside the repository, so that the report does
+   not land in the checkout. The build goes to `adapters/rust/target`, or to `CARGO_TARGET_DIR` if that is set; the
+   first build compiles the C code under the Rust targets, so point it at a directory with room.
 
    ```console
    $ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- targets

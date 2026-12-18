@@ -153,15 +153,26 @@ Two shortcuts exist:
 `crates/certfuzz/tests/bin/worker.rs` is a worker written in Rust that misbehaves on request, and
 `crates/certfuzz/tests/subprocess.rs` shows how to start one with `certfuzz::driver::Subprocess`.
 
-To run a worker next to the other targets, the runner needs to know its name: the C workers are the libraries of
-`C_LIBS` in `adapters/rust/runner/src/lib.rs`, built to `target/c/<lib>/plain/certfuzz-worker` (or
+To run a worker next to the other targets, give the runner `--worker NAME=PATH` (repeatable, on `run`, `replay` and
+`targets`): no source edit is needed. `NAME` is lower case letters, digits, `.`, `_` and `-` (starting with a letter or
+digit), is not the name of a group, a built-in target or a Rust adapter, and must be the `name` in the worker's
+handshake, which is the name that reports and causes files use: pick such a name for your worker (`my-lib`, not `My
+Lib`) and pass it as `NAME`. `PATH` is an executable file, started with the argument `--no-core-dumps` (spec section 9);
+a wrapper script must pass `"$@"` on. Its capabilities come from its handshake. A registered worker runs only when
+`--targets` names it, or `workers` (all registered workers) or `all`; the default is the Rust targets, so a smoke run is
+`certfuzz-run run --worker NAME=PATH --targets rust,NAME --seed 1 --cases 20`. Replay files hold no targets, so
+`certfuzz-run replay FILE` needs the same `--worker` and `--targets` flags; the text report says so and the JSON report
+has `run.workers`.
+
+Workers that ship in this repository are different: the C workers are the libraries of `C_LIBS` in
+`adapters/rust/runner/src/lib.rs`, built to `target/c/<lib>/plain/certfuzz-worker` (or
 `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`), and the JVM flavours are `JAVA_LIBS`. To add one, add its
 name to the list and build the worker to that path; `plan` in the same file then selects it with `--targets NAME`.
-The lists are fixed-size arrays and `--targets` names them in its usage text, so after changing one, regenerate
-[cli.md](cli.md) (see DEVELOPMENT.md). Every `JAVA_LIBS` entry also gets a `<lib>+received-tbs` target, which
-`java_targets()` starts with the argument `--verify=received-tbs`; only the BouncyCastle worker knows it, so a worker
-for another JVM library must accept it (declaring Verify alone) or `java_targets()` must be changed so that the library
-has no such sibling.
+The lists are fixed-size arrays; the `--targets` usage text is generated from them, so after changing one the
+`cli_docs` test fails until [cli.md](cli.md) is regenerated (see DEVELOPMENT.md). Every `JAVA_LIBS` entry also gets a
+`<lib>+received-tbs` target, which `java_targets()` starts with the argument `--verify=received-tbs`; only the
+BouncyCastle worker knows it, so a worker for another JVM library must accept it (declaring Verify alone) or
+`java_targets()` must be changed so that the library has no such sibling.
 
 In your own code, `Subprocess::spawn(Command::new(path), limits)` wrapped in `SubprocessDriver` (same file) gives a
 `diff::Driver` for `Differential`.
