@@ -147,7 +147,7 @@ The worker MUST stop with ERROR if the version is not the one its preamble annou
 
 ```
 u32   contract version     the version of the adapter contract (1)
-str   name                 the stack under test, e.g. "AWS-LC"
+str   name                 the stack under test, e.g. "aws-lc" (the name rule is below)
 str   version              the stack's version
 str   build                free-form: features, backend, commit
 u16 + ids  ops             Op-list (table 6.2)
@@ -162,6 +162,11 @@ u16   sig_alg count, then that many entries, strictly ascending in lexicographic
 u16 + ids  fields          Field-list (table 6.4)
 u16 + ids  features        Feature-list (table 6.5)
 ```
+
+The `name` identifies the target in every report and causes file, so it must be unique among the targets of a run. The
+runner that registers a worker with `--worker NAME=PATH` requires `NAME` to equal the `name` here and to match
+`[a-z0-9][a-z0-9._-]*` (lower case letters, digits, `.`, `_` and `-`, starting with a letter or digit), and refuses a
+name that a built-in target already has. A worker meant for that runner SHOULD use such a name.
 
 The contract version is not the protocol version: it versions the meaning of the declarations and of the verdicts (what
 a field view means, what a capability gates). The driver refuses a worker whose contract version it does not implement.
@@ -699,3 +704,22 @@ standard output and standard error. Everything on standard error before the mark
 that frame, and the driver attributes what follows the marker of a request's preceding frame to that request. The driver
 removes the markers from what it reports. A worker that writes no marker by its HANDSHAKE is served without them, and
 its standard error is attributed by when the driver read it, which is a guess.
+
+A minimal worker, as a checklist (each item is stated above; the section number says where):
+
+1. On start, if `--no-core-dumps` is among the arguments (anywhere), make the process not dumpable before reading
+   anything: `prctl(PR_SET_DUMPABLE, 0)` on Linux. In Go that is
+   `syscall.RawSyscall(syscall.SYS_PRCTL, 4, 0, 0)` (`PR_SET_DUMPABLE` is 4); a runtime that cannot do it refuses the
+   argument as described above.
+2. Write the 6-octet preamble `43 46 5a 31` and the version, u16 (3 here); then read the driver's preamble and stop if
+   its magic differs (section 2).
+3. Read the HELLO: the 5-octet header (payload length 10, type 1) and the payload, the version u16, `max_frame` u32 and
+   `max_batch` u32, 15 octets in all (section 5.1). Stop with ERROR if the version is not the one you announced.
+4. Write the HANDSHAKE with your capabilities and a `build` string (section 5.2). Pick a `name` that matches
+   `[a-z0-9][a-z0-9._-]*`: the runner registers the worker as `--worker NAME=PATH` with that same name.
+5. Before every frame you write (HANDSHAKE, VERDICT, BATCH_END, ERROR), flush your own output and write the 10-octet
+   marker above to standard error.
+6. Read each frame header, check its length against `max_frame` before reading the payload, and answer a BATCH with one
+   VERDICT per request, in order, and then BATCH_END (5.0); flush standard output after BATCH_END and any ERROR. Exit
+   on BYE or end of input.
+
