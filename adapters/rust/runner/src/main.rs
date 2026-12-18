@@ -11,8 +11,8 @@ use certfuzz_run::{
     Unreproduced, WriteError, describe, differential_for, export, export_corpus, export_path,
     hint_for, keep_written, parse_command, plan, read_causes, render, render_corpus, render_json,
     render_limbo, render_path, render_path_stats, render_stats, render_triage, render_unreproduced,
-    run_corpus, run_path_live, run_with_matrix, shrink_new, shrink_new_path, stage_shrunk, triage,
-    wants_corpus, wants_path, write_causes, write_matrix, write_staged,
+    run_corpus, run_path_live, run_with_matrix, selected_workers, shrink_new, shrink_new_path,
+    stage_shrunk, triage, wants_corpus, wants_path, write_causes, write_matrix, write_staged,
 };
 
 fn main() -> ExitCode {
@@ -81,9 +81,31 @@ fn run(options: &Options, command: &'static str) -> ExitCode {
         Err(message) => Err(message),
     };
     match result {
-        Ok(status) => ExitCode::from(status),
+        Ok(status) => {
+            if options.format == Format::Text {
+                print_workers_note(options);
+            }
+            ExitCode::from(status)
+        }
         Err(message) => fail(&message),
     }
+}
+
+/// Says how to replay a case of a run that used registered workers: the
+/// replay files hold no targets, so `replay` needs the same flags.
+fn print_workers_note(options: &Options) {
+    let workers = selected_workers(options);
+    if workers.is_empty() {
+        return;
+    }
+    let flags: Vec<String> = workers
+        .iter()
+        .map(|w| format!("--worker {}={}", w.name, w.path.display()))
+        .collect();
+    println!(
+        "replay files hold no targets: replay with the same --targets and --worker flags ({})",
+        flags.join(" ")
+    );
 }
 
 /// The exit status, or an error that stopped the run before any output.

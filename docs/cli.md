@@ -70,13 +70,18 @@ commands:
 ## `certfuzz-run run`
 
 ```text
-usage: certfuzz-run run [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] [--kind KEY_KIND] [--violations never|random|entry=N, parse and verify profiles only] [--seed N] [--cases N] [--show-choices] [--format text|json] [--der-out DIR] [--targets rust|c|java|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--corpus DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
+usage: certfuzz-run run [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] [--kind KEY_KIND] [--violations never|random|entry=N, parse and verify profiles only] [--seed N] [--cases N] [--show-choices] [--format text|json] [--der-out DIR] [--targets rust|c|java|workers|all|aws-lc|aws-lc-5.12|aws-lc-fips-3.6|openssl|boringssl|bc-fips|bc-fips+received-tbs|bcprov|bcprov+received-tbs,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--worker NAME=PATH]... [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--corpus DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --shrink-calls 10000 --shrink-secs 60
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
 <lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
-flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
-limit of a C worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of the run, parse
+flavour's worker verifying over the received TBS (verify only); --worker NAME=PATH (repeatable) registers a program
+in any language that speaks the adapter protocol (spec/adapter-protocol.md) as a target, started with the argument --no-core-dumps (spec section 9; a wrapper script must pass "$@" on):
+NAME is lower case letters, digits, '.', '_' and '-', is not a built-in target or group, and must be the `name` in the
+worker's handshake (the name that reports and causes files use), and PATH must be an executable file (it is made
+absolute); a registered worker runs only if --targets names it, or `workers` (every registered worker) or `all`, and
+`replay` needs the same --worker and --targets as the run; --memory-mib is the address-space
+limit of a C worker or a --worker worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of the run, parse
 and verify or path (a count per violation, target and operation, with flags), as JSON. --causes-out FILE writes the
 causes of the run (the flagged cells of the matrix that fail a run: target, operation, row, flag) as JSON; each
 --suppress FILE (repeatable) reads such a file of an earlier run, the report then starts with the causes that no file
@@ -128,7 +133,7 @@ unreadable or refused file, a target or configuration that does not start).
 ## `certfuzz-run replay`
 
 ```text
-usage: certfuzz-run replay FILE [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--show-choices] [--format text|json] [--der-out DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]...
+usage: certfuzz-run replay FILE [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--worker NAME=PATH]... [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--show-choices] [--format text|json] [--der-out DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]...
 FILE is a replay file (NNN.replay, new-<i>.replay or NAME.replay) that `run --der-out DIR` wrote: it names the profile,
 the pool seed and the choices of a generated case, the id of an x509-limbo testcase, or the file and sha256 of a corpus
 input, and the profile, key kind and seed are read from it, so the flags that choose them are refused. The case runs
@@ -140,7 +145,7 @@ as the run had it; a corpus replay refuses a file that has changed. The other fl
 ## `certfuzz-run targets`
 
 ```text
-usage: certfuzz-run targets [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--request-timeout SECS] [--memory-mib MIB]
-Starts the selected targets (default rust) and prints one line per target with its name, version and build.
+usage: certfuzz-run targets [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--worker NAME=PATH]... [--request-timeout SECS] [--memory-mib MIB]
+Starts the selected targets (default rust, and every worker registered with --worker) and prints one line per target with its name, version and build.
 The flags are those of `run` (see `certfuzz-run help run`).
 ```

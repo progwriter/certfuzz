@@ -40,17 +40,27 @@ Options of `run`:
   TBS before it is signed or of the signed certificate, trailing octets, an empty Extensions SEQUENCE). `entry=N` forces
   the catalog entry N, or, past the end of the catalog, the encoding deviation N less its length; an N past the last
   deviation is a configuration error.
-- `--targets T,...` (default `rust`) picks the targets: `rust`, `c`, `java`, `all`, a C library (`aws-lc`,
+- `--targets T,...` (default `rust`) picks the targets: `rust`, `c`, `java`, `workers`, `all`, a C library (`aws-lc`,
   `aws-lc-5.12`, `aws-lc-fips-3.6`, `openssl`, `boringssl`) or a JVM target (`bc-fips`, `bc-fips+received-tbs`,
   `bcprov`, `bcprov+received-tbs`; a `+received-tbs` target is its flavour's worker started with
   `--verify=received-tbs`); `c`, `java` and `all` skip a worker that is not built, with a note on stderr, and naming a
-  library is an error when its worker is missing. The C workers are read from `target/c/<lib>/plain/certfuzz-worker`,
-  or `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`; the JVM workers are started as `java -Xmx<MIB>m
-  -XX:-CreateCoredumpOnCrash @target/java/<lib>/worker.args` (`--java-workers DIR` for another directory, `--java PATH`
-  for another `java`) in an environment without `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and
-  `CLASSPATH`. `--request-timeout SECS` (5, per verdict; a C worker's start has 10 s, a JVM worker's 30 s) and
-  `--memory-mib MIB` (1024, 0 for none) limit each worker: an address-space limit for a C worker, `-Xmx` for a JVM
-  worker, whose exhausted heap the driver reads as a resource kill (`MemoryLimit::Worker`).
+  library is an error when its worker is missing. `--worker NAME=PATH` (repeatable) registers a worker in any language
+  without a source edit: `NAME` (lower case letters, digits, `.`, `_`, `-`, starting with a letter or digit; not a
+  group, a built-in target or the name of a Rust adapter) must be the `name` that the worker's handshake says, so the
+  author of a worker picks a name of that form and passes it as `NAME`. `PATH` must be an executable file (it is made
+  absolute), and the worker is started with the argument `--no-core-dumps` (spec section 9; a wrapper script must pass
+  "$@" on) and the limits below. Two targets of a run may not say the same name. A registered worker runs only when
+  `--targets` names it, or `workers` (all registered workers) or `all`; `targets` lists them without `--targets`. Replay
+  files hold no targets, so `replay` takes the same `--worker` and `--targets` flags (the text report says so, and the
+  JSON report has `run.workers`). A target is known by its name only: a causes file records no path or version of a
+  worker, so a different program under the same name matches an old causes file. The C workers are read from
+  `target/c/<lib>/plain/certfuzz-worker`, or `<DIR>/<lib>/plain/certfuzz-worker` with `--c-workers DIR`; the JVM workers
+  are started as `java -Xmx<MIB>m -XX:-CreateCoredumpOnCrash @target/java/<lib>/worker.args` (`--java-workers DIR` for
+  another directory, `--java PATH` for another `java`) in an environment without `JAVA_TOOL_OPTIONS`,
+  `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS` and `CLASSPATH`. `--request-timeout SECS` (5, per verdict; a C worker's start has
+  10 s, a JVM worker's 30 s) and `--memory-mib MIB` (1024, 0 for none) limit each worker: an address-space limit for a C
+  worker or a `--worker` worker, `-Xmx` for a JVM worker, whose exhausted heap the driver reads as a resource kill
+  (`MemoryLimit::Worker`).
 - `--show-choices`, `--format text|json` (see [the run report](formats.md#the-run-report)), and `--stats`, which
   prints the batches, requests and time per request of every target on stderr, and for a JVM worker how many of its
   rejects an unchecked exception made.

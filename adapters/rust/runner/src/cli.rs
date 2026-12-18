@@ -24,14 +24,19 @@ commands:
 /// library added to `C_LIBS` or `JAVA_LIBS` shows up here without an edit).
 const RUN_USAGE_TEMPLATE: &str = "usage: certfuzz-run run [--profile rfc5280[;policy-critical=off]|br-leaf|br-intermediate|br-root|chain|br-chain|bettertls|chain;...|limbo|limbo;id=PREFIX|corpus] \
 [--kind KEY_KIND] [--violations never|random|entry=N, parse and verify profiles only] [--seed N] [--cases N] [--show-choices] [--format text|json] [--der-out DIR] \
-[--targets @TARGETS@,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
+[--targets @TARGETS@,...] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--worker NAME=PATH]... \
 [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--corpus DIR] [--stats] [--matrix FILE] [--causes-out FILE] [--suppress FILE]... [--shrink [--shrink-calls N] [--shrink-secs S]]
 defaults: --profile rfc5280 --kind ed25519 --violations random --seed 0 --cases 100 --targets rust --request-timeout 5 --memory-mib 1024
 --shrink-calls 10000 --shrink-secs 60
 --c-workers DIR holds <lib>/plain/certfuzz-worker (default: target/c of this repository); --java-workers DIR holds
 <lib>/worker.args (default: target/java), started with --java (default: java on the PATH); a +received-tbs target is its
-flavour's worker verifying over the received TBS (verify only); --memory-mib is the address-space
-limit of a C worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of the run, parse
+flavour's worker verifying over the received TBS (verify only); --worker NAME=PATH (repeatable) registers a program
+in any language that speaks the adapter protocol (spec/adapter-protocol.md) as a target, started with the argument --no-core-dumps (spec section 9; a wrapper script must pass \"$@\" on):
+NAME is lower case letters, digits, '.', '_' and '-', is not a built-in target or group, and must be the `name` in the
+worker's handshake (the name that reports and causes files use), and PATH must be an executable file (it is made
+absolute); a registered worker runs only if --targets names it, or `workers` (every registered worker) or `all`, and
+`replay` needs the same --worker and --targets as the run; --memory-mib is the address-space
+limit of a C worker or a --worker worker and the -Xmx of a JVM worker, 0 for none. --matrix FILE writes the results matrix of the run, parse
 and verify or path (a count per violation, target and operation, with flags), as JSON. --causes-out FILE writes the
 causes of the run (the flagged cells of the matrix that fail a run: target, operation, row, flag) as JSON; each
 --suppress FILE (repeatable) reads such a file of an earlier run, the report then starts with the causes that no file
@@ -82,7 +87,7 @@ unreadable or refused file, a target or configuration that does not start).";
 /// The names that `--targets` takes: the groups, every C library and every JVM
 /// target, from the lists that decide what runs.
 fn target_names() -> String {
-    ["rust", "c", "java", "all"]
+    ["rust", "c", "java", crate::WORKERS_GROUP, "all"]
         .into_iter()
         .map(str::to_owned)
         .chain(crate::C_LIBS.iter().map(|lib| (*lib).to_owned()))
@@ -99,7 +104,7 @@ pub fn run_usage() -> &'static str {
 }
 
 /// The usage of `certfuzz-run replay`.
-pub const REPLAY_USAGE: &str = "usage: certfuzz-run replay FILE [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
+pub const REPLAY_USAGE: &str = "usage: certfuzz-run replay FILE [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--worker NAME=PATH]... \
 [--request-timeout SECS] [--memory-mib MIB] [--limbo FILE] [--show-choices] [--format text|json] [--der-out DIR] [--stats] \
 [--matrix FILE] [--causes-out FILE] [--suppress FILE]...
 FILE is a replay file (NNN.replay, new-<i>.replay or NAME.replay) that `run --der-out DIR` wrote: it names the profile,
@@ -110,9 +115,9 @@ as the run had it; a corpus replay refuses a file that has changed. The other fl
 `certfuzz-run help run`). Exit status as for `run`.";
 
 /// The usage of `certfuzz-run targets`.
-pub const TARGETS_USAGE: &str = "usage: certfuzz-run targets [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] \
+pub const TARGETS_USAGE: &str = "usage: certfuzz-run targets [--targets LIST] [--c-workers DIR] [--java-workers DIR] [--java PATH] [--worker NAME=PATH]... \
 [--request-timeout SECS] [--memory-mib MIB]
-Starts the selected targets (default rust) and prints one line per target with its name, version and build.
+Starts the selected targets (default rust, and every worker registered with --worker) and prints one line per target with its name, version and build.
 The flags are those of `run` (see `certfuzz-run help run`).";
 
 /// A subcommand of `certfuzz-run`.
@@ -166,6 +171,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     flag("--c-workers", true, ALL),
     flag("--java-workers", true, ALL),
     flag("--java", true, ALL),
+    flag("--worker", true, ALL),
     flag("--request-timeout", true, ALL),
     flag("--memory-mib", true, ALL),
     flag("--show-choices", false, RUN_REPLAY),
@@ -353,10 +359,10 @@ mod tests {
             "{usage}"
         );
         for name in names.split('|') {
-            assert!(
-                Options::parse_for(Subcommand::Run, args(&["--targets", name])).is_ok(),
-                "{name}"
-            );
+            // `workers` needs a registered worker, which the test of
+            // `--worker` in lib.rs covers.
+            let accepted = Options::parse_for(Subcommand::Run, args(&["--targets", name])).is_ok();
+            assert_eq!(accepted, name != crate::WORKERS_GROUP, "{name}");
         }
         for lib in crate::C_LIBS {
             assert!(names.split('|').any(|n| n == lib), "{lib}");

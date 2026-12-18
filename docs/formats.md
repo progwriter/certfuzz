@@ -107,6 +107,7 @@ renamed, removed or reinterpreted field is a new `format`. A key that does not a
 | `run.seed` | the `--seed` given (0 by default); a replay's pool seed |
 | `run.cases` | cases run (inputs run for `corpus`) |
 | `run.replay`, `run.limbo`, `run.corpus`, `run.der_out` | the paths given, or `null` |
+| `run.workers` | the workers registered with `--worker` that the run selected, each `{name, path}` (the path is absolute), or `[]`; replay files hold no targets, so `replay` needs the same `--worker` and `--targets` flags |
 | `targets[]` | `name`, `version`, `build`, `contract_version` of each target as it declared itself, in run order |
 | `counts.cases`, `counts.ungenerated` | cases run and cases the profile did not produce; `counts` is `null` for `corpus` |
 | `counts.targets[]` | `target` and, per operation (`parse` and `verify`, or `path`), `accept`, `reject`, `skipped`, `crash`, `timeout`, `resource`, `violation`, `not_run` and, for parse and verify, `excused` |

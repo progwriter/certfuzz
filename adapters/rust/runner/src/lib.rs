@@ -268,6 +268,9 @@ pub struct Plan {
     /// The JVM targets ([`java_targets`]) whose worker exists, with the path
     /// of its flavour's argfile.
     pub java: Vec<(String, PathBuf)>,
+    /// The registered workers that the run selects, in the order of
+    /// registration.
+    pub workers: Vec<ExternalWorker>,
     /// One message per C library or flavour that was asked for as part of a
     /// group and whose worker is not built.
     pub skipped: Vec<String>,
@@ -282,6 +285,19 @@ fn default_workers_dir() -> PathBuf {
 /// The directory of the JVM workers when `--java-workers` is not given.
 fn default_java_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/java")
+}
+
+/// The registered workers that `options.targets` selects: by name, by
+/// `workers` or by `all`. A name given twice selects the worker once.
+#[must_use]
+pub fn selected_workers(options: &Options) -> Vec<ExternalWorker> {
+    let wants = |name: &str| options.targets.iter().any(|t| t == name);
+    options
+        .workers
+        .iter()
+        .filter(|w| wants(&w.name) || wants(WORKERS_GROUP) || wants("all"))
+        .cloned()
+        .collect()
 }
 
 /// Resolves `options.targets` to the targets of this run.
@@ -300,6 +316,7 @@ pub fn plan(options: &Options) -> Result<Plan, String> {
         rust: wants("rust") || wants("all"),
         c: Vec::new(),
         java: Vec::new(),
+        workers: selected_workers(options),
         skipped: Vec::new(),
     };
     for lib in C_LIBS {
@@ -480,8 +497,8 @@ fn subprocess_limits(options: &Options) -> SubprocessLimits {
 }
 
 /// The differential over the targets of [`plan`]: the Rust adapters, the C
-/// workers, then the JVM workers, each worker started with the limits of the
-/// options.
+/// workers, the JVM workers, then the registered workers, each worker started
+/// with the limits of the options.
 /// The drivers note unreproduced crashes in `unreproduced` and their batches
 /// in `stats`.
 ///
@@ -527,6 +544,20 @@ pub fn differential_for(
             true,
         ));
     }
+    for worker in &plan.workers {
+        let process = Subprocess::spawn(Command::new(&worker.path), subprocess_limits(options))
+            .map_err(|e| format!("{}: {}: {e}", worker.name, worker.path.display()))?;
+        let driver = SubprocessDriver::new(process, unreproduced);
+        let says = driver.handshake().name.clone();
+        if says != worker.name {
+            return Err(format!(
+                "--worker {}: the worker says it is {says}; the name before `=` must be the name in its handshake",
+                worker.name
+            ));
+        }
+        drivers.push(measured(Box::new(driver), false));
+    }
+    refuse_duplicate_names(drivers.iter().map(|d| d.handshake().name.as_str()))?;
     if drivers.is_empty() {
         return Err("--targets selects no target that can run".to_owned());
     }
@@ -545,6 +576,93 @@ pub fn describe(handshakes: &[Handshake]) -> String {
             )
         })
         .collect()
+}
+
+/// A worker that `--worker NAME=PATH` registers: a program in any language
+/// that speaks the adapter protocol, started with the argument
+/// `--no-core-dumps` (spec section 9) and no other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalWorker {
+    /// The name that `--targets` selects it by, which is also the `name` of
+    /// its handshake: reports and causes files name a target by that field.
+    pub name: String,
+    /// The absolute path of the program.
+    pub path: PathBuf,
+}
+
+/// The group of `--targets` that selects every registered [`ExternalWorker`].
+pub const WORKERS_GROUP: &str = "workers";
+
+/// Whether `name` is a group or a built-in target, which a worker may not
+/// take: the names of the groups, of the C and JVM targets and of the
+/// handshakes of the Rust adapters, which name those targets in reports and
+/// causes files.
+fn is_builtin_target(name: &str) -> bool {
+    ["rust", "c", "java", "all", WORKERS_GROUP].contains(&name)
+        || C_LIBS.contains(&name)
+        || java_targets().iter().any(|(target, _)| target == name)
+        || targets().iter().any(|t| t.handshake().name == name)
+}
+
+/// Refuses a run in which two targets say the same name, whatever they are:
+/// reports and causes files tell targets apart by that name, so the results
+/// of both would merge.
+fn refuse_duplicate_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(format!(
+                "two targets of this run say they are {name:?}; reports and causes files tell targets apart by that name"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the value of `--worker`: `NAME=PATH`, with a name that is lower case
+/// letters, digits, `.`, `_` and `-` (starting with a letter or digit), is
+/// not a built-in target and is not in `registered`, and the path of an
+/// executable file, made absolute so that a report says which program ran.
+fn parse_worker(spec: &str, registered: &[ExternalWorker]) -> Result<ExternalWorker, String> {
+    let (name, path) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--worker {spec:?} is not NAME=PATH"))?;
+    let name_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !name.starts_with(name_char) || !name.chars().all(|c| name_char(c) || "._-".contains(c)) {
+        return Err(format!(
+            "--worker name {name:?} is not lower case letters, digits, '.', '_' and '-', starting with a letter or digit"
+        ));
+    }
+    if is_builtin_target(name) {
+        return Err(format!(
+            "--worker name {name:?} is a built-in target or group; choose another"
+        ));
+    }
+    if registered.iter().any(|w| w.name == name) {
+        return Err(format!("--worker {name} is given twice"));
+    }
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("--worker {name}: {path} does not exist")
+        } else {
+            format!("--worker {name}: {path}: {e}")
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(format!("--worker {name}: {path} is not a file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(format!("--worker {name}: {path} is not executable"));
+        }
+    }
+    let path = std::path::absolute(path).map_err(|e| format!("--worker {name}: {path}: {e}"))?;
+    Ok(ExternalWorker {
+        name: name.to_owned(),
+        path,
+    })
 }
 
 /// What a run does, from the command line.
@@ -576,10 +694,15 @@ pub struct Options {
     /// SPKI of the example of every group of divergences, crashes and
     /// violations to this directory.
     pub der_out: Option<PathBuf>,
-    /// The targets: `rust`, `c`, `java`, `all`, or the name of a C library
+    /// The workers that `--worker NAME=PATH` registered. They run only when
+    /// `targets` names one, or `workers` or `all`.
+    pub workers: Vec<ExternalWorker>,
+    /// The targets: `rust`, `c`, `java`, `workers`, `all`, or the name of a C
+    /// library
     /// (one of [`C_LIBS`]) or of a JVM target (a BouncyCastle flavour of
-    /// [`JAVA_LIBS`] or its sibling, [`java_targets`]). A worker that is not
-    /// built is skipped when it is part of a group and an error when named.
+    /// [`JAVA_LIBS`] or its sibling, [`java_targets`]) or of a registered
+    /// worker. A worker that is not built is skipped when it is part of a
+    /// group and an error when named; `all` includes the registered workers.
     pub targets: Vec<String>,
     /// The directory the C workers are built into (`<dir>/<lib>/plain`).
     pub c_workers: Option<PathBuf>,
@@ -635,6 +758,7 @@ impl Default for Options {
             replay: None,
             format: Format::Text,
             der_out: None,
+            workers: Vec::new(),
             targets: vec!["rust".to_owned()],
             c_workers: None,
             java_workers: None,
@@ -655,6 +779,39 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Checks that every name of `--targets` is a group, a built-in target or
+    /// a registered worker. It runs after all flags are read, so the order of
+    /// `--worker` and `--targets` on the command line does not matter.
+    fn check_targets(&self) -> Result<(), String> {
+        let java: Vec<String> = java_targets().into_iter().map(|(t, _)| t).collect();
+        let Some(bad) = self.targets.iter().find(|t| {
+            !["rust", "c", "java", "all", WORKERS_GROUP].contains(&t.as_str())
+                && !C_LIBS.contains(&t.as_str())
+                && !java.contains(t)
+                && !self.workers.iter().any(|w| &w.name == *t)
+        }) else {
+            return if self.targets.iter().any(|t| t == WORKERS_GROUP) && self.workers.is_empty() {
+                Err("--targets workers needs a --worker NAME=PATH".to_owned())
+            } else {
+                Ok(())
+            };
+        };
+        let registered = if self.workers.is_empty() {
+            "none; --worker NAME=PATH registers one".to_owned()
+        } else {
+            self.workers
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Err(format!(
+            "{bad:?} is not a target: rust, c, java, workers, all or one of {}, {}; registered workers: {registered}",
+            C_LIBS.join(", "),
+            java.join(", ")
+        ))
+    }
+
     /// Reads the arguments after the program name.
     ///
     /// # Errors
@@ -677,6 +834,7 @@ impl Options {
     ) -> Result<Self, String> {
         let mut options = Self::default();
         let mut shrink_limits = false;
+        let mut targets_given = false;
         let mut chosen: Vec<&'static str> = Vec::new();
         let mut args = args.into_iter().peekable();
         while let Some(flag) = args.next() {
@@ -739,18 +897,11 @@ impl Options {
                 "--targets" => {
                     let list = value("--targets")?;
                     options.targets = list.split(',').map(str::to_owned).collect();
-                    let java: Vec<String> = java_targets().into_iter().map(|(t, _)| t).collect();
-                    if let Some(bad) = options.targets.iter().find(|t| {
-                        !["rust", "c", "java", "all"].contains(&t.as_str())
-                            && !C_LIBS.contains(&t.as_str())
-                            && !java.contains(t)
-                    }) {
-                        return Err(format!(
-                            "{bad:?} is not a target: rust, c, java, all or one of {}, {}",
-                            C_LIBS.join(", "),
-                            java.join(", ")
-                        ));
-                    }
+                    targets_given = true;
+                }
+                "--worker" => {
+                    let spec = value("--worker")?;
+                    options.workers.push(parse_worker(&spec, &options.workers)?);
                 }
                 "--c-workers" => options.c_workers = Some(PathBuf::from(value("--c-workers")?)),
                 "--java-workers" => {
@@ -783,6 +934,10 @@ impl Options {
         }
         if sub == Subcommand::Replay && options.replay.is_none() {
             return Err("replay needs a replay FILE".to_owned());
+        }
+        options.check_targets()?;
+        if sub == Subcommand::Targets && !targets_given && !options.workers.is_empty() {
+            options.targets.push(WORKERS_GROUP.to_owned());
         }
         if sub != Subcommand::Run {
             return Ok(options);
@@ -1401,6 +1556,135 @@ mod tests {
             &["--memory-mib", "-1"],
         ] {
             assert!(Options::parse(args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// An executable file that is never started, for the tests of `--worker`.
+    fn fake_worker(dir: &Path, name: &str, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(dir).expect("creates");
+        let path = dir.join(name);
+        std::fs::write(&path, b"#!/bin/sh\n").expect("writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        path
+    }
+
+    fn parse_run(extra: &[&str]) -> Result<Options, String> {
+        Options::parse(extra.iter().map(|a| (*a).to_owned()))
+    }
+
+    #[test]
+    fn worker_registers_a_program_by_name_and_is_selected_by_name_group_or_all() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-worker-{}", std::process::id()));
+        let one = fake_worker(&dir, "one", 0o755);
+        let two = fake_worker(&dir, "two", 0o755);
+        let spec = |name: &str, path: &Path| format!("{name}={}", path.display());
+        let (a, b) = (spec("alpha", &one), spec("beta.1", &two));
+        let o = parse_run(&["--worker", &a, "--worker", &b]).expect("two workers");
+        assert_eq!(o.workers.len(), 2);
+        assert_eq!(o.workers[0].name, "alpha");
+        assert!(o.workers[0].path.is_absolute());
+        assert!(
+            selected_workers(&o).is_empty(),
+            "unselected: default is rust"
+        );
+        let names = |targets: &str| -> Vec<String> {
+            let o =
+                parse_run(&["--worker", &a, "--worker", &b, "--targets", targets]).expect("parses");
+            selected_workers(&o).into_iter().map(|w| w.name).collect()
+        };
+        assert_eq!(names("beta.1"), ["beta.1"]);
+        assert_eq!(
+            names("alpha,alpha,rust"),
+            ["alpha"],
+            "a name given twice runs once"
+        );
+        assert_eq!(names("workers"), ["alpha", "beta.1"]);
+        assert_eq!(names("all"), ["alpha", "beta.1"]);
+        assert_eq!(names("rust,c"), Vec::<String>::new());
+        // The order of the flags does not matter.
+        let late = parse_run(&["--targets", "alpha", "--worker", &a]).expect("parses");
+        assert_eq!(selected_workers(&late).len(), 1);
+        // `targets` lists the registered workers without --targets.
+        let listed = Options::parse_for(Subcommand::Targets, ["--worker".to_owned(), a.clone()])
+            .expect("parses");
+        assert_eq!(selected_workers(&listed).len(), 1);
+        assert_eq!(plan(&o).expect("plans").workers, []);
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn worker_refuses_a_bad_name_a_clash_a_duplicate_and_a_bad_path() {
+        let dir = std::env::temp_dir().join(format!("certfuzz-worker-bad-{}", std::process::id()));
+        let ok = fake_worker(&dir, "ok", 0o755);
+        let plain = fake_worker(&dir, "plain", 0o644);
+        let ok = ok.display();
+        for (args, wants) in [
+            (vec!["--worker", "noequals"], "is not NAME=PATH"),
+            (vec!["--worker", &format!("Upper={ok}")], "lower case"),
+            (vec!["--worker", &format!("-lead={ok}")], "lower case"),
+            (vec!["--worker", &format!("a,b={ok}")], "lower case"),
+            (vec!["--worker", &format!("a+b={ok}")], "lower case"),
+            (vec!["--worker", &format!("={ok}")], "lower case"),
+            (vec!["--worker", &format!("openssl={ok}")], "built-in"),
+            (
+                vec!["--worker", &format!("bcprov+received-tbs={ok}")],
+                "lower case",
+            ),
+            (vec!["--worker", &format!("bc-fips={ok}")], "built-in"),
+            (vec!["--worker", &format!("rust={ok}")], "built-in"),
+            (vec!["--worker", &format!("all={ok}")], "built-in"),
+            (vec!["--worker", &format!("rustls-webpki={ok}")], "built-in"),
+            (vec!["--worker", &format!("x509-parser={ok}")], "built-in"),
+            (vec!["--worker", &format!("workers={ok}")], "built-in"),
+            (
+                vec![
+                    "--worker",
+                    &format!("a={ok}"),
+                    "--worker",
+                    &format!("a={ok}"),
+                ],
+                "twice",
+            ),
+            (
+                vec!["--worker", "a=/nonexistent/certfuzz-worker"],
+                "does not exist",
+            ),
+            (
+                vec!["--worker", &format!("a={}", dir.display())],
+                "is not a file",
+            ),
+            (
+                vec!["--worker", &format!("a={}", plain.display())],
+                "is not executable",
+            ),
+            (vec!["--worker"], "needs a value"),
+            (vec!["--targets", "workers"], "needs a --worker"),
+            (vec!["--targets", "nope"], "registered workers: none"),
+        ] {
+            let error = parse_run(&args).expect_err(&format!("{args:?}"));
+            assert!(error.contains(wants), "{args:?}: {error}");
+        }
+        let error = parse_run(&["--worker", &format!("good={ok}"), "--targets", "nope"])
+            .expect_err("unknown target");
+        assert!(error.contains("registered workers: good"), "{error}");
+        std::fs::remove_dir_all(&dir).expect("cleans up");
+    }
+
+    #[test]
+    fn two_targets_that_say_the_same_name_are_refused() {
+        assert_eq!(refuse_duplicate_names(["a", "b", "c"]), Ok(()));
+        let error = refuse_duplicate_names(["x509-parser", "dummy", "x509-parser"])
+            .expect_err("a duplicate");
+        assert!(error.contains("\"x509-parser\""), "{error}");
+    }
+
+    #[test]
+    fn every_rust_adapter_name_is_taken_by_a_builtin() {
+        let names: Vec<String> = targets().iter().map(|t| t.handshake().name).collect();
+        assert!(names.len() >= 3, "{names:?}");
+        for name in names {
+            assert!(is_builtin_target(&name), "{name}");
         }
     }
 

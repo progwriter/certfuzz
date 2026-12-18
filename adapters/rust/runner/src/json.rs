@@ -655,6 +655,10 @@ pub fn render_json(doc: &Document<'_>) -> Result<String, String> {
         "limbo": options.limbo.as_ref().map(|p| p.display().to_string()),
         "corpus": options.corpus.as_ref().map(|p| p.display().to_string()),
         "der_out": options.der_out.as_ref().map(|p| p.display().to_string()),
+        "workers": crate::selected_workers(options)
+            .iter()
+            .map(|w| json!({ "name": w.name, "path": w.path.display().to_string() }))
+            .collect::<Vec<_>>(),
     });
     let targets: Vec<Value> = doc
         .meta
