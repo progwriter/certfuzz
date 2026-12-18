@@ -49,6 +49,8 @@ for the code and for a worker in another language, and follow it where this skil
    `--cases` (hundreds) and a profile that exercises what the target declares. Run them from the checkout root, where
    the relative `--manifest-path` resolves, and append `> SCRATCH/smoke.json` to the second, where `SCRATCH` is a
    directory outside the repository, so that the report does not land in the checkout.
+   The build goes to `adapters/rust/target`, or to `CARGO_TARGET_DIR` if that is set; the first build compiles the C
+   code under the Rust targets, so point it at a directory with room.
 
    ```console
    $ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- targets
@@ -60,7 +62,22 @@ for the code and for a worker in another language, and follow it where this skil
    target, in `counts.targets[]`, look at each operation's `accept`, `reject`, `skipped`, `crash`, `timeout`,
    `violation` and `not_run`. Then look at `sections.divergences.list[]` for the groups where the new target stands
    alone.
-8. Fix what the counts show (below), run again, and hand the report to `certfuzz-triage`.
+8. If the target declares `Path`, run the chain profile too and re-check its path features. The console line runs the
+   built-in targets as the worked example; run yours with the new target selected.
+
+   ```console
+   $ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- run --profile chain --seed 1 --cases 20 --causes-out chain-causes.json --format json
+   ```
+
+   Read `sections.unexplained.list` and the `path-unexplained` and `path-expectation-conflict` causes of the new target
+   in `triage.causes[]`. A path result that neither the expectation nor the model of the path builder explains is
+   usually a feature that the declaration gets wrong. Go through the path features of the
+   [features table](https://github.com/progwriter/certfuzz/blob/main/spec/adapter-protocol.md#65-features)
+   (`PeerNameDns`, `PeerNameIp`, `PeerNameEmail`, `PurposeCheck`, `PurposeOid`, `KeyUsageCheck`, `MaxDepth`,
+   `PolicyCheck`, the five `NameConstraints` kinds, `ChecksAnchorValidity`, `ChecksAnchorBasicConstraints`,
+   `AnchorOfferedAsIntermediate`, `CaCertAsAnchor`, `BacktrackingPathBuilder`, `ReportsChain` and `AkidIssuerMatching`)
+   and decide each from what the library documents or does, not from what makes a cause go away.
+9. Fix what the counts show (below), run again, and hand the report to `certfuzz-triage`.
 
 ## Declare what the library does
 
@@ -79,6 +96,16 @@ reference. certfuzz never sends a request outside the declaration, so each mista
   5.2).
 - The handshake is refused when the driver starts the run: the declaration is inconsistent (an entry for an operation
   that is not in `ops`, sizes on an algorithm of fixed size, `min_bits` above `max_bits`; section 5.2).
+- A field that the library does not expose as octets. The field view wants the encoding, not a parsed value: the DER of
+  a Name, the whole SubjectPublicKeyInfo, the content octets of the serial and of each extension value (section 5.5).
+  If the library gives only parsed values (a decoded name, a time as a number), re-parse the TBS in the adapter and
+  report the octets as they sit in it (provenance `Original`), or do not declare that field: a field that is not
+  declared is not compared, and a name that the adapter encodes again from a parsed value is `Reencoded`.
+- A verify that needs a shim, such as a stub parent certificate built around the issuer's key. Say so in the handshake
+  `build` string, so that whoever reads a verify difference knows what ran.
+- Policy processing that the library always runs: there is no feature for it yet. Do not declare `PolicyCheck`, which
+  says that the target takes the policy items of a path request, and expect path findings about policies that are the
+  library's behaviour and not an adapter fault.
 - Splits on certificates with trailing bytes: `RejectsTrailingData` is missing, or declared for a library that accepts
   them. A target that does not declare it is taken to accept them (section 6.5).
 - A critical policy extension is rejected: a target that does not declare `PolicyExtensions` may reject a certificate

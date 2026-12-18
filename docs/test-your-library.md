@@ -32,6 +32,19 @@ a reject. Features also say what a reject means: a target that does not declare 
 certificate with a critical policy extension, and certfuzz excuses that reject instead of reporting a split. So declare
 what your library really does. `adapters/rust/x509-parser/src/lib.rs` (`capabilities`) is a full example.
 
+Three cases need more care:
+
+- The field view wants the encoding, not a parsed value: the DER of a Name, the whole SubjectPublicKeyInfo, the content
+  octets of the serial and of each extension value (section 5.5 of the protocol). If your library gives only parsed
+  values, such as a decoded name or a time as a number, re-parse the TBS in the adapter and report the octets as they
+  sit in it (provenance `Original`), or leave that field undeclared: an undeclared field is not compared, and a name
+  that the adapter encodes again from a parsed value is `Reencoded`.
+- If `Verify` needs a shim, such as a stub parent certificate built around the issuer's key, say so in the handshake
+  `build` string, so that a reader of a verify difference knows what ran.
+- If the library always runs policy processing, there is no feature for that yet. Do not declare `PolicyCheck`, which
+  says that the target takes the policy items of a path request, and expect path findings about policies that are the
+  library's behaviour and not an adapter fault.
+
 ## An adapter in Rust
 
 Depend on the contract crate and implement `Adapter`:
@@ -103,6 +116,19 @@ The runner then lists it and runs it with the other Rust targets:
 $ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- targets
 $ cargo run --release --manifest-path adapters/rust/Cargo.toml -p certfuzz-run -- run --seed 1 --cases 20
 ```
+
+The build goes to `adapters/rust/target`, or to `CARGO_TARGET_DIR` if that is set; the first build compiles the C code
+under the Rust targets, so point it at a directory with room.
+
+If the adapter declares `Path`, also run the chain profile and read its causes: `certfuzz-run run --profile chain --seed
+1 --cases 20 --causes-out chain-causes.json --format json` lists, in `triage.causes[]` and in
+`sections.unexplained.list`, the path results that neither the expectation nor the model of the path builder explains. A
+`path-unexplained` cause is usually a path feature that the declaration gets wrong, so go through the path features of
+section 6.5 of the protocol (`PeerNameDns`, `PeerNameIp`, `PeerNameEmail`, `PurposeCheck`, `PurposeOid`,
+`KeyUsageCheck`, `MaxDepth`, `PolicyCheck`, the five `NameConstraints` kinds, `ChecksAnchorValidity`,
+`ChecksAnchorBasicConstraints`, `AnchorOfferedAsIntermediate`, `CaCertAsAnchor`, `BacktrackingPathBuilder`,
+`ReportsChain` and `AkidIssuerMatching`) and decide each from what the library documents or does, not from what makes a
+cause go away.
 
 The rest of the work, such as keeping a causes file and shrinking a new finding, is the same as for the built-in
 targets: see [getting-started.md](getting-started.md).
