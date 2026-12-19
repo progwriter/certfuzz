@@ -27,15 +27,16 @@ The C libraries and the jars are downloaded at pinned versions and hashes and bu
 
 ## Try it
 
-Needs Rust 1.98 or newer (`rustc --version` says which; below that, run `rustup update`, or put `+1.98` after `cargo`
-in the install commands) and a C compiler (aws-lc-sys and ring compile C code, so the first install takes a minute or
-two). The `rust-toolchain.toml` of the repository does not apply to `cargo install --git`. This installs the runner and
-the generator, runs the three Rust targets against each other on 104 generated certificates, keeps what it found, runs
-one more case and shrinks the new cause, and says what the shrunk case is:
+Needs Rust 1.98 or newer (`rustc --version` says which; below that, run `rustup update`, or put `+1.98` after `cargo` in
+the install commands) and a C compiler (aws-lc-sys and ring compile C code, so the first install takes a minute or two).
+The `rust-toolchain.toml` of the repository applies to neither `cargo install` form below. This installs the runner
+(from git, because it is not published) and the generator (from crates.io), runs the three Rust targets against each
+other on 104 generated certificates, keeps what it found, runs one more case and shrinks the new cause, and says what
+the shrunk case is:
 
 ```console
 $ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz-run
-$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz
+$ cargo install --locked certfuzz
 $ certfuzz-run run --profile rfc5280 --seed 1 --cases 104 --causes-out causes.json
 $ certfuzz-run run --profile rfc5280 --seed 1 --cases 105 --suppress causes.json --shrink --der-out new  # exit 1
 $ certfuzz explain new/new-1.replay

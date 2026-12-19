@@ -13,18 +13,20 @@ where it says so.
 You need Rust 1.98 or newer and a C compiler: the crypto libraries under the Rust targets (aws-lc-sys and ring) compile
 C code, so the first install takes a minute or two. `rustc --version` says which Rust you have. Below 1.98, run
 `rustup update`, or put `+1.98` after `cargo` in the commands below (`cargo +1.98 install ...`), which uses that
-toolchain for the build. The `rust-toolchain.toml` of the repository does not apply to `cargo install --git`. Install
-the runner, `certfuzz-run`, and the generator, `certfuzz`, from the repository; `--locked` makes the build use the
-dependency versions that were tested:
+toolchain for the build. The `rust-toolchain.toml` of the repository applies to neither form of `cargo install` below.
+Install the generator, `certfuzz`, from crates.io and the runner, `certfuzz-run`, from the repository; `--locked` makes
+the build use the dependency versions that were tested:
 
 ```console
 $ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz-run
-$ cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz
+$ cargo install --locked certfuzz
 ```
 
-`certfuzz-run` is not on crates.io, and the `certfuzz` there (0.1.0) has no `emit` or `explain` command yet, so both
-come from git. Cargo puts the programs in `~/.cargo/bin`. The default build of `certfuzz` makes Ed25519 keys only, and
-this page uses them; `certfuzz-run` makes every key kind.
+`certfuzz-run` is not published to crates.io, so it comes from git and builds the main branch of the repository, which
+can be ahead of the last release. `certfuzz` comes from crates.io; to get matching versions, install both from git, with
+`cargo install --locked --git https://github.com/progwriter/certfuzz certfuzz` for the generator. Cargo puts the
+programs in `~/.cargo/bin`. The default build of `certfuzz` makes Ed25519 keys only, and this page uses them;
+`certfuzz-run` makes every key kind.
 
 The runner starts with three targets that need nothing else: rustls-webpki, x509-parser and x509-cert with certfuzz's
 own signature check. The C libraries (OpenSSL, AWS-LC, BoringSSL) and the BouncyCastle JVM targets are built from a

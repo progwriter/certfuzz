@@ -51,7 +51,7 @@ Depend on the contract crate and implement `Adapter`:
 
 ```toml
 [dependencies]
-certfuzz-adapter = "0.1"
+certfuzz-adapter = "0.2"
 ```
 
 ```rust

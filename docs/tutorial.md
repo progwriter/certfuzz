@@ -14,11 +14,11 @@ The default features give Ed25519 keys; `ec`, `rsa`, `ml-dsa` and `dsa` add the 
 
 ```toml
 [dev-dependencies]
-certfuzz = { version = "0.1", features = ["ec"] }
+certfuzz = { version = "0.2", features = ["ec"] }
 ```
 
-The output shown on this page is the output with certfuzz 0.1.0, the version on crates.io; the example in a checkout
-can print other numbers, because generation changes between versions.
+The output shown on this page is the output of certfuzz 0.2.0, which `cargo run -p certfuzz --example tutorial` prints
+in a checkout of that version; another version can print other numbers, because generation changes between versions.
 
 A `KeyPool` derives every key from one seed, and a `Profile` decides what the certificates look like:
 
@@ -44,9 +44,9 @@ for (_, label) in &case.labels {
 ```
 seed 0: 828 bytes of DER
   pki.name.email-without-rfc822-name (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.6"]
-  pki.san.dns-not-ia5 (InvalidBer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"]
-seed 1: 968 bytes of DER
-  pki.serial.too-long (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"]
+  pki.san.uri-not-ia5 (InvalidBer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.6"]
+seed 1: 960 bytes of DER
+  pki.serial.non-positive (ValidDer) breaks ["https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.2"]
 seed 2: 1410 bytes of DER
   asn1.bit-string.constructed (BerNotDer) breaks [".duvet/specifications/itu/x690.md#10-2"]
   asn1.bit-string.unused-in-non-final-segment (InvalidBer) breaks [".duvet/specifications/itu/x690.md#8-6-4"]
@@ -83,11 +83,11 @@ let verdict = parsed.framing_and_universal_der_verdict(); // Der, NotDer or Unju
 ```
 
 ```
-seed 0: generated ["pki.name.email-without-rfc822-name", "pki.san.dns-not-ia5"], reader saw [], verdict Der
+seed 0: generated ["pki.name.email-without-rfc822-name", "pki.san.uri-not-ia5"], reader saw [], verdict Der
 ```
 
 The reader judges framing and the universal DER rules, not the content of a field, so it sees neither of this seed's
-labels: `pki.name.email-without-rfc822-name` is about the names in the certificate and `pki.san.dns-not-ia5` is about
+labels: `pki.name.email-without-rfc822-name` is about the names in the certificate and `pki.san.uri-not-ia5` is about
 the characters of a string. It finds no deviation and calls the encoding DER.
 
 ## 4. Write a property test
@@ -124,7 +124,7 @@ let case = profile.generate(&mut TestCase::random(3, Budget::default()), pool)?;
 ```
 
 ```
-6 certificates, leaf 0, anchors [4], time 2283264366, expected Reachable([0, 1, 3, 2, 5, 4])
+6 certificates, leaf 2, anchors [4], time 2279635566, expected Unreachable([Label { id: "pki.chain.not-yet-valid", clause: ["https://www.rfc-editor.org/rfc/rfc5280#section-6.1.3"], kind: ValidDer, visibility: Schema }])
 ```
 
 `case.certs` holds the DER, and `case.leaf`, `case.intermediates` and `case.anchors` index into it. `case.context`

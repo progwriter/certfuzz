@@ -5,8 +5,10 @@
 //! command runs for real, in order, in one scratch directory per page, and its
 //! exit status must be the one the line says (`# exit N`, 0 by default).
 //! `certfuzz` is a binary built from the core workspace with its default
-//! features, which is what `cargo install` gives a reader. A `cargo install`
-//! command is not run but is checked against the manifests.
+//! features, which is what `cargo install` gives a reader, from crates.io or
+//! from git. A `cargo install` command is not run but is checked against the
+//! manifests: `--locked` is required, and a package that is not published
+//! (the runner) may only be installed with `--git`.
 //!
 //! A `text` block shows output, and the output of the last command of the
 //! `console` block before it must contain its lines, in order and next to each
@@ -169,39 +171,126 @@ fn packages() -> Vec<serde_json::Value> {
     all
 }
 
-/// Checks a `cargo install --locked --git URL PACKAGE` line against the
-/// manifests: `--locked` is required, so that the install uses the lock file
-/// that was tested, the URL is the repository of the core workspace and the
-/// package has a binary.
-fn check_install(command: &DocCommand) {
-    let [_, _, "--locked", "--git", url, package] =
-        command.words.iter().map(String::as_str).collect::<Vec<_>>()[..]
-    else {
-        panic!(
-            "{}: `{}` is not `cargo install --locked --git URL PACKAGE`",
-            command.page, command.line
-        );
-    };
+/// Whether `package` (an entry of `cargo metadata`) is a member of the
+/// adapters workspace, whose packages are never published.
+fn is_adapters_package(package: &serde_json::Value) -> bool {
+    let adapters = repo()
+        .join("adapters/rust")
+        .canonicalize()
+        .expect("adapters/rust exists");
+    package["manifest_path"]
+        .as_str()
+        .is_some_and(|m| Path::new(m).starts_with(&adapters))
+}
+
+/// Checks a `cargo install` line against the manifests. It is one of two
+/// forms, and `--locked` is required in both, so that the install uses the
+/// lock file that was tested:
+///
+/// - `cargo install --locked --git URL PACKAGE`: the URL is the repository of
+///   the core workspace and the package has a binary of its name;
+/// - `cargo install --locked PACKAGE`, from crates.io: the package is of the
+///   core workspace, is published (`publish` is not `false`, which a package
+///   of the adapters workspace never is) and has a binary of its name.
+fn check_install(command: &DocCommand) -> Result<(), String> {
+    let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
     let packages = packages();
-    let repository = packages
-        .iter()
-        .find(|p| p["name"] == "certfuzz")
-        .and_then(|p| p["repository"].as_str())
-        .expect("the certfuzz package names its repository");
-    assert_eq!(url, repository, "{}", command.line);
-    let has_bin = packages.iter().any(|p| {
-        p["name"] == package
-            && p["targets"]
-                .as_array()
-                .expect("targets")
+    let (from_git, package) = match words[..] {
+        [_, _, "--locked", "--git", url, package] => {
+            let repository = packages
                 .iter()
-                .any(|t| t["kind"] == serde_json::json!(["bin"]) && t["name"] == package)
-    });
-    assert!(
-        has_bin,
-        "{}: no package {package} with a binary of that name",
-        command.line
-    );
+                .find(|p| p["name"] == "certfuzz")
+                .and_then(|p| p["repository"].as_str())
+                .expect("the certfuzz package names its repository");
+            if url != repository {
+                return Err(format!("`{url}` is not the repository {repository}"));
+            }
+            (true, package)
+        }
+        [_, _, "--locked", package] if !package.starts_with('-') => (false, package),
+        _ => {
+            return Err(
+                "not `cargo install --locked --git URL PACKAGE` or `cargo install --locked PACKAGE`"
+                    .to_owned(),
+            );
+        }
+    };
+    let found = packages
+        .iter()
+        .find(|p| p["name"] == package)
+        .ok_or_else(|| format!("no package {package}"))?;
+    if !from_git && (is_adapters_package(found) || found["publish"] == serde_json::json!([])) {
+        return Err(format!(
+            "{package} is not published to crates.io; install it with --git"
+        ));
+    }
+    let has_bin = found["targets"]
+        .as_array()
+        .expect("targets")
+        .iter()
+        .any(|t| t["kind"] == serde_json::json!(["bin"]) && t["name"] == package);
+    if has_bin {
+        Ok(())
+    } else {
+        Err(format!("no package {package} with a binary of that name"))
+    }
+}
+
+fn install_command(line: &str) -> DocCommand {
+    DocCommand {
+        page: "test",
+        line: line.to_owned(),
+        words: line.split_whitespace().map(str::to_owned).collect(),
+        redirect: None,
+        exit: 0,
+    }
+}
+
+#[test]
+fn install_lines_are_checked_against_the_manifests() {
+    let repository = "https://github.com/progwriter/certfuzz";
+    for (line, accepted) in [
+        ("cargo install --locked certfuzz", None),
+        (
+            &format!("cargo install --locked --git {repository} certfuzz-run"),
+            None,
+        ),
+        (
+            &format!("cargo install --locked --git {repository} certfuzz"),
+            None,
+        ),
+        // The runner is not published, so the crates.io form is refused.
+        ("cargo install --locked certfuzz-run", Some("not published")),
+        ("cargo install --locked xtask", Some("not published")),
+        ("cargo install --locked certfuzz-adapter", Some("binary")),
+        ("cargo install --locked nonesuch", Some("no package")),
+        ("cargo install certfuzz", Some("--locked")),
+        (
+            &format!("cargo install --git {repository} certfuzz"),
+            Some("--locked"),
+        ),
+        (
+            "cargo install --locked --git https://example.com/other certfuzz",
+            Some("not the repository"),
+        ),
+        (
+            &format!("cargo install --locked --git {repository} nonesuch"),
+            Some("no package"),
+        ),
+        (
+            "cargo install --locked --version 0.2.0 certfuzz",
+            Some("--locked"),
+        ),
+    ] {
+        let result = check_install(&install_command(line));
+        match accepted {
+            None => assert_eq!(result, Ok(()), "{line}"),
+            Some(why) => {
+                let error = result.expect_err(line);
+                assert!(error.contains(why), "{line}: {error}");
+            }
+        }
+    }
 }
 
 fn finish(out: std::process::Output, program: &str, command: &DocCommand) -> (i32, String) {
@@ -588,7 +677,11 @@ fn run_page(page: &'static str) {
                 Some("cargo") => {
                     match words.get(1).map(String::as_str) {
                         Some("test") => check_test(&command),
-                        _ => check_install(&command),
+                        _ => {
+                            if let Err(why) = check_install(&command) {
+                                panic!("{page}: `{}`: {why}", command.line);
+                            }
+                        }
                     }
                     output = None;
                     continue;
